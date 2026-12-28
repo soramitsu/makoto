@@ -7,12 +7,10 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import condition_body, decode_bodies as audit, decode_export as export, decode_paths as paths
+    from . import condition_body, decode_bodies as audit
 else:
     import condition_body
     import decode_bodies as audit
-    import decode_export as export
-    import decode_paths as paths
 
 
 LEAN = os.environ.get("LEAN_BIN")
@@ -38,9 +36,9 @@ FIELDS = [(0, 4), (5, 19)]
 class BodyTests(unittest.TestCase):
     def test_arguments(self):
         for n, expected in [(0, 0), (1, 4), (2**18, 2**64-2**20), (2**19-1, 2**64-4)]:
-            for run in paths.compare(SAIL, C, FIELDS, [2, n]):
-                self.assertEqual(run.output[0], ROUTINE)
-                self.assertEqual([v.value for v in run.output[1]], [2, expected])
+            for run in audit.compare_paths(SAIL, C, FIELDS, [2, n]):
+                self.assertEqual(run[0], ROUTINE)
+                self.assertEqual(run[3], [2, expected])
 
     def test_local_conversions(self):
         # A boolean selector would turn 2 into 1 before testing the flags.
@@ -52,17 +50,17 @@ class BodyTests(unittest.TestCase):
                           ("int64_t", "UINT64_MAX")):
             changed = C.replace("unit result;", f"unit result; {ty} temp; temp = {value};")
             with self.subTest(ty=ty), self.assertRaisesRegex(ValueError, "write to temp"):
-                paths.compare(SAIL, changed, FIELDS, [2, 2])
+                audit.compare_paths(SAIL, changed, FIELDS, [2, 2])
 
     def test_overlapping_specializations(self):
-        a, b = paths.compare(SAIL, C, FIELDS, [2, 1])
-        x, y = export.formula(a), export.formula(b)
+        a, b = audit.compare_paths(SAIL, C, FIELDS, [2, 1])
+        x, y = audit.formula(a), audit.formula(b)
         req = [(8, 0, 69, [2, 1], 2, [2, 4])]
-        export.check_bindings({69: (2, [x], [y])}, req)
+        audit.check_bindings({69: (2, [x], [y])}, req)
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            export.check_bindings({69: (2, [x], [y, y])}, req)
+            audit.check_bindings({69: (2, [x], [y, y])}, req)
         with self.assertRaisesRegex(ValueError, "shadowed"):
-            export.check_bindings({69: (2, [((), 3, x[2]), x], [y])}, req)
+            audit.check_bindings({69: (2, [((), 3, x[2]), x], [y])}, req)
 
     def test_malformed(self):
         for new in (C+" x", C.replace("zn << 2", "zn << 1"),
@@ -75,11 +73,11 @@ class BodyTests(unittest.TestCase):
                     C.replace("return result;", "return bad;"),
                     C.replace("zghz2, true", "zghz3, true")):
             with self.subTest(body=new), self.assertRaises(ValueError):
-                paths.compare(SAIL, new, FIELDS, [2, 2**18])
+                audit.compare_paths(SAIL, new, FIELDS, [2, 2**18])
         with self.assertRaises(ValueError):
-            paths.compare(SAIL, C, FIELDS, [15, 1])
+            audit.compare_paths(SAIL, C, FIELDS, [15, 1])
         with self.assertRaises(ValueError):
-            export.lean(("lit", "#eval 1"))
+            audit.lean_term(("lit", "#eval 1"))
 
     def test_digest_first(self):
         with patch.object(audit.json, "loads", side_effect=AssertionError("parsed changed input")):
@@ -106,10 +104,10 @@ class BodyTests(unittest.TestCase):
 
     @unittest.skipUnless(LEAN, "requires LEAN_BIN")
     def test_kernel(self):
-        pair = paths.compare(SAIL, C, FIELDS, [2, 1])
+        pair = audit.compare_paths(SAIL, C, FIELDS, [2, 1])
         files = {key: (audit.HERE/(key+".lean")).read_text()
                  for key in ("BodyPrimitives", "SailFields", "EffectLemmas", "EffectLogic", "ConditionCode")}
-        files.update(export.render({69: (2, *[[export.formula(x)] for x in pair])}))
+        files.update(audit.render_decoders({69: (2, *[[audit.formula(x)] for x in pair])}))
         src = """import BodyFunctions
 open NiuePay.Body
 example : source (69,[2,1]) = some (2,[2,4]) := by decide +kernel
@@ -122,7 +120,7 @@ example : source (42,[2,1]) = none := by decide +kernel
         files["BodyExample"] = src
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()/"proof"
-            audit.trajectory.kernel.replay(files, root, Path(LEAN).resolve(), 2)
+            audit.trajectory.replay(files, root, Path(LEAN).resolve(), 2, stack=65536, progress=None)
             for bad in ("source (69,[2,1]) = some (2,[2,8])",
                         "generated (69,[15,1]) = some (2,[15,4])",
                         "generated (69,[2,524287]) = some (2,[2,4])"):

@@ -1,0 +1,155 @@
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn descriptor(d: &[u8], reg: usize, origin: &[u8], frame: u64) -> Option<u64> uses io {
+    let area = item(&d, reg, 0);
+    let private = is_value(&d, area, b"\"stack\"");
+    if !private && !is_value(&d, area, &origin) {
+        eprint_bytes(b"wrong descriptor origin\n");
+        return None;
+    }
+    if count(&d, reg)? != 3 || !is_value(&d, item(&d, reg, 2), &origin) {
+        eprint_bytes(b"changed borrowed data address or extent\n");
+        return None;
+    }
+    let off = unsigned(&d, item(&d, reg, 1))?;
+    if private {
+        if off%8 != 0 || frame < 16 || off > frame-16 {
+            eprint_bytes(b"misplaced private descriptor\n");
+            return None;
+        }
+        return Some(off);
+    }
+    if off != 0 {
+        eprint_bytes(b"shifted incoming descriptor\n");
+        return None;
+    }
+    Some(u64::MAX)
+}
+
+fn resolve(d: &[u8], targets: &[usize], pc: u64) -> Option<usize> {
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let t = targets[i];
+        if unsigned(&d, item(&d, t, 0))? == pc { return Some(item(&d, t, 1)); }
+    }
+    None
+}
+
+fn classify(d: &[u8], name: usize) -> Option<u8> {
+    if is_value(&d, name, b"\"payload::put_span\"") { return Some(1); }
+    if is_value(&d, name, b"\"payload::write_array\"") { return Some(2); }
+    if is_value(&d, name, b"\"frame::seal_frame\"") { return Some(3); }
+    if is_value(&d, name, b"\"simdutf8::valid_utf8\"") { return Some(4); }
+    if is_value(&d, name, b"\"text::write\"") { return Some(5); }
+    if is_value(&d, name, b"\"payload::write_wide\"") { return Some(6); }
+    if is_value(&d, name, b"\"payload::finish_field\"") { return Some(7); }
+    None
+}
+
+fn observe(d: &[u8], targets: &[usize], row: usize) -> Option<Loan> uses alloc, io {
+    let a = array_offsets(&d, row)?;
+    if a.len() != 12 { return None; }
+    let caller = a[0];
+    let pc = unsigned(&d, a[1])?;
+    let target = unsigned(&d, a[2])?;
+    let callee = resolve(&d, &targets, target)?;
+    let kind = classify(&d, callee)?;
+    let frame = unsigned(&d, a[3])?;
+    if frame == 0 || frame > 0xffffffff || frame%16 != 0 {
+        eprint_bytes(b"unaligned writer call stack\n");
+        return None;
+    }
+    let first = if kind == 4 { descriptor(&d, a[4], b"\"srcDesc\"", frame)? }
+                else { descriptor(&d, a[4], b"\"desc\"", frame)? };
+    let mut second = u64::MAX;
+    if kind == 1 || kind == 2 {
+        second = descriptor(&d, a[7], b"\"srcDesc\"", frame)?;
+    } else if kind == 3 {
+        second = descriptor(&d, a[5], b"\"schemaDesc\"", frame)?;
+    }
+    if first != u64::MAX && second != u64::MAX {
+        if first > 0xffffffff || second > 0xffffffff || first+16 > second && second+16 > first {
+            eprint_bytes(b"overlapping private descriptors\n");
+            return None;
+        }
+    }
+    let mut tagged = false;
+    if kind == 1 {
+        tagged = is_value(&d, a[8], b"true");
+        if !tagged && !is_value(&d, a[8], b"false") { return None; }
+        if tagged && (!is_value(&d, a[5], b"\"afterTag\"") || !is_value(&d, a[9], b"-1")) {
+            eprint_bytes(b"unchecked tag increment\n");
+            return None;
+        }
+        if unsigned(&d, a[6])? > 1 {
+            eprint_bytes(b"noncanonical mode or prior output write\n");
+            return None;
+        }
+        let events = array_offsets(&d, a[10])?;
+        for i in 0usize..events.len() {
+            if i >= events.len() || !is_value(&d, events[i], b"\"utf\"") {
+                eprint_bytes(b"noncanonical mode or prior output write\n");
+                return None;
+            }
+        }
+    } else if kind == 4 {
+        if !is_value(&d, a[5], b"0") || !is_value(&d, a[6], b"\"size\"") {
+            eprint_bytes(b"unchecked string input subspan\n");
+            return None;
+        }
+    } else if kind == 5 || kind == 6 {
+        if kind == 5 && !is_value(&d, a[7], b"[\"text\",0,null]") {
+            eprint_bytes(b"changed Text object loan\n");
+            return None;
+        }
+        if !is_value(&d, a[5], b"\"pos\"") || !is_value(&d, a[10], b"[]") { return None; }
+        if kind == 5 && unsigned(&d, a[6])? != unsigned(&d, a[11])? {
+            eprint_bytes(b"wrong text loan or layout\n");
+            return None;
+        }
+        if kind == 6 && (!is_value(&d, a[6], b"\"low\"") || !is_value(&d, a[7], b"\"high\"")) {
+            eprint_bytes(b"incorrect wide-word forwarding\n");
+            return None;
+        }
+    }
+    Some(Loan { caller: caller, callee: callee, pc: pc, target: target, frame: frame,
+                first: first, second: second, tagged: tagged, kind: kind })
+}
+
+pub fn collect(d: &[u8]) -> Option<Vec<Loan>> {
+    let targets = array_offsets(&d, field(&d, 0, b"targets"))?;
+    let rows = array_offsets(&d, field(&d, 0, b"observed"))?;
+    let mut loans: Vec<Loan> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = observe(&d, &targets, rows[i])?;
+        let mut seen = false;
+        let start = row.caller;
+        let stop = end(&d, start);
+        if start >= stop || stop > d.len() { return None; }
+        for j in 0usize..loans.len() {
+            if j >= loans.len() { return None; }
+            if loans[j].pc != row.pc { continue; }
+            if loans[j].target != row.target || loans[j].frame != row.frame ||
+               loans[j].first != row.first || loans[j].second != row.second ||
+               loans[j].tagged != row.tagged || !is_value(&d, loans[j].caller, &d[start..stop]) {
+                eprint_bytes(b"ambiguous writer loan provenance\n");
+                return None;
+            }
+            seen = true;
+        }
+        if !seen {
+            let ok = vec_try_reserve(&mut loans, 1);
+            if !ok { return None; }
+            vec_push(&mut loans, row);
+        }
+    }
+    if loans.len() == 0 { return None; }
+    Some(loans)
+}

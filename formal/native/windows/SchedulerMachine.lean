@@ -1,5 +1,5 @@
 /- Execute the /2 mk_rt_yield function under the Windows scheduler's
-   semaphore contract. scheduler_machine.py checks the whole COFF section,
+   semaphore contract. scheduler.py machine checks the whole COFF section,
    its relocations and the identity of the shared workers variable. -/
 import Raw
 import Scheduler

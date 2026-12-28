@@ -1,0 +1,155 @@
+// Decode the observed retail monitor counters and the thirteen spans
+// supplied to the adapter. Geometry and descriptor meaning are checked
+// separately in RetailMonitor.lean.
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::source_text::replace_first;
+
+fn expected(i: usize) -> u64 {
+    if i == 0 { return 20069980; }
+    // First 28 fields are the non-NZCV PSTATE fields in adapter order.
+    if i == 1 || i == 4 || i == 9 || i == 11 { return 1; }
+    if i >= 29 && i <= 44 {
+        let system = [0x501u64,0x80000000,0,0x33ff,0x300000,255,0x280993519,
+            0x30d00805,0x2200132310201127,0,0,128,0x40000000,0,32,0];
+        return system[i-29];
+    }
+    // Remaining initial fields and all 44 deviation counts are zero.
+    0
+}
+
+fn control_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"samples"); }
+    if i > 88 { return None; }
+    let names = b"A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS SSBS T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR TTBR0_EL1_len TTBR0_EL1_lo TTBR0_EL1_hi Z_count have_exception";
+    let mut pos = 0usize;
+    for k in 0usize..(i-1)%44 {
+        let field = word(&names,pos)?;
+        pos = field.next;
+    }
+    let field = word(&names,pos)?;
+    if field.start > field.end || field.end > names.len() { return None; }
+    let mut out = writer();
+    if i > 44 { put(&mut out,b"changed "); }
+    put(&mut out,&names[field.start..field.end]);
+    finish(out)
+}
+
+fn counters(out: &mut Writer, raw: &[u8], offset: usize) -> Option<()> uses alloc {
+    if offset > 45 || raw.len() != 712 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..44 {
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,load64(&raw,8*(offset+i)));
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn project(header: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    if header.len() != 1024 { eprint_bytes(b"wrong boot header size\n"); return None; }
+    if raw.len() != 712 { eprint_bytes(b"wrong control file size\n"); return None; }
+    for i in 0usize..89 {
+        if load64(&raw,8*i) != expected(i) {
+            let name = control_name(i)?;
+            eprint_bytes(b"wrong control observation ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    let mut descriptors = [0u8;96];
+    for index in 4usize..16 {
+        let attrs = if index == 4 { 0x80u64 } else { 1u64 <<% 54 };
+        let block = ((index as u64) <<% 30) | 0x741 | (1u64 <<% 53) | attrs;
+        let ok = store64(&mut descriptors,8*(index-4),block);
+        if !ok { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"namespace NiuePay.RetailBoot\ndef samples : Nat := ");
+    number(&mut out,load64(&raw,0));
+    put(&mut out,b"\ndef initial : List Nat := ");
+    counters(&mut out,&raw,1)?;
+    put(&mut out,b"\ndef deviations : List Nat := ");
+    counters(&mut out,&raw,45)?;
+    put(&mut out,b"\ndef descriptors : List Nat := ");
+    decimal_bytes(&mut out,&descriptors,true);
+    put(&mut out,b"\ndef spans : List (Nat \xc3\x97 Nat) := [");
+    for i in 0usize..13 {
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,load64(&header,816+16*i));
+        put(&mut out,b", ");
+        number(&mut out,load64(&header,824+16*i));
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\nend NiuePay.RetailBoot\n");
+    finish(out)
+}
+
+// The independent reference hashes in test.sh bind both input records,
+// the projected module and three separately checked negative controls.
+fn fixture(overlap: bool) -> Option<Vec<u8>> uses alloc {
+    let mut image = [0u8;1024];
+    let fixed = [0x30ffff000u64,4096,0x330000fa0,96,0x320000000,8,
+        0x320002000,192,0x100174000,537352];
+    for i in 0usize..10 {
+        let ok = store64(&mut image,816+8*i,fixed[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..8 {
+        let size = if i == 0 || i == 7 { 1000000u64 } else { 8000000u64 };
+        let col = if overlap && i == 7 { 0u64 } else { i as u64 };
+        let address = 0x202000000+col*0x1000000-size;
+        let a = store64(&mut image,896+16*i,address);
+        let b = store64(&mut image,904+16*i,size);
+        if !a || !b { return None; }
+    }
+    copy(&image)
+}
+
+fn packet() -> Option<Vec<u8>> uses alloc {
+    let mut bytes = [0u8;712];
+    for i in 0usize..89 {
+        let ok = store64(&mut bytes,8*i,expected(i));
+        if !ok { return None; }
+    }
+    copy(&bytes)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, io, env, fs {
+    if equal(&mode,b"module") {
+        let header = read_argument(2,1025)?;
+        let controls = read_argument(3,713)?;
+        return project(&header,&controls);
+    }
+    if equal(&mode,b"header") { return fixture(false); }
+    if equal(&mode,b"packet") { return packet(); }
+    let header = fixture(equal(&mode,b"geometry"))?;
+    let controls = packet()?;
+    let source = project(&header,&controls)?;
+    if equal(&mode,b"geometry") { return Some(source); }
+    if equal(&mode,b"entries") { return replace_first(&source,b"65, 7,",b"65, 6,"); }
+    if equal(&mode,b"layout") { return replace_first(&source,b"20069980",b"20069979"); }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => 1,
+    }
+}

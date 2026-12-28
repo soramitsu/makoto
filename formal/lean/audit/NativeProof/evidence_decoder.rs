@@ -1,5 +1,5 @@
 // The real serde-derived certificate, digest, canonical JSON encoder and
-// complete check/replay functions are inserted by evidence_decoder.py.
+// complete check/replay functions are inserted by evidence_decoder.sh.
 // Regeneration and the arithmetic call below are observed verifier boundaries.
 use makoto_base::{digest, to_canonical, Digest, DigestKind};
 use serde::{Deserialize, Serialize};

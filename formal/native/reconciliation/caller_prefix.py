@@ -101,7 +101,7 @@ def check(previous: Path, campaign: Path, scope: str) -> dict:
     manifest = digest(base / "manifest.json")
     require(manifest == timing.delta_verify.MANIFESTS["delta-run"], "changed primary manifest")
     meta = runs.grouped_runs.load(base)
-    runs.timing.check(base, meta)
+    runs.check_timing(base, meta)
     require(meta["thread_cpu"] is True and meta["samples"] == timing.PAIRS, "changed primary samples")
     seen = set()
     require(list(timing._trials(base, seen)) == [("chain", None)], "different primary trials")

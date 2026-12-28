@@ -1,0 +1,154 @@
+// Generate controls and observers for the real Rust and Lean checkers.
+mod reader;
+mod bindings;
+use reader::observer;
+use reader::samples;
+use reader::compare;
+use bindings::snapshot;
+use std::json_text::from_lines;
+mod wire;
+use wire::prepare;
+mod verdicts;
+use verdicts::plan;
+use verdicts::report;
+mod harness;
+use harness::observe;
+mod lift;
+use lift::declarations;
+use source::load;
+use std::source_tokens::same;
+use std::source_tokens::block;
+use std::source_text::unique;
+use std::source_text::find_last;
+use std::bytes::find;
+use std::template::render_one;
+use std::template::render;
+use std::json_string::encode;
+mod source;
+use source::gather;
+mod services;
+use services::generate;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+fn arg(i: usize) -> Option<Vec<u8>> uses env,alloc {
+    let mut bytes = [0u8;4096];
+    let n = os_arg(i,&mut bytes);
+    if n <= 0 { return None; }
+    copy(&bytes[0..n as usize])
+}
+
+// The ground audits still inspect named functions in their own
+// generated and changed Rust sources.
+fn function(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let signature = render_one(b"fn @0@(",&name)?;
+    if !unique(&text,&signature) { return None; }
+    let pos = find(&text,&signature,0);
+    if pos >= text.len() { return None; }
+    let open = find(&text,b"{",pos);
+    let body = block(&text,open,123,125)?;
+    if find(&text,b"->",pos) >= body.start { return None; }
+    let line = find_last(&text[0..pos],b"\n");
+    let a = if line == pos { 0usize } else { line+1 };
+    let mut start = a;
+    while start < pos
+        invariant pos < text.len()
+        decreases pos-start
+    {
+        if text[start] != 32 && text[start] != 9 { break; }
+        start += 1;
+    }
+    if start > pos || start >= body.next { return None; }
+    copy(&text[start..body.next])
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = arg(1)?;
+    if equal(&mode,b"item") {
+        let text = read_argument(2,16777216)?;
+        let name = arg(3)?;
+        return function(&text,&name);
+    }
+    if equal(&mode,b"require") {
+        let actual = read_argument(2,16777216)?;
+        let expected = read_argument(3,16777216)?;
+        if !same(&actual,&expected) { return None; }
+        return Some(vec_new());
+    }
+    if equal(&mode,b"index") {
+        let data = read_argument(2,268435456)?;
+        return from_lines(&data);
+    }
+    if equal(&mode,b"snapshot") {
+        let dir = arg(2)?;
+        let evidence = arg(3)?;
+        let doc = read_argument(4,268435456)?;
+        let registry = read_argument(5,1048576)?;
+        return snapshot(&dir,&evidence,&doc,&registry);
+    }
+    if equal(&mode,b"compare") {
+        let data = read_argument(2,16777216)?;
+        let fixtures = from_lines(&data)?;
+        let index = read_argument(3,268435456)?;
+        let rust = read_argument(4,16777216)?;
+        let lean = read_argument(5,16777216)?;
+        let raw = read_argument(6,1048576)?;
+        let cases = compact(&raw)?;
+        return compare(&fixtures,&index,&rust,&lean,&cases);
+    }
+    if equal(&mode,b"plan") || equal(&mode,b"report") || equal(&mode,b"wire") || equal(&mode,b"samples") {
+        let dir = arg(2)?;
+        let direct = read_argument(3,16777216)?;
+        let services = read_argument(4,16777216)?;
+        if equal(&mode,b"samples") {
+            let raw = read_argument(5,1048576)?;
+            let cases = compact(&raw)?;
+            let registry = read_argument(6,1048576)?;
+            return samples(&dir,&direct,&services,&cases,&registry);
+        }
+        if equal(&mode,b"wire") { return prepare(&dir,&direct,&services); }
+        let raw = read_argument(5,1048576)?;
+        let changes = compact(&raw)?;
+        if equal(&mode,b"plan") { return plan(&dir,&direct,&services,&changes); }
+        let schema = read_argument(6,1048576)?;
+        return report(&direct,&services,&changes,&schema);
+    }
+    if equal(&mode,b"services") {
+        let edits = read_argument(2,1048576)?;
+        let routes = read_argument(3,1048576)?;
+        let seed = compact(&edits)?;
+        let profiles = compact(&routes)?;
+        return generate(&seed,&profiles);
+    }
+    if equal(&mode,b"items") || equal(&mode,b"source") || equal(&mode,b"harness") || equal(&mode,b"reader") {
+        let schema = read_argument(4,1048576)?;
+        let items = gather(&schema)?;
+        if equal(&mode,b"reader") {
+            let template = load(3,b"evidence_decoder/reader.rs.in")?;
+            return observer(&items,&template);
+        }
+        if equal(&mode,b"harness") {
+            let template = load(3,b"evidence_decoder.rs")?;
+            let raw = load(3,b"evidence_decoder/mutations.json")?;
+            let mutations = compact(&raw)?;
+            return observe(&items,&mutations,&template);
+        }
+        if equal(&mode,b"source") {
+            let template = load(3,b"evidence_decoder/source.lean.in")?;
+            return declarations(&items,&schema,&template);
+        }
+        let fields = [encode(&items.selectors)?,encode(&items.step)?,encode(&items.cert)?,
+                      encode(&items.encode)?,encode(&items.limit)?];
+        return render(b"[@0@,@1@,@2@,@3@,@4@]",&fields);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid evidence source, control or observed verdict\n"); 1 },
+    }
+}

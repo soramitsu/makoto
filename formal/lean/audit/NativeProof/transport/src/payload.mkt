@@ -1,0 +1,279 @@
+// The independent C lifetime observer has already checked the owner schedule.
+// Bind those serial numbers to the exact input bytes, each call's four
+// buckets, and the payload and buffer releases at every cleanup prefix.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::source_text::replace_unique;
+
+fn natural(s: &[u8], p: usize) -> Option<u64> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() {
+        return None;
+    }
+    parse_u64(&s[p..stop])
+}
+
+fn array(s: &[u8], p: usize) -> Option<usize> {
+    if p >= s.len() || s[p] != 91 {
+        return None;
+    }
+    for i in 0usize..4097 {
+        if item(&s, p, i) >= s.len() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn values(out: &mut Writer, s: &[u8], p: usize, octets: bool) -> Option<usize>
+    uses alloc
+{
+    let n = array(&s, p)?;
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        let value = natural(&s, item(&s, p, i))?;
+        if octets && value >= 256 {
+            return None;
+        }
+        number(&mut out, value);
+    }
+    put(&mut out, b"]");
+    Some(n)
+}
+
+fn supplied(
+    entries: &mut Writer,
+    args: &mut Writer,
+    owner: u64,
+    rows: &[u8],
+    p: usize,
+    prior: bool,
+) -> Option<bool>
+    uses alloc
+{
+    let length = array(&rows, p)?;
+    if (owner == 0) != (length == 0) {
+        return None;
+    }
+    if owner > 0 {
+        if prior {
+            put(&mut entries, b",\n  ");
+        }
+        put(&mut entries, b"(");
+        number(&mut entries, owner);
+        put(&mut entries, b", ");
+        let n = values(&mut entries, &rows, p, true);
+        n?;
+        put(&mut entries, b")");
+    }
+    put(&mut args, b"(");
+    number(&mut args, owner);
+    put(&mut args, b", ");
+    number(&mut args, length as u64);
+    put(&mut args, b")");
+    Some(prior || owner > 0)
+}
+
+fn arguments(
+    entries: &mut Writer,
+    args: &mut Writer,
+    rows: &[u8],
+    s: &[u8],
+    calls: usize,
+) -> Option<bool>
+    uses alloc
+{
+    let mut prior = false;
+    for i in 0usize..35 {
+        let row = item(&rows, 0, i);
+        let call = item(&s, calls, i);
+        if i > 0 {
+            put(&mut args, b",\n  ");
+        }
+        put(&mut args, b"(");
+        let key = natural(&s, field(&s, call, b"key"))?;
+        let ok = supplied(&mut entries, &mut args, key, &rows, field(&rows, row, b"key"), prior);
+        prior = ok?;
+        let data = field(&rows, row, b"value");
+        let owner = field(&s, call, b"value");
+        if is_value(&rows, data, b"null") {
+            if !is_value(&s, owner, b"null") {
+                return None;
+            }
+            put(&mut args, b", none");
+        } else {
+            put(&mut args, b", some ");
+            let id = natural(&s, owner)?;
+            let done = supplied(&mut entries, &mut args, id, &rows, data, prior);
+            prior = done?;
+        }
+        put(&mut args, b")");
+    }
+    Some(true)
+}
+
+fn bucket(out: &mut Writer, s: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let n = array(&s, p)?;
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        let pair = item(&s, p, i);
+        if array(&s, pair)? != 2 {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        let key = natural(&s, item(&s, pair, 0))?;
+        let value = natural(&s, item(&s, pair, 1))?;
+        put(&mut out, b"(");
+        number(&mut out, key);
+        put(&mut out, b", ");
+        number(&mut out, value);
+        put(&mut out, b")");
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn four(out: &mut Writer, s: &[u8], p: usize, storage: bool) -> Option<bool>
+    uses alloc
+{
+    if array(&s, p)? != 4 {
+        return None;
+    }
+    put(&mut out, b"⟨");
+    for i in 0usize..4 {
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        let pos = item(&s, p, i);
+        if storage {
+            let id = natural(&s, pos)?;
+            number(&mut out, id);
+        } else {
+            let ok = bucket(&mut out, &s, pos);
+            ok?;
+        }
+    }
+    put(&mut out, b"⟩");
+    Some(true)
+}
+
+fn calls(out: &mut Writer, s: &[u8], base: usize, ledger: bool) -> Option<bool>
+    uses alloc
+{
+    for i in 0usize..35 {
+        if i > 0 {
+            if ledger {
+                put(&mut out, b",\n  ");
+            } else {
+                put(&mut out, b",\n    ");
+            }
+        }
+        let call = item(&s, base, i);
+        put(&mut out, b"⟨");
+        if ledger {
+            let grant = natural(&s, field(&s, call, b"grant"))?;
+            number(&mut out, grant);
+            put(&mut out, b", ");
+            let retired = values(&mut out, &s, field(&s, call, b"retired"), false);
+            retired?;
+            put(&mut out, b", ");
+            let stored = four(&mut out, &s, field(&s, call, b"storage"), true);
+            stored?;
+        } else {
+            let inside = values(&mut out, &s, field(&s, call, b"inside"), false);
+            inside?;
+            put(&mut out, b", ");
+            let caller = values(&mut out, &s, field(&s, call, b"caller"), false);
+            caller?;
+            let previous = field(&s, call, b"previous");
+            if is_value(&s, previous, b"null") {
+                put(&mut out, b", none");
+            } else {
+                let id = natural(&s, previous)?;
+                put(&mut out, b", some ");
+                number(&mut out, id);
+            }
+            let error = field(&s, call, b"error");
+            if is_value(&s, error, b"true") {
+                put(&mut out, b", true, ");
+            } else if is_value(&s, error, b"false") {
+                put(&mut out, b", false, ");
+            } else {
+                return None;
+            }
+            let saved = four(&mut out, &s, field(&s, call, b"buckets"), false);
+            saved?;
+        }
+        put(&mut out, b"⟩");
+    }
+    Some(true)
+}
+
+fn releases(out: &mut Writer, s: &[u8], ledger: bool) -> Option<bool>
+    uses alloc
+{
+    let cleanup = if ledger { field(&s, 0, b"cleanup") } else { field(&s, 0, b"payload_cleanup") };
+    if array(&s, cleanup)? != 36 {
+        return None;
+    }
+    for i in 0usize..36 {
+        if i > 0 {
+            if ledger {
+                put(&mut out, b",\n  ");
+            } else {
+                put(&mut out, b",\n    ");
+            }
+        }
+        let ids = values(&mut out, &s, item(&s, cleanup, i), false);
+        ids?;
+    }
+    Some(true)
+}
+
+pub fn payload(rows: &[u8], s: &[u8], template: &[u8], kind: usize) -> Option<Vec<u8>> {
+    if kind > 2 || rows.len() == 0 || s.len() == 0 {
+        return None;
+    }
+    let base = field(&s, 0, b"calls");
+    if array(&rows, 0)? != 35 || array(&s, base)? != 35 {
+        return None;
+    }
+    let mut first = writer();
+    let mut second = writer();
+    if kind == 0 {
+        let ok = arguments(&mut first, &mut second, &rows, &s, base);
+        ok?;
+    } else {
+        let a = calls(&mut first, &s, base, kind == 2);
+        a?;
+        let b = releases(&mut second, &s, kind == 2);
+        b?;
+    }
+    let a = finish(first)?;
+    let b = finish(second)?;
+    if kind == 0 {
+        let text = replace_unique(&template, b"@entries@", &a)?;
+        return replace_unique(&text, b"@arguments@", &b);
+    }
+    if kind == 1 {
+        let text = replace_unique(&template, b"@calls@", &a)?;
+        return replace_unique(&text, b"@cleanup@", &b);
+    }
+    let text = replace_unique(&template, b"@buffers@", &a)?;
+    replace_unique(&text, b"@mixed@", &b)
+}

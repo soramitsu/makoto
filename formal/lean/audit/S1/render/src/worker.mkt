@@ -1,0 +1,157 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::template::render;
+
+fn text(doc: &[u8], obj: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,obj,&key))
+}
+
+fn edit(doc: &[u8], cfg: usize, i: usize) -> Option<usize> uses alloc {
+    let edits = array_offsets(&doc,field(&doc,cfg,b"edits"))?;
+    if edits.len() != 3 { return None; }
+    if i == 0 { return Some(cfg); }
+    if i > edits.len() { return None; }
+    let row = edits[i-1];
+    let name = text(&doc,row,b"name")?;
+    if i == 1 && !equal(&name,b"Detached") { return None; }
+    if i == 2 && !equal(&name,b"Wrong") { return None; }
+    if i == 3 && !equal(&name,b"Fallback") { return None; }
+    Some(row)
+}
+
+fn plan(doc: &[u8], cfg: usize) -> Option<Vec<u8>> uses alloc {
+    let targets = array_offsets(&doc,field(&doc,cfg,b"targets"))?;
+    let mut seen = pool();
+    for j in 0usize..targets.len() {
+        if j >= targets.len() { return None; }
+        let name = string(&doc,targets[j])?;
+        let k = intern(&mut seen,&name)?;
+        if k != j { return None; }
+    }
+    for i in 1usize..4 { edit(&doc,cfg,i)?; }
+    let mut out = writer();
+    put_json(&mut out,&doc,cfg)?;
+    finish(out)
+}
+
+fn original(doc: &[u8], cfg: usize, info: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&doc,info)?;
+    let bytes = finish(out)?;
+    let digest = hex(&bytes);
+    let pin = text(&doc,cfg,b"inventory")?;
+    if !equal(&digest,&pin) { return None; }
+    let rows = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    if rows.len() != 1 { return None; }
+    Some(rows[0])
+}
+
+// The bad postcondition leaves the same identifier open with an explicit
+// closed contradiction. Detach and fallback must preserve every goal byte.
+fn observed(doc: &[u8], raw: &[u8], definitions: &[u8], i: usize, cfg: usize, row: usize)
+    -> Option<()> uses alloc
+{
+    let actual = hex(&definitions);
+    let expected = text(&doc,cfg,b"definitions")?;
+    if !equal(&actual,&expected) { return None; }
+    let info = field(&doc,0,b"info");
+    if !is_value(&doc,field(&doc,info,b"rules"),b"2") { return None; }
+    let framed = concat(b"makoto.core.v1\0",&raw)?;
+    let measured = hex(&framed);
+    let digest = concat(b"sha256:",&measured)?;
+    let pin = text(&doc,row,b"core")?;
+    let recorded = text(&doc,info,b"core")?;
+    if !equal(&digest,&pin) || !equal(&digest,&recorded) { return None; }
+    if i == 0 {
+        original(&doc,cfg,info)?;
+        return Some(());
+    }
+    let baseline = field(&doc,0,b"original");
+    let goal = original(&doc,cfg,baseline)?;
+    let entries = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    if entries.len() != 1 { return None; }
+    let changed = entries[0];
+    if i == 2 {
+        if !same(&doc,field(&doc,goal,b"id"),field(&doc,changed,b"id"))
+            || !is_value(&doc,field(&doc,changed,b"claim"),b"[\"eq\",[\"int\",\"8\"],[\"int\",\"7\"]]")
+            || !is_value(&doc,field(&doc,changed,b"statement"),b"\"(8 : Int) = (7 : Int)\"")
+            || !is_value(&doc,field(&doc,changed,b"hyps"),b"[]")
+            || !is_value(&doc,field(&doc,changed,b"binders"),b"[]") { return None; }
+    } else if !same(&doc,changed,goal) { return None; }
+    Some(())
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn fragment(doc: &[u8], raw: &[u8], tree: &[u8], i: usize, row: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if tree.len() == 0 { return None; }
+    let files = field(&doc,0,b"templates");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    if i > 0 { arg(&mut args,text(&doc,row,b"name")?)?; }
+    arg(&mut args,copy(&tree)?)?;
+    arg(&mut args,digits(raw.len() as u64)?)?;
+    let mut bytes = writer();
+    hex_bytes(&mut bytes,&raw,true);
+    arg(&mut args,finish(bytes)?)?;
+    if i == 0 {
+        let start = text(&doc,files,b"Base")?;
+        return render(&start,&args);
+    }
+    arg(&mut args,text(&doc,row,b"expected")?)?;
+    let middle = text(&doc,files,b"Change")?;
+    let body = render(&middle,&args)?;
+    let mut out = writer();
+    if i == 1 {
+        let intro = text(&doc,files,b"Header")?;
+        put(&mut out,&intro);
+    }
+    put(&mut out,b"\n");
+    put(&mut out,&body);
+    if i == 3 {
+        let end = text(&doc,files,b"End")?;
+        put(&mut out,b"\n");
+        put(&mut out,&end);
+    }
+    finish(out)
+}
+
+pub fn worker(doc: &[u8], raw: &[u8], tree: &[u8], definitions: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let cfg = field(&doc,0,b"fixture");
+    let mode = text(&doc,0,b"mode")?;
+    if equal(&mode,b"plan") { return plan(&doc,cfg); }
+    let i = unsigned(&doc,field(&doc,0,b"index"))? as usize;
+    let row = edit(&doc,cfg,i)?;
+    if i > 0 && equal(&mode,b"edit") {
+        let before = text(&doc,row,b"before")?;
+        let after = text(&doc,row,b"after")?;
+        return replace_unique(&raw,&before,&after);
+    }
+    if !equal(&mode,b"proof") { return None; }
+    observed(&doc,&raw,&definitions,i,cfg,row)?;
+    fragment(&doc,&raw,&tree,i,row)
+}

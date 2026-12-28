@@ -1,0 +1,370 @@
+// Inputs to the direct C checks come from the two actual translation units.
+// No simulated execution, synthetic address or Clang tree enters this path.
+use std::bytes::ascii_lowercase;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::string;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn has(s: &[u8], text: &[u8]) -> bool {
+    find(&s,&text,0) < s.len()
+}
+
+fn identifier(b: u8) -> bool {
+    b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+// This audit's Lean imports are ASCII, single-module declarations. Init,
+// Lean and Std come from the selected toolchain and are never restaged.
+fn imports(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let s = line(&text,i)?;
+        if s.end > text.len() || s.end < i || s.next <= i { return None; }
+        let start = i;
+        i = s.next;
+        if s.end-start <= 7 || !starts_with(&text[start..s.end],b"import ") { continue; }
+        let lo = start+7;
+        let mut hi = lo;
+        while hi < s.end
+            invariant hi >= lo && hi <= text.len()
+            decreases s.end-hi
+        {
+            if !identifier(text[hi]) && text[hi] != 46 { break; }
+            hi += 1;
+        }
+        if hi == lo { continue; }
+        if hi < lo || hi > text.len() { return None; }
+        let prefix = separated(&text[lo..hi],0,46)?;
+        if prefix.end > hi-lo { return None; }
+        if equal(&text[lo..lo+prefix.end],b"Init") || equal(&text[lo..lo+prefix.end],b"Lean")
+            || equal(&text[lo..lo+prefix.end],b"Std") { continue; }
+        put(&mut out,&text[lo..hi]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// Only the tests and splice modules import their changed source constants
+// from LocalCDirect. The other targets re-elaborate the C file themselves.
+fn rebuild(path: &[u8], module: &[u8]) -> bool {
+    let imports = equal(&module,b"LocalCDirectTests") || equal(&module,b"LocalCDirectSplice");
+    imports && (ends_with(&path,b"/process.c") || ends_with(&path,b"/table_cases.c"))
+}
+
+fn changes(rules: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc,env,fs {
+    let digest = hex(&rules);
+    if !equal(&digest,b"90e54a988d3361e473bbd0c2014921f3cd7ff610925b03613546b77ba5233f0f") {
+        put(&mut err,b"review direct C control inventory");
+        return None;
+    }
+    let mut root = [0u8;4096];
+    let size = os_arg(3,&mut root);
+    if size <= 0 || size > 4096 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    for i in 0usize..96 {
+        let s = line(&rules,pos)?;
+        if s.start >= s.end || s.end > rules.len() || count(&rules,s.start)? != 5 { return None; }
+        let path = string(&rules,item(&rules,s.start,0))?;
+        let before = string(&rules,item(&rules,s.start,1))?;
+        let new = string(&rules,item(&rules,s.start,2))?;
+        let module = string(&rules,item(&rules,s.start,3))?;
+        let input = match join(&root[0..size as usize],&path) {
+            Ok(v) => v, Err(_) => { return None; },
+        };
+        let source = match read(&input,2097152) {
+            Ok(v) => v, Err(_) => { return None; },
+        };
+        let changed = match replace_unique(&source,&before,&new) {
+            Some(body) => body,
+            None => {
+                put(&mut err,b"review control at ");
+                put(&mut err,&path);
+                put(&mut err,b" ");
+                put(&mut err,&before);
+                return None;
+            },
+        };
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for index in 0usize..5 {
+            if index == 1 { continue; }
+            put_json(&mut out,&rules,item(&rules,s.start,index))?;
+            put(&mut out,b",");
+        }
+        if rebuild(&path,&module) { put(&mut out,b"true,"); }
+        else { put(&mut out,b"false,"); }
+        let quoted = encode(&changed)?;
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+        pos = s.next;
+    }
+    if pos != rules.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Locate the full theorem, ending immediately before the first blank line.
+// Use its in-file position after the Lean preamble has been inserted.
+fn interval(source: &[u8], theorem: &[u8]) -> Option<[usize;2]> uses alloc {
+    let prefix = concat(b"theorem ",&theorem)?;
+    let heading = concat(&prefix,b" ")?;
+    let mut pos = 0usize;
+    let mut row = 0usize;
+    let mut start = 0usize;
+    while pos < source.len()
+        invariant row <= pos
+        decreases source.len()-pos
+    {
+        let s = line(&source,pos)?;
+        if s.next <= pos || s.end < pos || s.end > source.len() { return None; }
+        row += 1;
+        if start == 0 {
+            if starts_with(&source[pos..s.end],&heading) { start = row; }
+        } else {
+            match word(&source[pos..s.end],0) {
+                Some(_) => {},
+                None => { return Some([start,row]); },
+            }
+        }
+        pos = s.next;
+    }
+    None
+}
+
+fn error_at(text: &[u8], after: usize, range: &[usize;2]) -> Option<bool> uses alloc {
+    let row = separated(&text,after,58)?;
+    if row.end <= after || row.end >= text.len() { return None; }
+    let n = parse_u64(&text[after..row.end])?;
+    let col = separated(&text,row.next,58)?;
+    if col.start >= col.end || col.end >= text.len() { return None; }
+    for i in col.start..col.end {
+        if text[i] < 48 || text[i] > 57 { return None; }
+    }
+    if !starts_with(&text[col.end..text.len()],b": error: ") || text.len()-col.end <= 9 { return None; }
+    if n < range[0] as u64 || n >= range[1] as u64 { return Some(false); }
+    let lower = ascii_lowercase(&text[col.end..text.len()])?;
+    Some(has(&lower,b"mismatch") || has(&text[col.end..text.len()],b"rfl"))
+}
+
+fn error_line(text: &[u8], file: &[u8], range: &[usize;2]) -> bool uses alloc {
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let at = find(&text,&file,pos);
+        if at < pos || at >= text.len() || file.len() >= text.len()-at { break; }
+        match error_at(&text,at+file.len(),&range) {
+            Some(matches) => { return matches; },
+            None => { pos = at+1; },
+        }
+    }
+    false
+}
+
+fn mismatch(input: &[u8], log: &[u8], source: &[u8]) -> Option<bool> uses alloc {
+    if !is_value(&input,item(&input,0,0),b"1") { return Some(false); }
+    let module = string(&input,item(&input,0,1))?;
+    let theorem = string(&input,item(&input,0,2))?;
+    let range = interval(&source,&theorem)?;
+    let file = concat(&module,b".lean:")?;
+    let mut i = 0usize;
+    while i < log.len()
+        decreases log.len()-i
+    {
+        let s = line(&log,i)?;
+        if s.next <= i || s.end < i || s.end > log.len() { return None; }
+        if error_line(&log[i..s.end],&file,&range) { return Some(true); }
+        i = s.next;
+    }
+    Some(false)
+}
+
+fn assertion(log: &[u8]) -> Option<bool> {
+    let mut i = 0usize;
+    while i < log.len()
+        decreases log.len()-i
+    {
+        let s = line(&log,i)?;
+        if s.next <= i || s.end < i || s.end > log.len() { return None; }
+        if has(&log[i..s.end],b"error:") && has(&log[i..s.end],b"static assertion")
+            && has(&log[i..s.end],b"registry fields") { return Some(true); }
+        i = s.next;
+    }
+    Some(false)
+}
+
+fn tag(i: usize) -> Option<Vec<u8>> uses alloc {
+    let names = b"[\"missingLF\",\"crlf\",\"interiorZero\",\"emptyInput\",\"nonAscii\"]";
+    string(&names,item(&names,0,i))
+}
+
+fn sample(i: usize) -> Option<Vec<u8>> uses alloc {
+    let data = b"[\"alpha\",\"alpha\\r\\n\",\"alpha\\u0000\\n\",\"\",\"\\u00e9\\n\"]";
+    string(&data,item(&data,0,i))
+}
+
+fn pair(out: &mut Writer, path: &[u8], source: &[u8]) -> Option<()> uses alloc {
+    let key = encode(&path)?;
+    let text = encode(&source)?;
+    put(&mut out,&key);
+    put(&mut out,b":");
+    put(&mut out,&text);
+    Some(())
+}
+
+fn cases() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut lean = writer();
+    put(&mut out,b"{");
+    put(&mut lean,b"import LocalCSource\nopen NativeProof.LocalCSource\n");
+    for i in 0usize..5 {
+        let name = tag(i)?;
+        let path = concat(&name,b".c")?;
+        let bytes = sample(i)?;
+        pair(&mut out,&path,&bytes)?;
+        put(&mut out,b",");
+        put(&mut lean,b"def ");
+        put(&mut lean,&name);
+        put(&mut lean,b" : File := cSource% \"");
+        put(&mut lean,&path);
+        put(&mut lean,b"\"\n");
+    }
+    let invalid = finish(lean)?;
+    pair(&mut out,b"Invalid.lean",&invalid)?;
+    put(&mut out,b",");
+    let mut lines = writer();
+    for i in 0usize..63 { put(&mut lines,b"a\n"); }
+    put(&mut lines,b"\tline 64   \n\nline 66\n");
+    let good = finish(lines)?;
+    pair(&mut out,b"lines.c",&good)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn diagnostic(log: &[u8], i: usize) -> Option<bool> uses alloc {
+    if i >= 5 { return None; }
+    let mut w = writer();
+    put(&mut w,b"Invalid.lean:");
+    number(&mut w,(i+3) as u64);
+    put(&mut w,b":");
+    let header = finish(w)?;
+    let mut pos = 0usize;
+    while pos < log.len()
+        decreases log.len()-pos
+    {
+        let s = line(&log,pos)?;
+        if s.next <= pos || s.end < pos || s.end > log.len() { return None; }
+        if starts_with(&log[pos..s.end],&header) {
+            if i == 0 && has(&log[pos..s.end],b"missing final newline") { return Some(true); }
+            if i == 3 && has(&log[pos..s.end],b"incomplete C input") { return Some(true); }
+            if i != 0 && i != 3 && has(&log[pos..s.end],b"unexpected C source character") { return Some(true); }
+        }
+        pos = s.next;
+    }
+    Some(false)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut b = [0u8;32];
+    let n = os_arg(1,&mut b);
+    n > 0 && n <= 32 && equal(&b[0..n as usize],&name)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    if arg(b"cases") { return cases(); }
+    let first = read_argument(2,33554432)?;
+    if arg(b"direct") || arg(b"live") {
+        let digest = hex(&first);
+        if arg(b"direct") && equal(&digest,b"54e0e3c9e5606c4ae4773ac61c5c75dfbc9baaadca968711cecc160fdd4989e6") {
+            return Some(first);
+        }
+        if arg(b"live") && equal(&digest,b"a04296ddb77e9b194711da690ab1e2f4acd2e9cd7e2d1bb4a298166dd3e4f5ae") {
+            return Some(first);
+        }
+        put(&mut err,b"review direct C module inventory");
+        return None;
+    }
+    if arg(b"imports") { return imports(&first); }
+    if arg(b"layout") {
+        match replace_unique(&first,b"size_t size, id;",b"size_t id, size;") {
+            Some(changed) => { return Some(changed); },
+            None => { put(&mut err,b"review Block layout control"); return None; },
+        }
+    }
+    if arg(b"changes") { return changes(&first,&mut err); }
+    let next = read_argument(3,33554432)?;
+    let out = writer();
+    if arg(b"assert") {
+        if !equal(&first,b"1") || !assertion(&next)? {
+            put(&mut err,b"expected registry offset rejection");
+            return None;
+        }
+    } else if arg(b"mismatch") {
+        let file = read_argument(4,33554432)?;
+        if !mismatch(&first,&next,&file)? {
+            put(&mut err,b"expected source mismatch in ");
+            let module = string(&first,item(&first,0,1))?;
+            let theorem = string(&first,item(&first,0,2))?;
+            put(&mut err,&module);
+            put(&mut err,b".");
+            put(&mut err,&theorem);
+            return None;
+        }
+    } else if arg(b"framing") {
+        for i in 0usize..5 {
+            if !equal(&first,b"1") || !diagnostic(&next,i)? {
+                let name = tag(i)?;
+                put(&mut err,b"expected rejection for ");
+                put(&mut err,&name);
+                return None;
+            }
+        }
+    } else { return None; }
+    finish(out)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => {
+                    if msg.len() == 0 { eprint_bytes(b"invalid direct C audit input"); }
+                    else { eprint_bytes(&msg); }
+                },
+                None => {},
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

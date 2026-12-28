@@ -13,6 +13,11 @@ use std::json::is_value;
 use std::json_text::compact;
 use std::source_text::replace_unique;
 
+const HOSTS: usize = 52;
+const TABLE: usize = 0;
+const OBSERVED: usize = 1;
+const SHAPES: usize = 2;
+
 fn input(i: usize) -> Option<Vec<u8>>
     uses env, fs, alloc
 {
@@ -176,36 +181,102 @@ fn print_shape(shape: &Shape) uses io {
     print_str(", "); print_bytes(&shape.window); print_str("⟩");
 }
 
-fn baseline(r: &[u8], raw: &[u8], src: &[u8]) -> Option<bool> uses alloc, io {
+// Render the actual Rust carriers after comparing them with the declaration.
+// HostObserved then checks dispatch and signatures independently in Lean.
+fn print_type(raw: &[u8], ty: usize) -> Option<bool> uses alloc, io {
+    if is_value(&raw, ty, b"{\"Slice\":{\"Int\":\"U8\"}}") {
+        print_str(".Slice (.Int .U8)");
+    } else {
+        let name = string(&raw, field(&raw, ty, b"Int"))?;
+        print_str(".Int ."); print_bytes(&name);
+    }
+    Some(true)
+}
+
+fn observed(raw: &[u8], row: usize, tag: &[u8], model: &[u8]) -> Option<bool> uses alloc, io {
+    let name = string(&raw, field(&raw, row, b"name"))?;
+    print_str("  | ."); print_bytes(&tag); print_str(" => (."); print_bytes(&model);
+    print_str(", \""); print_bytes(&name); print_str("\", [");
+    let params = field(&raw, row, b"params");
+    for i in 0usize..65 {
+        let param = item(&raw, params, i);
+        if param == raw.len() { break; }
+        let mode = string(&raw, item(&raw, param, 0))?;
+        if i > 0 { print_str(", "); }
+        print_str("(."); print_bytes(&mode); print_str(", ");
+        print_type(&raw, item(&raw, param, 1))?;
+        print_str(")");
+    }
+    print_str("], ");
+    print_type(&raw, field(&raw, row, b"result"))?;
+    print_str(", [");
+    let effect = field(&raw, row, b"effect");
+    if !is_value(&raw, effect, b"null") {
+        let text = string(&raw, effect)?;
+        if text.len() == 0 || text[0] < 97 || text[0] > 122 { return None; }
+        let initial = [text[0]-32];
+        print_str("."); print_bytes(&initial); print_bytes(&text[1..text.len()]);
+    }
+    print_str("])\n");
+    Some(true)
+}
+
+// The Windows call-site comparison uses the same decoded bounds as HostTable.
+fn bounds(tag: &[u8], status: &[u8], window: &[u8]) uses io {
+    print_bytes(&tag); print_str("\t"); print_bytes(&status); print_str("\t"); print_bytes(&window);
+    print_str("\n");
+}
+
+fn baseline(r: &[u8], raw: &[u8], src: &[u8], mode: usize) -> Option<bool> uses alloc, io {
     let records = field(&r, 0, b"records");
     let mut pos = 0usize;
-    for i in 0usize..50 {
+    // Wipe is built into the compiler and has no standard declaration.
+    for i in 1usize..HOSTS {
         let found = find(&src, b"pubfnos_", pos);
         if found >= src.len() { return None; }
         pos = found+1;
     }
-    if find(&src, b"pubfnos_", pos) < src.len() || item(&raw, 0, 51) < raw.len()
-        || item(&r, records, 51) < r.len() { return None; }
-    print_str("import Host\nnamespace Makoto.S1.Host\n\ndef declared : Record → Shape\n");
-    for i in 0usize..51 {
+    if find(&src, b"pubfnos_", pos) < src.len() || item(&raw, 0, HOSTS) < raw.len()
+        || item(&r, records, HOSTS) < r.len() { return None; }
+    if mode == TABLE {
+        print_str("import Host\nnamespace Makoto.S1.Host\n\ndef declared : Record → Shape\n");
+    } else if mode == OBSERVED {
+        print_str("import HostDispatch\nimport HostTable\nnamespace Makoto.S1.HostObserved\n");
+        print_str("set_option autoImplicit false\n\n");
+        print_str("def observed : Schema.HostOp → Host.Record × String × List (Schema.ParamMode × Schema.Ty)\n");
+        print_str("    × Schema.Ty × List Schema.Effect\n");
+    }
+    for i in 0usize..HOSTS {
         let rule = item(&r, records, i);
         let row = item(&raw, 0, i);
         if !valid(&r, rule, &raw, row) { return None; }
+        let tag = string(&raw, field(&raw, row, b"variant"))?;
         let name = string(&r, item(&r, rule, 1))?;
         let model = string(&r, item(&r, rule, 2))?;
-        print_str("  | ."); print_bytes(&model); print_str(" => ⟨");
+        if mode == TABLE { print_str("  | ."); print_bytes(&model); print_str(" => ⟨"); }
         if equal(&name, b"os_wipe") {
             if !is_value(&raw, field(&raw, row, b"params"), b"[[\"RefMut\",{\"Slice\":{\"Int\":\"U8\"}}]]")
                 || !is_value(&raw, field(&raw, row, b"effect"), b"null") { return None; }
-            print_str("none, .zero, .wipe⟩");
+            if mode == TABLE { print_str("none, .zero, .wipe⟩\n"); }
+            if mode == SHAPES { bounds(&tag, b".zero", b".wipe"); }
         } else {
             let body = signature(&src, &name)?;
             let shape = decode(&r, rule, &raw, row, &body)?;
-            print_shape(&shape);
+            if mode == TABLE { print_shape(&shape); print_str("\n"); }
+            if mode == SHAPES { bounds(&tag, &shape.status, &shape.window); }
         }
-        print_str("\n");
+        if mode == OBSERVED { observed(&raw, row, &tag, &model)?; }
     }
-    print_str("\ntheorem agreement (op : Record) : shape op = declared op := by\n  cases op <;> rfl\n\n");
+    if mode == TABLE {
+        print_str("\ntheorem agreement (op : Record) : shape op = declared op := by\n  cases op <;> rfl\n\n");
+    } else if mode == OBSERVED {
+        print_str("\ntheorem agrees (op : Schema.HostOp) :\n");
+        print_str("    (HostDispatch.record op, HostSignatures.name op, HostSignatures.params op,\n");
+        print_str("      HostSignatures.result op, HostSignatures.effects op) = observed op := by\n");
+        print_str("  cases op <;> rfl\n\ntheorem route (op : Schema.HostOp) :\n");
+        print_str("    HostDispatch.shape op = Host.declared (observed op).1 := by\n");
+        print_str("  cases op <;> rfl\nend Makoto.S1.HostObserved\n");
+    }
     Some(true)
 }
 
@@ -299,11 +370,16 @@ fn run() -> Option<bool> uses env, fs, alloc, io {
     let r = compact(&rules)?;
     let raw = compact(&observations)?;
     let src = std::source_text::compact(&contracts)?;
-    baseline(&r, &raw, &src)?;
     let mut flag = [0u8; 32];
     let size = os_arg(4, &mut flag);
     if size > 0 {
-        if !equal(&flag[0..size as usize], b"--controls") { return None; }
+        let n = size as usize;
+        if equal(&flag[0..n], b"--observed") { return baseline(&r, &raw, &src, OBSERVED); }
+        if equal(&flag[0..n], b"--shapes") { return baseline(&r, &raw, &src, SHAPES); }
+        if !equal(&flag[0..n], b"--controls") { return None; }
+    }
+    baseline(&r, &raw, &src, TABLE)?;
+    if size > 0 {
         declarations(&r, &raw, &src)?;
         mutations(&r, &raw, &src)?;
     }

@@ -82,7 +82,7 @@ the contracts of the inner helpers. It does not prove every assertion,
 termination of invoked helpers, or equivalence of every write made by
 the exception machinery.
 
-The [native matrix](inner_enable_trials.py) starts 24 isolated EL3
+The [native matrix](enable_matrix/src/main.mkt) starts 24 isolated EL3
 runs of the actual generated check. It covers every EZ, ESM and TFP
 combination in each of three configurations, non-streaming, streaming
 and halted non-streaming with SDD set. Six runs complete normally,
@@ -100,6 +100,9 @@ unspecified exception-record fields. The projection does not prove
 all exception register updates or complete Sail-to-C equivalence.
 
 ## Reproduce
+
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
 Use the same paths, Lean 4.30.0 tools and repaired Arm object as
 [the effects replay](inner-effects.md). Set `effects` to its sealed

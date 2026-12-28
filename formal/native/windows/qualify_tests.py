@@ -67,6 +67,45 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(report["proofs"], {"checked": True})
             return report
 
+    def test_hosted_manifest_io(self):
+        reference = json.loads(Path(__file__).with_name("build_identity").joinpath("reference.json").read_bytes())
+        directory = self.root / "export"
+        directory.mkdir()
+        for suffix in ("exe", "ofuda", "json"):
+            (directory / f"demo.{suffix}").write_bytes(suffix.encode())
+        commit = reference["manifest"]["commit"]
+        with patch.dict(provenance.os.environ, GITHUB_WORKFLOW_REF=provenance.WORKFLOW,
+                        GITHUB_EVENT_NAME="push", GITHUB_SHA=commit, GITHUB_RUN_ID="123",
+                        GITHUB_RUN_ATTEMPT="2", RUNNER_ENVIRONMENT="github-hosted",
+                        RUNNER_OS="Windows", RUNNER_ARCH="ARM64"):
+            provenance.create(directory, "aarch64")
+            with self.assertRaises(FileExistsError):
+                provenance.create(directory, "aarch64")
+        manifest = directory / provenance.MANIFEST
+        self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), reference["digest"])
+        run = "https://github.com/soramitsu/makoto/actions/runs/123/attempts/2"
+        cert = dict(runInvocationURI=run, buildTrigger="push")
+        subject = dict(name=manifest.name, digest=dict(sha256=reference["digest"]))
+        reply = dict(signature=dict(certificate=cert), statement=dict(subject=[subject]))
+        with patch.object(provenance.subprocess, "check_output") as gh:
+            gh.return_value = json.dumps([dict(verificationResult=reply)]).encode()
+            args = directory, "aarch64", 123, 2, commit
+            self.assertEqual(provenance.verify(*args)["manifest_sha256"], reference["digest"])
+            command = reference["command"]
+            command[3] = str(manifest.resolve())
+            gh.assert_called_once_with(command)
+            gh.side_effect = provenance.subprocess.CalledProcessError(1, command)
+            with self.assertRaises(provenance.subprocess.CalledProcessError):
+                provenance.verify(*args)
+            gh.reset_mock()
+            (directory / "demo.json").write_bytes(b"modified")
+            with self.assertRaises(ValueError):
+                provenance.verify(*args)
+            (directory / "extra").mkdir()
+            with self.assertRaisesRegex(ValueError, "unexpected entry"):
+                provenance.verify(*args)
+            gh.assert_not_called()
+
     def test_review_mode_is_bound(self):
         self.assertEqual(self.check()["review"], "fixture")
         approved = self.check(operator=True)

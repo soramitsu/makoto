@@ -17,7 +17,7 @@ index is zero. The source tests the exclusive bound before probing
 the governing mask. A failed probe advances the index by one. A
 successful probe stops the search.
 
-The [value projection](effect_dataflow.py) replaces that loop with a
+The [value projection](effect_flow/src/dataflow.mkt) replaces that loop with a
 counted traversal ending at the bound minus one. A probe runs only
 when the carried index equals the traversal index. A hit holds the
 carried index fixed. Every subsequent iteration skips both the probe
@@ -67,7 +67,7 @@ arbitrary reached decoder call to the installed C runtime open.
 
 ## Direct trials and reproduction
 
-The [predicate driver](effect_predicate_trials.py) invokes the
+The [predicate driver](predicate_trials/README.md) invokes the
 instruction in the pinned repaired object. It passes one packed state
 per legal argument vector, including every pair of register numbers.
 All 5,120 enabled trials agree with an independent computation of

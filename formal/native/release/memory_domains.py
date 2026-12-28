@@ -9,7 +9,7 @@ from arrays import fixed
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import sha, write_json
-from release import container_bulk, fields
+from release import fields, span_writer_result
 from release.checksum_domains import lean
 import sha_final
 from sha_bytes import OtherLength, Ptr, bits, scalar
@@ -140,8 +140,8 @@ def check(image, core, out):
     ids = {f["name"]["module"]+"::"+f["name"]["name"]:i for i,f in enumerate(core["fns"])}
     imports,_ = linkage(image)
     fields.bind(core)
-    fields.bind_prefix(core)
-    container_bulk.check(image, core, out/"bulk-prefix")
+    span_writer_result.bind_prefix(core)
+    span_writer_result.check_bulk(image, core, out/"bulk-prefix")
     rows = []
     src = [Path(__file__).with_name("memory_domains.lean.inc").read_text()]
     for caller in sorted(NAMES):

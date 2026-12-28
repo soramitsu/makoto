@@ -1,6 +1,6 @@
-"""Join the linked stateful field and byte writers to their signed state and byte contracts."""
+"""Replay linked field, byte-slice and String encoder proofs against the signed Writer clauses."""
 import argparse
-from copy import deepcopy
+from itertools import product
 import json
 from pathlib import Path
 import struct
@@ -9,163 +9,185 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from flow import PIN
+from core_binding import check_archive, encoded, objects, run_checker, stale_archive_control
+from flow import PIN, words
 from macho import Image, require
 from norito import digest, sha, write_json
 from release.acyclic_progress import compile_module
 from release.composition_source import bind_source
-from release.encoder_text_rows import source_length
-from release.encoder_span_rows import NAMES, rows, source_call
-from release.module_identity import check_archive, objects, stale_archive_control
 from release.string_results import archived
 from span_calls import bind
-from utf8 import VerificationError
+
+NAMES = ('write_field', 'write_bytes')
 
 
-def mutations(name, entry, target, reference):
-    start, body = entry
-    checks = [(0, 1<<10, 'failed flag offset'), (4, 1<<24, 'sticky branch'), (8, 1<<5, 'sticky unit'),
-              (0x24, 1<<10, 'cursor field'), (0x2c, 1<<5, 'output loan'), (0x30, 1<<5, 'source loan'),
-              (0x38, 1<<10, 'layout comparison'), (0x3c, 1<<12, 'prefix mode'),
-              (0x40, 1<<10, 'callee output descriptor'), (0x44, 1<<10, 'callee source descriptor'),
-              (0x48, 1<<16, 'callee cursor'), (0x4c, 1, 'callee target'), (0x54, 1, 'capacity branch'),
-              (0x58, 1<<10, 'writer cursor'), (0x68, 1<<10, 'writer marker'),
-              (0x78, 1<<5, 'success unit'), (0x84, 1<<10, 'failure field'), (0x94, 1<<5, 'failure unit')]
-    if name == 'write_field':
-        checks += [(0xa0, 1<<10, 'compact layout'), (0xa8, 1<<10, 'compact marker'),
-                   (0xb8, 1<<5, 'unmarked unit')]
-    rejected = []
-    for off, mask, label in checks:
-        changed = bytearray(body)
-        word, = struct.unpack_from('<I', changed, off)
-        struct.pack_into('<I', changed, off, word ^ mask)
+def observe(name, entry, target, *, utf=None, controls=False):
+    address, code = entry
+    inputs = dict(name=name, base=address, code=words(code), target=target, utf=utf)
+    if controls:
+        plans = json.loads((HERE / 'writer_trace/controls.json').read_bytes())
+        inputs['tests'] = [] if name == 'write_text' else plans[name]
+    return json.loads(run_checker('release/writer_trace', [], [encoded(inputs)]))
+
+
+def rows(name, entry, target):
+    # Saniwa also asks for the changed rows when replaying counterexamples.
+    return observe(name, entry, target)['rows']
+
+
+def source_inputs(core, ids, names):
+    jobs = []
+    for name in names:
+        fn = core['fns'][ids['encoder', name]]
+        job = dict(name=name, ensures=fn['ensures'])
+        if name != 'write_text':
+            job.update(body=fn['body'], payload=ids['payload', name])
+        jobs.append(job)
+    writers = [[field['name'] for field in t['Struct']['fields']] for t in core['types']
+               if t.get('Struct', {}).get('name') == {'module': 'encoder', 'name': 'Writer'}]
+    return dict(specs=[f['name'] for f in core['spec_fns']], writers=writers,
+                advance=ids['encoder', 'advance'], jobs=jobs)
+
+
+def source_call(core, ids, name):
+    inputs = source_inputs(core, ids, [name])
+    return run_checker('release/writer_source', ['call'], [encoded(inputs)]).decode()
+
+
+def modules(kind, core, ids, entries, target, observations):
+    inputs = source_inputs(core, ids, observations)
+    if kind == 'span':
+        inputs.update(machine=(HERE / 'encoder_span_machine.lean.inc').read_text(), target=target)
+    for job in inputs['jobs']:
+        name = job['name']
+        job['rows'] = observations[name]['rows']
+        if kind == 'span':
+            pc, raw = entries[ids['encoder', name]]
+            job.update(base=pc, code=words(raw))
+    inputs.update(source=(HERE / f'encoder_{kind}_result.lean.inc').read_text(),
+                  control=(HERE / f'writer_source/{kind}_control.lean.inc').read_text())
+    return json.loads(run_checker('release/writer_source', ['modules'], [encoded(inputs)]))
+
+
+def text_checks(stage, core, entries, ids, paths):
+    """Cross-check the owned Text observations with the independent register interpreter."""
+    from encoder_calls import trace
+    from utf8 import Routine
+
+    def reference(entry):
+        routine = Routine(*entry)
+        cases = [trace(routine, 'write_text', target, layout, failed, marked, ok, 0)
+                 for layout, failed, marked, ok in product(range(3), range(2), range(2), range(2))]
+        require(len(routine.seen) == len(routine.words), 'uninterpreted encoder::write_text instruction')
+        return cases
+
+    target = entries[ids['text', 'write']][0]
+    entry = entries[ids['encoder', 'write_text']]
+    observed = observe('write_text', entry, target, controls=True)
+    require(reference(entry) == observed['rows'], 'different owned Text encoder observations')
+    base, raw = entry
+    for edit in observed['controls']:
+        changed = bytearray(raw)
+        struct.pack_into('<I', changed, edit['pc'] - base, edit['new'])
         try:
-            result = rows(name, (start, changed), target)
-        except (ValueError, VerificationError, KeyError, AttributeError, TypeError):
-            pass
+            reference((base, changed))
+        except (ValueError, KeyError) as error:
+            edit['reason'] = str(error)
         else:
-            require(reference != result, 'accepted '+name+' mutation '+label)
-        rejected.append(dict(pc=start+off, property=label, old=word, new=word ^ mask))
-    return rejected
+            raise ValueError('independent interpreter accepted a changed Text encoder')
+    source, negative = modules('text', core, ids, entries, target, {'write_text': observed})
+    proof = compile_module(stage, 'EncoderText', source, paths)
+    control = compile_module(stage, 'EncoderTextControl', negative, paths)
+    return dict(entry='encoder::write_text', start=base, callee=target, machine_sha256=sha(raw),
+                machine_words=len(raw)//4, discriminant_cases=len(observed['rows']), proof_sha256=proof,
+                source_mutation_sha256=control, mutation_controls=observed['controls'],
+                theorem='Norito.Release.EncoderText.verified')
 
 
-def source_controls(core, ids):
-    proof = ['import EncoderSpan', 'namespace Norito.Release.EncoderSpanControl',
-             'open MakotoPkg.m_encoder MakotoPkg.m_payload',
-             'def before : T_Writer := ⟨.v_Compact,1,0,false,false,0⟩']
-    for name in NAMES:
-        fid = ids['encoder', name]
-        changed = dict(core, fns=list(core['fns']))
-        fn = changed['fns'][fid] = deepcopy(core['fns'][fid])
-        flag = fn['ensures'][0]['prop']['kind']['Call'][1][-1]['kind']
-        flag['Bool'] = not flag['Bool']
-        mutated = source_length(changed, fid)
-        byte_mode = str(name == 'write_bytes').lower()
-        marked = str(name == 'write_field').lower()
-        proof.append(f"""
-def {name}After : T_Writer := {{before with f_pos:=1, f_compact_length:={marked}}}
-theorem {name}Marker : EncoderSpan.signed {byte_mode} before {name}After [0] [0] ∧
-    ¬sf_write_state before {name}After [0] [0] {mutated} := by
-  simp [EncoderSpan.signed,sf_write_state,sf_wrote,before,{name}After,Makoto.Seq.len]
-""")
-    proof.append('''
-open EncoderSpan.Machine
-
-def changed (bytes : Bool) (pc word : Nat) (layout : Fin 3) (ok : Bool) :=
-  execute ((raw bytes).setIfInBounds (pc/4) word) (base bytes) layout ok 48 (base bytes)
-    {failed:=false, marked:=false}
-
--- Flipping CSET EQ/NE changes a well-formed call's compact mode on each public entry.
-theorem fieldMode : changed false 0x3c 0x1a9f17e2 1 true ≠ run false 1 false false true := by decide +kernel
-theorem bytesMode : changed true 0x3c 0x1a9f07e2 2 true ≠ run true 2 false false true := by decide +kernel
--- A BL to itself cannot return a span result from the validated callee.
-theorem wrongTarget : changed true 0x4c 0x94000000 0 false = none := by decide +kernel
--- Replacing the output cursor store with a harmless MOV leaves the caller cursor behind.
-theorem lostCursor : changed false 0x58 0x52800028 0 true ≠ run false 0 false false true := by decide +kernel
-''')
-    return '\n'.join(proof + ['end Norito.Release.EncoderSpanControl'])
-
-
-def machine_proof(entries, ids, target):
-    source = (HERE/'encoder_span_machine.lean.inc').read_text().replace('HELPER_PC', str(target))
-    for name, key in zip(NAMES, ('FIELD', 'BYTES'), strict=True):
-        address, code = entries[ids['encoder', name]]
-        words = [word for word, in struct.iter_unpack('<I', code)]
-        source = source.replace(key+'_PC', str(address)).replace(key+'_WORDS', str(words))
-    return source
-
-
-def run(public_file, span_file, callers_file, stage):
+def run(public_file, span_file, callers_file, stage, *, string=False):
     receipts = [public_file, span_file, callers_file]
     dependencies = [archived(path) for path in receipts]
     hashes = [sha(path.read_bytes()) for path in receipts]
     (public, archive), (span, writer), (callers, wrappers) = dependencies
-    inputs = archive/'inputs'
-    raw = (inputs/'core').read_bytes()
-    image = Image(inputs/'image')
-    cert = (inputs/'ofuda').read_bytes()
-    signed = bind_source(image, raw, (inputs/'artifact').read_bytes(), cert, (inputs/'source-replay.jsonl').read_bytes())
-    defs = (inputs/'definitions').read_bytes()
+    if string:
+        for path, (_, directory) in zip(receipts, dependencies, strict=True):
+            require((directory / path.name).read_bytes() == path.read_bytes(), 'changed input receipt')
+    else:
+        replay = json.loads((wrappers / 'span/span-writer.json').read_bytes())
+        require({k: v for k, v in replay.items() if k != 'proof_directory'} ==
+                {k: v for k, v in span.items() if k != 'proof_directory'}, 'different nested span proof')
+
+    inputs = archive / 'inputs'
+    raw = (inputs / 'core').read_bytes()
+    image = Image(inputs / 'image')
+    cert = (inputs / 'ofuda').read_bytes()
+    signed = bind_source(image, raw, (inputs / 'artifact').read_bytes(), cert, (inputs / 'source-replay.jsonl').read_bytes())
+    defs = (inputs / 'definitions').read_bytes()
     require(digest('definitions', defs) == json.loads(cert)['definitions'] and
-            defs == (archive/'block/MakotoPkg/Defs.lean').read_bytes(), 'different signed declarations')
-    require(all(report['signed'] == signed and report['image_sha256'] == sha(image.data) for report, _ in dependencies)
-            and span['byte_model_receipt_sha256'] == hashes[0] and callers['span_receipt_sha256'] == hashes[1]
-            and span['theorem'] == 'Norito.Release.SpanWriter.verified'
-            and callers['theorem'] == 'Norito.Release.SpanCaller.verified', 'different signed span inputs')
-    require(callers['replayed_span_directory'] == 'span', 'incorrect replay directory')
-    replayed = wrappers/'span'
-    replay = json.loads((replayed/'span-writer.json').read_bytes())
-    require({k: v for k, v in replay.items() if k != 'proof_directory'} ==
-            {k: v for k, v in span.items() if k != 'proof_directory'}, 'different nested span proof')
-    paths = [stage, wrappers, replayed, writer, archive, archive/'full-word', PIN/'.lake/build/lib/lean',
-             archive/'block', archive/'block/words']
+            defs == (archive / 'block/MakotoPkg/Defs.lean').read_bytes(), 'different signed declarations')
     core = json.loads(raw)
-    ids = bind(core)
+    ids = ({(fn['name']['module'], fn['name']['name']): i for i, fn in enumerate(core['fns'])}
+           if string else bind(core))
     entries = image.core_entries(core)
-    target, helper = entries[ids['payload', 'put_span']]
-    require(target == span['start'] and sha(helper) == span['machine_sha256'], 'different span callee')
-    template = (HERE/'encoder_span_result.lean.inc').read_text()
-    observed, functions = [], {}
-    for name, placeholder in zip(NAMES, ('FIELD_LENGTH', 'BYTES_LENGTH'), strict=True):
-        template = template.replace(placeholder, source_call(core, ids, name))
-        wrapper, code = entries[ids['payload', name]]
-        tied = callers['entries'][name]
-        require(wrapper == tied['start'] and sha(code) == tied['machine_sha256'], 'different inlined payload '+name)
-        entry = entries[ids['encoder', name]]
-        table = rows(name, entry, target)
-        observed.extend(table)
-        functions['encoder::'+name] = dict(start=entry[0], machine_sha256=sha(entry[1]),
-            instruction_words=len(entry[1])//4, discriminant_cases=len(table),
-            native_mutations=mutations(name, entry, target, table))
-    for report, directory in dependencies:
-        check_archive(report, directory, paths)
-    template = template.replace('MACHINE_PROOF', machine_proof(entries, ids, target))
-    proof = compile_module(stage, 'EncoderSpan', template.replace('MACHINE_ROWS', str(observed)), paths)
-    control = compile_module(stage, 'EncoderSpanControl', source_controls(core, ids), paths)
-    for report, directory in dependencies:
-        check_archive(report, directory, paths)
-    compiled = objects(stage, paths)
-    stale = stale_archive_control(stage, paths)
-    require([sha(path.read_bytes()) for path in receipts] == hashes, 'span receipts changed during replay')
-    return dict(proof_directory=stage.name, signed=signed, image_sha256=sha(image.data), entries=functions,
-                native_callee={'payload::put_span': target}, module_sha256=proof, signed_control_sha256=control,
-                observed_rows=observed, source_mutations=['write_field length flag', 'write_bytes length flag'],
-                compiled_modules=compiled, stale_module_control=stale, public_receipt_sha256=hashes[0],
-                span_receipt_sha256=hashes[1], caller_receipt_sha256=hashes[2],
-                theorem='Norito.Release.EncoderSpan.verified', state_theorem='Norito.Release.EncoderSpan.outcome',
-                instruction_theorem='Norito.Release.EncoderSpan.executed',
-                instruction_controls=['field prefix mode', 'bytes prefix mode', 'direct call target', 'cursor store'],
-                domain='Separate typed Writer and slice loans, nonwrapping mapped extents, private stack and returning Darwin memcpy.')
+    names = ('write_string',) if string else NAMES
+    linked = {}
+    for name in ('put_span', *names):
+        pc, code = entries[ids['payload', name]]
+        linked[name] = dict(pc=pc, sha256=sha(code))
+    evidence = dict(public=public, span=span, callers=callers, image=sha(image.data), signed=signed,
+                    hashes=hashes, linked=linked, string=string)
+    report = json.loads(run_checker('release/writer_source', ['dependencies'], [encoded(evidence)]))
+    target = linked['put_span']['pc']
+    utf = entries[ids['simdutf8', 'valid_utf8']][0] if string else None
+    observed = {name: observe(name, entries[ids['encoder', name]], target, utf=utf, controls=True)
+                for name in names}
+    kind = 'string' if string else 'span'
+    paths = [stage, wrappers, wrappers / ('fixed' if string else 'span'), writer, archive, archive / 'full-word',
+             PIN / '.lake/build/lib/lean', archive / 'block', archive / 'block/words']
+    for receipt, directory in dependencies:
+        check_archive(receipt, directory, paths)
+    source, negative = modules(kind, core, ids, entries, target, observed)
+    module = 'Encoder' + kind.title()
+    proof = compile_module(stage, module, source, paths)
+    control = compile_module(stage, module + 'Control', negative, paths)
+    for receipt, directory in dependencies:
+        check_archive(receipt, directory, paths)
+    report.update(proof_directory=stage.name, signed=signed, image_sha256=sha(image.data),
+                  compiled_modules=objects(stage, paths), stale_module_control=stale_archive_control(stage, paths),
+                  span_receipt_sha256=hashes[1])
+    require([sha(path.read_bytes()) for path in receipts] == hashes, 'receipts changed during encoder replay')
+    if string:
+        address, code = entries[ids['encoder', 'write_string']]
+        row = observed['write_string']
+        report.update(start=address, machine_sha256=sha(code), machine_words=len(code)//4,
+                      discriminant_cases=len(row['rows']), native_mutations=row['controls'], proof_sha256=proof,
+                      source_control_sha256=control, validator_receipt_sha256=hashes[0], string_receipt_sha256=hashes[2],
+                      native_callees={'simdutf8::valid_utf8': utf, 'payload::put_span': target})
+    else:
+        functions = {}
+        for name, row in observed.items():
+            address, code = entries[ids['encoder', name]]
+            functions['encoder::' + name] = dict(start=address, machine_sha256=sha(code), instruction_words=len(code)//4,
+                                                discriminant_cases=len(row['rows']), native_mutations=row['controls'])
+        report.update(entries=functions, native_callee={'payload::put_span': target}, module_sha256=proof,
+                      signed_control_sha256=control, observed_rows=[x for row in observed.values() for x in row['rows']],
+                      public_receipt_sha256=hashes[0], caller_receipt_sha256=hashes[2])
+    return report
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--string', action='store_true', help='use a String caller receipt and check write_string')
     for key in ('public', 'span', 'callers', 'out'):
         cli.add_argument(key, type=Path)
     args = cli.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='proofs-', dir=args.out.resolve()))
-    receipt = run(args.public, args.span, args.callers, stage)
-    write_json(stage/'encoder-spans.json', receipt)
-    write_json(args.out/'encoder-spans.json', receipt)
-    print('Replayed encoder::write_field and encoder::write_bytes')
+    receipt = run(args.public, args.span, args.callers, stage, string=args.string)
+    filename = 'encoder-string.json' if args.string else 'encoder-spans.json'
+    write_json(stage / filename, receipt)
+    write_json(args.out / filename, receipt)
+    if args.string:
+        print(receipt['entry'], receipt['machine_words'], receipt['discriminant_cases'], len(receipt['compiled_modules']))
+    else:
+        print('Replayed encoder::write_field and encoder::write_bytes')

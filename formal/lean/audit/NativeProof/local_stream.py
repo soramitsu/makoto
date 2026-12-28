@@ -1,184 +1,282 @@
 """Check the raw bytes of the search, allocation and table reply streams."""
+from functools import lru_cache
 import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
 
-import local_wire
-from retry_c import require
-import table_cases_c
+from linked_goals import native_tool, require
 
 STRIDE = 384
 EXTENT = 80 * STRIDE
-
-
-def _key(address, ptr, size, capacity):
-    return address and (ptr or not capacity) and size == capacity <= 8
-
-
-def _plain(tag, words):
-    match tag, words:
-        case b"T", [table, cell]:
-            return table and cell
-        case b"Q", [_, _, _, _]:
-            return _key(*words)
-        case b"S" | b"P", [address, ptr, size, capacity, operand]:
-            return (address and (ptr or not capacity) and size <= capacity <= 8
-                    and (operand if tag == b"S" else operand < size))
-        case b"C", [_, _, _, _, _, _, _, _]:
-            return _key(*words[:4]) and _key(*words[4:])
-        case b"R", [address, ptr, size, capacity, requested, actual, byte]:
-            return _key(address, ptr, size, capacity) and requested < size and actual < size and byte < 256
-        case b"E", [hit, index]:
-            return hit <= 1 and (index < 8 if hit else index == 0)
-    return False
-
-
-def search(raw: bytes) -> list:
-    """Check the wire types. plain_capture.decode checks operands and execution order."""
-    records = []
-    for tag, row, tick, fields in local_wire._records(raw, 35):
-        words = list(map(local_wire._word, fields))
-        require(_plain(tag, words), "malformed plain observation")
-        records.append([tag.decode("ascii"), row, tick, *words])
-    return records
+ASSIGNMENT_EDITS = Path(__file__).with_name("assignment_cases") / "edits.tsv"
+LOCAL_CATALOG = Path(__file__).with_name("local_probes") / "sites.tsv"
+LOCAL_SITES = [(fn, anchor, when, int(site), expr, "" if guard == "-" else guard)
+               for fn, anchor, when, site, expr, guard in
+               (row.split("\t") for row in LOCAL_CATALOG.read_text(encoding="ascii").splitlines())]
 
 
 def compact(record):
     return json.dumps(record, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
+def native(name, mode, *sources):
+    tool = os.environ.get(name.upper()) or native_tool(name)
+    with tempfile.TemporaryDirectory(prefix="local-stream-") as tmp:
+        paths = []
+        for i, source in enumerate(sources):
+            if isinstance(source, (bytes, bytearray)):
+                path = Path(tmp) / str(i)
+                path.write_bytes(source)
+                source = path
+            paths.append(source)
+        run = subprocess.run([tool, mode, *paths], capture_output=True)
+    if run.returncode == 1 and not run.stdout:
+        raise ValueError(run.stderr.decode("utf-8").strip() or f"invalid {name} input for {mode}")
+    run.check_returncode()
+    return run.stdout
+
+
+@lru_cache(maxsize=32)
+def _commands(data):
+    return native("table_replay", "inputs", data).decode("ascii")
+
+
+def commands(rows):
+    return _commands(compact(rows))
+
+
+def journal(mode, *sources):
+    return native("output_journal", mode, *sources)
+
+
+def trace(mode, *sources):
+    return native("submission_trace", mode, *sources)
+
+
+def recipe(mode, *sources):
+    return native("submission_plan", mode, *sources)
+
+
+def cases(mode, *inputs):
+    return native("assignment_cases", mode, *inputs)
+
+
+@lru_cache(maxsize=1)
+def descriptors(code, caller):
+    return json.loads(native("descriptor_paths", "project", code, caller))
+
+
+@lru_cache(maxsize=1)
+def checked_changes(code, caller):
+    edits = cases("sources", ASSIGNMENT_EDITS, code, caller)
+    inverted = native("branch_variants", "guard", code)
+    projections = native("descriptor_paths", "variants", code, caller, edits, inverted)
+    return json.loads(cases("check", ASSIGNMENT_EDITS, projections))
+
+
+def install_samples(directory, code, fixture):
+    program = native("local_probes", "process", LOCAL_CATALOG, code.encode())
+    caller = native("local_probes", "caller", LOCAL_CATALOG, fixture.encode())
+    shutil.copyfile(LOCAL_CATALOG.parent.parent / "local_observe.c", directory / "local_observe.c")
+    (directory / "process.c").write_bytes(program)
+    (directory / "table_cases.c").write_bytes(caller)
+    return program.decode(), caller.decode()
+
+
+def split_samples(lines):
+    wire = "".join(line + "\n" for line in lines).encode()
+    return json.loads(native("local_probes", "split", wire))
+
+
+def samples(mode, rows, owners, record, groups, *args):
+    data = {k: record[k] for k in ("calls", "tables", "queries", "transfers", "results", "searches")}
+    data["locals"] = groups
+    return native("descriptor_samples", mode, compact(rows), compact(owners), compact(data), *args)
+
+
+def check_samples(rows, owners, record, groups):
+    samples("verify", rows, owners, record, groups)
+    return groups
+
+
+# This transport also serves the independent synthetic C callers. Only the
+# Makoto reader decodes the raw five-byte headers from an execution.
+HEADER = struct.Struct("<BBBH")
+FILES = b"APRTL"
+WRITES = b"pstb"
+
+
+def entries(raw):
+    return [(op, fd, tag, bytes.fromhex(data)) for op, fd, tag, data in json.loads(trace("entries", raw))]
+
+
+def request(channel, line, start=0, stop=255):
+    return HEADER.pack(start, stop, ord(channel), len(line)+1) + line + b"\n"
+
+
+@lru_cache(maxsize=16)
+def _predicted_calls(request):
+    # The refusal controls reuse the same predicted lines across mutations.
+    return tuple((op, tag, data) for op, _, tag, data in entries(recipe("expand", request)))
+
+
+def expand(requests):
+    return list(_predicted_calls(b"".join(requests)))
+
+
+def byte_order(journal, rows, owners):
+    return trace("schedule", journal, compact(rows), compact(owners))
+
+
+def install_readback(directory):
+    path = directory / "local_output_observe.c"
+    path.write_bytes(trace("install", path))
+    source = Path(__file__).with_name("local_submission_observe.c")
+    shutil.copyfile(source, directory / source.name)
+
+
+def attach_readback(directory, record, name, rows, owners):
+    raw = (directory / "submissions.bin").read_bytes()
+    files = outputs(record)
+    journal = record["output_lines"]
+    words, counts = json.loads(trace("check", raw, *files, journal))
+    recipe("check", raw, *files)
+    trace("order", raw, byte_order(journal, rows, owners))
+    extra = int(name == "Reuse")
+    require(counts == {"w": 2, "a": 1591, "c": 1593, "p": 5066+extra, "s": 954, "t": 3839},
+            "review stdio operation counts")
+    record["submissions"] = raw
+    print(name, "checked", len(words), "stdio operations", dict(sorted(counts.items())), flush=True)
+
+
+def install_journal(directory, fixture):
+    source = journal("prepare", fixture.encode()).decode()
+    shutil.copyfile(Path(__file__).with_name("local_output_observe.c"), directory / "local_output_observe.c")
+    return source
+
+
+def outputs(record):
+    return (record["arena_bytes"], record["search_bytes"], record["reply_bytes"], *record["wire"])
+
+
+def journal_inputs(rows, record, reuse):
+    keys = ("phases", "timeline", "probes", "reads", "calls", "fields", "cleanup")
+    return compact([[row["op"] for row in rows], *(record[key] for key in keys), reuse])
+
+
+def observe_journal(directory, rows, record, reuse):
+    raw = (directory / "output.lines").read_bytes()
+    tags = journal("observe", journal_inputs(rows, record, reuse), raw, *outputs(record))
+    record["output_lines"] = raw
+    return len(tags)
+
+
+def lines(raw):
+    """Frame both complete runs and the shorter transfer-only C variants."""
+    return native("observer_stream", "lines", raw).decode("ascii").splitlines()
+
+
+def search(raw):
+    return json.loads(native("observer_stream", "search", raw))
+
+
+def project(transfer, lookup):
+    body, phases, timeline = json.loads(native("observer_stream", "project", transfer, lookup))
+    return body.splitlines(), phases, timeline
+
+
+def condition(mode, *inputs):
+    return native("condition_capture", mode, *inputs)
+
+
+def framed(lines):
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def split_limits(lines):
+    remaining, groups, order = json.loads(condition("limits", framed(lines)))
+    return remaining.splitlines(), groups, order
+
+
+def check_limits(record, groups, lines=None):
+    data = compact([record[k] for k in ("results", "searches", "headers", "guards", "locals")])
+    if lines is None:
+        condition("check-limits", data, compact(groups))
+    else:
+        return int(condition("limit-edits", data, compact(groups), framed(lines)))
+
+
+def predicates(lookup):
+    body, markers = json.loads(condition("predicates", lookup))
+    return body.splitlines(), markers
+
+
+def check_predicates(record, markers, mode="check-predicates"):
+    data = compact([record["lookup"], record["headers"]])
+    return json.loads(condition(mode, data, compact(markers)))
+
+
+def lookup_source(mode, source):
+    package = Path(__file__).with_name("caller_lookup")
+    names = {"prepare": "probes.jsonl", "source-edits": "edits.jsonl"}
+    inputs = [package / "prelude.c.inc"]
+    if mode in names:
+        inputs.append(package / names[mode])
+    return native("caller_lookup", mode, source, *inputs).decode("ascii")
+
+
+def lookup_sites(lines):
+    return json.loads(native("caller_lookup", "parse", framed(lines)))
+
+
+def lookup_comparisons(sites):
+    return json.loads(native("caller_lookup", "comparisons", compact(sites)))
+
+
+def decode_lookup(rows, record, sites, *, controls=False):
+    keys = ("headers", "locals", "queries", "searches", "tables", "probes", "results", "guards")
+    facts = compact([rows, *(record[key] for key in keys)])
+    mode = "controls" if controls else "check"
+    return json.loads(native("caller_lookup", mode, facts, compact(sites)))
+
+
+def crossings(transfer, lookup):
+    return json.loads(native("observer_stream", "crossings", transfer, lookup))
+
+
+def swaps(timeline):
+    return json.loads(native("observer_stream", "swaps", compact(timeline)))
+
+
+def wire_edits(transfer, lookup):
+    return int(native("observer_stream", "wire-edits", transfer, lookup))
+
+
 def replies(raw: bytes, rows):
-    """Accept precisely the stdout emitted for this prefix, including the last LF."""
-    if not rows:
-        require(not raw, "unexpected table reply for empty run")
-        return
-    lines = list(local_wire._split(raw))
-    requests = table_cases_c.compare(rows, lines)
-    for row, line, sizes in zip(rows, lines, requests, strict=True):
-        expected = {"attempts": row["attempts"], "requests": sizes, "reply": row["reply"],
-                    "previous": row["previous"], "buckets": row["buckets"], "capacity": row["capacity"]}
-        require(line == compact(expected), "noncanonical table reply")
+    """Keep table_replay's independent value checks before comparing the exact spelling."""
+    requests = []
+    if rows:
+        observed = native("table_replay", "proof-lines", native("observer_stream", "lines", raw))
+        requests = json.loads(native("table_replay", "compare", compact(rows), observed))
+    expected = native("observer_stream", "answers", compact(rows), compact(requests))
+    require(raw == expected, "noncanonical table reply")
+    return expected
 
 
 def owner_lines(owners, n):
-    """Render the independently checked ownership plan in payload_observe.c print order."""
-    keys = ("key", "value", "request", "grant", "error", "previous", "inside", "caller", "retired",
-            "buckets", "storage")
-    records = [{key: call[key] for key in keys} for call in owners["calls"][:n]]
-    records.append({key: owners[key][n] for key in ("cleanup", "payload_cleanup")})
-    return list(map(compact, records))
+    return native("observer_stream", "owners", compact(owners), compact(n))
 
 
-def arena(raw: bytes, expected: list[bytes], reuse: bool, fields: bool):
-    """Keep the cleanup group even for an execution with no table calls."""
-    lines = local_wire._split(raw)
-    base = None
-    if reuse:
-        header = next(lines, b"").split(b" ")
-        require(len(header) == 3 and header[0] == b"B" and local_wire._word(header[2]) == EXTENT,
-                "bad arena preamble")
-        base = local_wire._word(header[1])
-        require(base >= STRIDE and base % 8 == 0 and base + EXTENT <= 2**64, "bad arena extent")
-    groups, cells = [], []
-    for line in lines:
-        if line.startswith(b"{"):
-            # Match the complete line before any JSON parser can discard duplicate
-            # names, accept alternate escapes or normalize whitespace.
-            require(len(groups) < len(expected) and line == expected[len(groups)], "changed C owners")
-            groups.append([])
-            cells.append([])
-            continue
-        tag, *parts = line.split(b" ")
-        if tag == b"D":
-            require(fields and 0 < len(groups) < len(expected) and len(parts) == 2
-                    and local_wire._image(parts[1], 24), "malformed or misplaced arena field")
-            address = local_wire._word(parts[0])
-            require(address, "null arena field")
-            cells[-1].append([address, parts[1].decode("ascii")])
-        else:
-            require(tag in (b"A", b"F") and groups and not cells[-1] and len(parts) == 3,
-                    "malformed arena observer output")
-            owner, address, size = map(local_wire._word, parts)
-            require(1 <= owner <= 80 and address and 1 <= size <= STRIDE, "bad arena event")
-            groups[-1].append([tag.decode("ascii"), owner, address, size])
-    require(groups and len(groups) == len(expected), "incomplete arena observer output")
-    return base, groups, cells[:-1]
+def arena(raw, expected, reuse, fields):
+    return json.loads(native("observer_stream", "arena", raw, expected, bytes((reuse, fields))))
 
 
-def mutations(arena_bytes: bytes, search_bytes: bytes, reply_bytes: bytes, rows) -> int:
-    """Mutate one original stream at a time without retaining any process addresses."""
-    # The caller already matched every owner line against the independent plan.
-    # Freeze those bytes as the reference for all variants.
-    owners = [line for line in local_wire._split(arena_bytes) if line.startswith(b"{")]
-    require(len(owners) == 36, "missing full arena control run")
-    reuse = arena_bytes.startswith(b"B ")
-
-    def allocations(raw):
-        return arena(raw, owners, reuse, True)
-
-    def answers(raw):
-        replies(raw, rows)
-
-    count = 0
-
-    def reject(read, changed):
-        nonlocal count
-        try:
-            read(changed)
-        except ValueError:
-            count += 1
-        else:
-            raise ValueError("accepted altered search or arena bytes")
-
-    for read, raw in ((search, search_bytes), (allocations, arena_bytes), (answers, reply_bytes)):
-        read(raw)
-        for separator in (b"\r", b"\r\n", b"\v", b"\f", b"\x1c", b"\x1d", b"\x1e"):
-            changed = raw.replace(b"\n", separator, 1)
-            require(changed.decode("ascii").splitlines() == raw.decode("ascii").splitlines(),
-                    "changed splitlines control")
-            reject(read, changed)
-        # Compact JSON has no spaces. Insert the edits after its first colon.
-        mark = b":" if read is answers else b" "
-        for changed in (raw[:-1], raw+b"\n", b" "+raw, raw[:-1]+b" \n", raw.replace(mark, mark+b" ", 1),
-                        raw.replace(mark, b"\t", 1), raw.replace(mark, b"\xff", 1)):
-            reject(read, changed)
-
-    def edit(read, raw, tag, index, value):
-        lines = raw.split(b"\n")
-        i = next(i for i, line in enumerate(lines) if line.startswith(tag+b" "))
-        parts = lines[i].split(b" ")
-        if value is None:
-            parts.pop(index)
-        else:
-            parts[index] = value
-        lines[i] = b" ".join(parts)
-        reject(read, b"\n".join(lines))
-
-    overflow = str(2**64).encode("ascii")
-    for change in ((b"T", 0, b"X"), (b"T", 1, b"2"), (b"T", 2, b"01"), (b"T", 3, overflow),
-                   (b"Q", 6, b"9"), (b"S", 7, b"1 1"), (b"P", 7, b"8"), (b"C", 10, None),
-                   (b"R", 9, b"256"), (b"E", 3, b"2")):
-        edit(search, search_bytes, *change)
-
-    if reuse:
-        edit(allocations, arena_bytes, b"B", 2, b"030720")
-    else:
-        reject(allocations, b"B 384 30720\n"+arena_bytes)
-    for change in ((b"A", 1, b"01"), (b"F", 2, overflow), (b"D", 1, b"+1"),
-                   (b"D", 2, b"A"*48), (b"D", 2, b"0"*47)):
-        edit(allocations, arena_bytes, *change)
-    first, last = owners[0], owners[-1]
-    for changed in (first.replace(b'"key":', b'"key":1,"key":', 1), first.replace(b":", b": ", 1),
-                    first.replace(b'"key":1,"value":null', b'"value":null,"key":1', 1),
-                    first.replace(b'"key":1', b'"key":true', 1), first.replace(b":0", b":-0", 1)):
-        reject(allocations, arena_bytes.replace(first, changed, 1))
-    reject(allocations, arena_bytes.replace(b'"cleanup"', br'"\u0063leanup"', 1))
-    reject(allocations, arena_bytes.replace(last+b"\n", b"", 1))
-    field = next(line for line in arena_bytes.split(b"\n") if line.startswith(b"D "))
-    reject(allocations, arena_bytes+field+b"\n")
-    # These spellings can decode to the same object, including a duplicate field.
-    for altered in (b'"attempts":1,"attempts":0', br'"\u0061ttempts":0', b'"attempts":-0',
-                    b'"attempts":false', b'"attempts":0.0'):
-        reject(answers, reply_bytes.replace(b'"attempts":0', altered, 1))
-    reject(answers, reply_bytes.replace(b'"attempts":0,"requests":[]', b'"requests":[],"attempts":0', 1))
-    reject(answers, reply_bytes.replace(b'"previous":null', b'"previous":[]', 1))
-    reject(answers, reply_bytes.split(b"\n", 1)[1])
-    return count
+def mutations(arena_bytes, search_bytes, reply_bytes, rows, owners):
+    expected = owner_lines(owners, len(rows))
+    canonical = replies(reply_bytes, rows)
+    return int(native("observer_stream", "stream-edits", arena_bytes, search_bytes, reply_bytes,
+                      expected, canonical))

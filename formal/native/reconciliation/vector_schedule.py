@@ -279,6 +279,49 @@ def audit(data, *, columns=None, observe=None):
                 steps=sum(r["steps"] for r in rows), sha256=entire.hexdigest(), segments=rows)
 
 
+# The compressed execution check is separate from audit(), which predicts
+# the full trace from the seeded rows without reading any observations.
+TRACE = "e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288"
+TRACE_STEPS = 20_069_979
+TRACE_PRINTS = {
+    "RetailTrace": ("RetailTrace", "length covered durations total offsets segment listed pcs image"),
+    "RetailTraceData": ("RetailTraceData", ""),
+    "RetailFetch": ("RetailFetch", "inventory bounds timing words count lossless controls cut pcs image visits restricted"),
+}
+
+
+def trace_inputs(image, segments):
+    """Validate every recorded offset and project the five linked pages to Lean."""
+    check(type(image) is bytes and sha256(image).hexdigest() in IMAGES, "wrong retail image")
+    calls, _ = branches(image)
+    check(len(calls) == 16, "wrong number of retail calls")
+    records = [read_regular(segments/str(i)/"pc.bin", 8_000_000, f"bad PC recording {i}")
+               for i in range(33)]
+    here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here.parent))
+    try:
+        from core_binding import run_checker
+    finally:
+        sys.path.pop(0)
+    raw = run_checker("reconciliation/retail_trace", ["source"], [image, bytes(calls), *records])
+    meta, source = raw.split(b"\n", 1)
+    inventory = json.loads(meta)
+    sizes = [len(record)//4 for record in records]
+    full = sha256()
+    for record in records:
+        full.update(record)
+    check(sum(sizes) == TRACE_STEPS and full.hexdigest() == TRACE, "wrong retail trace")
+    pages = {hex(addr): sha256(image[addr-BASE:addr-BASE+4096]).hexdigest()
+             for addr in inventory["pages"]}
+    check(len(pages) == 5, "wrong retail page inventory")
+    report = dict(image_sha256=sha256(image).hexdigest(), pc_sha256=full.hexdigest(),
+                  steps=sum(sizes), durations=sizes, segments_sha256=[sha256(r).hexdigest() for r in records],
+                  ranges=inventory["ranges"], pages_sha256=pages, data_sha256=sha256(source).hexdigest())
+    sources = {name: source if name == "RetailTraceData" else (here/(name+".lean")).read_bytes()
+               for name in TRACE_PRINTS}
+    return sources, report
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)

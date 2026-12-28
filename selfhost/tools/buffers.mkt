@@ -10,11 +10,15 @@ use files::append_bytes;
 use files::bytes_equal;
 use files::put_decimal;
 
-fn buf_matches(s: &[u8], p: usize, word: &[u8]) -> bool {
+fn buf_matches(s: &[u8], p: usize, word: &[u8]) -> bool
+    ensures result ==> p + word.len() <= s.len()
+{
     return p <= s.len() && word.len() <= s.len() - p && bytes_equal(&s[p..p + word.len()], &word);
 }
 
-fn buf_find_text(s: &[u8], start: usize, word: &[u8]) -> usize {
+fn buf_find_text(s: &[u8], start: usize, word: &[u8]) -> usize
+    ensures result <= s.len()
+{
     let mut p: usize = start;
     while p < s.len()
         decreases s.len() - p
@@ -27,9 +31,14 @@ fn buf_find_text(s: &[u8], start: usize, word: &[u8]) -> usize {
 
 fn buf_q_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
 
-fn buf_name_end(s: &[u8], start: usize) -> usize {
+fn buf_name_end(s: &[u8], start: usize) -> usize
+    ensures start <= result
+    ensures start <= s.len() ==> result <= s.len()
+{
+    if start >= s.len() { return start; }
     let mut p: usize = start;
     while p < s.len()
+        invariant start <= p && p <= s.len()
         decreases s.len() - p
     {
         let c: u8 = s[p];
@@ -39,12 +48,15 @@ fn buf_name_end(s: &[u8], start: usize) -> usize {
     return p;
 }
 
-fn buf_atom_end(s: &[u8], start: usize) -> usize {
+fn buf_atom_end(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+{
     if start >= s.len() { return 0; }
     if s[start] != 40 { return buf_name_end(&s, start); }
     let mut depth: usize = 1;
     let mut p: usize = start + 1;
     while p < s.len()
+        invariant 0 < depth && depth <= p
         decreases s.len() - p
     {
         if s[p] == 40 { depth += 1; }
@@ -61,6 +73,7 @@ fn buf_replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool 
     let mut start: usize = 0;
     let mut p: usize = 0;
     while p < s.len()
+        invariant start <= p && p <= s.len()
         decreases s.len() - p
     {
         let end: usize = buf_name_end(&s, p);
@@ -79,17 +92,20 @@ fn buf_replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool 
 // Only conjunction and the consequent of implication are monotone in
 // the selected child. Specializing a premise in any other position can
 // strengthen an assumption, so reject it.
-fn buf_positive(s: &[u8], at: usize) -> usize {
+fn buf_positive(s: &[u8], at: usize) -> usize
+    ensures result <= s.len()
+{
     let and: [u8; 5] = [32, 226, 136, 167, 32];
     let arrow: [u8; 5] = [32, 226, 134, 146, 32];
     let mut p: usize = 0;
     let mut stop: usize = s.len();
     while p < at
+        invariant stop <= s.len()
         decreases at - p
     {
         if p >= stop || s[p] != 40 { return 0; }
         let close: usize = buf_atom_end(&s, p);
-        if close <= p || close + 5 >= stop || s[close + 5] != 40 || buf_atom_end(&s, close + 5) != stop { return 0; }
+        if close <= p || close >= stop || stop - close <= 5 || s[close + 5] != 40 || buf_atom_end(&s, close + 5) != stop { return 0; }
         let conjunction: bool = buf_matches(&s, close, &and);
         if !conjunction && !buf_matches(&s, close, &arrow) { return 0; }
         if at < close {
@@ -117,9 +133,10 @@ fn buf_specialize(s: &[u8], value: &[u8], dst: &mut Vec<u8>, prefix: u8) -> bool
     let universal: [u8; 3] = [226, 136, 128];
     let i: usize = buf_find_text(&s, 0, &quant);
     if i == s.len() { return append_bytes(&mut dst, &s); }
+    if s.len() - i <= 5 { return false; }
     let stop: usize = buf_positive(&s, i);
     let k: usize = buf_name_end(&s, i + 4);
-    if k <= i + 5 || k + 8 >= stop || !buf_matches(&s, k, b" : Int, ")
+    if k <= i + 5 || k >= stop || stop - k <= 8 || !buf_matches(&s, k, b" : Int, ")
         || buf_find_text(&s, k, &universal) != s.len() { return false; }
     return append_bytes(&mut dst, &s[0..i]) && buf_replace(&s[k + 8..stop], &s[i + 4..k], &value, &mut dst)
         && append_bytes(&mut dst, &s[stop..s.len()]);
@@ -138,6 +155,7 @@ fn buf_get(dst: &mut Vec<u8>, name: &[u8], index: &[u8]) -> bool uses alloc {
 // equality. A read at the written index requires an in-bounds update.
 // Reading elsewhere preserves the original element, including defaults.
 fn buf_update(dst: &mut Vec<u8>, i: u64, name: &[u8], src: &[u8], k: &[u8], v: &[u8], pos: &[u8]) -> bool uses alloc {
+    if i == 18446744073709551615 { return false; }
     return buf_hyp(&mut dst, i) && out_text(&mut dst, b"(((0 : Int) $ ") && append_bytes(&mut dst, &k)
         && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &k) && append_bytes(&mut dst, b" < (Makoto.Seq.len ")
         && append_bytes(&mut dst, &src) && out_text(&mut dst, b"))) ; ((") && append_bytes(&mut dst, &pos)
@@ -151,6 +169,7 @@ fn buf_update(dst: &mut Vec<u8>, i: u64, name: &[u8], src: &[u8], k: &[u8], v: &
 }
 
 fn buf_probe(dst: &mut Vec<u8>, i: u64, fact: &[u8], pos: &[u8]) -> u64 uses alloc {
+    if i > 18446744073709551613 { return 0; }
     let end: usize = buf_name_end(&fact, 0);
     if end == 0 || pos.len() == 0 { return i; }
     if buf_matches(&fact, end, b" = (Makoto.Seq.update ") {
@@ -158,7 +177,7 @@ fn buf_probe(dst: &mut Vec<u8>, i: u64, fact: &[u8], pos: &[u8]) -> u64 uses all
         let a: usize = buf_name_end(&fact, src);
         if a <= src || a >= fact.len() || fact[a] != 32 { return 0; }
         let k: usize = buf_name_end(&fact, a + 1);
-        if k <= a + 1 || k + 2 >= fact.len() || fact[k] != 32 || fact[fact.len() - 1] != 41
+        if k <= a + 1 || k >= fact.len() || fact.len() - k <= 2 || fact[k] != 32 || fact[fact.len() - 1] != 41
             || buf_atom_end(&fact, k + 1) != fact.len() - 1
             || !buf_update(&mut dst, i, &fact[0..end], &fact[src..a], &fact[a + 1..k], &fact[k + 1..fact.len() - 1], &pos) { return 0; }
         return i + 2;
@@ -166,7 +185,7 @@ fn buf_probe(dst: &mut Vec<u8>, i: u64, fact: &[u8], pos: &[u8]) -> u64 uses all
     if buf_matches(&fact, end, b" = (List.replicate (") {
         let mut count: [u64; 1] = [0; 1];
         let n: usize = witness_unsigned(&fact, end + 20, &mut count);
-        if n + 9 >= fact.len() || !buf_matches(&fact, n, b" : Nat) ") || fact[fact.len() - 1] != 41
+        if n >= fact.len() || fact.len() - n <= 9 || !buf_matches(&fact, n, b" : Nat) ") || fact[fact.len() - 1] != 41
             || buf_atom_end(&fact, n + 8) != fact.len() - 1 { return 0; }
         if !buf_hyp(&mut dst, i) || !out_text(&mut dst, b"(((0 : Int) $ ") || !append_bytes(&mut dst, &pos)
             || !out_text(&mut dst, b") & (") || !append_bytes(&mut dst, &pos) || !append_bytes(&mut dst, b" < (")
@@ -181,16 +200,18 @@ fn buf_probe(dst: &mut Vec<u8>, i: u64, fact: &[u8], pos: &[u8]) -> u64 uses all
 fn buf_context(s: &[u8], first: usize, arbitrary: bool, value: &[u8], pos: &[u8], shifted: &[u8],
     dst: &mut Vec<u8>) -> u64 uses alloc {
     let arrow: [u8; 7] = [32, 226, 134, 146, 10, 32, 32];
+    if first > s.len() || s.len() - first < 4 { return 0; }
     if !append_bytes(&mut dst, &s[0..first]) || (arbitrary && !append_bytes(&mut dst, b" (x998 : Int)"))
         || !append_bytes(&mut dst, b",\n  ") { return 0; }
     let mut p: usize = first + 4;
     let mut n: u64 = 1;
     while p < s.len()
+        invariant n <= 256
         decreases s.len() - p
     {
         let end: usize = buf_atom_end(&s, p);
         let k: usize = buf_name_end(&s, p + 1);
-        if end <= k + 4 || end + 7 > s.len() || !buf_matches(&s, p, b"(h") || !buf_matches(&s, k, b" : ")
+        if end <= k || end - k <= 4 || s.len() - end < 7 || !buf_matches(&s, p, b"(h") || !buf_matches(&s, k, b" : ")
             || !buf_matches(&s, end, &arrow) || !buf_hyp(&mut dst, n)
             || !buf_instance(&s[k + 3..end - 1], &value, &mut dst) || !out_text(&mut dst, b") ;\n  ") { return 0; }
         n = buf_probe(&mut dst, n + 1, &s[k + 3..end - 1], &pos);
@@ -237,8 +258,9 @@ fn buf_arbitrary(s: &[u8], first: usize, goal: &[u8], stride: u64) -> bool uses 
     if !out_byte(&mut shifted, 40) || !buf_int(&mut shifted, stride) || !append_bytes(&mut shifted, b" + x998)")
         || !buf_instance(&goal, b"x998", &mut result_term) { return false; }
     let n: u64 = buf_context(&s, first, true, b"x998", b"x998", &shifted, &mut dst);
-    let p: usize = buf_find_text(&dst, 0, b"x998 < x") + 7;
-    if n == 0 || p >= dst.len() { return false; }
+    let start: usize = buf_find_text(&dst, 0, b"x998 < x");
+    if n == 0 || start >= dst.len() || dst.len() - start <= 7 { return false; }
+    let p: usize = start + 7;
     let end: usize = buf_name_end(&dst, p);
     return end > p && buf_branch(&dst, n, b"<", &dst[p..end], &result_term)
         && buf_branch(&dst, n, b"=", &dst[p..end], &result_term)
@@ -246,13 +268,14 @@ fn buf_arbitrary(s: &[u8], first: usize, goal: &[u8], stride: u64) -> bool uses 
 }
 
 fn buf_ground(s: &[u8], first: usize, goal: &[u8], stride: u64) -> bool uses alloc {
+    if stride > 64 { return false; }
     let mut dst: Vec<u8> = vec_new();
     let mut value: Vec<u8> = vec_new();
     let mut pos: Vec<u8> = vec_new();
     let mut shifted: Vec<u8> = vec_new();
     if buf_matches(&goal, 0, b"(Makoto.Seq.get ") {
         let a: usize = buf_name_end(&goal, 16);
-        if a + 2 >= goal.len() || !buf_matches(&goal, a, b" (") { return false; }
+        if a >= goal.len() || goal.len() - a <= 2 || !buf_matches(&goal, a, b" (") { return false; }
         let mut number: [u64; 1] = [0; 1];
         let b: usize = witness_unsigned(&goal, a + 2, &mut number);
         if !buf_matches(&goal, b, b" : Int))") || number[0] > 127 || !buf_int(&mut value, number[0])
@@ -278,7 +301,7 @@ fn buf_declared(s: &[u8], name: &[u8]) -> bool uses alloc {
 // never a replacement for the actual index in the conclusion.
 fn buf_equal(s: &[u8], first: usize, x: &[u8], y: &[u8], size: u64, stride: u64) -> bool uses alloc {
     let mut length: Vec<u8> = vec_new();
-    if stride == 0 || size > 128 || !buf_declared(&s[0..first], &x) || !buf_declared(&s[0..first], &y)
+    if first > s.len() || stride == 0 || size > 128 || !buf_declared(&s[0..first], &x) || !buf_declared(&s[0..first], &y)
         || !buf_len(&mut length, &x, size) || !out_text(&mut length, b" & ") || !buf_len(&mut length, &y, size)
         || !buf_ground(&s, first, &length, stride) { return false; }
     let mut i: u64 = 0;
@@ -301,31 +324,33 @@ fn buf_prove(s: &[u8], first: usize, goal: &[u8], stride: u64, fuel: usize) -> b
 {
     let quant: [u8; 5] = [226, 136, 128, 32, 98];
     let and: [u8; 5] = [32, 226, 136, 167, 32];
-    if fuel == 0 || goal.len() == 0 { return false; }
+    if fuel == 0 || goal.len() == 0 || stride > 64 { return false; }
     if buf_matches(&goal, 0, &quant) { return buf_arbitrary(&s, first, &goal, stride); }
     let end: usize = buf_atom_end(&goal, 0);
-    if end > 1 && goal[0] == 40 && end + 6 < goal.len() && buf_matches(&goal, end, &and) && goal[end + 5] == 40
+    if end > 1 && goal[0] == 40 && goal.len() - end > 6 && buf_matches(&goal, end, &and) && goal[end + 5] == 40
         && buf_atom_end(&goal, end + 5) == goal.len() {
         return buf_prove(&s, first, &goal[1..end - 1], stride, fuel - 1)
             && buf_prove(&s, first, &goal[end + 6..goal.len() - 1], stride, fuel - 1);
     }
     if buf_ground(&s, first, &goal, stride) { return true; }
-    if stride == 0 || end == 0 || goal[0] == 40 || end + 3 >= goal.len() || !buf_matches(&goal, end, b" = ")
+    if stride == 0 || end == 0 || goal[0] == 40 || goal.len() - end <= 3 || !buf_matches(&goal, end, b" = ")
         || buf_name_end(&goal, end + 3) != goal.len() { return false; }
     return buf_equal(&s, first, &goal[0..end], &goal[end + 3..goal.len()], stride, stride)
         || buf_equal(&s, first, &goal[0..end], &goal[end + 3..goal.len()], stride * 2, stride);
 }
 
-pub fn prove_buffers(s: &[u8]) -> bool uses alloc {
+pub fn prove_buffers(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
     if s.len() > 262143 || buf_find_text(&s, 0, b"x998") < s.len() { return false; }
     let first: usize = buf_find_text(&s, 0, b",\n  ");
-    if first + 4 >= s.len() { return false; }
+    if s.len() - first <= 4 { return false; }
     let mut p: usize = first + 4;
-    while buf_matches(&s, p, b"(h")
+    while p < s.len() && buf_matches(&s, p, b"(h")
+        invariant p <= s.len()
         decreases s.len() - p
     {
         let close: usize = buf_atom_end(&s, p);
-        if close <= p || close + 7 >= s.len() { return false; }
+        if close <= p || s.len() - close <= 7 { return false; }
         p = close + 7;
     }
     return buf_prove(&s[0..p], first, &s[p..s.len()], buf_stride(&s), 12);
@@ -347,20 +372,23 @@ fn buf_opaque(fact: &[u8]) -> bool {
 // A word-array bound can be specialized at zero, even on an empty
 // interval, because the original implication keeps its index guards.
 // Every conclusion is passed to the checker unchanged.
-pub fn prove_word_arrays(s: &[u8]) -> bool uses alloc {
+pub fn prove_word_arrays(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
     if s.len() > 262143 { return false; }
     let arrow: [u8; 7] = [32, 226, 134, 146, 10, 32, 32];
     let first: usize = buf_find_text(&s, 0, b",\n  ");
     let mut dst: Vec<u8> = vec_new();
-    if first + 4 >= s.len() || !append_bytes(&mut dst, &s[0..first + 4]) { return false; }
+    if s.len() - first <= 4 || !append_bytes(&mut dst, &s[0..first + 4]) { return false; }
     let mut p: usize = first + 4;
     let mut n: u64 = 1;
-    while buf_matches(&s, p, b"(h")
+    while p < s.len() && buf_matches(&s, p, b"(h")
+        invariant n <= p as u64
+        invariant p <= s.len()
         decreases s.len() - p
     {
         let close: usize = buf_atom_end(&s, p);
         let k: usize = buf_name_end(&s, p + 1);
-        if close <= k + 4 || close + 7 >= s.len() || !buf_matches(&s, k, b" : ") || !buf_matches(&s, close, &arrow) { return false; }
+        if close <= k || close - k <= 4 || s.len() - close <= 7 || !buf_matches(&s, k, b" : ") || !buf_matches(&s, close, &arrow) { return false; }
         if !buf_opaque(&s[k + 3..close - 1]) {
             if !buf_hyp(&mut dst, n) { return false; }
             if buf_find_text(&s[k + 3..close - 1], 0, b"(4294967295 : Int)") < close - k - 4 {

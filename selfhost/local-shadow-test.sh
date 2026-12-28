@@ -56,6 +56,20 @@ fn main() {
         assert level == 7;
     }
     assert level == 5;
+    let mut offset: usize = 4;
+    if offset == 4 {
+        let offset = offset + 9;
+        assert offset == 13;
+    }
+    offset += 1;
+    assert offset == 5;
+    let mut w: usize = 0;
+    while w < 3 decreases 3 - w {
+        let offset = 4 * w;
+        assert offset == w * 4;
+        w += 1;
+    }
+    assert offset == 5;
 }
 MKT
 for tool in "$seed" "$checked"; do
@@ -63,6 +77,10 @@ for tool in "$seed" "$checked"; do
     "$work/test"
 done
 reject 's/let p = Span/let mut p = Span/'
+reject 's/offset + 9/false/'
+reject 's/assert offset == 13;/offset += 1;/'
+reject 's/let offset = 4 \* w/let offset: u8 = 4u8/'
+reject 's/offset += 1;/let offset = offset + 1;/'
 reject 's/let mut p = read(p)/let p = read(p)/'
 reject 's/let length = \[n/let mut length = [n/'
 reject 's/let mut words/let words/'

@@ -1,0 +1,334 @@
+use sites::Coverage;
+use sites::coverage;
+use sites::arg;
+use sites::record;
+use sites::observe;
+use sites::footprint;
+use term_bindings::bindings;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::template::render;
+
+// The monitor reports a set. Emit it in tuple order by PC, guard name,
+// offset name and size, independently of the observer's iteration order.
+fn sorted(c: &mut Coverage, d: &[u8], root: usize) -> Option<Vec<Key>> uses alloc {
+    let offsets = array_offsets(&d,field(&d,root,b"events"))?;
+    if offsets.len() == 0 { return None; }
+    let mut keys: Vec<Key> = vec_new();
+    let mut pool: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let at = offsets[i];
+        let pc = unsigned(&d,item(&d,at,0))?;
+        record(&mut c,pc,4)?;
+        let mut key = writer();
+        hexadecimal(&mut key,pc,8);
+        for j in 1usize..3usize {
+            let name = string(&d,item(&d,at,j))?;
+            if name.len() == 0 || find(&name,b"\x00",0) != name.len() { return None; }
+            put(&mut key,&name);
+            put(&mut key,b"\x00");
+        }
+        hexadecimal(&mut key,unsigned(&d,item(&d,at,3))?,16);
+        let data = finish(key)?;
+        let start = pool.len();
+        let ok = append(&mut pool,&data);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key {start:start,end:pool.len(),value:at});
+    }
+    let unique = sort_unique(&pool,&mut keys);
+    if !unique { return None; }
+    Some(keys)
+}
+
+struct Stores {
+    rows: Vec<u8>, widths: Vec<u8>, cap: Vec<u8>,
+}
+
+fn stores(d: &[u8], keys: &[Key]) -> Option<Stores> uses alloc {
+    if keys.len() == 0 { return None; }
+    let cap = string(&d,item(&d,keys[0].value,4))?;
+    if cap.len() == 0 { return None; }
+    let mut rows = writer();
+    let mut widths = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let at = keys[i].value;
+        let capacity = string(&d,item(&d,at,4))?;
+        if !equal(&capacity,&cap) { return None; }
+        if i != 0 {
+            put(&mut rows,b",");
+            put(&mut widths,b",");
+        }
+        let pc = unsigned(&d,item(&d,at,0))?;
+        let size = unsigned(&d,item(&d,at,3))?;
+        let guard = string(&d,item(&d,at,1))?;
+        let offset = string(&d,item(&d,at,2))?;
+        put(&mut rows,b"\xE2\x9F\xA8");
+        number(&mut rows,pc);
+        put(&mut rows,b",");
+        put(&mut rows,&guard);
+        put(&mut rows,b",");
+        put(&mut rows,&offset);
+        put(&mut rows,b",");
+        number(&mut rows,size);
+        put(&mut rows,b"\xE2\x9F\xA9");
+        put(&mut widths,b"(");
+        number(&mut widths,pc);
+        put(&mut widths,b",");
+        number(&mut widths,size);
+        put(&mut widths,b")");
+    }
+    put(&mut rows,b"]");
+    Some(Stores {rows:finish(rows)?,widths:finish(widths)?,cap:cap})
+}
+
+fn declarations(d: &[u8], root: usize, binders: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lines = array_offsets(&d,field(&d,root,b"lines"))?;
+    let roots = array_offsets(&d,field(&d,root,b"roots"))?;
+    if roots.len() != 2 { return None; }
+    let mut out = writer();
+    for i in 0usize..3usize {
+        if i == 0 { put(&mut out,b"def domain "); }
+        else if i == 1 { put(&mut out,b"\ndef covered "); }
+        else { put(&mut out,b"\ndef events "); }
+        put(&mut out,&binders);
+        let mut expr: Vec<u8> = vec_new();
+        if i == 2 {
+            put(&mut out,b" : List Access :=\n");
+            expr = copy(&rows)?;
+        } else {
+            put(&mut out,b" : Bool :=\n");
+            if i >= roots.len() { return None; }
+            expr = string(&d,roots[i])?;
+        }
+        let rhs = bindings(&d,&lines,&expr)?;
+        put(&mut out,&rhs);
+    }
+    finish(out)
+}
+
+struct Projection {
+    sites: Coverage, count: usize, returns: u64, binders: Vec<u8>,
+    decl: Vec<u8>, effects: Stores,
+}
+
+fn collect(d: &[u8], root: usize, length: usize) -> Option<Projection> uses alloc {
+    let start = unsigned(&d,field(&d,root,b"start"))?;
+    let returns = unsigned(&d,field(&d,root,b"returns"))?;
+    if returns == 0 { return None; }
+    let mut c = coverage(start,length)?;
+    let indirect = array_offsets(&d,field(&d,root,b"indirect"))?;
+    let visits = array_offsets(&d,field(&d,root,b"visits"))?;
+    observe(&mut c,&d,&indirect,1)?;
+    observe(&mut c,&d,&visits,2)?;
+    let keys = sorted(&mut c,&d,root)?;
+    for i in 0usize..c.flags.len() {
+        if i >= c.flags.len() { return None; }
+        // Every observed data store must be an indirect store in the image.
+        if (c.flags[i] & 5) == 4 { return None; }
+    }
+    let effects = stores(&d,&keys)?;
+    let binders = string(&d,field(&d,root,b"binders"))?;
+    let decl = declarations(&d,root,&binders,&effects.rows)?;
+    Some(Projection {sites:c,count:keys.len(),returns:returns,binders:binders,
+        decl:decl,effects:effects})
+}
+
+fn heads(code: &[u8], c: &Coverage) -> Option<Vec<u8>> uses alloc {
+    if c.base > 0xffffffff || c.flags.len() != code.len()/4 { return None; }
+    let mut out = writer();
+    let mut first = true;
+    for i in 0usize..c.flags.len() {
+        if i >= c.flags.len() || i >= 16777216 { return None; }
+        if (c.flags[i] & 4) == 0 { continue; }
+        if !first { put(&mut out,b"\n"); }
+        first = false;
+        put(&mut out,b"  | ");
+        number(&mut out,c.base+4*(i as u64));
+        put(&mut out,b" => ");
+        number(&mut out,load32(&code,i*4) as u64);
+    }
+    finish(out)
+}
+
+fn summary(out: &mut Writer, d: &[u8], p: &Projection) -> Option<()> uses alloc {
+    let stores = footprint(&p.sites,4,4)?;
+    let excluded = footprint(&p.sites,3,1)?;
+    let other = footprint(&p.sites,7,3)?;
+    put(&mut out,b"{\"start\":");
+    number(&mut out,p.sites.base);
+    put(&mut out,b",\"store_pcs\":");
+    put(&mut out,&stores);
+    put(&mut out,b",\"excluded_stores\":");
+    put(&mut out,&excluded);
+    put(&mut out,b",\"other_abi_stores\":");
+    put(&mut out,&other);
+    put(&mut out,b",\"path_events\":");
+    number(&mut out,p.count as u64);
+    put(&mut out,b",\"finite_returns\":");
+    number(&mut out,p.returns);
+    put(&mut out,b",\"excluded_paths\":[");
+    let paths = array_offsets(&d,field(&d,0,b"excluded"))?;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&d,paths[i])?;
+        let text = encode(&name)?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+fn quoted(out: &mut Writer, source: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&source)?;
+    put(&mut out,&text);
+    put(&mut out,b",");
+    Some(())
+}
+
+fn arguments(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let vars = array_offsets(&d,field(&d,0,b"vars"))?;
+    let memory = boolean(&d,field(&d,0,b"memory"))?;
+    let extra = array_offsets(&d,field(&d,0,b"extra"))?;
+    if vars.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..vars.len() {
+        if i >= vars.len() { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        let name = string(&d,vars[i])?;
+        put(&mut out,&name);
+    }
+    if memory { put(&mut out,b" initialBytes"); }
+    for i in 0usize..extra.len() {
+        if i >= extra.len() { return None; }
+        put(&mut out,b" ");
+        let name = string(&d,extra[i])?;
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+pub fn project(d: &[u8], code: &[u8], access: &[u8], bounds: &[u8],
+               spill: &[u8], physical: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || code.len() == 0 { return None; }
+    let p = collect(&d,0,code.len())?;
+    let fid = unsigned(&d,field(&d,0,b"fid"))?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(fid)?)?;
+    arg(&mut args,copy(&p.binders)?)?;
+    arg(&mut args,arguments(&d)?)?;
+    arg(&mut args,copy(&p.effects.cap)?)?;
+    let saved = render(&spill,&args)?;
+    arg(&mut args,copy(&access)?)?;
+    arg(&mut args,copy(&p.decl)?)?;
+    let theorem = render(&bounds,&args)?;
+    if args.len() != 6 { return None; }
+    args[4] = heads(&code,&p.sites)?;
+    args[5] = copy(&p.effects.widths)?;
+    let actual = render(&physical,&args)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quoted(&mut out,&theorem)?;
+    quoted(&mut out,&saved)?;
+    quoted(&mut out,&actual)?;
+    summary(&mut out,&d,&p)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn input(name: &[u8]) -> Option<u8> {
+    if equal(&name,b"a0len") { return Some(0); }
+    if equal(&name,b"a1") { return Some(1); }
+    if equal(&name,b"a2") { return Some(2); }
+    if equal(&name,b"observe") { return Some(3); }
+    if equal(&name,b"flag0") { return Some(4); }
+    if equal(&name,b"flag1") { return Some(5); }
+    if equal(&name,b"flag2") { return Some(6); }
+    if equal(&name,b"flag3") { return Some(7); }
+    None
+}
+
+fn value(out: &mut Writer, index: u8) uses alloc {
+    if index == 0 || index == 2 { put(&mut out,b"1"); }
+    else { put(&mut out,b"0"); }
+}
+
+// Preserve the monitor's ABI order, with a one-byte buffer, cursor zero,
+// and a true Boolean input. Both declarations use the same zero memory.
+fn witness(d: &[u8], root: usize) -> Option<Vec<u8>> uses alloc {
+    let vars = array_offsets(&d,field(&d,root,b"vars"))?;
+    let memory = boolean(&d,field(&d,root,b"memory"))?;
+    let extra = array_offsets(&d,field(&d,root,b"extra"))?;
+    if vars.len() != 8 || !memory || extra.len() != 0 { return None; }
+    let mut seen = [false;8];
+    let mut out = writer();
+    for i in 0usize..vars.len() {
+        if i >= vars.len() { return None; }
+        let name = string(&d,vars[i])?;
+        let at = input(&name)?;
+        let j = at as usize;
+        if j >= 8 || seen[j] { return None; }
+        seen[j] = true;
+        value(&mut out,at);
+        put(&mut out,b" ");
+    }
+    put(&mut out,b"(fun _ => 0)");
+    finish(out)
+}
+
+pub fn control(d: &[u8], code: &[u8], access: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || code.len() == 0 { return None; }
+    let site = unsigned(&d,field(&d,0,b"pc"))?;
+    let mut out = writer();
+    put(&mut out,b"import Std.Tactic.BVDecide\nset_option linter.unusedVariables false\n");
+    for i in 0usize..2usize {
+        let mut root = field(&d,0,b"original");
+        if i == 1 { root = field(&d,0,b"changed"); }
+        let p = collect(&d,root,code.len())?;
+        let args = witness(&d,root)?;
+        let base = p.sites.base;
+        if base > 0xffffffff { return None; }
+        for j in 0usize..p.sites.flags.len() {
+            if j >= p.sites.flags.len() || j >= 16777216 { return None; }
+            if (p.sites.flags[j] & 4) != 0 && base+4*(j as u64) != site { return None; }
+        }
+        if i == 0 { put(&mut out,b"namespace Original\n"); }
+        else { put(&mut out,b"namespace Mutated\n"); }
+        put(&mut out,&access);
+        put(&mut out,b"\n");
+        put(&mut out,&p.decl);
+        put(&mut out,b"\ntheorem oneByte : domain ");
+        put(&mut out,&args);
+        put(&mut out,b" = true \xE2\x88\xA7 (events ");
+        put(&mut out,&args);
+        put(&mut out,b").all (inside ");
+        value(&mut out,input(&p.effects.cap)?);
+        if i == 0 { put(&mut out,b") = true := by decide +kernel\nend Original\n"); }
+        else { put(&mut out,b") = false := by decide +kernel\nend Mutated\n"); }
+    }
+    finish(out)
+}

@@ -1,0 +1,278 @@
+// The host selects the checkout paths and supplies their bytes. Only the
+// released specification records participate in source correspondence.
+// All comparisons below use sorted JSON objects and ordered arrays.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::from_lines;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::makoto_digest::v1;
+
+fn records(d: &[u8], first: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let paths = index(&d,field(&d,0,b"paths"))?;
+    let mut sources = writer();
+    let mut interfaces = writer();
+    put(&mut sources,b"[");
+    put(&mut interfaces,b"[");
+    for i in 0usize..paths.keys.len() {
+        if i >= paths.keys.len() { return None; }
+        let begin = paths.keys[i].start;
+        let stop = paths.keys[i].end;
+        if begin >= stop || stop > paths.names.len() { return None; }
+        let path = copy(&paths.names[begin..stop])?;
+        if path.len() <= 13 || !starts_with(&path,b"src/") || !ends_with(&path,b".spec.mkt") { return None; }
+        let module = encode(&path[4..path.len()-9])?;
+        let quoted = encode(&path)?;
+        let n = unsigned(&d,paths.keys[i].value)?;
+        if n >= paths.keys.len() as u64 || n > (usize::MAX - first) as u64 { return None; }
+        let data = read_argument(first+n as usize,usize::MAX)?;
+        let pin = v1(b"source",&data)?;
+        // Console interfaces have no cross-module specification dependencies.
+        let mut body = writer();
+        put(&mut body,b"{\"edition\":\"2027\",\"spec\":\"");
+        put(&mut body,&pin);
+        put(&mut body,b"\",\"uses\":[]}");
+        let raw = finish(body)?;
+        let seal = v1(b"interface",&raw)?;
+        if i > 0 {
+            put(&mut sources,b",");
+            put(&mut interfaces,b",");
+        }
+        put(&mut sources,b"{\"digest\":\"");
+        put(&mut sources,&pin);
+        put(&mut sources,b"\",\"path\":");
+        put(&mut sources,&quoted);
+        put(&mut sources,b",\"role\":\"spec\"}");
+        put(&mut interfaces,b"{\"digest\":\"");
+        put(&mut interfaces,&seal);
+        put(&mut interfaces,b"\",\"module\":");
+        put(&mut interfaces,&module);
+        put(&mut interfaces,b"}");
+    }
+    put(&mut interfaces,b"],");
+    let prefix = finish(interfaces)?;
+    let suffix = finish(sources)?;
+    let mut both = writer();
+    put(&mut both,b"{\"interfaces\":");
+    put(&mut both,&prefix);
+    put(&mut both,b"\"sources\":");
+    put(&mut both,&suffix);
+    put(&mut both,b"]}");
+    let text = finish(both)?;
+    sorted_ascii(&text)
+}
+
+fn seals(doc: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    if !is_value(&doc,field(&doc,0,b"edition"),b"\"2027\"") ||
+        !same_encoded(&doc,field(&doc,0,b"interfaces"),&expected,field(&expected,0,b"interfaces")) {
+        return None;
+    }
+    let paths = array_offsets(&expected,field(&expected,0,b"sources"))?;
+    let files = array_offsets(&doc,field(&doc,field(&doc,0,b"sources"),b"files"))?;
+    let mut matched = 0usize;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let p = files[i];
+        let role = string(&doc,field(&doc,p,b"role"))?;
+        let path = string(&doc,field(&doc,p,b"path"))?;
+        if equal(&role,b"spec") || ends_with(&path,b".spec.mkt") {
+            if matched >= paths.len() || !same_encoded(&doc,p,&expected,paths[matched]) { return None; }
+            matched += 1;
+        }
+    }
+    if matched == 0 || matched != paths.len() { return None; }
+    Some(())
+}
+
+// Compare the exact record. In particular, integer zero is not a JSON
+// boolean and an additional verdict member is not part of the gate.
+fn verified(d: &[u8], image: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let artifact = v1(b"artifact",&image)?;
+    let ofuda = v1(b"ofuda",&raw)?;
+    let mut verdict = writer();
+    put(&mut verdict,b"{\"artifact\":\"");
+    put(&mut verdict,&artifact);
+    put(&mut verdict,b"\",\"kind\":\"verify\",\"ofuda\":\"");
+    put(&mut verdict,&ofuda);
+    put(&mut verdict,b"\",\"outcome\":\"accepted\",\"policy\":\"sha256:37b61be0d482d345f92f605e690ad569cf78815ed53b0e6cf77d3f53f81d32cc\",");
+    put(&mut verdict,b"\"reviewed\":false,\"schema\":\"makoto.kamotsu.message.v0\"}");
+    let expected = finish(verdict)?;
+    if !is_value(&d,field(&d,0,b"verdict"),&expected) { return None; }
+    Some(artifact)
+}
+
+fn target(d: &[u8], doc: &[u8], artifact: &[u8], size: usize) -> Option<()> uses alloc {
+    let code = field(&doc,0,b"codegen");
+    let host = field(&doc,code,b"target");
+    let recipe = field(&doc,field(&doc,code,b"recipe"),b"id");
+    let arch = field(&d,0,b"arch");
+    let amd64 = is_value(&d,arch,b"\"x86_64\"") &&
+        is_value(&doc,host,b"\"x86_64-pc-windows-msvc\"") && is_value(&doc,recipe,b"\"cc-windows-x86_64/1\"");
+    let arm64 = is_value(&d,arch,b"\"aarch64\"") &&
+        is_value(&doc,host,b"\"aarch64-pc-windows-msvc\"") && is_value(&doc,recipe,b"\"cc-windows-arm64/1\"");
+    let binary = field(&doc,0,b"artifact");
+    let pin = string(&doc,field(&doc,binary,b"digest"))?;
+    if !(amd64 || arm64) ||
+        !is_value(&doc,field(&doc,code,b"evidence_kind"),b"\"trusted-native-rebuild\"") ||
+        !is_value(&doc,field(&doc,code,b"reproducible"),b"true") ||
+        !equal(&pin,&artifact) || unsigned(&doc,field(&doc,binary,b"size"))? != size as u64 { return None; }
+    Some(())
+}
+
+fn environment(doc: &[u8], name: &[u8]) -> bool {
+    let p = field(&doc,0,b"environment");
+    if equal(&name,b"octet") || equal(&name,b"escape") {
+        return is_value(&doc,p,b"[\"E-HW\",\"E-OS\",\"E-STACK\",\"E-IO\",\"E-CC\",\"E-INPUT\"]");
+    }
+    if equal(&name,b"workspace") {
+        return is_value(&doc,p,b"[\"E-HW\",\"E-OS\",\"E-STACK\",\"E-IO\",\"E-CC\",\"E-WORKSPACE\"]");
+    }
+    if equal(&name,b"pair") {
+        return is_value(&doc,p,b"[\"E-HW\",\"E-OS\",\"E-STACK\",\"E-IO\",\"E-CC\",\"E-INPUT\",\"E-WORKSPACE\"]");
+    }
+    is_value(&doc,p,b"[\"E-HW\",\"E-OS\",\"E-STACK\",\"E-IO\",\"E-CC\"]")
+}
+
+fn obligations(d: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let expected = unsigned(&d,field(&d,0,b"count"))?;
+    let name = string(&d,field(&d,0,b"name"))?;
+    let package = field(&doc,0,b"package");
+    let declared = string(&doc,field(&doc,package,b"name"))?;
+    let policy = field(&doc,0,b"package_policy");
+    let toolchain = field(&doc,0,b"toolchain");
+    if !equal(&name,&declared) || !environment(&doc,&name) ||
+        !is_value(&doc,field(&doc,0,b"stage"),b"\"S0\"") ||
+        !is_value(&doc,field(&doc,policy,b"verdict"),b"\"pass\"") ||
+        !is_value(&doc,field(&doc,package,b"kind"),b"\"bin\"") ||
+        !is_value(&doc,field(&doc,0,b"entry_points"),b"[\"main::main\"]") ||
+        !is_value(&doc,field(&doc,toolchain,b"saniwa_profile"),b"\"makoto-linear/3\"") ||
+        !is_value(&doc,field(&doc,0,b"assumptions"),b"[]") { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if rows.len() as u64 != expected { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !is_value(&doc,field(&doc,rows[i],b"status"),b"\"proved\"") ||
+            !is_value(&doc,field(&doc,rows[i],b"axioms"),b"[]") { return None; }
+    }
+    let summary = field(&doc,0,b"summary");
+    if count(&doc,summary)? != 4 ||
+        unsigned(&doc,field(&doc,summary,b"total"))? != expected ||
+        unsigned(&doc,field(&doc,summary,b"proved"))? != expected ||
+        !is_value(&doc,field(&doc,summary,b"assumed"),b"0") ||
+        !is_value(&doc,field(&doc,summary,b"open"),b"0") { return None; }
+    Some(())
+}
+
+fn bind(d: &[u8], raw: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let image = read_argument(4,usize::MAX)?;
+    let artifact = match verified(&d,&image,&raw) {
+        Some(id) => id,
+        None => {
+            eprint_bytes(b"Windows verification record does not match the Ofuda and executable\n");
+            return None;
+        },
+    };
+    if target(&d,&doc,&artifact,image.len()) == None {
+        eprint_bytes(b"wrong Windows executable or release target\n");
+        return None;
+    }
+    if obligations(&d,&doc) == None {
+        eprint_bytes(b"unexpected obligations, profile or environment for this entry\n");
+        return None;
+    }
+    let expected = records(&d,5)?;
+    if seals(&doc,&expected) == None {
+        eprint_bytes(b"sealed specifications differ from the release\n");
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&doc,field(&doc,0,b"core"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,field(&doc,field(&doc,0,b"toolchain"),b"build"))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Read messages from the interpreter invocation that produced stdout.
+// A separate check command could have observed another source snapshot.
+fn reference(d: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let core = string(&d,field(&d,0,b"core"))?;
+    let status = unsigned(&d,field(&d,0,b"status"))?;
+    if status > 255 || core.len() == 0 { return None; }
+    let prefix = concat(b"; Core ",&core)?;
+    let suffix = concat(&prefix,b")")?;
+    let lines = from_lines(&log)?;
+    let doc = sorted_ascii(&lines)?;
+    let messages = array_offsets(&doc,0)?;
+    let mut loaded = false;
+    let mut complete = false;
+    for i in 0usize..messages.len() {
+        if i >= messages.len() { return None; }
+        let p = messages[i];
+        let kind = string(&doc,field(&doc,p,b"kind"))?;
+        if equal(&kind,b"diagnostic") { return None; }
+        if equal(&kind,b"status") {
+            let component = string(&doc,field(&doc,p,b"component"))?;
+            if equal(&component,b"Makotoc") {
+                let text = string(&doc,field(&doc,p,b"message"))?;
+                if starts_with(&text,b"front end checked ") {
+                    if loaded || !ends_with(&text,&suffix) { return None; }
+                    loaded = true;
+                }
+            }
+        }
+        if equal(&kind,b"run") {
+            if complete || unsigned(&doc,field(&doc,p,b"exit_status"))? != status ||
+                !is_value(&doc,field(&doc,p,b"unknown_checks"),b"0") { return None; }
+            complete = true;
+        }
+    }
+    if !loaded || !complete { return None; }
+    copy(b"true")
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses io, env, fs, alloc {
+    let raw = read_argument(2,usize::MAX)?;
+    let d = sorted_ascii(&raw)?;
+    if equal(&mode,b"records") { return records(&d,3); }
+    let bytes = read_argument(3,usize::MAX)?;
+    if equal(&mode,b"reference") { return reference(&d,&bytes); }
+    let doc = sorted_ascii(&bytes)?;
+    if equal(&mode,b"bind") { return bind(&d,&bytes,&doc); }
+    if equal(&mode,b"seals") {
+        let expected = records(&d,4)?;
+        if seals(&doc,&expected) == None {
+            eprint_bytes(b"sealed specifications differ from the release\n");
+            return None;
+        }
+        return copy(b"true");
+    }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Windows receipt or interpreter transcript\n"); 1 },
+    }
+}

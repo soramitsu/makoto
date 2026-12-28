@@ -1,0 +1,117 @@
+// Read tokens by offset in a validated compact JSON document. As with
+// std::json::field and item, an offset at the end denotes a missing value.
+
+/// Only unsigned decimal integers in the u64 range are accepted.
+pub fn unsigned(doc: &[u8], pos: usize) -> Option<u64>
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example unsigned(b"[0,27]", 1) == Some(0);
+example unsigned(b"[0,27]", 3) == Some(27);
+example unsigned(b"18446744073709551615", 0) == Some(18446744073709551615);
+example unsigned(b"18446744073709551616", 0) == None;
+example unsigned(b"\"7\"", 0) == None;
+example unsigned(b"1.5", 0) == None;
+example unsigned(b"-1", 0) == None;
+example unsigned(b"[]", 2) != Some(0);
+
+/// Read an unsigned integer token without rounding or narrowing through
+/// u64. Reject fractions, exponents, signed numbers and values above u128.
+pub fn unsigned128(doc: &[u8], pos: usize) -> Option<u128>
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example unsigned128(b"[0,18446744073709551616]", 1) == Some(0);
+example unsigned128(b"[0,18446744073709551616]", 3) == Some(18446744073709551616u128);
+example unsigned128(b"340282366920938463463374607431768211455", 0) == Some(u128::MAX);
+example unsigned128(b"340282366920938463463374607431768211456", 0) == None;
+example unsigned128(b"\"8\"", 0) == None;
+example unsigned128(b"1e2", 0) == None;
+example unsigned128(b"0.5", 0) == None;
+example unsigned128(b"-0", 0) == None;
+example unsigned128(b"false", 0) == None;
+example unsigned128(b"[]", 2) != Some(0);
+
+/// Decode the whole JSON string at pos. Reject other types and invalid
+/// escapes. A missing value is distinct from an empty string.
+pub fn string(doc: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(s) => pos < doc.len() && s.len() <= doc.len(), None => true, };
+
+example string(b"[\"a\\nb\",0]", 1) admits Some([97, 10, 98]);
+example string(b"{\"x\":\"\"}", 5) admits Some([]);
+example string(b"false", 0) admits None;
+example string(b"\"\\uDC00\"", 0) admits None;
+example string(b"[]", 2) forbids Some([]);
+
+/// Record the byte offsets of an array's immediate elements in order.
+/// Useful for repeated random access. Empty arrays have an empty index.
+/// The offsets refer to doc, including when the array is nested.
+pub fn array_offsets(doc: &[u8], pos: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(v) => pos < doc.len() && v.len() <= doc.len(), None => true, };
+
+example array_offsets(b"[1,[2,3],\"x,y\"]", 0) admits Some([1, 3, 9]);
+example array_offsets(b"[1,[2,3],\"x,y\"]", 3) admits Some([4, 6]);
+example array_offsets(b"[]", 0) admits Some([]);
+example array_offsets(b"{}", 0) admits None;
+example array_offsets(b"[1,]", 0) admits None;
+example array_offsets(b"", 0) forbids Some([]);
+
+/// Read a Boolean token. Integers, null and quoted strings are distinct.
+pub fn boolean(doc: &[u8], pos: usize) -> Option<bool>
+    ensures match result { Some(_) => pos < doc.len(), None => true, };
+
+example boolean(b"[true,false]", 1) == Some(true);
+example boolean(b"[true,false]", 6) == Some(false);
+example boolean(b"null", 0) == None;
+example boolean(b"1", 0) == None;
+example boolean(b"\"false\"", 0) == None;
+example boolean(b"[]", 2) != Some(false);
+
+/// Compare two encoded values in one validated compact document.
+/// Strings retain their spelling. Missing offsets never compare equal.
+pub fn same(doc: &[u8], a: usize, b: usize) -> bool
+    ensures result ==> a < doc.len() && b < doc.len();
+
+example same(b"[1,1]", 1, 3) == true;
+example same(b"[1,10]", 1, 3) == false;
+example same(b"[10,1]", 1, 4) == false;
+example same(b"[{},{}]", 1, 4) == true;
+example same(b"[[1,2],[1,2]]", 1, 7) == true;
+example same(b"[\"a\",\"\\u0061\"]", 1, 5) == false;
+example same(b"[null,null]", 1, 6) == true;
+example same(b"[]", 2, 2) != true;
+example same(b"0", 0, 1) != true;
+
+/// Compare the complete encoded values at offsets in two validated
+/// compact documents. A missing value on either side is unequal.
+pub fn same_encoded(doc: &[u8], pos: usize, other: &[u8], target: usize) -> bool
+    ensures result ==> pos < doc.len() && target < other.len();
+
+example same_encoded(b"[1]", 1, b"1", 0) == true;
+example same_encoded(b"1", 0, b"[10]", 1) == false;
+example same_encoded(b"[{\"v\":1}]", 1, b"{\"v\":1}", 0) == true;
+example same_encoded(b"[null]", 1, b"\"null\"", 0) == false;
+example same_encoded(b"\"a\"", 0, b"[\"\\u0061\"]", 1) == false;
+example same_encoded(b"[]", 2, b"[]", 2) != true;
+
+/// Descend from a value at root in a validated compact JSON document.
+/// The path at pos is a JSON array of string keys and unsigned indices.
+/// An empty array selects root. Missing values, ambiguous object keys,
+/// invalid steps and allocation failure return None. A JSON null value
+/// is present and has an offset just like any other selected value.
+pub fn at_path(doc: &[u8], root: usize, path: &[u8], pos: usize) -> Option<usize>
+    uses alloc
+    ensures match result { Some(offset) => root < doc.len() && offset < doc.len(), None => true, };
+
+example at_path(b"{\"a\":[1,null]}", 0, b"[\"a\",1]", 0) admits Some(8);
+example at_path(b"[[3,4]]", 1, b"{\"p\":[0]}", 5) admits Some(2);
+example at_path(b"[null]", 1, b"[]", 0) admits Some(1);
+example at_path(b"{\"\\u0061\":2}", 0, b"[\"a\"]", 0) admits Some(10);
+example at_path(b"{\"x\":3}", 0, b"[\"\\u0078\"]", 0) admits Some(5);
+example at_path(b"{\"a\":1,\"\\u0061\":2}", 0, b"[\"a\"]", 0) admits None;
+example at_path(b"{\"x\":[]}", 0, b"[\"x\",0]", 0) admits None;
+example at_path(b"[1]", 0, b"[\"0\"]", 0) admits None;
+example at_path(b"[1]", 0, b"[true]", 0) admits None;
+example at_path(b"[1]", 0, b"[-1]", 0) admits None;
+example at_path(b"{}", 0, b"[\"missing\"]", 0) admits None;
+example at_path(b"null", 4, b"[]", 0) forbids Some(0);

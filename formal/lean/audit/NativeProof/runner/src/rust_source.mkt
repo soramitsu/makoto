@@ -180,91 +180,138 @@ fn blanks(data: &[u8], from: usize) -> usize {
     while p < data.len()
         decreases data.len() - p
     {
-        if data[p] != 32 && data[p] != 9 {break;}
+        if data[p] != 32 && data[p] != 9 {
+            break;
+        }
         p += 1;
     }
     p
 }
 
-fn starts(data:&[u8],p:usize,part:&[u8])->bool {
-    p<=data.len() && part.len()<=data.len()-p && equal(&data[p..p+part.len()],&part)
+fn starts(data: &[u8], p: usize, part: &[u8]) -> bool {
+    p <= data.len() && part.len() <= data.len() - p && equal(&data[p..p + part.len()], &part)
 }
 
 // A declaration can have an optional restricted visibility. Never accept
 // a call site, a longer identifier or a method of a different impl by
 // choosing whichever match happens to occur first.
-fn header(line:&[u8],name:&[u8])->Option<usize> {
-    let a=blanks(&line,0);
-    if a>=line.len(){return None;}
-    let mut p=a;
-    if line.len()-p>=3 && starts(&line,p,b"pub"){
-        p+=3;
-        if p<line.len()&&line[p]==40{
-            let close=find(&line,b")",p+1);
-            if close>=line.len(){return None;}
-            p=close+1;
-        }
-        let keyword=blanks(&line,p);
-        if keyword<=p||keyword>=line.len(){return None;}
-        p=keyword;
+fn header(line: &[u8], name: &[u8]) -> Option<usize> {
+    let a = blanks(&line, 0);
+    if a >= line.len() {
+        return None;
     }
-    let width=if starts(&line,p,b"fn"){2usize}
-        else if starts(&line,p,b"struct"){6usize}
-        else if starts(&line,p,b"enum"){4usize}
-        else{return None;};
-    if p>=line.len()||width>=line.len()-p{return None;}
-    let n=blanks(&line,p+width);
-    if n<=p+width||n>=line.len()||name.len()>line.len()-n||!starts(&line,n,&name){return None;}
-    let stop=n+name.len();
-    if stop<line.len() && word(line[stop]){return None;}
+    let mut p = a;
+    if line.len() - p >= 3 && starts(&line, p, b"pub") {
+        p += 3;
+        if p < line.len() && line[p] == 40 {
+            let close = find(&line, b")", p + 1);
+            if close >= line.len() {
+                return None;
+            }
+            p = close + 1;
+        }
+        let keyword = blanks(&line, p);
+        if keyword <= p || keyword >= line.len() {
+            return None;
+        }
+        p = keyword;
+    }
+    let width = if starts(&line, p, b"fn") {
+        2usize
+    } else if starts(&line, p, b"struct") {
+        6usize
+    } else if starts(&line, p, b"enum") {
+        4usize
+    } else {
+        return None;
+    };
+    if p >= line.len() || width >= line.len() - p {
+        return None;
+    }
+    let n = blanks(&line, p + width);
+    if n <= p + width
+        || n >= line.len()
+        || name.len() > line.len() - n
+        || !starts(&line, n, &name) {
+        return None;
+    }
+    let stop = n + name.len();
+    if stop < line.len() && word(line[stop]) {
+        return None;
+    }
     Some(a)
 }
 
-fn declaration(src:&[u8],name:&[u8])->Option<[usize;2]> {
-    if name.len()==0{return None;}
-    let mut first=src.len();
-    let mut p=0usize;
-    while p<src.len()
-        decreases src.len()-p
-    {
-        let stop=find(&src,b"\n",p);
-        if stop<p||stop>src.len(){return None;}
-        match header(&src[p..stop],&name){
-            Some(start)=>{
-                if start>=stop-p || first!=src.len(){return None;}
-                first=p+start;
-            },
-            None=>{},
-        };
-        if stop==src.len(){break;}
-        p=stop+1;
+fn declaration(src: &[u8], name: &[u8]) -> Option<[usize; 2]> {
+    if name.len() == 0 {
+        return None;
     }
-    if first>=src.len(){return None;}
-    balanced(&src,first)
+    let mut first = src.len();
+    let mut p = 0usize;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let stop = find(&src, b"\n", p);
+        if stop < p || stop > src.len() {
+            return None;
+        }
+        match header(&src[p..stop], &name) {
+            Some(start) => {
+                if start >= stop - p || first != src.len() {
+                    return None;
+                }
+                first = p + start;
+            },
+            None => {},
+        };
+        if stop == src.len() {
+            break;
+        }
+        p = stop + 1;
+    }
+    if first >= src.len() {
+        return None;
+    }
+    balanced(&src, first)
 }
 
-pub fn named(src:&[u8],name:&[u8])->Option<[usize;2]> {
-    let r=if starts(&name,0,b"fn "){
-        item(&src,&name)?
-    }else if find(&name,b"::",0)<name.len(){
-        let sep=find(&name,b"::",0);
-        if sep==0||sep>=name.len()||name.len()-sep<=2{return None;}
-        let mut owner:Vec<u8>=vec_new();
-        let ok=append(&mut owner,b"impl ");
-        let key=append(&mut owner,&name[0..sep]);
-        let brace=append(&mut owner,b" {");
-        if !ok||!key||!brace{return None;}
-        let scope=if equal(&name[0..sep],b"V"){
-            item(&src,b"impl<'p> V<'p> {")?
-        }else if equal(&name[0..sep],b"Slot"){
-            item(&src,b"impl Slot<'_> {")?
-        }else{item(&src,&owner)?};
-        if scope[0]>=scope[1]||scope[1]>src.len(){return None;}
-        let bounded=declaration(&src[scope[0]..scope[1]],&name[sep+2..name.len()])?;
-        if bounded[0]>=bounded[1]||bounded[1]>scope[1]-scope[0]{return None;}
-        [scope[0]+bounded[0],scope[0]+bounded[1]]
-    }else{declaration(&src,&name)?};
-    if r[0]>=r[1]||r[1]>src.len(){return None;}
+pub fn named(src: &[u8], name: &[u8]) -> Option<[usize; 2]> {
+    let r = if starts(&name, 0, b"fn ") {
+        item(&src, &name)?
+    } else if find(&name, b"::", 0) < name.len() {
+        let sep = find(&name, b"::", 0);
+        if sep == 0 || sep >= name.len() || name.len() - sep <= 2 {
+            return None;
+        }
+        let mut owner: Vec<u8> = vec_new();
+        let ok = append(&mut owner, b"impl ");
+        let key = append(&mut owner, &name[0..sep]);
+        let brace = append(&mut owner, b" {");
+        if !ok || !key || !brace {
+            return None;
+        }
+        let scope = if equal(&name[0..sep], b"V") {
+            item(&src, b"impl<'p> V<'p> {")?
+        } else if equal(&name[0..sep], b"Slot") {
+            item(&src, b"impl Slot<'_> {")?
+        } else {
+            item(&src, &owner)?
+        };
+        if scope[0] >= scope[1] || scope[1] > src.len() {
+            return None;
+        }
+        let bounded = declaration(&src[scope[0]..scope[1]], &name[sep + 2..name.len()])?;
+        if bounded[0] >= bounded[1] || bounded[1] > scope[1] - scope[0] {
+            return None;
+        }
+        let span = [scope[0] + bounded[0], scope[0] + bounded[1]];
+        return Some(span);
+    } else {
+        declaration(&src, &name)?
+    };
+    if r[0] >= r[1] || r[1] > src.len() {
+        return None;
+    }
     Some(r)
 }
 

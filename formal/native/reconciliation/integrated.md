@@ -14,7 +14,7 @@ Run from the repository root on the pinned Apple arm64 toolchain.
 Use absolute paths to GMP and the Lean 4.30.0 bin directory. The earlier
 [continuous execution guide](regenerated-run.md) lists the tool versions
 and the extra Python dependencies needed for a new retail execution.
-The portable replay below requires only Python 3.12.
+The portable replay below uses Python 3.12 and matching Kamotsu and makotoc binaries built from this checkout.
 
 ```sh
 q="$PWD/target/services-02"
@@ -113,7 +113,7 @@ and both candidates. It repeats the Sail and C graph extraction, the
 the generated Lean table. This allows a common table of 11,235 calls.
 Any reader bug still affects what that table means.
 
-[The policy proof](integrated_lookup.py) rebuilds the read tables used
+[The policy proof](binding_tables/src/main.mkt) rebuilds the read tables used
 by the decoder and operand banks. Six of seven decoder constants and
 four of five operand constants change. The old single-reply lemma has
 been replaced by a per-key domain check. The new proof uses
@@ -205,10 +205,11 @@ concrete run follows from a theorem in the kernel alone.
 
 ## Portable archive verification
 
-After applying the supplied source patch on the indicated revision, run
+Follow the supplied patch and README for historical replay. For the
+[current checker](packets/README.md), use a packet matching this checkout.
 
 ```sh
-python3.12 -OBS "$d/integrated_archive.py" "$archive" --jobs 2
+python3.12 -OBS "$d/semantics_packet.py" --stage integrated "$archive" --jobs 2
 ```
 
 This verifies the source snapshot and the nested input archives, rebuilds

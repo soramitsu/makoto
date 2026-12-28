@@ -10,7 +10,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_expr import Terms, boolean, num, typename
-from core_lrat import replay
+from core_binding import replay
 from flow import PIN, words
 from macho import Image, require
 from norito import sha, write_json
@@ -87,7 +87,7 @@ def native_check(image, entries, stage):
     stem = stage/'HeaderObserved'; stem.with_suffix('.lean').write_text(source)
     sat = subprocess.check_output(['lake','env','which','cadical'],cwd=PIN,text=True).strip()
     env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,(stage,lib))),MAKOTO_CORE_LRAT_DIR=str(stage),MAKOTO_CORE_CADICAL=sat)
-    subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.py"}','-DwarningAsError=true','-R',stage,'-o',stem.with_suffix('.olean'),stem.with_suffix('.lean')],env=env,cwd=PIN,check=True)
+    subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.sh"}','-DwarningAsError=true','-R',stage,'-o',stem.with_suffix('.olean'),stem.with_suffix('.lean')],env=env,cwd=PIN,check=True)
     subprocess.run(['leanchecker','HeaderObserved'],env=env,cwd=PIN,check=True)
     replay(stage/'problem.cnf',stage/'refutation.lrat')
     return paths

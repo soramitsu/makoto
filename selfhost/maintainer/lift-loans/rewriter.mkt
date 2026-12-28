@@ -8,10 +8,10 @@ use tokens::boundary;
 use tokens::opener;
 use tokens::closing;
 
-// Translate boolean guards that contain mutable calls to statements.
+// Translate guards, local assignments and returns containing mutable calls.
 // Input is one valid seed module. On a nonzero exit discard all stdout.
-// Handle if, while and boolean returns. Mutable calls are supported as the
-// first operand of a comparison, or alone, with an optional leading !.
+// Boolean leaves can start with a call or its negation. A single cast
+// or remainder can also follow the call in a binding or return.
 // Other statements are copied. Always compile the generated module again.
 fn fresh(s: &[u8]) -> bool {
     let mut p: usize = skip(&s, 0);
@@ -232,8 +232,71 @@ fn chain_close(s: &[u8], first: usize) -> usize {
     return s.len();
 }
 
+// Only plain local assignments and let bindings are eligible. Lifting
+// an expression before an indexed place could reorder or repeat effects.
+fn rhs(s: &[u8], head: usize) -> usize {
+    if at(&s, head, b"return") { return next(&s, head); }
+    let mut name = head;
+    if at(&s, head, b"let") {
+        name = next(&s, head);
+        if at(&s, name, b"mut") { name = next(&s, name); }
+    }
+    if !ident(&s, name) { return s.len(); }
+    let mut eq = next(&s, name);
+    if name != head && at(&s, eq, b":") { eq = next(&s, next(&s, eq)); }
+    if !at(&s, eq, b"=") { return s.len(); }
+    return next(&s, eq);
+}
+
+// A direct call followed by a cast or remainder stays at the same
+// statement. Its result is evaluated once, before the trailing operation.
+fn suffix_start(s: &[u8], start: usize, stop: usize) -> usize {
+    let open = next(&s, start);
+    if !ident(&s, start) || !at(&s, open, b"(") { return stop; }
+    let close = closing(&s, open);
+    if close <= open || close >= stop { return stop; }
+    let op = next(&s, close);
+    if !at(&s, op, b"as") && !at(&s, op, b"%") { return stop; }
+    if next(&s, next(&s, op)) != stop || has_loan(&s, op, stop)
+        || nested_loan(&s, next(&s, open), close) { return stop; }
+    return end(&s, close);
+}
+
+fn lift_rhs(s: &[u8], saved: usize, head: usize, start: usize) -> usize uses io {
+    if saved > head || head >= start || start >= s.len() { return saved; }
+    let stop = boundary(&s, start, s.len());
+    if stop <= start || stop >= s.len() || !at(&s, stop, b";") || !has_loan(&s, start, stop) { return saved; }
+    let n = pad(&s, head);
+    if n > 1024 { return saved; }
+    if boolean_return(&s, start, stop) {
+        print_bytes(&s[saved..head]);
+        print_str("let mut ");
+        local_name(head);
+        print_str(": bool = false;");
+        line(n);
+        if !lower_bool(&s, start, stop, head, n, false, 128) { return s.len(); }
+        line(n);
+        print_bytes(&s[head..start]);
+        local_name(head);
+        return stop;
+    }
+    let split = suffix_start(&s, start, stop);
+    if split <= start || split >= stop { return saved; }
+    print_bytes(&s[saved..head]);
+    print_str("let ");
+    call_name(start, false);
+    print_str(" = ");
+    print_bytes(&s[start..split]);
+    print_str(";");
+    line(n);
+    print_bytes(&s[head..start]);
+    call_name(start, false);
+    print_bytes(&s[split..stop]);
+    return stop;
+}
+
 pub fn rewrite(s: &[u8]) -> bool {
-    if s.len() > 1048576 { return false; }
+    if s.len() > 2097152 { return false; }
     if s.len() == 0 { return true; }
     if !valid_source(&s) || !fresh(&s) { return false; }
     let mut ends: [u64; 256] = [0; 256];
@@ -242,6 +305,7 @@ pub fn rewrite(s: &[u8]) -> bool {
     let mut saved: usize = 0;
     let mut p: usize = skip(&s, 0);
     let mut alt: bool = false;
+    let mut statement: bool = false;
     while p < s.len()
         decreases s.len() - p
     {
@@ -250,7 +314,19 @@ pub fn rewrite(s: &[u8]) -> bool {
         let test: bool = at(&s, p, b"if");
         let looped: bool = at(&s, p, b"while");
         let tail: bool = at(&s, p, b"return");
-        if test || looped || tail {
+        let mut lifted: bool = false;
+        if statement && !test && !looped {
+            let value = rhs(&s, p);
+            let resume = lift_rhs(&s, saved, p, value);
+            if resume >= s.len() { return false; }
+            if resume > saved {
+                if resume < value { return false; }
+                saved = resume;
+                after = resume;
+                lifted = true;
+            }
+        }
+        if !lifted && (test || looped || tail) {
             let stop: usize = boundary(&s, after, s.len());
             if stop < s.len() && has_loan(&s, after, stop) && (!tail || boolean_return(&s, after, stop)) {
                 let mut n: usize = pad(&s, p);
@@ -295,6 +371,7 @@ pub fn rewrite(s: &[u8]) -> bool {
                 after = stop;
             }
         } else if at(&s, p, b"}") && height > 0 && ends[height - 1] == p as u64 {
+            if saved > p || p >= s.len() { return false; }
             print_bytes(&s[saved..p]);
             while height > 0 && height <= 256 && ends[height - 1] == p as u64
                 decreases height
@@ -311,6 +388,7 @@ pub fn rewrite(s: &[u8]) -> bool {
             print_str("}");
             saved = end(&s, p);
         }
+        statement = at(&s, p, b"{") || at(&s, p, b"}") || at(&s, p, b";");
         alt = at(&s, p, b"else");
         if after <= p { return false; }
         p = after;

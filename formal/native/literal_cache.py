@@ -12,7 +12,7 @@ import struct
 
 from core_expr import Terms, boolean
 from flow import linkage
-from frame_kernel import verify
+from core_binding import verify_frame as verify
 from literal_io import Literal, Sample, bind
 from macho import require
 from prepared_frame import lit

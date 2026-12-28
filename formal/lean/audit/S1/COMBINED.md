@@ -97,7 +97,7 @@ dynamic call depth is a hypothesis of these results.
 The main [VM exercise](CombinedVM.lean) runs the first four rows with
 the scalar syntax budget set to 64. All 26 packages passed in both file
 orders. It refused 260 package edits, 78 changes to the ordered series
-and 152 zeroed certificates. The [additional census](combined_census.py)
+and 152 zeroed certificates. The [additional census](loan_cases/src/census.mkt)
 checks both file orders for the last two rows and records the chosen
 checker, successful goal generation, package verdict and evidence count.
 It enumerates every directory containing Core, Ofuda and the evidence
@@ -124,7 +124,7 @@ The new fixtures exercise specific interactions.
 
 [The structural controls](CombinedNegative.lean) prove rejection of
 seven mutations of the actual decoded Pass call independently of any
-old digest mismatch. [Production controls](combined_controls.py) also
+old digest mismatch. [Production controls](open_cases/README.md) also
 exercise one false source change for **each** of the 17 original goals,
 six invalid ownership changes and three damaged certificates. The
 expected errors are K0201 and K0301 at the selected obligation, E0650
@@ -162,8 +162,10 @@ reclamation. No verifier, compiler or installed profile was changed.
 
 ## Reproduction
 
-Use Python 3.12 from the repository root with the qualification trees
-unpacked. The two offline comparisons recompute the serialized inputs
+Use Python 3.12 and a Kamotsu built from this checkout for the
+[sample and audit drivers](open_cases/README.md). Run from the repository
+root with the qualification trees unpacked. The two offline comparisons
+recompute the serialized inputs
 and match the pinned reports without invoking Lean.
 
 ```sh
@@ -181,7 +183,8 @@ check_combined_core() {
     --boxes "$effects/boxes" --agreement "$effects/agreement" "$@"
 }
 check_combined_census() {
-  python3.12 -OBS "$d/combined_census.py" --bundle "$bundle" --dispatch "$dispatch" "$@"
+  python3.12 -OBS "$d/combined.py" --stage census \
+    --bundle "$bundle" --dispatch "$dispatch" "$@"
 }
 check_combined_core --archive "$packet"
 check_combined_census --archive "$packet"
@@ -210,10 +213,10 @@ hides Lean and elan, uses private source copies, checks release bytes
 with the verifier and performs a locked rebuild.
 
 ```sh
-python3.12 -OBS "$d/combined_release.py" --kamotsu "$compiler" \
+python3.12 -OBS "$d/open_loans_release.py" --family combined --kamotsu "$compiler" \
   --observer "$observer" --out "$work/releases"
 diff -qr "$work/releases" "$packet/releases"
-python3.12 -OBS "$d/combined_controls.py" --kamotsu "$compiler" \
+python3.12 -OBS "$d/open_loans_release.py" --family combined --kamotsu "$compiler" \
   --releases "$work/releases" >"$work/controls.log"
 cmp "$work/controls.log" "$packet/controls.log"
 ```

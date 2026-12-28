@@ -27,3 +27,30 @@ example field(b"a,", 2) == Some(Field { start: 2, end: 2, next: 2, last: true })
 example field(b"\"x", 0) == None;
 example field(b"\"a\"b", 0) == None;
 example field(b"x", 0) != Some(Field { start: 0, end: 2, next: 1, last: true });
+
+/// Encode one logical field without delimiters. Quote commas, CR, LF
+/// and double quotes, doubling embedded quotes. Use explicit quotes for
+/// an empty field that is the only field of a record.
+pub fn encode(value: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(text) => value.len() <= text.len() && text.len() <= 2 * value.len() + 2,
+        None => true,
+    };
+
+example encode(b"a,") admits Some([34, 97, 44, 34]);
+example encode(b"a\"") admits Some([34, 97, 34, 34, 34]);
+example encode(b"ab") admits Some([97, 98]);
+example encode(b"x") forbids Some([]);
+
+/// Decode a parsed field, removing one quote from each doubled pair.
+/// Reject invalid bounds and unmatched quotes.
+pub fn value(data: &[u8], cell: Field) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(text) => cell.start <= cell.end && cell.end <= data.len() && text.len() <= cell.end - cell.start,
+        None => true,
+    };
+
+example value(b"\"a\"\"b\",", Field { start: 1, end: 5, next: 7, last: false }) admits Some([97, 34, 98]);
+example value(b"x", Field { start: 0, end: 2, next: 2, last: true }) forbids Some([120]);

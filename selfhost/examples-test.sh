@@ -99,6 +99,18 @@ fixture unrelated-true 1 'admits true' 'True'
 fixture wrong-id 1 'admits true' "$yes" 'z::@example2#d.example.2'
 fixture wrong-class 1 'admits true' "$yes" 'z::@example1#d.example.2' postcondition
 
+# Same-module private examples have identical statements. A second
+# declaration with a different visibility must still be ambiguous.
+printf 'fn tiny(x: u8) -> bool { return x == 5; }\n' > "$pkg/src/z.mkt"
+signature='fn tiny(x: u8) -> bool ensures result == (x == 5);'
+fixture private-admitted 0 'admits true' "$yes"
+fixture private-forbidden 0 'forbids false' "¬($no)"
+fixture private-false 1 'admits false' "$no"
+signature="pub $signature $signature"
+fixture ambiguous 1 'admits true' "$yes"
+signature='pub tiny(x: u8) -> bool ensures result == (x == 5);'
+fixture missing-fn 1 'admits true' "$yes"
+
 # A unit example with an explicit precondition gets a third goal.
 printf 'pub fn tiny(x: u8) {}\n' > "$pkg/src/z.mkt"
 call=
@@ -131,4 +143,4 @@ fixture missing-output 1 'example tiny([]) admits true' "$vector"
 fixture switched-projections 1 'example tiny([] => [7]) admits true' "(true = true) → ($new_len < $old_len)"
 domain="($(vector_domain "$final")) ∧ ($(vector_domain "$initial"))"
 fixture false-vector 1 'example tiny([7] => []) admits true' "(true = true) → ($new_len < $old_len)"
-echo 'Source example regeneration passed with four positive cases and twelve refusals.'
+echo 'Source example regeneration passed with six positive cases and fifteen refusals.'

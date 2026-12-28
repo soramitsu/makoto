@@ -20,17 +20,27 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import vector_sail as sail, vector_segments as seg, vector_footprint as footprint
-    from . import vector_schedule as schedule, segment_retail, vector_verify
+    from . import vector_schedule as schedule, vector_verify
 else:
     import vector_sail as sail
     import vector_segments as seg
     import vector_footprint as footprint
     import vector_schedule as schedule
-    import segment_retail
     import vector_verify
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
 check, read = sail.check, sail.read
+DATA_DIGEST = "9fc2ce78931ad7923ccb0547744fbd9a32c2e8fb7193d19116cae1b7be875b18"
+SEGMENT_PRINTS = {
+    "SegmentReplay": ("SegmentReplay", "runAdd fault transfer visibleStep progress execute "
+                      "checkpoint frame replay reject hiddenState"),
+    "SegmentRetailData": ("SegmentRetailData", ""),
+    "SegmentRetail": ("SegmentRetail", "layout counts aligned framed position published retail"),
+}
 N = 33
 LIMIT = 2_000_000
 SIZES = {"out": 4_000_000, "pc.bin": 4*LIMIT, "memory.bin": 4_000_000}
@@ -212,14 +222,41 @@ def execute(trial, output, prog, jobs):
     return verify(trial, archive)
 
 
+def encoded_state(state):
+    # Retain exact Python types across the JSON boundary.
+    regs = state.registers
+    check(type(regs) is dict and all(type(k) is str for k in regs), "incomplete retail register file")
+    check(all(type(v) is int for v in regs.values()), "out-of-range retail register")
+    check(type(state.stack) is bytes and type(state.result) is bytes, "wrong retail memory extent")
+    return dict(registers=regs, stack=state.stack.hex(), result=state.result.hex())
+
+
+def snapshot(state):
+    return run_checker("reconciliation/segment_frames", ["snapshot"], [encoded(encoded_state(state))]).decode()
+
+
+def render_checkpoints(plan, states):
+    data = run_checker("reconciliation/segment_frames", ["render"],
+                       [encoded(plan), encoded([encoded_state(s) for s in states])])
+    check(digest(data) == DATA_DIGEST, "different retail projection")
+    return data
+
+
+def check_records(source, prefixes):
+    answer = run_checker("reconciliation/segment_frames", ["records"], [source, encoded(prefixes)])
+    check(answer == b"ok\n", "different retail prefix sums")
+
+
 def proof_inputs(evidence, trial):
     sources = vector_verify.sources_for(evidence)
-    sources.update(segment_retail.sources(trial.plan, trial.states))
-    prints = {**vector_verify.PRINTS, **segment_retail.PRINTS}
+    for name in SEGMENT_PRINTS:
+        sources[name] = (render_checkpoints(trial.plan, trial.states) if name == "SegmentRetailData"
+                         else (HERE/(name+".lean")).read_bytes())
+    prints = {**vector_verify.PRINTS, **SEGMENT_PRINTS}
     for name, targets in JOINS.items():
         sources[name] = (HERE/(name+".lean")).read_bytes()
         prints[name] = (name, targets)
-    segment_retail.check_records(sources["RetailPrefixes"], trial.plan["prefixes"])
+    check_records(sources["RetailPrefixes"], trial.plan["prefixes"])
     check(list(prints) == list(sources), "incomplete proof inventory")
     return sources, prints
 
@@ -232,12 +269,12 @@ def prove(evidence, trial, out, lean_bin):
 
 
 def report(output, result, mode, source, lean):
-    check(lean["modules"]["SegmentRetailData"]["sha256"] == segment_retail.DATA_DIGEST,
+    check(lean["modules"]["SegmentRetailData"]["sha256"] == DATA_DIGEST,
           "wrong checkpoint data")
     write(output/"lean.json", lean)
     write(output/"checked.json", result)
     summary = dict(mode=mode, source=source, lean=lean["version"], lean_reports=lean["reports"],
-                   lean_modules=len(lean["modules"]), projection=segment_retail.DATA_DIGEST,
+                   lean_modules=len(lean["modules"]), projection=DATA_DIGEST,
                    **{k: v for k, v in result.items() if k != "segments"})
     summary["files"] = {k: digest((output/k).read_bytes())
                         for k in ("schedule.json", "checked.json", "lean.json")}

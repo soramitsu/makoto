@@ -8,7 +8,7 @@ import subprocess
 
 import concrete_replay as replay
 import concrete_supplement as supplement
-from concrete_replay import trace, check, read, policy, initial, cases, memory, digest, abi
+from concrete_replay import trace, check, read, policy, initial, digest, abi
 
 HERE = Path(__file__).resolve().parent
 
@@ -117,17 +117,21 @@ def events(line):
 def prepare(a,programs,sigs):
     indices = {k:i for i,k in enumerate(programs)}
     symbols = {trace.name(k):k for k in programs}
+    # The archived target numbers are local to each family. Retrieve the first
+    # probe of the primary bank by the global program index.
+    record = struct.Struct("<35q")
+    direct = replay.requests_for("supplement",programs,sigs,programs)
     full = []
     traffic = []
     for folder in ("replay","supplement"):
         log = prior(a,folder,"direct.log").decode().splitlines()[::2]
-        inputs = list(struct.iter_unpack("<35q",prior(a,folder,"cases.bin")))[::2]
+        inputs = list(record.iter_unpack(prior(a,folder,"cases.bin")))[::2]
         for row,item in zip(log,inputs,strict=True):
             name = row.split(" ",3)[2]
             key = symbols[name]
-            target,mode,_,*args = item
-            orig = cases.make(target,sigs[key],programs[key])
-            check(orig[1] == mode&~4 and args==orig[2:]+[0]*(34-len(orig)),"case changed")
+            _,mode,_,*args = item
+            orig = record.unpack_from(direct,2*record.size*indices[key])
+            check(orig[1] == mode&~4 and tuple(args)==orig[3:],"case changed")
             full.append((mode,(indices[key],*args),row.split(" ",2)[2].split(" . end ")[0].split(" reg ")[0]))
         traffic += list(map(events,prior(a,folder,"c-memory.txt").decode().splitlines()))
     check(len(full)==len(traffic)==5146 and Counter(v[1][0] for v in full)==
@@ -168,7 +172,7 @@ def encode(full,image,schedule):
 
 def instrument(rts):
     # Only publish accesses made after the initial memory image is loaded.
-    wrapped = memory.instrument(rts)
+    wrapped = replay.ram_instrument(rts)
     hook = b"""extern int observation;
 static void record_byte(char op, uint64_t address, uint64_t value) {
     if(observation<0) return;

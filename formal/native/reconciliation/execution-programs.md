@@ -9,7 +9,7 @@ still has a reachable counterexample. The assurance stage stays **S0**.
 ## Populations
 
 The archive's `targets.csv` gives one row per C target. The
-[inventory check](effect_inventory.py) recomputes these rows from
+[inventory check](effect_index/src/main.mkt) recomputes these rows from
 signatures, ordered join labels and the individual family reports.
 It checks disjointness and exhaustiveness across the 11,235 calls.
 An opcode can return before making any of these calls.
@@ -37,9 +37,26 @@ ordinary register writes. Its tests isolate the original oversized
 shift failure, the separate runtime repair and 28 exception-return
 assertion diagnostics. No failed assertion counts as a normal result.
 
+## Local syntax checks
+
+Run `sh formal/native/reconciliation/helper_syntax/test.sh` with a
+Kamotsu built from this checkout. The tests compare the original
+readers' digests for 22 flattened C instruction streams and 51
+structured trees. They also reject 49 malformed helper definitions and
+39 malformed execution bodies. These are local grammar fixtures. The
+counts below refer to the pinned model.
+
+The [tokenizer](helper_syntax/src/lexer.mkt) preserves complete quoted
+strings and treats escaped bytes as literals. The structured parser
+uses the two languages' own operator priorities and keeps C labels and
+gotos intact. The helper parser resolves its labels and accepts a
+backward jump only to a loop header. The parser limits each input to
+16 MiB and uses a finite recursion budget. Parse failure stops the
+comparison.
+
 ## Two comparisons
 
-1. [Syntax](effect_syntax.py) and [control flow](effect_flow.py) give
+1. [Syntax](helper_syntax/src/main.mkt) and [control flow](effect_flow/src/main.mkt) give
    933 distinct pairs of graphs over all 2,573 targets. Counting
    instances gives 33,743 nodes including 22,799 visible actions and
    8,268 decisions. The C reader follows labels, jumps and back edges.
@@ -54,13 +71,13 @@ assertion diagnostics. No failed assertion counts as a normal result.
    finite prefix under the same decisions and primitive responses.
    It requires unchecked helpers to preserve a clear pending flag.
    It distinguishes successful return, pending return and abort.
-2. [Symbolic evaluation](effect_dataflow.py) compares the values
+2. [Symbolic evaluation](effect_flow/src/dataflow.mkt) compares the values
    behind the actions for the remaining 11,059 calls. It covers 1,157
    SVE, 555 SME, 471 AArch32 and 326 other AArch64 targets. The two
    inputs independently supply arguments, tests, read results, local
    writes, tuple projections, counters, loop-carried values, updated
    lanes, outgoing calls and direct stores. A reference to a helper
-   result names its occurrence. The [scope check](effect_values.py)
+   result names its occurrence. The [scope check](effect_scope/src/main.mkt)
    checks 25,061 such uses against their producers' branch conditions
    and active frames. It checks the phase and index of each loop cell
    and matches the visible action set against the first comparison.
@@ -70,12 +87,12 @@ expression subtrees. The per-target totals are 21,643 calls, 408
 direct reads, 863 direct writes, 104 explicit throws, 5,275 conditional
 commands and 3,133 loop commands. They count syntax after substitution.
 They are neither dynamic counts nor the node counts of the first
-comparison. The [row writer](effect_value_rows.py) emits both sides,
+comparison. The [row writer](effect_programs/src/main.mkt) emits both sides,
 deduplicates expressions by structure and emits the equality check for
 every batch of named pairs. Shared symbolic leaves and command numbers
 are interpreted by `values/symbols.json` and `values/actions.json`.
 
-The [formal parameter audit](effect_bindings.py) records 46,669 uses
+The [formal parameter audit](effect_programs/src/main.mkt) records 46,669 uses
 in 806 distinct occurrence lists across the 2,509 targets. Every
 formal occurs. Lean proves that a renaming preserving a list fixes
 each formal position. The reader also checks that all 33,300 swaps
@@ -99,10 +116,10 @@ requires the C runtime to realize the extracted C body on those
 operands. The theorem derives the corresponding projected Sail result
 and caller cleanup. It still requires the entry conditions, a suitable
 view of the ABI, the external-step and cleanup laws, and `Tracks` for
-the selected target. The [joint replay](effect_execution.py) builds
+the selected target. The [joint replay](operand_audit/src/main.mkt) builds
 87 modules and checks 654 declarations, including parent proofs.
 
-The [lookup proof](EffectLookup.lean) and its [table](effect_lookup.py)
+The [lookup proof](EffectLookup.lean) and its [table](operand_audit/src/main.mkt)
 resolve every decoder in the 3,909-entry inventory. The 64 count
 decoders select their indexed `Linked` group. Each other decoder
 selects a checked pair for its target. `EffectLookup.dispatch` applies
@@ -112,7 +129,7 @@ checked 89 modules and 660 declarations, including the earlier 87.
 
 ## Numeric and loop boundaries
 
-The [runtime audit](effect_runtime.py) links 353 masked C operations
+The [runtime audit](word_checks/src/main.mkt) links 353 masked C operations
 on 16, 32, 56 and 64 bits to [word lemmas](EffectRuntime.lean).
 These prove the effect of the actual mask on addition, subtraction
 and complement. The integer round trip requires signed 64-bit range.
@@ -121,7 +138,7 @@ guard can visit the same C instruction twice. Counts alone cannot
 check the widths. The audit also rejects each of 2,249 changed
 widths where a named producer has a unique literal Sail width.
 
-The [producer check](effect_widths.py) walks 4,582 explicit fixed-bit
+The [producer check](word_checks/src/main.mkt) walks 4,582 explicit fixed-bit
 inputs to small or large bitvectors in 1,610 targets. It compares
 each width with the width derived from a declaration, producer,
 mask, constant or primitive result contract. The two integer estimate
@@ -183,7 +200,71 @@ and the [independent soundness audit](../../../docs/native-proof-soundness.md).
 
 ## Reproduction
 
-Use a fresh output directory and the five prior packets unpacked
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
+To test the graph reader without the archives, run
+`sh formal/native/reconciliation/effect_flow/test.sh`. The fixture contains
+61 synthetic Sail and C syntax pairs. It checks 33 distinct projections,
+guard reductions, exception paths, loop back edges, weighted counts and
+the generated Lean source against reference bytes. It also checks
+rejection of malformed labels, inconsistent exception tests, invalid
+edges and malformed target names. This uses `jq` and `shasum`.
+The same command checks seven synthetic bodies per language against
+independent reference bytes. Four pairs share the same normalized values,
+including predicate search and bounded memory loops. The other bodies cover
+pattern matching, finite guards, mask widths, duplicate conversion sites
+and a skipped site. Eighteen changes must reject without emitting a partial
+batch.
+
+The native `terms-s` and `terms-c` modes take a JSON file containing
+`[actions, stores, [[signature, body], ...]]`. Each output row holds the
+raw trace, normalized trace, cast records, mask records, narrowing terms,
+guard assumptions and visit coverage. The last field counts physical
+narrowings and distinct visited sites, then reports whether those sets
+coincide. The [range reader](effect_bounds/src/main.mkt) checks each normalized
+body against its stored target. The [host](effect_ranges.py) also checks
+the physical count against a separate walk of the C syntax. These projections check the
+symbolic computation. They rely on the representation conditions above.
+
+The [normalizer](effect_flow/src/links.mkt) resolves jumps and only
+redirects silent choices whose continuations agree. The
+[guard evaluator](effect_flow/src/guards.mkt) is shared with the symbolic
+comparison. The [row writer](effect_flow/src/rows.mkt) emits the two
+graphs independently and assigns operation numbers by byte order.
+
+Run `sh formal/native/reconciliation/effect_scope/test.sh` to check
+12 synthetic traces, nine source edits and 38 refusals against the
+original reader's results. The `scope` mode takes `[arity, trace]`
+rows and reports the counts and action names for each. The `compare`
+mode checks both normalized traces for each target, compares its
+action names with the graph and returns the call indices, source and
+operation counts, cast histogram and masked expressions. Both modes
+reject a missing producer even in an unreachable arm. They require
+a reachable producer to dominate its uses on every live path.
+
+The [graph host](effect_graph.py) accepts `--run-values` as the first
+argument to run the projection, scope, mutation and Lean checks with the
+original value report and coverage gates. The integrated correspondence
+check uses the same native comparison for its reprojected bodies.
+
+Run `sh formal/native/reconciliation/word_checks/test.sh` to exercise
+the mask and width readers without the archives. The fixtures compare
+conversion offsets, source types, masks, producer expressions and Lean
+output with independent reference bytes. They include ambiguous source
+widths, both guarded estimates and 22 refusals. Changes to a size helper
+must preserve the output pointer and the exact temporary that receives
+the zero. The reader uses ASCII for generated identifiers and source
+offsets.
+
+The [shared host](effect_runtime.py) supplies pinned source files and
+runs the Lean and archive checks. Its default mode obtains the mask
+inventory and checks each named conversion with a unique source width,
+including a changed width. Pass `--run-widths` first to check the
+producer of each explicit conversion against the structured C syntax.
+Both modes retain their original report identities and coverage gates.
+
+For the full archive run, use a fresh output directory and the five prior packets unpacked
 under `base` as described in the review archive. The fresh proof
 commands use macOS arm64, Python 3.12 and Lean 4.30.0. Set `leanbin`
 to the Lean bin directory.
@@ -206,13 +287,18 @@ run_proof() {
   python3.12 -OBS "$d/effect_$name.py" "$@" --lean-bin "$leanbin" --out "$out/$name"
 }
 run_proof graph "${inputs[@]}"
-run_proof values "${inputs[@]}" --graph "$out/graph"
-run_proof bindings --arm "$arm" --values "$out/values"
+python3.12 -OBS "$d/effect_graph.py" --run-values "${inputs[@]}" \
+  --graph "$out/graph" --lean-bin "$leanbin" --out "$out/values"
+python3.12 -OBS "$d/operand_proofs.py" --run-bindings --arm "$arm" --values "$out/values" \
+  --lean-bin "$leanbin" --out "$out/bindings"
 run_proof runtime "${inputs[@]}" --values "$out/values"
-run_proof widths "${inputs[@]}" --values "$out/values" --runtime "$out/runtime"
+python3.12 -OBS "$d/effect_runtime.py" --run-widths "${inputs[@]}" \
+  --values "$out/values" --runtime "$out/runtime" --lean-bin "$leanbin" --out "$out/widths"
 run_proof ranges "${inputs[@]}" --values "$out/values" --runtime "$out/runtime"
-run_proof execution --inner "$inner" --values "$out/values" --jobs 4
-run_proof lookup --inner "$inner" --values "$out/values" --execution "$out/execution" --jobs 4
+python3.12 -OBS "$d/operand_proofs.py" --run-execution --out "$out/execution" --lean-bin "$leanbin" \
+  --inner "$inner" --values "$out/values" --jobs 4
+python3.12 -OBS "$d/operand_proofs.py" --run-lookup --out "$out/lookup" --lean-bin "$leanbin" \
+  --inner "$inner" --values "$out/values" --execution "$out/execution" --jobs 4
 ```
 
 The family guides above give their native build requirements.
@@ -223,7 +309,8 @@ Arm object and `gmp` is the LP64 GMP prefix.
 run_proof mops "${inputs[@]}" --values "$out/values" --object "$object" --gmp "$gmp"
 ```
 
-For offline review, `python3.12 -OBS formal/native/reconciliation/effect_archive.py "$review" --jobs 2`
+For a [matching local checkout](packets/README.md),
+`python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage effects "$review" --jobs 2`
 reconstructs the inputs from the sealed packet, rechecks pinned
 reports and regenerates the inventory. It runs no archived executable.
 Use fresh qualification for Lean, `leanchecker` and native replay.

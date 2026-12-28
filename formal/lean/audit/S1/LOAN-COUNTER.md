@@ -25,7 +25,7 @@ at byte six, a stronger callee precondition and a corrupted witness.
    projection have zero weight. The 237 retained rows agree with the
    scalar verifier. The semantic proof uses the scalar procedure bodies
    and regenerated formulas of the earlier Count release.
-2. [Literal propositions](loan_counter_literal.py) interprets a Boolean
+2. [Literal propositions](loan_cases/src/claims.mkt) interprets a Boolean
    as zero or one, instantiates the numeric environment of each expanded
    goal and derives its 85 retained scalar premises across the eight
    goals. All 31 omitted premises are present in the actual theorem
@@ -87,6 +87,36 @@ input array.
 
 ## Reproduction
 
+Use Kamotsu built from this checkout. A focused check requires `jq` and
+`shasum`. It compares three 511-call trace fixtures, the Lean assumption
+audits and dependency walks, scalar transport and literal proof generation
+with the original outputs. The [closing checks](loan_cases/src/closing.mkt)
+compare all 16 borrower goals before transporting the arithmetic claims,
+verify the six Lean axiom summaries and check the recorded executions.
+The focused test also exercises malformed goals, changes to
+nine columns of a comparison row and altered dependency reports.
+It regenerates the [29 caller proof modules](LOAN-CALLER.md) for
+both loop layouts and counts their signed rows.
+It generates the comparison rows from the byte schedule.
+The archive and full runs below use the actual Lean observations.
+
+```sh
+sh formal/lean/audit/S1/loan_cases/check.sh
+```
+
+Add `--rust` to rebuild the [observer](production.rs) and [interpreter
+harness](loan_counter.rs) from the locked offline Cargo dependencies in a
+disposable target directory. This mode compares the three fresh Rust traces
+with the fixtures. For the original counter’s 24-goal inventory it also
+checks the literal proofs and the transport to a representative scalar
+inventory against the original source hashes. It regenerates the two
+[receipt claim lists](LOAN-LOOPS-RECEIPT.md) from 27 and 29 fresh goals.
+The [shared Core renderer](../../../native/core_tree/src/core_tree.mkt) prints a candidate JSON
+tree and the byte numeral for each nested sample. The Lean encoding
+theorems check that each tree encodes to the published bytes. See the
+[driver release checks](open_cases/README.md) for independent verification
+and the locked rebuild of the checker itself.
+
 Set `prior` to the extracted Sail packet, `packet` to the dispatch
 packet, `py` to Python 3.12, `work` to an empty directory, and put
 Lean 4.30.0 and `leanchecker` on the path for the kernel runs.
@@ -95,7 +125,8 @@ Lean 4.30.0 and `leanchecker` on the path for the kernel runs.
 x=formal/lean/audit/S1
 s="$packet/s1"
 "$py" -OB "$x/loan_counter.py" "$s/combined" --trace "$s/rust.json"
-"$py" -OB "$x/loan_counter_loop.py" --bundle "$prior/s1" --combined "$s/combined" \
+"$py" -OB "$x/loan_counter_final.py" --literal "$s/combined" > "$work/LoanCounterLiteral.lean"
+"$py" -OB "$x/loan_counter_final.py" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
   --trace "$s/rust.json" --archive "$s/loop"
 "$py" -OB "$x/loan_counter_final.py" --bundle "$prior/s1" --combined "$s/combined" \
   --rebase "$s/rebase/observed.json.gz" --weights "$s/weights/observed.json.gz" \
@@ -108,7 +139,9 @@ from source and independently run Rust, use fresh outputs.
 ```sh
 "$py" -OB "$x/loan_counter.py" "$s/combined" --interpreter --trace "$work/rust.json"
 cmp "$work/rust.json" "$s/rust.json"
-"$py" -OB "$x/loan_counter_loop.py" --bundle "$prior/s1" --combined "$s/combined" \
+"$py" -OB "$x/loan_counter_final.py" --stage goals --bundle "$prior/s1" \
+  --combined "$s/combined" --out "$work/goals"
+"$py" -OB "$x/loan_counter_final.py" --stage direct --bundle "$prior/s1" --combined "$s/combined" \
   --trace "$work/rust.json" --out "$work/direct"
 "$py" -OB "$x/loan_counter_final.py" --bundle "$prior/s1" --combined "$s/combined" \
   --rebase "$s/rebase/observed.json.gz" --weights "$s/weights/observed.json.gz" \

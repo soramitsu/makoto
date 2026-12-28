@@ -15,7 +15,6 @@ import concrete_scalar_helpers as helpers
 import concrete_scalar_bank as bank
 import effect_graph as graph
 import effect_mops as mops
-import effect_values as values
 import integrated_policy as policy
 import operand_proofs as proof
 from open_operands import abi,check,dims,read
@@ -55,10 +54,8 @@ def select(rows,programs):
 
 
 def readback(sig,text,c,names,writes):
-    machine = (values.data.C if c else values.data.Sail)(sig,names,writes)
-    machine.block(graph.syntax.body(text,c))
-    terms = values.data.normalize(machine.out)
-    values.Scope(len(sig["parameters"])).block(terms)
+    terms = graph.project(sig,names,writes,graph.body(text,c),c).normalized
+    graph.scope(len(sig["parameters"]),terms)
     return json.loads(serialized(terms))
 
 
@@ -67,7 +64,7 @@ def candidates(a):
     spans = abi.census.index(model)
     _,signatures = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     _,events = dims.pinned(a.effects/"graph",graph.REPORT)
-    _,values_data = dims.pinned(a.effects/"values",values.REPORT)
+    _,values_data = dims.pinned(a.effects/"values",graph.VALUE_REPORT)
     sigs = json.loads(signatures["signatures.json"])
     names = {k for k in json.loads(events["keys.json"]) if not k.startswith("store ")}
     writes = set(json.loads(events["writes.json"]))
@@ -119,7 +116,7 @@ def candidates(a):
     check(replay==f"{n} states matched\n".encode(),"wrong Lean replay")
     controls = negatives(params,expected,files,model,spans)
     info = dict(inventory=INVENTORY,model=policy.MODEL,object=policy.OBJECT,policy=policy.REPORT,
-                signatures=abi.REPORT,graph=graph.REPORT,values=values.REPORT,
+                signatures=abi.REPORT,graph=graph.REPORT,values=graph.VALUE_REPORT,
                 targets=len(selected),a32=88,a64=39,states=n,events=sum(map(Counter,counts.values()),Counter()),
                 sites=sum(int(r["call_sites"]) for r in selected.values()),
                 positions=sum(int(r["c_positions"]) for r in selected.values()),

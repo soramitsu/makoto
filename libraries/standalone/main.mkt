@@ -1,0 +1,92 @@
+// Verify the complete distribution before trusting paths from its index.
+// The package driver and this check share one resolver and lock format.
+mod tree;
+mod resolver;
+mod standard;
+mod manifest;
+mod digest;
+mod files;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+use files::argument;
+use files::argument_absent;
+use files::append_bytes;
+use files::bytes_equal;
+use files::read_file;
+use resolver::resolve_locked;
+use tree::tree_digest;
+
+fn resolve_row(root: &[u8], dir: &[u8], lock: &[u8]) -> bool uses fs, alloc {
+    let mut package: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut source: Vec<u8> = vec_new();
+    let a = append_bytes(&mut package, &root);
+    let b = append_bytes(&mut package, &dir);
+    let c = append_bytes(&mut pin, &root);
+    let d = append_bytes(&mut pin, &lock);
+    if !a || !b || !c || !d { return false; }
+    let resolved = resolve_locked(&package, &pin, &mut source);
+    return resolved;
+}
+
+fn verify_roots(root: &[u8], index: &[u8]) -> bool uses fs, alloc {
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < index.len()
+        invariant count <= 118
+        decreases index.len() - i
+    {
+        if count >= 118 { return false; }
+        let first = i;
+        while i < index.len() && index[i] != 9
+            invariant first <= i
+            decreases index.len() - i
+        {
+            i += 1;
+        }
+        if i <= first || i >= index.len() { return false; }
+        let tab = i;
+        i += 1;
+        let start = i;
+        while i < index.len() && index[i] != 10
+            invariant start <= i
+            decreases index.len() - i
+        {
+            i += 1;
+        }
+        if i <= start || i >= index.len() || tab >= index.len() || first >= tab { return false; }
+        if !resolve_row(&root, &index[first..tab], &index[start..i]) { return false; }
+        i += 1;
+        count += 1;
+    }
+    return count == 118;
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut root: Vec<u8> = vec_new();
+    let supplied = argument(1, &mut root);
+    if !supplied || !argument_absent(2) { return 2; }
+    let mut tree: Vec<u8> = vec_new();
+    let hashed = tree_digest(&root, &mut tree);
+    if !hashed || !bytes_equal(&tree, b"69d2a390afd9bcf791e0328bae2d9092048efb0a5da854e0f33bdf3e37de0f35") {
+        eprint_bytes(b"Library kit differs from its reviewed source tree.\n");
+        return 1;
+    }
+    let mut path: Vec<u8> = vec_new();
+    let mut index: Vec<u8> = vec_new();
+    let slash = append_bytes(&mut root, b"/");
+    let prefix = append_bytes(&mut path, &root);
+    let file = append_bytes(&mut path, b"roots.tsv");
+    if !slash || !prefix || !file { return 1; }
+    let read = read_file(&path, &mut index);
+    if !read || !verify_roots(&root, &index) {
+        eprint_bytes(b"Library kit lock check failed.\n");
+        return 1;
+    }
+    print_str("Verified 118 Makoto package locks.\n");
+    return 0;
+}

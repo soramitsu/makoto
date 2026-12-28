@@ -71,8 +71,8 @@ concurrent mutation remain open.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and the repository
-root. Set `packet` to the extracted `qualification-sail-20261221` directory
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu
+from this checkout. Set `packet` to the extracted `qualification-sail-20261221` directory
 and `artifacts` to the directory containing `combined`, `rebase`,
 `weights` and `vacancy`. Run the offline comparison and the full fresh
 build as follows.
@@ -81,11 +81,11 @@ build as follows.
 s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
-python3.12 -OB "$s1/loan_vacancy.py" --bundle "$packet/s1" \
+python3.12 -OB "$s1/loan_counter_rebase.py" --stage vacancy --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" \
   --check-report "$artifacts/vacancy/report.json" --emit "$work/sources"
-python3.12 -OB "$s1/loan_vacancy.py" --bundle "$packet/s1" \
+python3.12 -OB "$s1/loan_counter_rebase.py" --stage vacancy --bundle "$packet/s1" \
   --combined "$artifacts/combined" --rebase-observed "$artifacts/rebase/observed.json.gz" \
   --observed "$artifacts/weights/observed.json.gz" \
   --report "$work/report.json" --jobs 2

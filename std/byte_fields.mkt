@@ -1,3 +1,5 @@
+use std::bytes::equal;
+
 pub fn line(text: &[u8], offset: usize) -> Option<Span> {
     if offset >= text.len() { return None; }
     let mut i = offset;
@@ -11,6 +13,33 @@ pub fn line(text: &[u8], offset: usize) -> Option<Span> {
                 next += 1;
             }
             return Some(Span { start: offset, end: i, next: next });
+        }
+        i += 1;
+    }
+    Some(Span { start: offset, end: i, next: i })
+}
+
+pub fn text_line(text: &[u8], offset: usize) -> Option<Span> {
+    if offset >= text.len() { return None; }
+    let mut i = offset;
+    while i < text.len()
+        invariant offset <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        let c = text[i];
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) {
+            let mut next = i + 1;
+            if c == 13 && next < text.len() && text[next] == 10 {
+                next += 1;
+            }
+            return Some(Span { start: offset, end: i, next: next });
+        }
+        if c == 194 && text.len() - i >= 2 && text[i+1] == 133 {
+            return Some(Span { start: offset, end: i, next: i+2 });
+        }
+        if c == 226 && text.len() - i >= 3 && text[i+1] == 128
+            && (text[i+2] == 168 || text[i+2] == 169) {
+            return Some(Span { start: offset, end: i, next: i+3 });
         }
         i += 1;
     }
@@ -39,4 +68,133 @@ pub fn word(text: &[u8], offset: usize) -> Option<Span> {
         b += 1;
     }
     Some(Span { start: a, end: b, next: b })
+}
+
+pub fn contains_word(list: &[u8], key: &[u8]) -> bool {
+    if key.len() == 0 || key.len() > list.len() { return false; }
+    let mut i = 0usize;
+    while i < list.len()
+        decreases list.len() - i
+    {
+        let span = match word(&list, i) {
+            Some(s) => s,
+            None => { return false; },
+        };
+        if equal(&list[span.start..span.end], &key) { return true; }
+        i = span.next;
+    }
+    false
+}
+
+pub fn separated(text: &[u8], offset: usize, delimiter: u8) -> Option<Span> {
+    if offset > text.len() { return None; }
+    let mut i = offset;
+    while i < text.len()
+        invariant offset <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        if text[i] == delimiter {
+            return Some(Span { start: offset, end: i, next: i + 1 });
+        }
+        i += 1;
+    }
+    Some(Span { start: offset, end: i, next: i })
+}
+
+pub fn column(text: &[u8], index: usize, delimiter: u8) -> Option<Span> {
+    let mut offset = 0usize;
+    let mut i = 0usize;
+    while i < index
+        invariant i <= index
+        invariant i <= offset && offset <= text.len()
+        decreases index - i
+    {
+        let part = separated(&text, offset, delimiter)?;
+        if part.end == part.next { return None; }
+        offset = part.next;
+        i += 1;
+    }
+    separated(&text, offset, delimiter)
+}
+
+fn identifier_byte(c: u8) -> bool {
+    (65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57) || c == 95
+}
+
+pub fn identifier(text: &[u8], offset: usize) -> Option<Span> {
+    if offset >= text.len() { return None; }
+    let mut a = offset;
+    while a < text.len() && !identifier_byte(text[a])
+        invariant offset <= a && a <= text.len()
+        decreases text.len() - a
+    {
+        a += 1;
+    }
+    if a == text.len() { return None; }
+    let mut b = a + 1;
+    while b < text.len() && identifier_byte(text[b])
+        invariant a < b && b <= text.len()
+        decreases text.len() - b
+    {
+        b += 1;
+    }
+    Some(Span { start: a, end: b, next: b })
+}
+
+pub fn delimited(text: &[u8], offset: usize, open: u8, close: u8) -> Option<Span> {
+    if open == close || offset >= text.len() || text[offset] != open { return None; }
+    let mut depth = 1usize;
+    let mut i = offset + 1;
+    while i < text.len()
+        invariant offset < i && i <= text.len()
+        invariant 0 < depth && depth <= i - offset
+        decreases text.len() - i
+    {
+        if text[i] == open {
+            depth += 1;
+        } else if text[i] == close {
+            if depth == 1 {
+                return Some(Span { start: offset + 1, end: i, next: i + 1 });
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn quoted(text: &[u8], offset: usize, delimiter: u8, escape: u8) -> Option<Span> {
+    if delimiter == escape || offset >= text.len() || text[offset] != delimiter { return None; }
+    let mut i = offset + 1;
+    while i < text.len()
+        invariant offset < i && i <= text.len()
+        decreases text.len() - i
+    {
+        if text[i] == delimiter {
+            return Some(Span { start: offset + 1, end: i, next: i + 1 });
+        }
+        if text[i] == escape {
+            i += 1;
+            if i == text.len() { return None; }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn normalize_newlines(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,data.len());
+    if !room { return None; }
+    for i in 0usize..data.len()
+        invariant out.len() <= i
+        invariant capacity(out) >= data.len()
+    {
+        let byte = data[i];
+        if byte != 10 || i == 0 || data[i-1] != 13 {
+            let translated = if byte == 13 { 10u8 } else { byte };
+            vec_push(&mut out,translated);
+        }
+    }
+    Some(out)
 }

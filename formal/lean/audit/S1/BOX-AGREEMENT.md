@@ -67,12 +67,14 @@ correspondence open. The overall assurance stage remains S0.
 
 Set `evidence` to the directory containing the OpenLoans, OpenBoxes
 and agreement archives. At the repository root run the offline comparison
-with Python 3.12. It verifies the pinned report and regenerates the
+with Python 3.12 and a Kamotsu built from this checkout for the
+[sample and audit drivers](open_cases/README.md).
+It verifies the pinned report and regenerates the
 source and input inventories without running Lean.
 
 ```sh
 check_box_agreement() {
-  python3.12 -OBS formal/lean/audit/S1/box_agreement.py \
+  python3.12 -OBS formal/lean/audit/S1/combined.py --stage agreement \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 \
     --loans "$evidence/s1" --boxes "$evidence/boxes" "$@"

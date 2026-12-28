@@ -1,0 +1,173 @@
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+use std::source_text::unique;
+
+struct Site { id: usize, name: usize, cond: usize, body: usize, end: usize, next: usize }
+
+fn site(d: &[u8], pos: usize, expected: usize) -> Option<Site> {
+    let row = line(&d,pos)?;
+    let id = separated(&d,pos,9)?;
+    let name = separated(&d,id.next,9)?;
+    let cond = separated(&d,name.next,9)?;
+    if pos >= id.end || id.end >= id.next || id.next >= name.end || name.end >= name.next ||
+       name.next >= cond.end || cond.end >= cond.next || cond.next >= row.end ||
+       row.end > d.len() || canonical_u64(&d[pos..id.end])? != expected as u64 { return None; }
+    Some(Site { id:id.end, name:id.next, cond:name.next, body:cond.next, end:row.end, next:row.next })
+}
+
+pub fn labels(table: &[u8]) -> Option<Vec<u8>> {
+    if table.len() == 0 { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut pos = 0usize;
+    for i in 1usize..12usize {
+        let s = site(&table,pos,i)?;
+        if s.name >= s.cond || s.cond >= s.body || s.body > table.len() { return None; }
+        let name = encode(&table[s.name..s.cond-1])?;
+        let cond = encode(&table[s.cond..s.body-1])?;
+        if i > 1 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put(&mut w,&name);
+        put(&mut w,b",");
+        put(&mut w,&cond);
+        put(&mut w,b"]");
+        pos = s.next;
+    }
+    if pos != table.len() { return None; }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn signature(d: &[u8], name: &[u8]) -> bool {
+    if !ends_with(&d,b") {") { return false; }
+    let mut p = 4usize;
+    if starts_with(&d,b"static ") {
+        let q = find(&d,b" ",7);
+        if q >= d.len() { return false; }
+        p = q+1;
+    } else if !starts_with(&d,b"int ") { return false; }
+    let start = find(&d,b"(",p);
+    p < start && start < d.len() && equal(&d[p..start],&name)
+}
+
+fn statement(d: &[u8], condition: &[u8], body: &[u8]) -> Option<usize> {
+    let mut start = 0usize;
+    while start < d.len()
+        invariant start <= d.len()
+        decreases d.len()-start
+    {
+        if d[start] != 32 && d[start] != 9 { break; }
+        start += 1;
+    }
+    if start >= d.len() || d.len()-start < 4 || !starts_with(&d[start..d.len()],b"if (") { return None; }
+    start += 4;
+    if condition.len() > d.len()-start || !starts_with(&d[start..d.len()],&condition) { return None; }
+    let stop = start+condition.len();
+    if d.len()-stop < 2 || !starts_with(&d[stop..d.len()],b") ") { return None; }
+    let after = stop+2;
+    if body.len() > d.len()-after || !starts_with(&d[after..d.len()],&body) { return None; }
+    let rest = after+body.len();
+    for i in rest..d.len() {
+        if d[i] != 32 && d[i] != 9 { return None; }
+    }
+    Some(start)
+}
+
+fn locate(src: &[u8], name: &[u8], cond: &[u8], body: &[u8], reason: &mut [u8;1])
+    -> Option<usize>
+{
+    let mut p = 0usize;
+    let mut inside = false;
+    let mut found = src.len();
+    while p < src.len()
+        invariant p <= src.len()
+        decreases src.len()-p
+    {
+        let row = line(&src,p)?;
+        if p > row.end || row.end > src.len() || row.next <= p || row.next > src.len() { return None; }
+        if signature(&src[p..row.end],&name) { inside = true; }
+        if p < row.end && src[p] == 125 { inside = false; }
+        if inside {
+            match statement(&src[p..row.end],&cond,&body) {
+                None => {},
+                Some(index) => {
+                    if found != src.len() { reason[0] = 3; return None; }
+                    if index >= row.end-p { return None; }
+                    found = p+index;
+                },
+            }
+        }
+        p = row.next;
+    }
+    if found >= src.len() { reason[0] = 2; return None; }
+    Some(found)
+}
+
+fn hook(id: &[u8], cond: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"local_guard(");
+    put(&mut w,&id);
+    put(&mut w,b", !!(");
+    put(&mut w,&cond);
+    put(&mut w,b"))");
+    finish(w)
+}
+
+fn transform(src: &[u8], table: &[u8], caller: bool, erase: bool, reason: &mut [u8;1])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut data = replace_span(&src,0,0,b"")?;
+    let mut p = 0usize;
+    for i in 1usize..12usize {
+        let s = site(&table,p,i)?;
+        if p >= s.id || s.id >= s.name || s.name >= s.cond || s.cond >= s.body || s.body >= s.end ||
+           s.end > table.len() { return None; }
+        let call = hook(&table[p..s.id],&table[s.cond..s.body-1])?;
+        p = s.next;
+        if equal(&table[s.name..s.cond-1],b"main") != caller { continue; }
+        if erase {
+            data = replace_unique(&data,&call,&table[s.cond..s.body-1])?;
+        } else {
+            let start = locate(&data,&table[s.name..s.cond-1],&table[s.cond..s.body-1],
+                               &table[s.body..s.end],&mut reason)?;
+            let width = s.body-1-s.cond;
+            if start > data.len() || width > data.len()-start { return None; }
+            data = replace_span(&data,start,start+width,&call)?;
+        }
+    }
+    if p != table.len() { return None; }
+    Some(data)
+}
+
+pub fn instrument(src: &[u8], table: &[u8], caller: bool, reason: &mut [u8;1]) -> Option<Vec<u8>> {
+    if table.len() == 0 { return None; }
+    if find(&src,b"local_guard",0) < src.len() { reason[0] = 1; return None; }
+    let mut data = transform(&src,&table,caller,false,&mut reason)?;
+    let anchor = b"#include \"local_observe.c\" /* local observation */\n";
+    let include = b"#include \"local_guard_observe.c\"\n";
+    if caller {
+        let erased = transform(&data,&table,true,true,&mut reason)?;
+        if !equal(&erased,&src) { reason[0] = 4; return None; }
+    } else {
+        if !unique(&data,&anchor) { reason[0] = 2; return None; }
+        let pos = find(&data,&anchor,0);
+        if pos >= data.len() || anchor.len() > data.len()-pos { return None; }
+        let end = pos+anchor.len();
+        data = replace_span(&data,end,end,&include)?;
+        let stripped = replace_unique(&data,&include,b"")?;
+        let erased = transform(&stripped,&table,false,true,&mut reason)?;
+        if !equal(&erased,&src) { reason[0] = 4; return None; }
+    }
+    Some(data)
+}

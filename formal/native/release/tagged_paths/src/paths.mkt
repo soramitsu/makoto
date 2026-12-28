@@ -1,0 +1,493 @@
+// Abstract machine for linked Option, Result and byte-slice string routines.
+// Concrete tags and layout values fit below STACK. Other tokens denote
+// disjoint allocations, caller registers or whole symbolic cursor words.
+const STACK: u64 = 0x10000;
+const OUT: u64 = 0x20000;
+const DESC: u64 = 0x30000;
+const SRC: u64 = 0x40000;
+const BASE: u64 = 0x50000;
+const LENGTH: u64 = 0x60000;
+const DATA: u64 = 0x70000;
+const SIZE: u64 = 0x80000;
+const POS: u64 = 0x90000;
+const END: u64 = 0xa0000;
+const AFTER: u64 = 0xb0000;
+const COUNT: u64 = 0xc0000;
+const FIRST: u64 = 0xd0000;
+const LAST: u64 = 0xe0000;
+const ROOM: u64 = 0xf0000;
+const DISCARD: u64 = 0x100000;
+const FINAL: u64 = 0x110000;
+const SAVED: u64 = 0x120000;
+const RETURN: u64 = 0x130000;
+const UNKNOWN: u64 = 0x1fffff;
+
+struct Case {
+    read: bool,
+    text: bool,
+    validator: u64,
+    valid: bool,
+    optional: bool,
+    layout: u64,
+    tag: u64,
+    first: u64,
+    bound: u64,
+    present: bool,
+    order: u64,
+    empty: bool,
+}
+
+struct State {
+    x: [u64;32],
+    q0: [u64;2],
+    q1: [u64;2],
+    mem: [u64;128],
+    frame: u64,
+    width: usize,
+    flags: u64,
+    called: bool,
+    validated: bool,
+    loaded: bool,
+    stored: bool,
+}
+
+fn bit(b: bool) -> u64 ensures result <= 1 {
+    if b { 1 } else { 0 }
+}
+
+fn order(c: &Case, a: u64, b: u64) -> Option<u64> {
+    if a == UNKNOWN || b == UNKNOWN { return None; }
+    if c.read {
+        if a == POS && b == END { return Some(c.first); }
+        if a == END && b == LENGTH { return Some(c.bound); }
+        if a == COUNT && b == ROOM { return Some(c.order); }
+    } else {
+        if a == POS && b == LENGTH { return Some(c.first); }
+        if a == SIZE && b == 0 { return Some(if c.empty { 1 } else { 2 }); }
+    }
+    if a == b { return Some(1); }
+    if a >= STACK || b >= STACK { return None; }
+    if a < b { Some(0) } else { Some(2) }
+}
+
+fn cc(flags: u64, test: u64) -> Option<bool> {
+    if flags > 2 { return None; }
+    if test == 0 { return Some(flags == 1); }
+    if test == 1 { return Some(flags != 1); }
+    if test == 2 { return Some(flags != 0); }
+    if test == 3 { return Some(flags == 0); }
+    if test == 8 { return Some(flags == 2); }
+    if test == 9 { return Some(flags != 2); }
+    None
+}
+
+fn location(s: &State, ptr: u64, offset: u64, n: usize) -> Option<usize> {
+    if n == 0 || n > 8 || offset > 96 { return None; }
+    if ptr == OUT {
+        if offset > 32 || offset as usize > s.width || n > s.width-(offset as usize) { return None; }
+        return Some(96+(offset as usize));
+    }
+    if ptr < STACK || ptr > STACK+96 || s.frame > 96 { return None; }
+    let a = (ptr-STACK)+offset;
+    if a > s.frame || n > (s.frame as usize)-(a as usize) { return None; }
+    Some(a as usize)
+}
+
+// Each spilled symbolic word uses eight distinct tokens. A partial
+// overwrite can neither manufacture a cursor nor hide uninitialised padding.
+fn store(s: &mut State, ptr: u64, off: u64, n: usize, value: u64, read: bool) -> Option<bool> {
+    if ptr == OUT && !read { return None; }
+    let at = location(&s, ptr, off, n)?;
+    if at > 128 || n > 128-at || n > 8 || value >= UNKNOWN { return None; }
+    if value >= STACK && n != 8 { return None; }
+    for i in 0usize..n {
+        if i >= 8 || at+i >= 128 { return None; }
+        s.mem[at+i] = if value >= STACK { 8*value+(i as u64) }
+                      else { (value >> (8*(i as u32))) & 255 };
+    }
+    Some(true)
+}
+
+fn load(s: &State, ptr: u64, off: u64, n: usize) -> Option<u64> {
+    if n == 8 && (off == 0 || off == 8) {
+        if ptr == DESC { return Some(if off == 0 { BASE } else { LENGTH }); }
+        if ptr == SRC { return Some(if off == 0 { DATA } else { SIZE }); }
+    }
+    let at = location(&s, ptr, off, n)?;
+    if at >= 128 || n > 128-at || n > 8 { return None; }
+    let first = s.mem[at];
+    if first > 255 && (n != 8 || first%8 != 0 || first >= 8*UNKNOWN) { return None; }
+    let mut value = 0u64;
+    for i in 0usize..n {
+        if i >= 8 || at+i >= 128 { return None; }
+        let b = s.mem[at+i];
+        if first > 255 {
+            if b != first+(i as u64) { return None; }
+        } else {
+            if b > 255 { return None; }
+            value = value | (b <<% (8*(i as u32)));
+        }
+    }
+    if first > 255 { return Some(first/8); }
+    if value >= STACK { return None; }
+    Some(value)
+}
+
+fn transfer(s: &mut State, c: &Case, w: u64, reg: usize, ptr: u64, off: u64, n: usize)
+    -> Option<bool>
+{
+    if reg >= 32 { return None; }
+    if (w & 0x400000) == 0 {
+        let value = s.x[reg];
+        let ok = store(&mut s, ptr, off, n, value, c.read)?;
+        return Some(ok);
+    }
+    s.x[reg] = load(&s, ptr, off, n)?;
+    Some(true)
+}
+
+fn memory(s: &mut State, c: &Case, w: u64, reg: usize, base: usize) -> Option<bool> {
+    if base >= 32 { return None; }
+    let ptr = if base == 31 { STACK } else { s.x[base] };
+    let op = w & 0xffc00000;
+    if w == 0x6f00e400 { s.q0 = [0u64;2]; return Some(true); }
+    if op == 0x3dc00000 && reg <= 1 {
+        let off = ((w >> 10) & 4095)*16;
+        let a = load(&s, ptr, off, 8)?;
+        let b = load(&s, ptr, off+8, 8)?;
+        if reg == 0 { s.q0 = [a,b]; } else { s.q1 = [a,b]; }
+        return Some(true);
+    }
+    if w == 0xad000100 || w == 0xad0007e0 || w == 0x3d8003e0 {
+        let n = if w == 0x3d8003e0 { 2usize } else { 4usize };
+        for i in 0usize..n {
+            let v = if w == 0xad0007e0 && i >= 2 { s.q1[i%2] } else { s.q0[i%2] };
+            store(&mut s, ptr, (i as u64)*%8, 8, v, c.read)?;
+        }
+        return Some(true);
+    }
+    if op == 0xa9000000 || op == 0xa9400000 {
+        let off = ((w >> 15) & 127)*8;
+        if off > 80 { return None; }
+        transfer(&mut s, &c, w, reg, ptr, off, 8)?;
+        let second = ((w >> 10) & 31) as usize;
+        let ok = transfer(&mut s, &c, w, second, ptr, off+8, 8)?;
+        return Some(ok);
+    }
+    if (w & 0xffe00c00) == 0xb8000000 || (w & 0xffe00c00) == 0xb8400000 {
+        let off = (w >> 12) & 511;
+        let ok = transfer(&mut s, &c, w, reg, ptr, off, 4)?;
+        return Some(ok);
+    }
+    let n = if op == 0x39000000 || op == 0x39400000 { 1usize }
+            else if op == 0xb9000000 || op == 0xb9400000 { 4usize }
+            else if op == 0xf9000000 || op == 0xf9400000 { 8usize }
+            else { return None; };
+    if n > 8 { return None; }
+    let off = ((w >> 10) & 4095)*(n as u64);
+    let ok = transfer(&mut s, &c, w, reg, ptr, off, n)?;
+    Some(ok)
+}
+
+fn clobber(s: &mut State) {
+    for i in 0usize..19 { s.x[i] = UNKNOWN; }
+    s.q0 = [UNKNOWN;2];
+    s.q1 = [UNKNOWN;2];
+    s.x[30] = RETURN;
+    s.flags = UNKNOWN;
+}
+
+fn validate(s: &mut State, c: &Case) -> Option<bool> {
+    if !c.text || s.validated || s.stored || s.called != c.read { return None; }
+    let desc = s.x[0];
+    let addr = load(&s, desc, 0, 8)?;
+    let size = load(&s, desc, 8, 8)?;
+    if c.read {
+        if !c.present || c.order > 1 || addr != BASE || size != LENGTH ||
+            s.x[1] != FIRST || s.x[2] != LAST { return None; }
+    } else if addr != DATA || size != SIZE || s.x[1] != 0 || s.x[2] != SIZE { return None; }
+    clobber(&mut s);
+    s.validated = true;
+    s.x[0] = bit(c.valid);
+    Some(true)
+}
+
+fn call(s: &mut State, c: &Case) -> Option<bool> {
+    if s.called || s.x[1] != (if c.text { POS } else { AFTER }) || s.stored { return None; }
+    if c.text && !c.read && (!s.validated || !c.valid) { return None; }
+    let arg = s.x[0];
+    if load(&s, arg, 0, 8)? != BASE || load(&s, arg, 8, 8)? != LENGTH { return None; }
+    if c.read {
+        let dst = s.x[8];
+        if s.loaded == c.text || s.x[2] != END || s.x[3] != bit(c.layout != 0) || dst == OUT { return None; }
+        store(&mut s, dst, 0, 8, bit(c.present), true)?;
+        store(&mut s, dst, 8, 8, COUNT, true)?;
+        store(&mut s, dst, 16, 8, FIRST, true)?;
+    } else {
+        let src = s.x[3];
+        if s.x[2] != bit(c.layout != 0) || load(&s, src, 0, 8)? != DATA
+            || load(&s, src, 8, 8)? != SIZE { return None; }
+    }
+    s.called = true;
+    clobber(&mut s);
+    if !c.read {
+        s.x[0] = bit(c.present);
+        s.x[1] = if c.present { FINAL } else { 0u64 };
+    }
+    Some(true)
+}
+
+fn operate(s: &mut State, c: &Case, w: u64) -> Option<bool> {
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let x = s.x[n];
+    let y = s.x[m];
+    let test = (w >> 12) & 15;
+    let imm = (w >> 10) & 4095;
+    if (w & 0xffc003ff) == 0xd10003ff {
+        if s.frame != 0 || imm == 0 || imm%16 != 0 || imm > 96 { return None; }
+        s.frame = imm;
+    } else if (w & 0xffc003ff) == 0x910003ff {
+        if s.frame == 0 || s.frame != imm { return None; }
+        s.frame = 0;
+    } else if (w & 0xffc00000) == 0x91000000 {
+        if d == 31 { return None; }
+        if n == 31 {
+            if imm > s.frame { return None; }
+            s.x[d] = STACK+imm;
+        } else {
+            if x != POS || imm != 1 || c.first != 0 || (c.read && c.bound > 1) { return None; }
+            s.x[d] = AFTER;
+        }
+    } else if (w & 0x7fe0ffe0) == 0x2a0003e0 {
+        if y == UNKNOWN || (w >> 31 == 0 && y >= STACK) { return None; }
+        s.x[d] = y;
+    } else if (w & 0x7fe00000) == 0x52800000 {
+        s.x[d] = (w >> 5) & 65535;
+    } else if (w & 0x7fc0001f) == 0x7100001f {
+        if w >> 31 == 0 && x >= STACK { return None; }
+        s.flags = order(&c, x, imm)?;
+    } else if (w & 0xffe0fc1f) == 0xeb00001f {
+        s.flags = order(&c, x, y)?;
+    } else if (w & 0xffff0fe0) == 0x1a9f07e0 {
+        s.x[d] = bit(!cc(s.flags, test)?);
+    } else if (w & 0x7fe00c00) == 0x1a800000 {
+        let value = if cc(s.flags, test)? { x } else { y };
+        if value == UNKNOWN || (w >> 31 == 0 && value >= STACK) { return None; }
+        s.x[d] = value;
+    } else if (w & 0xffe0fc00) == 0xcb000000 {
+        if x != END || y != FIRST { return None; }
+        s.x[d] = ROOM;
+    } else if (w & 0xffe0fc00) == 0x8b000000 {
+        if x != FIRST || y != COUNT { return None; }
+        if c.text && (!c.present || c.order > 1) { return None; }
+        s.x[d] = if c.order <= 1 { LAST } else { DISCARD };
+    } else if (w & 0xffe0fc00) == 0x38606800 {
+        if c.text || !c.read || s.loaded || x != BASE || y != POS || c.first != 0 || c.bound > 1 { return None; }
+        s.x[d] = c.tag;
+        s.loaded = true;
+    } else if (w & 0xffe0fc00) == 0x38206800 {
+        if c.text || c.read || s.stored || x != BASE || y != POS || c.first != 0 || s.x[d] != c.tag { return None; }
+        s.stored = true;
+    } else if (w & 0xfffffc1f) == 0xf2401c1f {
+        if x > 1 { return None; }
+        s.flags = if x == 0 { 1 } else { 2 };
+    } else if (w & 0xffe0fc1f) == 0xfa400002 {
+        // CCMP Xn, Xm, #2, EQ. On the skipped path B.LO is false.
+        s.flags = if cc(s.flags, 0)? { order(&c, x, y)? } else { 2 };
+    } else if (w & 0xffe0fc1f) == 0xfa401002 {
+        if !c.text || !c.read || x != COUNT || y != ROOM { return None; }
+        // CCMP Xn, Xm, #2, NE. Skipping the compare makes B.LS false.
+        s.flags = if cc(s.flags, 1)? { c.order } else { 2 };
+    } else {
+        memory(&mut s, &c, w, d, n)?;
+    }
+    Some(true)
+}
+
+fn text_reply(s: &State, c: &Case) -> Option<u64> {
+    if c.read {
+        let fits = c.present && c.order <= 1;
+        if !s.called || s.validated != fits { return None; }
+        let tag = load(&s, OUT, 0, 8)?;
+        let start = load(&s, OUT, 8, 8)?;
+        let stop = load(&s, OUT, 16, 8)?;
+        let ok = fits && c.valid;
+        if tag != bit(ok) || start != (if ok { FIRST } else { 0u64 }) ||
+            stop != (if ok { LAST } else { 0u64 }) { return None; }
+        return Some(bit(s.validated)+2*bit(s.called)+4*tag+8*bit(start == FIRST)+16*bit(stop == LAST));
+    }
+    let ok = c.present && c.valid;
+    if !s.validated || s.called != c.valid || s.x[0] != bit(ok) ||
+        s.x[1] != (if ok { FINAL } else { 0u64 }) { return None; }
+    Some(bit(s.validated)+2*bit(s.called)+4*s.x[0]+8*bit(s.x[1] == FINAL))
+}
+
+fn returned(s: &State, c: &Case) -> Option<u64> {
+    if s.frame != 0 { return None; }
+    for i in 19usize..31 {
+        if s.x[i] != SAVED+(i as u64) { return None; }
+    }
+    if c.text { return text_reply(&s, &c); }
+    if c.read {
+        let valid = c.first == 0 && c.bound <= 1;
+        let absent = valid && c.optional && c.tag == 0;
+        let delegated = valid && c.tag < 2 && !absent;
+        let ok = absent || (delegated && c.present && c.order <= 1);
+        if s.loaded != valid || s.called != delegated || s.stored { return None; }
+        let tag = load(&s, OUT, 0, 8)?;
+        let payload = load(&s, OUT, 8, 8)?;
+        let start = load(&s, OUT, 16, 8)?;
+        let stop = load(&s, OUT, 24, 8)?;
+        if tag != bit(ok) || payload != (if ok { c.tag } else { 0u64 }) { return None; }
+        if start != (if absent { AFTER } else if ok { FIRST } else { 0u64 }) ||
+           stop != (if absent { AFTER } else if ok { LAST } else { 0u64 }) { return None; }
+        return Some(bit(start == AFTER) + 2*bit(start == FIRST) + 4*bit(s.called) + 8*bit(s.loaded));
+    }
+    let absent = c.optional && c.tag == 0;
+    let delegated = c.first == 0 && !absent;
+    let ok = (absent && c.first == 0 && c.empty) || (delegated && c.present);
+    if s.called != delegated || s.stored != ok || s.x[0] != bit(ok) { return None; }
+    if s.x[1] != (if !ok { 0u64 } else if absent { AFTER } else { FINAL }) { return None; }
+    Some(bit(s.x[1] == AFTER) + 2*bit(s.x[1] == FINAL) + 4*bit(s.called) + 8*bit(s.stored))
+}
+
+fn execute(c: &Case, base: u64, code: &[u64], target: u64, seen: &mut [bool;96]) -> Option<u64> {
+    if base > 0xffffffff { return None; }
+    let mut s = State { x: [UNKNOWN;32], q0: [UNKNOWN;2], q1: [UNKNOWN;2], mem: [UNKNOWN;128],
+                        frame: 0, flags: UNKNOWN, called: false, validated: false,
+                        width: if c.text { 24usize } else { 32usize }, loaded: false, stored: false };
+    s.x[0] = DESC;
+    s.x[1] = POS;
+    s.x[2] = if c.read { END } else { c.layout };
+    s.x[3] = if c.read { c.layout } else if c.text { SRC } else { c.tag };
+    s.x[4] = if c.read || c.text { bit(c.optional) } else { SRC };
+    s.x[8] = OUT;
+    s.x[31] = 0;
+    for i in 19usize..31 { s.x[i] = SAVED+(i as u64); }
+    let mut pc = 0usize;
+    for fuel in 0usize..112 {
+        if pc >= 96 || pc >= code.len() { return None; }
+        seen[pc] = true;
+        let w = code[pc];
+        if w > 0xffffffff { return None; }
+        let mut next = pc+1;
+        if w == 0xd65f03c0 { return returned(&s, &c); }
+        if w >> 26 == 37 {
+            let off = w & 0x3ffffff;
+            let mut link = base+4*(pc as u64)+4*off;
+            if off >= 0x2000000 {
+                if link < 0x10000000 { return None; }
+                link -= 0x10000000;
+            }
+            if c.text && link == c.validator { validate(&mut s, &c)?; }
+            else {
+                if link != target { return None; }
+                call(&mut s, &c)?;
+            }
+        } else if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+            let d = (w & 31) as usize;
+            if d >= 32 { return None; }
+            let mut take = false;
+            if (w & 0xff000010) == 0x54000000 { take = cc(s.flags, w & 15)?; }
+            else {
+                if s.x[d] >= STACK { return None; }
+                take = (s.x[d] == 0) != ((w & 0x1000000) != 0);
+            }
+            if take { next = pc+(((w >> 5) & 0x7ffff) as usize); }
+        } else if w >> 26 == 5 { next = pc+((w & 0x3ffffff) as usize); }
+        else {
+            operate(&mut s, &c, w)?;
+            if s.x[31] != 0 || s.x[18] != UNKNOWN { return None; }
+        }
+        pc = next;
+    }
+    None
+}
+
+// Readers partition by valid input, Option, tag class, prefix and fit.
+// Writers partition by available room, absent Option, empty input and call
+// result. Independent traces merged into a row must agree in every field.
+fn observe(c: &Case, base: u64, code: &[u64], target: u64, seen: &mut [bool;96], rows: &mut [u64;48])
+    -> Option<bool>
+{
+    if c.tag > 255 { return None; }
+    let tag = if c.tag < 2 { c.tag } else { 2u64 };
+    let index = if c.read {
+        bit(c.first == 0 && c.bound <= 1)*24 + bit(c.optional)*12 + tag*4 +
+            bit(c.present)*2 + bit(c.order <= 1)
+    } else {
+        bit(c.first == 0)*8 + bit(c.optional && c.tag == 0)*4 + bit(c.empty)*2 + bit(c.present)
+    };
+    let at = index as usize;
+    if at >= 48 { return None; }
+    let row = execute(&c, base, &code, target, &mut seen)?;
+    if rows[at] != 255 && rows[at] != row { return None; }
+    rows[at] = row;
+    Some(true)
+}
+
+pub fn sweep(kind: usize, base: u64, code: &[u64], target: u64, exhaustive: bool)
+    -> Option<[u64;48]>
+{
+    if kind >= 6 || base%4 != 0 || code.len() == 0 || code.len() > 96 { return None; }
+    let mut seen = [false;96];
+    let mut rows = [255u64;48];
+    if kind < 3 {
+        let options = if kind == 0 { 2usize } else { 1usize };
+        for opt in 0usize..options {
+            let optional = opt == 1 || kind == 1;
+            for i in 0usize..486 {
+                let c = Case { text: false, validator: 0, valid: false, read: true, optional: optional, layout: (i/162) as u64,
+                    first: ((i/54)%3) as u64, bound: ((i/18)%3) as u64, tag: ((i/6)%3) as u64,
+                    present: (i/3)%2 == 1, order: (i%3) as u64, empty: false };
+                observe(&c, base, &code, target, &mut seen, &mut rows)?;
+            }
+            if exhaustive {
+                // Every remaining octet must agree with the already observed
+                // rejection for tag 2, with no call into the prefix decoder.
+                for i in 0usize..1518 {
+                    let c = Case { text: false, validator: 0, valid: false, read: true, optional: optional, layout: (i/506) as u64,
+                        first: 0, bound: ((i/253)%2) as u64, tag: 3+(i%253) as u64,
+                        present: false, order: 1, empty: false };
+                    observe(&c, base, &code, target, &mut seen, &mut rows)?;
+                }
+            }
+        }
+    } else {
+        for i in 0usize..72 {
+            let c = Case { text: false, validator: 0, valid: false, read: false, optional: kind == 4, layout: (i/24) as u64,
+                first: ((i/4)%3) as u64, bound: 0, tag: ((i/12)%2) as u64,
+                present: i%2 == 1, order: 0, empty: (i/2)%2 == 1 };
+            observe(&c, base, &code, target, &mut seen, &mut rows)?;
+        }
+    }
+    for i in 0usize..code.len() {
+        if i >= 96 || !seen[i] { return None; }
+    }
+    Some(rows)
+}
+
+pub fn strings(read: bool, base: u64, code: &[u64], target: u64, validator: u64)
+    -> Option<[u64;48]>
+{
+    if target == validator || base%4 != 0 || code.len() == 0 || code.len() > 96 { return None; }
+    let mut seen = [false;96];
+    let mut rows = [255u64;48];
+    let n = if read { 36usize } else { 12usize };
+    for i in 0usize..n {
+        if i >= 48 { return None; }
+        let p = if read { i/6 } else { i/2 };
+        let c = Case { text: true, validator: validator, valid: i%2 == 1,
+            read: read, optional: false, layout: (p/2) as u64, first: 0, bound: 0,
+            tag: 0, present: p%2 == 1, order: ((i/2)%3) as u64, empty: false };
+        let row = execute(&c, base, &code, target, &mut seen)?;
+        rows[i] = row;
+    }
+    for i in 0usize..code.len() {
+        if i >= 96 || !seen[i] { return None; }
+    }
+    Some(rows)
+}

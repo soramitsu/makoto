@@ -14,6 +14,11 @@ first=$native/lower.rs
 second=/dev/null
 key=${1-}
 case "$key" in
+    countdown_projection|countdown_emitted|countdown_guard_keys|countdown_occurrences|source_assumptions|carrier_defaults|assumption_ledger)
+        exec bash "$here/runner/listing.sh" "$@" ;;
+    recursive_descent) unit=DescentSource proof=- first=$ukehi/countdown/descent.rs ;;
+    statement_frame) unit=StatementFrameSource proof=StatementFrame first=$ukehi/term.rs ;;
+    statement_carriers) unit=StatementCarrierSource proof=StatementCarriers first=$ukehi/term.rs ;;
     scheduler|worklist_table) exec bash "$here/runner/worklist.sh" "$@" ;;
     range_rules) unit=IntervalSource proof=- first=$native/ranges.rs ;;
     radix_rules) unit=RadixMatchSource proof=RadixMatch first=$native/radix_equations.rs second=$native/instances.rs ;;
@@ -163,6 +168,18 @@ if "$mutations"; then
             modules+=(RadixRangeWalk RadixCodec)
             for ((i=1; i<=count; i++)); do
                 if (( i == 3 )); then target=RadixRangeWalk; else target=RadixCodec; fi
+                echo "$target" > "$tmp/$i.broken"
+            done ;;
+        recursive_descent)
+            modules+=(Descent DescentBounds DescentMove DescentCall DescentSymbols DescentWalk)
+            for ((i=1; i<=count; i++)); do
+                case "$i" in
+                    1) target=Descent ;;
+                    2) target=DescentBounds ;;
+                    3) target=DescentCall ;;
+                    4) target=DescentWalk ;;
+                    *) exit 1 ;;
+                esac
                 echo "$target" > "$tmp/$i.broken"
             done ;;
         structural_intern) modules+=(StructuralCache "$proof") ;;

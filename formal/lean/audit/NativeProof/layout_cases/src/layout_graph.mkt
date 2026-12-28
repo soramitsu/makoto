@@ -1,0 +1,232 @@
+use representation::nominal;
+use representation::base;
+use representation::int_width;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::only_member;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_edit::replace_value;
+
+struct Builder {
+    active: [usize;64],
+    offsets: Vec<usize>,
+    nodes: Vec<Vec<u8>>,
+    cycle: bool,
+}
+
+fn builder() -> Builder uses alloc {
+    Builder { active: [0usize;64], offsets: vec_new(), nodes: vec_new(), cycle: false }
+}
+
+fn dependency(xs: &mut Vec<usize>, ty: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut xs,1);
+    if !ok { return None; }
+    vec_push(&mut xs,ty);
+    Some(())
+}
+
+// Encode the end of each enum arm with the out-of-document offset.
+// Pointer owners and vectors do not depend on the layout of their referents.
+fn children(d: &[u8], ty: usize) -> Option<Vec<usize>> uses alloc {
+    let mut xs: Vec<usize> = vec_new();
+    if is_value(&d,ty,b"\"Unit\"") || is_value(&d,ty,b"\"Bool\"")
+        || is_value(&d,ty,b"\"BigInt\"") || is_value(&d,ty,b"\"BigUint\"") { return Some(xs); }
+    let pair = only_member(&d,ty)?;
+    let k = pair.key;
+    let v = pair.value;
+    if is_value(&d,k,b"\"Struct\"") {
+        let decl = nominal(&d,ty)?;
+        let fields = array_offsets(&d,field(&d,decl,b"fields"))?;
+        for i in 0usize..fields.len() {
+            if i >= fields.len() { return None; }
+            let child = field(&d,fields[i],b"ty");
+            if child >= d.len() { return None; }
+            dependency(&mut xs,child)?;
+        }
+    } else if is_value(&d,k,b"\"Enum\"") {
+        let decl = nominal(&d,ty)?;
+        let n = count(&d,field(&d,decl,b"variants"))?;
+        let rows = field(&d,decl,b"payloads");
+        if n == 0 || (rows < d.len() && count(&d,rows)? != n) { return None; }
+        for i in 0usize..n {
+            if rows < d.len() {
+                let fields = array_offsets(&d,item(&d,rows,i))?;
+                for j in 0usize..fields.len() {
+                    if j >= fields.len() { return None; }
+                    dependency(&mut xs,fields[j])?;
+                }
+            }
+            dependency(&mut xs,d.len())?;
+        }
+    } else if is_value(&d,k,b"\"Array\"") {
+        if count(&d,v)? != 2 || unsigned(&d,item(&d,v,1))? > 65535 { return None; }
+        dependency(&mut xs,item(&d,v,0))?;
+    } else if is_value(&d,k,b"\"Refined\"") {
+        let decl = nominal(&d,ty)?;
+        dependency(&mut xs,field(&d,decl,b"base"))?;
+    } else if is_value(&d,k,b"\"Atomic\"") || is_value(&d,k,b"\"Mutex\"") || is_value(&d,k,b"\"Option\"") {
+        if is_value(&d,k,b"\"Atomic\"") {
+            let payload = base(&d,v)?;
+            if int_width(&d,field(&d,payload,b"Int"))? > 64 { return None; }
+        }
+        // Keep the unstripped payload here to model the nominal cache lookup.
+        dependency(&mut xs,v)?;
+    }
+    Some(xs)
+}
+
+fn reference(w: &mut Writer, d: &[u8], order: &[usize], ty: usize) -> Option<()> uses alloc {
+    for i in 0usize..order.len() {
+        if same(&d,order[i],ty) {
+            put(&mut w,b"⟨");
+            number(&mut w,(order.len()-1-i) as u64);
+            put(&mut w,b", by decide⟩");
+            return Some(());
+        }
+    }
+    None
+}
+
+fn operation(d: &[u8], ty: usize, order: &[usize], deps: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if is_value(&d,ty,b"\"Unit\"") { return copy(b".leaf .unit"); }
+    if is_value(&d,ty,b"\"Bool\"") { return copy(b".leaf .bool"); }
+    if is_value(&d,ty,b"\"BigInt\"") || is_value(&d,ty,b"\"BigUint\"") { return copy(b".leaf .big"); }
+    let pair = only_member(&d,ty)?;
+    let k = pair.key;
+    if is_value(&d,k,b"\"Box\"") { return copy(b".leaf .box"); }
+    if is_value(&d,k,b"\"Shared\"") { return copy(b".leaf .shared"); }
+    if is_value(&d,k,b"\"Vec\"") { return copy(b".leaf .vector"); }
+    if is_value(&d,k,b"\"Task\"") { return copy(b".leaf .task"); }
+    if is_value(&d,k,b"\"Slice\"") { return copy(b".leaf .slice"); }
+    let mut w = writer();
+    if is_value(&d,k,b"\"Int\"") {
+        put(&mut w,b".leaf .i");
+        number(&mut w,int_width(&d,pair.value)? as u64);
+    } else if is_value(&d,k,b"\"Struct\"") || is_value(&d,k,b"\"Enum\"") {
+        let variants = is_value(&d,k,b"\"Enum\"");
+        if variants { put(&mut w,b".variants [["); } else { put(&mut w,b".record ["); }
+        let mut first = true;
+        for i in 0usize..deps.len() {
+            if deps[i] == d.len() {
+                if !variants { return None; }
+                if i+1 < deps.len() { put(&mut w,b"], ["); }
+                first = true;
+            } else {
+                if !first { put(&mut w,b", "); }
+                first = false;
+                reference(&mut w,&d,&order,deps[i])?;
+            }
+        }
+        if variants { put(&mut w,b"]"); }
+        put(&mut w,b"]");
+    } else {
+        if deps.len() != 1 { return None; }
+        if is_value(&d,k,b"\"Refined\"") { put(&mut w,b".refine "); }
+        else if is_value(&d,k,b"\"Atomic\"") { put(&mut w,b".atomic "); }
+        else if is_value(&d,k,b"\"Mutex\"") { put(&mut w,b".mutex "); }
+        else if is_value(&d,k,b"\"Option\"") { put(&mut w,b".option "); }
+        else if is_value(&d,k,b"\"Array\"") { put(&mut w,b".array "); }
+        else { return None; }
+        reference(&mut w,&d,&order,deps[0])?;
+        if is_value(&d,k,b"\"Array\"") {
+            put(&mut w,b" ");
+            number(&mut w,unsigned(&d,item(&d,pair.value,1))?);
+        }
+    }
+    finish(w)
+}
+
+fn add(b: &mut Builder, d: &[u8], ty: usize, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if ty >= d.len() || fuel == 0 || fuel > 64 { return None; }
+    for i in 0usize..b.offsets.len() {
+        if i >= b.offsets.len() { return None; }
+        if same(&d,b.offsets[i],ty) { return Some(()); }
+    }
+    for i in fuel..64 {
+        if i >= 64 { return None; }
+        if same(&d,b.active[i],ty) { b.cycle = true; return None; }
+    }
+    b.active[fuel-1] = ty;
+    let deps = children(&d,ty)?;
+    for i in 0usize..deps.len() {
+        if i >= deps.len() { return None; }
+        if deps[i] != d.len() { add(&mut b,&d,deps[i],fuel-1)?; }
+    }
+    let op = operation(&d,ty,&b.offsets,&deps)?;
+    dependency(&mut b.offsets,ty)?;
+    let ok = vec_try_reserve(&mut b.nodes,1);
+    if !ok { return None; }
+    vec_push(&mut b.nodes,op);
+    Some(())
+}
+
+pub fn graph(d: &[u8], ty: usize) -> Option<Graph> {
+    let mut b = builder();
+    add(&mut b,&d,ty,64)?;
+    let n = b.nodes.len();
+    if n == 0 || n != b.offsets.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..n { put(&mut out,b"(Graph.push "); }
+    put(&mut out,b"Graph.empty");
+    for i in 0usize..n {
+        if i >= b.nodes.len() { return None; }
+        put(&mut out,b" (");
+        put(&mut out,&b.nodes[i]);
+        put(&mut out,b"))");
+    }
+    let expr = finish(out)?;
+    if expr.len() == 0 { return None; }
+    Some(Graph { count: n, expression: expr })
+}
+
+fn controls(d: &[u8]) -> Option<bool> uses alloc {
+    let types = field(&d,0,b"elements");
+    let count_ty = item(&d,types,9);
+    let mut w = writer();
+    put(&mut w,b"{\"types\":");
+    put_json(&mut w,&d,field(&d,0,b"types"))?;
+    put(&mut w,b",\"test\":{\"Atomic\":");
+    put_json(&mut w,&d,count_ty)?;
+    put(&mut w,b"}}");
+    let atomic = finish(w)?;
+    let mut refined = builder();
+    add(&mut refined,&atomic,field(&atomic,0,b"test"),64)?;
+    if refined.nodes.len() != 3
+        || !equal(&refined.nodes[0],b".leaf .i32")
+        || !equal(&refined.nodes[1],b".refine ⟨0, by decide⟩")
+        || !equal(&refined.nodes[2],b".atomic ⟨0, by decide⟩") { return None; }
+    let node = item(&d,types,5);
+    let decl = nominal(&d,node)?;
+    let fields = field(&d,decl,b"fields");
+    let n = count(&d,fields)?;
+    if n == 0 { return None; }
+    let tail = field(&d,item(&d,fields,n-1),b"ty");
+    let mut rec = writer();
+    put_json(&mut rec,&d,node)?;
+    let recursive = finish(rec)?;
+    let changed = replace_value(&d,tail,&recursive)?;
+    let target = item(&changed,field(&changed,0,b"elements"),5);
+    let mut b = builder();
+    let path = add(&mut b,&changed,target,64);
+    match path {
+        Some(_) => Some(false),
+        None => Some(b.cycle),
+    }
+}
+
+pub fn graph_controls(d: &[u8]) -> bool {
+    if d.len() == 0 { return false; }
+    match controls(&d) { Some(ok) => ok, None => false }
+}

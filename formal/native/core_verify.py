@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import shutil
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
@@ -211,7 +213,7 @@ def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
         # Never run a SAT search in replay. The checked wrapper returns only
         # a refutation matching Lean's freshly bit-blasted goal.
         env.pop("MAKOTO_CORE_CADICAL", None)
-    solver = Path(__file__).with_name("core_lrat.py").resolve()
+    solver = Path(__file__).with_name("core_lrat.sh").resolve()
     print(f"Checking {fqn} at {addr:#x}", flush=True)
     subprocess.run(
         [
@@ -245,7 +247,7 @@ def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
     if callees:
         result["requires_entries"] = ["payload::" + n for n in callees]
     if fqn not in KERNEL:
-        from core_lrat import replay
+        from core_binding import replay
 
         problem, proof = refutation / "problem.cnf", refutation / "refutation.lrat"
         replay(problem, proof)
@@ -254,7 +256,126 @@ def check_one(core, image, fid, addr, body, dest, cadical, archive=None):
     return result
 
 
+def signed_abi(compiler):
+    """Check the two compiled probe entries and replay Makoto's register samples."""
+    from core_binding import run_checker
+    from core_closed import ClosedCalls
+    from core_expr import num
+    from norito import link_library
+
+    fixture = Path(__file__).resolve().parent / "signed_abi/probe"
+    prefix = subprocess.check_output(["lake", "env", "lean", "--print-prefix"], cwd=FORMAL, text=True).strip()
+    with tempfile.TemporaryDirectory(prefix="makoto-signed-abi-") as tmp:
+        d = Path(tmp)
+        shutil.copy2(fixture / "Kamotsu.toml", d)
+        shutil.copytree(fixture / "src", d / "src")
+        data = subprocess.check_output([compiler, "emit-core", d])
+        code = subprocess.check_output([compiler, "emit-c", d])
+        header, table = run_checker("signed_abi", [], [data, code]).split(b"\n", 1)
+        (d / "library.c").write_bytes(code)
+        (d / "probe.c").write_bytes(table)
+        link_library(d, "probe.c", "probe.dylib")
+        core, image = json.loads(data), Image(d / "probe.dylib")
+        records = image.core_entries(core)
+        probes = json.loads(header)
+        names = {probe["name"] for probe in probes}
+        KERNEL.update(names)
+        for probe in probes:
+            i = probe["id"]
+            addr, body = records[i]
+            check_one(core, image, i, addr, body, d, Path(prefix) / "bin/cadical")
+            for raw, accepted in probe["cases"]:
+                terms = Terms()
+                regs = {0: num(raw, 64), -3: ()}
+                calls = ClosedCalls(core, image, terms, names)
+                domain = calls.invoke(addr, regs, lambda r, w: terms.resize(regs[r], w))
+                if domain.literal != int(accepted):
+                    raise ValueError(f"wrong physical ABI for i{probe['bits']} argument {raw:#x}")
+        print("Verified real i8/i16 native callees and closed-call argument domains.")
+
+
+def rejection_controls():
+    """Run verifier processes and file I/O for the Makoto control plans."""
+    from core_binding import encoded, replay, run_checker
+
+    parser = argparse.ArgumentParser(description="Exercise linked, Core and proof-level rejections.")
+    parser.add_argument("--core", required=True, type=Path)
+    parser.add_argument("--object", required=True, type=Path)
+    parser.add_argument("--proof-only", action="store_true", help="Run copy-source and replay checks independently.")
+    args = parser.parse_args(sys.argv[2:])
+    original = args.core.read_bytes()
+
+    def control(mode, *data):
+        return run_checker("core_controls", [mode], data)
+
+    def verdict(kind, label, status, log, published=False):
+        observation = encoded(dict(kind=kind, label=label, status=status, published=published))
+        try:
+            outcome = control("verdict", observation, log)
+        except ValueError as error:
+            raise ValueError(f"{error} for {label}: {log.decode(errors='replace')}") from error
+        print(outcome.decode(), end="", flush=True)
+
+    def observe(command, out, kind, label):
+        result = subprocess.run([*command, "--output", out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        verdict(kind, label, result.returncode, result.stdout, (out / "core-results.json").exists())
+
+    def refusal(action, kind, label):
+        try:
+            action()
+        except ValueError as error:
+            verdict(kind, label, 1, str(error).encode())
+        else:
+            verdict(kind, label, 0, b"")
+
+    with tempfile.TemporaryDirectory(prefix="makoto-native-mutations-") as tmp:
+        d = Path(tmp)
+        verify = [sys.executable, __file__]
+        if not args.proof_only:
+            image = Image(args.object)
+            metadata = image.entry_metadata(json.loads(original))
+            patched, source = d / "mutant.dylib", d / "core.json"
+            for case, data in image.controls("core", metadata):
+                patched.write_bytes(data)
+                source.write_bytes(control("strict", original) if case["strict"] else original)
+                observe([*verify, "--core", source, "--object", patched, "--only", case["name"]],
+                        d / "results", "image", case["label"])
+
+        plan = json.loads(control("plan"))
+        changed = control("destination", original)
+        refusal(lambda: run_checker("copy_loop", [], [changed]), "copy", plan["copy"])
+        verify.extend(["--core", args.core, "--object", args.object, "--only", plan["entry"]])
+        archive = d / "archive"
+        report = archive / "core-results.json"
+        recheck = [*verify, "--replay", report]
+        for command, out in ((verify, archive), (recheck, d / "replayed")):
+            subprocess.run([*command, "--output", out], stdout=subprocess.DEVNULL, check=True)
+        relative, altered = control("archive", report.read_bytes()).split(b"\n", 1)
+        retained = archive / relative.decode()
+        retained.write_bytes(b"")
+        refusal(lambda: replay(retained.with_name("problem.cnf"), retained),
+                "rup-empty", "empty refutation in independent replay")
+        for kind, label in plan["replay"]:
+            if kind == "identity":
+                report.write_bytes(altered)
+            observe(recheck, d / "invalid-replay", kind, label)
+        problem, proof = d / "problem.cnf", d / "proof.lrat"
+        problem.write_bytes(plan["cnf"].encode())
+        proof.write_bytes(plan["proof"].encode())
+        replay(problem, proof)
+        for label, body in plan["invalid"]:
+            proof.write_bytes(body.encode())
+            refusal(lambda: replay(problem, proof), "rup", label)
+
+
 def main():
+    if sys.argv[1:2] == ["--mutations"]:
+        return rejection_controls()
+    if sys.argv[1:2] == ["--signed-abi"]:
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --signed-abi",
+                                         description="Check the Darwin ABI for small signed Makoto integers.")
+        parser.add_argument("--compiler", type=Path, default=ROOT / "target/release/makotoc")
+        return signed_abi(parser.parse_args(sys.argv[2:]).compiler.resolve())
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--core", required=True, type=Path)
     p.add_argument("--object", required=True, type=Path)

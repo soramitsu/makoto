@@ -1,0 +1,69 @@
+use payload::Layout;
+
+/// An owned UTF-8 value. Only this module can replace the validated bytes.
+/// Storage covers the full Makoto array length range. Pass values by reference.
+pub struct Text {
+    bytes: [u8; 65535],
+    used: usize,
+}
+
+/// Construct the empty string.
+pub fn empty() -> Text
+    ensures result == empty_value();
+
+/// Replace the value only after validating the entire input.
+pub fn assign(value: &mut Text, input: &[u8]) -> bool
+    ensures result == (input.len() <= 65535 && simdutf8::accepts(input, 0, input.len()))
+    ensures input.len() <= 65535 && (forall |i in 0..input.len()| input[i] < 128) ==> result
+    ensures input.len() == 2
+        ==> result
+            == ((input[0] < 128 && input[1] < 128)
+                || (194 <= input[0] <= 223 && 128 <= input[1] <= 191))
+    ensures if result {
+        value.used == input.len()
+            && value.used <= value.bytes.len()
+            && value.bytes.subrange(0, value.used) == input
+    } else {
+        value == old(value)
+    };
+
+/// Number of UTF-8 bytes in the value.
+pub fn length(value: &Text) -> usize
+    ensures result == value.used;
+
+/// Write a length and the validated bytes. Failure preserves the destination.
+pub fn write(out: &mut [u8], at: usize, layout: Layout, value: &Text) -> Option<usize>
+    ensures match result {
+        Some(n) => at < n <= out.len()
+            && value.used < n - at
+            && value.used <= value.bytes.len()
+            && payload::wrote(old(out), out, at as int, n as int)
+            && payload::prefix(
+                out,
+                at as int,
+                n - value.used,
+                layout != Layout::Fixed,
+                value.used as int,
+            )
+            && out.subrange(n - value.used, n) == value.bytes.subrange(0, value.used),
+        None => out == old(out)
+            && (value.used > value.bytes.len()
+                || at
+                    + (if layout == Layout::Fixed { 8 } else { payload::groups(value.used as int) })
+                    + value.used
+                    > out.len()),
+    };
+
+/// Specification value of the empty owned string.
+pub spec fn empty_value() -> Text {
+    Text { bytes: [0u8; 65535], used: 0 }
+}
+
+example empty() == empty_value();
+example empty() != Text { bytes: [0u8; 65535], used: 1 };
+example length(empty_value()) == 0;
+example length(empty_value()) != 1;
+example assign(empty_value() => empty_value(), []) == true;
+example assign(empty_value() => empty_value(), [65]) != true;
+example write([1] => [0], 0, Layout::Compact, empty_value()) == Some(1);
+example write([1] => [1], 0, Layout::Compact, empty_value()) != Some(0);

@@ -13,7 +13,9 @@ run_library() {
     cmp "$work/pin" "$work/lock"
     "$bin/makoto-package" locked "$package" "$work/pin" > "$work/input"
     "$bin/makoto-package" build-locked "$package" "$work/pin" > "$work/ordinary.c"
-    "$bin/makoto-checked" < "$work/input" > "$work/checked.c"
+    "$bin/makoto-package" build-checked-locked "$package" "$work/pin" > "$work/checked.c"
+    "$bin/makoto-checked" < "$work/input" > "$work/standalone.c"
+    cmp "$work/checked.c" "$work/standalone.c"
     for mode in ordinary checked; do
         if [ "$1" = flate2 ] && [ "$mode" = checked ]; then
             test "$(grep -c '^m_bool admitted=1;' "$work/checked.c")" -eq 31

@@ -11,7 +11,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_lrat import replay as check_lrat
+from core_binding import replay as check_lrat
 from flow import PIN, linkage, signed, words
 from macho import Image, require
 from norito import sha, write_json

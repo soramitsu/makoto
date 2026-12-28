@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
+from functools import lru_cache
 
 import data_static as static
 
@@ -23,7 +25,7 @@ PRELUDE = "formal/lean/Makoto/Prelude.lean"      # part of the Ukehi sources
 @dataclass(frozen=True)
 class Packet:
     """One set of modules with its programs and controls."""
-    driver: str
+    controls: str
     modules: tuple
     before: tuple        # the packets whose modules these import
     vm: str
@@ -40,10 +42,46 @@ class Packet:
     older: object = dict # further modules that these import
 
 
-def space(name):
-    """The namespace of a module."""
-    text = (HERE/(name+".lean")).read_text()
-    return re.search(r"^namespace (\S+)",text,re.M)[1]+"."
+FAMILIES = ("values", "loans", "slices", "vectors")
+PLANNER = HERE / "data_cases"
+
+
+@lru_cache(maxsize=1)
+def build():
+    folder = tempfile.TemporaryDirectory(prefix="s1-data-")
+    subprocess.run(["sh", PLANNER / "build.sh", folder.name], check=True)
+    return folder
+
+
+def native(mode, family, label=None, data=None):
+    driver = os.environ.get("S1_DATA_DRIVER") or Path(build().name) / "target/debug/s1_data_cases"
+    args = [driver, mode, family, PLANNER / "plans.json"]
+    with tempfile.TemporaryDirectory(prefix="s1-input-") as tmp:
+        if data is not None:
+            path = Path(tmp) / "input"
+            path.write_bytes(data)
+            args.extend([label, path])
+        proc = subprocess.run(args, capture_output=True)
+    if proc.returncode:
+        raise ValueError(f"{family} {mode} {label or ''} failed: {proc.stderr[-1200:]!r}")
+    return proc.stdout
+
+
+def packet_for(family):
+    """Prepare only the chain of comparison packets needed for this replay."""
+    before = ()
+    for key in FAMILIES:
+        cfg = json.loads(native("plan", key))
+        extra = dict
+        if key in ("slices", "vectors"):
+            import data_goal as goal
+            extra = lambda: {**goal.parents(), **goal.sources()}
+        packet = Packet(before=before, older=extra, **cfg)
+        check(packet.family == key and control_digest(packet) == packet.controls, "changed controls for "+key)
+        if key == family:
+            return packet
+        before += (packet,)
+    raise ValueError("unknown comparison family")
 
 
 def sources(packet):
@@ -89,11 +127,15 @@ def production(packet):
     return used | {str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in sorted(extra)}
 
 
-def inputs(packet, new, old):
+def control_digest(packet):
     controls = [packet.family,packet.batches,packet.proofs,packet.runs,sorted(packet.observations),packet.ours,packet.together]
+    return digest(json.dumps(controls,sort_keys=True).encode())
+
+
+def inputs(packet, new, old):
     return dict(lean=machine.digests(new),parents=machine.digests(old),audit=digest(audit(new).encode()),
                 exercise=digest((HERE/packet.vm).read_bytes()),harness={name:digest((HERE/name).read_bytes()) for name in harnesses(packet)},
-                rust=production(packet),controls=digest(json.dumps(controls,sort_keys=True).encode()))
+                rust=production(packet),controls=control_digest(packet))
 
 
 def first_user(program):
@@ -226,9 +268,8 @@ def generate(packet, work):
     target = tree/VALIDATOR
     text = target.read_text()
     before = {p.name for p in (work/"generated").glob("case_*.accepted.seen")}
-    for label,(old,new,cases) in packet.runs.items():
-        check(text.count(old) == 1,"mutation site changed: "+label)
-        target.write_text(text.replace(old,new))
+    for label,(_,_,cases) in packet.runs.items():
+        target.write_bytes(native("validator",packet.family,label,text.encode()))
         everything = work/"scratch"/label
         run(everything,0)
         target.write_text(text)
@@ -241,11 +282,11 @@ def generate(packet, work):
                 shutil.copyfile(everything/f"case_{case}.accepted{ext}",folder/f"case_{case}.accepted{ext}")
         shutil.rmtree(everything)
         print("Ran changed validator",label,flush=True)
-    for label,(case,change) in packet.observations.items():
+    for label,(case,*_) in packet.observations.items():
         name = f"case_{case}.accepted"
         parts = [".json",".seen",*([".duty"] if packet.goals else [])]
-        program, *seen = (json.loads((work/"generated"/(name+ext)).read_bytes()) for ext in parts)
-        change(program,*seen)
+        records = [json.loads((work/"generated"/(name+ext)).read_bytes()) for ext in parts]
+        program, *seen = json.loads(native("record",packet.family,label,rust.canonical(records)))
         folder = work/"changed"/label
         folder.mkdir()
         (folder/(name+".json")).write_bytes(rust.canonical(program))
@@ -267,7 +308,7 @@ def contrast(packet, work, tree):
         check(ill,"no ill-formed run with "+label)
         lines.append(f"Changed validator {label}: Rust alone accepts {len(theirs)} functions."
                      f" Ill-formed runs in {', '.join(ill)}.")
-    for label,(case,_) in packet.observations.items():
+    for label,(case,*_) in packet.observations.items():
         r = full.lean(tree,["--run",packet.vm,str(work/"changed"/label)])
         found = re.search(rf"case_{case}\S* ((group \d+ row \d+: Rust|Ukehi emits) .+, Lean .+|has another record)",r.stdout)
         check(r.returncode != 0 and found,"accepted changed "+label+r.stdout[-900:])
@@ -288,19 +329,19 @@ def between(texts, first, last):
 
 
 def reject(packet, work, tree, texts, label):
-    first, old, changed, last, theorem = packet.proofs[label]
-    check(texts[first].count(old) == 1,"mutation site changed: "+label)
+    first, _, _, last, theorem = packet.proofs[label]
     folder = work/"proofs"/label
     folder.mkdir(parents=True)
-    altered = texts | {first:texts[first].replace(old,changed)}
+    altered = texts | {first:native("proof",packet.family,label,texts[first].encode()).decode()}
     chain = between(texts,first,last)
     check(chain[0] == first and chain[-1] == last,"wrong rebuild order")
     for name in chain[:-1]:
         (folder/(name+".lean")).write_text(altered[name])
         r = full.lean(tree,["-o",name+".olean",name+".lean"],[folder])
         check(r.returncode == 0,f"{label} failed early in {name}\n{r.stdout[-1800:]}")
-    begin, end, text = static.statement(altered[last],theorem)
-    (folder/(last+".lean")).write_text(text+"end "+space(last).rstrip(".")+"\n")
+    bounds, text = native("candidate",packet.family,label,altered[last].encode()).split(b"\n",1)
+    begin, end = map(int,bounds.split())
+    (folder/(last+".lean")).write_bytes(text)
     r = full.lean(tree,[last+".lean"],[folder])
     errors = [int(x) for x in re.findall(re.escape(last)+r"\.lean:(\d+):\d+: error",r.stdout)]
     check(r.returncode != 0 and errors and all(begin <= x <= end for x in errors),
@@ -377,88 +418,15 @@ def rerun(packet, work, jobs, new, old, info):
     check(digest(raw) == packet.pin,"different report")
 
 
-# A changed definition, and the theorem that must be the first to fail.
-FRAME, CHECK, RUN, SAFE = "DataCallFrame", "DataCallCheck", "DataCallRun", "DataCallSafe"
-PROOFS = {
-    "CopiedArgument": (FRAME,"{s.live with store := t} :: s.saved,s.room-1","s.live :: s.saved,s.room-1",
-                       "DataCallConserve","callKept"),
-    "KeptLocals": (FRAME,"require ((seen s.live.views 0 r.locals).isEmpty && v.live","require (v.live",
-                   "DataCallConserve","answerKept"),
-    "ForgottenDrops": (FRAME,"{w with retired := r.retired ++ w.retired}","w","DataCallConserve","answerKept"),
-    "FreeCall": (FRAME,"require (decide (0 < s.room)) .limit","require true .limit",RUN,"callStack"),
-    "KeptRoom": (FRAME,":: s.saved,s.room-1⟩}",":: s.saved,s.room⟩}",RUN,"callStack"),
-    "LostLevel": (FRAME,"rest,s.room+1⟩}","rest,s.room⟩}",RUN,"answerStack"),
-    "OpenReturn": (CHECK,"| _ => !st.may l || plain p d.ty","| _ => true || !st.may l || plain p d.ty",
-                   "DataCallStep","leaves"),
-    "LostResult": (CHECK,"    guard (t = .Unit)\n    return st","    return st","DataCallStep","delivers"),
-    "OtherResult": (CHECK,".contains l)\n    bind p f st l t\n",".contains l)\n    bind p f st l d.ty\n","DataCallStep","delivered"),
-    "NoBody": (CHECK,"guard ((g.body.isSome ∨ native p g) ∧ ghosts.isEmpty)","guard (ghosts.isEmpty)","DataCallStep","serves"),
-    "OtherReturn": (CHECK,"guard (t = f.ret ∧ f.ret ≠ .Unit ∧ leave p f u)","guard (f.ret ≠ .Unit ∧ leave p f u)",
-                    "DataCallFlow","returns"),
-    "OneFunction": (CHECK,"p.fns.all fun f => f.body.isNone || function r p f",
-                    "p.fns.any fun f => f.body.isNone || function r p f",SAFE,"checkedAll"),
-    "HeldSlice": ("DataStaticCheck","(st.may l = false ∨ plain p t) ∧ !sliced p t)","(st.may l = false ∨ plain p t) ∧ (!sliced p t || true))",
-                  "DataCallStep","boundFlat"),
-    "AnyValue": (CHECK,"∧ ts = (g.locals.take g.params.length).map (·.ty) ∧","∧",SAFE,"valuesLend"),
-    "AnyMode": (CHECK,"guard (g.params.all (fun q => decide (q.mode = .Value)) ∧ ts","guard (ts",SAFE,"valuesLend"),
-}
-
-# A changed validator, and the programs that only it accepts.
-OPEN = """if st.maybe(l) && self.owning(&d.ty) {
-                        let n = self.lname(l);
-                        let what"""
-RUNS = {
-    "CopiedArgument": ("""if let Some(t) = self.operand(s, o, st) {
-                        self.mismatch(s, &format!("argument {k}")""","""if let Some(t) = self.operand(s, o, &mut st.clone()) {
-                        self.mismatch(s, &format!("argument {k}")""",["dropped_after","loop_consumes"]),
-    "AnyArgument": ('&format!("argument {k}"), &t, &formal','&format!("argument {k}"), &t, &t',["wrong_type"]),
-    "LostResult": ("""(None, false) => self.serr(E_EXEC_TYPING, s, format!("{} returns a value but the call has no destination", target.name)),""",
-                   "(None, false) => {}",["result_lost"]),
-    "OpenReturn": (OPEN,OPEN.replace("if st","if false && st"),["callee_leaks"]),
-}
-
-
-def answer(program, seen):
-    seen[0][4][0][1][1][1] = "12"
-
-
-def steps(program, seen):
-    seen[0][4][1][2] += 1
-
-
-def depth(program, seen):
-    seen[0][1] += 1
-
-
-def exchange(program, seen):
-    """The two boxes in the other order."""
-    main = next(f for f in program["fns"] if f["body"] is not None)
-    main["body"][0]["kind"]["Call"]["args"].reverse()
-
-
-VALUES = Packet(
-    driver="data_call.py",
-    modules=tuple("DataCall"+name for name in "Heap Native Frame Conserve Keep Run Check Step Flow Safe Instance Trace".split()),
-    before=(),
-    vm="DataCallVM.lean",
-    family="values",
-    batches=100,
-    proofs=PROOFS,
-    runs=RUNS,
-    observations={"OtherAnswer":("in_order",answer),"OtherCount":("deep_7",steps),"OtherDepth":("deep_7",depth),
-                  "OtherOrder":("in_order",exchange)},
-    ours={"case_total_caller":"E0926"},
-    together={"case_mutual":"E0910"},
-    pin="72acf2c80cc2b332a6070dd003afad4dbbade0b5fdb1d8f4e0d412516e2cb917")
-
-
-def main(packet, purpose):
-    parser = argparse.ArgumentParser(description=purpose)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--family",choices=FAMILIES,default="values")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--work",type=Path,help="new folder for a complete run")
     mode.add_argument("--archive",type=Path,help="folder of an earlier complete run")
     parser.add_argument("--jobs",type=int,default=2,choices=(1,2))
     args = parser.parse_args()
+    packet = packet_for(args.family)
     new, old = sources(packet), parents(packet)
     info = inputs(packet,new,old)
     if args.archive:
@@ -472,4 +440,4 @@ def main(packet, purpose):
 
 
 if __name__ == "__main__":
-    main(VALUES,__doc__)
+    main()

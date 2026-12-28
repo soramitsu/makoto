@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 
-import data_prefix as prefix
 import raw_data as data
 
 control, rust, machine, check, digest = data.control, data.rust, data.machine, data.check, data.digest
@@ -27,8 +26,9 @@ def sources():
 
 def parents(new):
     """The older modules that the new ones import."""
-    old = {**control.sources(),**data.sources(),
-           **{name:(HERE/(name+".lean")).read_text() for name in prefix.MODULES}}
+    plan = (HERE/"data_cases/prefix.plan").read_text().splitlines()
+    old = {**control.sources(), **data.sources(),
+           **{name:(HERE/path).read_text() for _,kind,name,path in map(str.split,plan) if kind=="new"}}
     used = machine.closure({**old,**new},list(new))
     return {name:text for name,text in used.items() if name not in new}
 

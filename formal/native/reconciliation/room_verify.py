@@ -12,11 +12,10 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (carry_run, compare_batches, pay_verify, room_arm, room_core, room_iteration,
+    from . import (carry_run, pay_verify, room_arm, room_core, room_iteration,
                    room_run, source, verify)
 else:
     import carry_run
-    import compare_batches
     import pay_verify
     import room_arm
     import room_core
@@ -45,7 +44,7 @@ def generate(base, carry, payment, root, out, objdump=None):
     source.expect("linked function", entry["instructions"], 290)
     report = {"manifest_sha256": mixes.digest(root / "manifest.json"),
               "core": record, "entry": entry, "iteration": paths}
-    compare_batches.check_driver(root, report, out)
+    verify.check_driver(root, report, out)
     for name in ("Headroom", "RoomBridge", "RoomEntryControls", "RoomExecution",
                  "RoomMemory", "RoomWriteback", "RoomReturns", "RoomTrace", "RoomStores",
                  "RoomComplete", "RoomLedger"):
@@ -72,7 +71,7 @@ def main():
         work = Path(tmp)
         inputs = freeze(args.base, args.carry, args.payment, args.archive, args.tools, work)
         names, report = prepare(*inputs, out, work, args.objdump)
-    report["modules"] = compare_batches.build(names, out, args.lean_bin.absolute())
+    report["modules"] = verify.prove_modules(names, out, args.lean_bin.absolute())
     for name, digest in report["source"].items():
         source.expect("generated file " + name, mixes.digest(out / name), digest)
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

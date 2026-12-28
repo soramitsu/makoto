@@ -1,0 +1,2397 @@
+use std::big_bits::bit_length;
+use guards::possibilities;
+use names::encode;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::integer_literal::unsigned;
+use std::bytes::concat;
+use std::bytes::ascii_lowercase;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::decimal::digits;
+use std::byte_fields::identifier;
+use std::json_pool::size;
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::array;
+use std::json_pool::encoded;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::integer;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_pool::tagged;
+use std::json_pool::text;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_string::decode;
+use std::decimal::canonical_u64;
+use std::signed_decimal::parse_integer;
+use std::byte_fields::word;
+
+fn push(v: &mut Vec<usize>, x: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,x);
+    Some(())
+}
+
+fn append(v: &mut Vec<usize>, slice: &[usize]) -> Option<()> uses alloc {
+    for j in 0usize..slice.len() { push(&mut v,slice[j])?; }
+    Some(())
+}
+
+fn children(t: &Table, id: usize, start: usize) -> Option<Vec<usize>> uses alloc {
+    let n = length(&t,id)?;
+    if start > n { return None; }
+    let mut xs: Vec<usize> = vec_new();
+    for j in start..n { push(&mut xs,get(&t,id,j)?)?; }
+    Some(xs)
+}
+
+fn one(t: &mut Table, op: &[u8], a: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    tagged(&mut t,&op,&args)
+}
+
+fn two(t: &mut Table, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    tagged(&mut t,&op,&args)
+}
+
+fn three(t: &mut Table, op: &[u8], a: usize, b: usize, c: usize) -> Option<usize> uses alloc {
+    let args = [a,b,c];
+    tagged(&mut t,&op,&args)
+}
+
+fn pair(t: &mut Table, a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    array(&mut t,&args)
+}
+
+fn sole(t: &mut Table, x: usize) -> Option<usize> uses alloc {
+    let args = [x];
+    array(&mut t,&args)
+}
+
+fn name(t: &Table, id: usize) -> Option<Vec<u8>> uses alloc {
+    let bytes = encoded(&t,id)?;
+    decode(&bytes)
+}
+
+fn key(t: &Table, id: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    name(&t,get(&t,id,j)?)
+}
+
+fn is(t: &Table, id: usize, want: &[u8]) -> bool uses alloc {
+    match name(&t,id) { Some(bytes) => equal(&bytes,&want), None => false, }
+}
+
+fn num(t: &Table, id: usize) -> Option<BigInt> uses alloc {
+    let bytes = encoded(&t,id)?;
+    parse_integer(&bytes)
+}
+
+fn natural(t: &Table, id: usize) -> Option<usize> uses alloc {
+    let bytes = encoded(&t,id)?;
+    Some(canonical_u64(&bytes)? as usize)
+}
+
+fn equals(t: &Table, id: usize, n: BigInt) -> bool uses alloc {
+    match num(&t,id) { Some(v) => v == n, None => false, }
+}
+
+fn among(x: &[u8], words: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < words.len() decreases words.len()-i {
+        let span = match word(&words,i) { Some(s) => s, None => { return false; }, };
+        if equal(&x,&words[span.start..span.end]) { return true; }
+        i = span.next;
+    }
+    false
+}
+
+// Flatten only left-nested connectives. The two operators preserve
+// evaluation order and the right operand remains short-circuited.
+fn logical(t: &mut Table, op: &[u8], a: usize, b: usize, fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    if has_tag(&t,a,&op) {
+        let lhs = get(&t,a,1)?;
+        let rhs = get(&t,a,2)?;
+        let rest = logical(&mut t,&op,rhs,b,fuel-1)?;
+        return logical(&mut t,&op,lhs,rest,fuel-1);
+    }
+    two(&mut t,&op,a,b)
+}
+
+fn select(t: &mut Table, guard: usize, a: usize, b: usize) -> Option<usize> uses alloc {
+    if a == b || is(&t,guard,b"true") { return Some(a); }
+    if is(&t,guard,b"false") { return Some(b); }
+    if is(&t,b,b"false") {
+        if is(&t,a,b"true") { return Some(guard); }
+        return logical(&mut t,b"andThen",guard,a,512);
+    }
+    if is(&t,a,b"true") { return logical(&mut t,b"orElse",guard,b,512); }
+    if is(&t,a,b"false") && is(&t,b,b"true") { return one(&mut t,b"not",guard); }
+    three(&mut t,b"ite",guard,a,b)
+}
+
+fn arithmetic(t: &mut Table, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    if equal(&op,b"+") && equals(&t,a,0) { return Some(b); }
+    if among(&op,b"+ -") && equals(&t,b,0) { return Some(a); }
+    if equal(&op,b"*") && equals(&t,a,1) { return Some(b); }
+    if equal(&op,b"*") && equals(&t,b,1) { return Some(a); }
+    match num(&t,a) {
+        Some(x) => match num(&t,b) {
+            Some(y) => {
+                if equal(&op,b"+") { return integer(&mut t,x+y); }
+                if equal(&op,b"-") { return integer(&mut t,x-y); }
+                if equal(&op,b"*") { return integer(&mut t,x*y); }
+                if y > 0 {
+                    let rem = x % y;
+                    let r = if rem < 0 { rem+y } else { rem };
+                    if equal(&op,b"DIV") { return integer(&mut t,(x-r)/y); }
+                    if equal(&op,b"MOD") { return integer(&mut t,r); }
+                }
+            },
+            None => (),
+        },
+        None => (),
+    }
+    two(&mut t,&op,a,b)
+}
+
+fn mask(t: &mut Table, a: usize, b: usize) -> Option<usize> uses alloc {
+    if equals(&t,b,1) && has_tag(&t,a,b"not_vec") {
+        let v = get(&t,a,1)?;
+        return one(&mut t,b"not_vec",v);
+    }
+    if has_tag(&t,b,b">>") {
+        let v = get(&t,b,1)?;
+        let i = get(&t,b,2)?;
+        if equals(&t,a,1) { return three(&mut t,b"slice",v,i,i); }
+        match num(&t,a) {
+            Some(n) => {
+                if n > 0 && (n & (n+1)) == 0 {
+                    match num(&t,i) {
+                        Some(start) => {
+                            let bits = bit_length(n as BigUint);
+                            let last = integer(&mut t,start+bits as BigInt-1)?;
+                            return three(&mut t,b"slice",v,last,i);
+                        },
+                        None => (),
+                    }
+                }
+            },
+            None => (),
+        }
+    }
+    two(&mut t,b"&",a,b)
+}
+
+// These are exactly the value identities used by both readers. A term
+// left symbolic here is still compared, including its operands and order.
+fn term(t: &mut Table, op: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if equal(&op,b"ite") {
+        if args.len() != 3 { return None; }
+        return select(&mut t,args[0],args[1],args[2]);
+    }
+    if equal(&op,b"not_bool") { return tagged(&mut t,b"not",&args); }
+    if args.len() == 0 { return tagged(&mut t,&op,&args); }
+    let a = args[0];
+    if args.len() == 2 {
+        let b = args[1];
+        if among(&op,b"+ - * DIV MOD") { return arithmetic(&mut t,&op,a,b); }
+        if among(&op,b"andThen orElse") { return logical(&mut t,&op,a,b,512); }
+        if equal(&op,b"&") { return mask(&mut t,a,b); }
+        if equal(&op,b"<<") && equals(&t,a,1) && equals(&t,b,64) {
+            return integer(&mut t,18446744073709551616);
+        }
+        if equal(&op,b"FPZero") && equals(&t,a,0)
+            && (equals(&t,b,16) || equals(&t,b,32) || equals(&t,b,64)) { return Some(a); }
+        if equal(&op,b"ZeroExtend") && equals(&t,a,0) { return Some(a); }
+        if among(&op,b"ZeroExtend safe_rshift") {
+            match num(&t,a) {
+                Some(x) => match num(&t,b) {
+                    Some(y) => {
+                        if equal(&op,b"safe_rshift") {
+                            if y >= 0 && y <= 64 { return integer(&mut t,x >> (y as u32)); }
+                        } else {
+                            let width = if y > 64 { 64u32 } else if y < 0 { 0u32 } else { y as u32 };
+                            if x >= 0 && x < (1BigInt << width) { return Some(a); }
+                        }
+                    },
+                    None => (),
+                },
+                None => (),
+            }
+        }
+    }
+    if equal(&op,b"slice") && args.len() == 3 && equals(&t,a,0)
+        && equals(&t,args[1],127) && equals(&t,args[2],0) {
+        let width = integer(&mut t,128)?;
+        return one(&mut t,b"Zeros",width);
+    }
+    if among(&op,b"neg UInt Bit Zeros undef __UNKNOWN_bits") {
+        match num(&t,a) {
+            Some(x) => {
+                if equal(&op,b"neg") { return integer(&mut t,-x); }
+                if equal(&op,b"UInt") && x >= 0 { return Some(a); }
+                if equal(&op,b"Bit") && (x == 0 || x == 1) { return Some(a); }
+                if among(&op,b"Zeros undef __UNKNOWN_bits") {
+                    if x > 0 && x <= 64 { return integer(&mut t,0); }
+                    if !equal(&op,b"Zeros") {
+                        if x == 128 || x == 256 { return one(&mut t,b"Zeros",a); }
+                        return tagged(&mut t,b"undef",&args);
+                    }
+                }
+            },
+            None => (),
+        }
+    }
+    tagged(&mut t,&op,&args)
+}
+
+// Start with observed values, then transitively include each live cell's
+// initial and successor terms. Discovery order is the canonical numbering.
+struct Choices {
+    loops: Vec<usize>,
+    live: Vec<Vec<usize>>,
+    pending: Vec<[usize;2]>,
+}
+
+fn position(xs: &[usize], x: usize) -> Option<usize> {
+    for i in 0usize..xs.len() { if xs[i] == x { return Some(i); } }
+    None
+}
+
+fn discover(t: &Table, q: &mut Choices, id: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(k) => k, None => { return Some(()); }, };
+    if n == 0 { return Some(()); }
+    if has_tag(&t,id,b"carry") || has_tag(&t,id,b"exit") {
+        let frame = natural(&t,get(&t,id,1)?)?;
+        let index = natural(&t,get(&t,id,2)?)?;
+        if frame >= q.live.len() { return None; }
+        match position(&q.live[frame],index) {
+            Some(_) => (),
+            None => {
+                push(&mut q.live[frame],index)?;
+                let room = vec_try_reserve(&mut q.pending,1);
+                if !room { return None; }
+                vec_push(&mut q.pending,[frame,index]);
+            },
+        }
+        return Some(());
+    }
+    let header = has_tag(&t,id,b"loop");
+    if header {
+        let frame = natural(&t,get(&t,id,1)?)?;
+        if frame >= q.loops.len() || n != 8 { return None; }
+        q.loops[frame] = id;
+    }
+    for i in 0usize..n {
+        if !header || i == 2 || i == 3 || i == 4 || i == 6 {
+            discover(&t,&mut q,get(&t,id,i)?,fuel-1)?;
+        }
+    }
+    Some(())
+}
+
+fn renumber(t: &mut Table, q: &Choices, id: usize, fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(k) => k, None => { return Some(id); }, };
+    if n == 0 { return Some(id); }
+    if has_tag(&t,id,b"carry") || has_tag(&t,id,b"exit") {
+        let op = key(&t,id,0)?;
+        let f = get(&t,id,1)?;
+        let frame = natural(&t,f)?;
+        let prior = natural(&t,get(&t,id,2)?)?;
+        if frame >= q.live.len() { return None; }
+        let j = position(&q.live[frame],prior)?;
+        let dest = integer(&mut t,j as BigInt)?;
+        return two(&mut t,&op,f,dest);
+    }
+    let header = has_tag(&t,id,b"loop");
+    let mut args: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let x = get(&t,id,i)?;
+        if header && (i == 5 || i == 7) {
+            let frame = natural(&t,get(&t,id,1)?)?;
+            if frame >= q.live.len() { return None; }
+            let mut cells: Vec<usize> = vec_new();
+            for k in 0usize..q.live[frame].len() {
+                if k >= q.live[frame].len() { return None; }
+                let prior = get(&t,x,q.live[frame][k])?;
+                let value = renumber(&mut t,&q,prior,fuel-1)?;
+                push(&mut cells,value)?;
+            }
+            let updated = array(&mut t,&cells)?;
+            push(&mut args,updated)?;
+        } else {
+            let updated = renumber(&mut t,&q,x,fuel-1)?;
+            push(&mut args,updated)?;
+        }
+    }
+    array(&mut t,&args)
+}
+
+fn normalize(t: &mut Table, trace: usize, frames: usize) -> Option<usize> uses alloc {
+    let mut q = Choices { loops: vec_new(), live: vec_new(), pending: vec_new() };
+    for i in 0usize..frames {
+        push(&mut q.loops,usize::MAX)?;
+        let room = vec_try_reserve(&mut q.live,1);
+        if !room { return None; }
+        let cells: Vec<usize> = vec_new();
+        vec_push(&mut q.live,cells);
+    }
+    discover(&t,&mut q,trace,512)?;
+    // Every new queue entry requires at least one distinct carry/exit
+    // term. Discovery only visits terms already in the table.
+    let limit = size(&t);
+    for i in 0usize..limit {
+        if i >= q.pending.len() { break; }
+        let f = q.pending[i][0];
+        let j = q.pending[i][1];
+        if f >= q.loops.len() { return None; }
+        let node = q.loops[f];
+        let init = get(&t,get(&t,node,5)?,j)?;
+        let end = get(&t,get(&t,node,7)?,j)?;
+        discover(&t,&mut q,init,512)?;
+        discover(&t,&mut q,end,512)?;
+    }
+    if q.pending.len() > limit { return None; }
+    renumber(&mut t,&q,trace,512)
+}
+
+struct Vocabulary {
+    events: Pool,
+    stores: Pool,
+}
+
+// Each child sees the parent's bindings but has a private action trace.
+// Reply numbers, loop frames and conversion visits span both child arms.
+struct Frame {
+    values: Vec<usize>,
+    out: Vec<usize>,
+}
+
+struct Machine {
+    c: bool,
+    t: Table,
+    sig: Vec<u8>,
+    params: usize,
+    finite: usize,
+    names: Pool,
+    units: Vec<usize>,
+    widths: Vec<usize>,
+    frames: usize,
+    replies: Vec<usize>,
+    casts: Vec<usize>,
+    wraps: Vec<usize>,
+    narrow: Vec<usize>,
+    assumptions: Vec<usize>,
+    guards: usize,
+    visited: Vec<usize>,
+    unit: usize,
+    yes: usize,
+    no: usize,
+    empty: usize,
+    zero: usize,
+    single: usize,
+}
+
+fn in_set(p: &Pool, x: &[u8]) -> bool {
+    match locate(&p,&x) { Some(_) => true, None => false, }
+}
+
+fn contains(s: &[u8], sub: &[u8]) -> bool {
+    find(&s,&sub,0) < s.len()
+}
+
+fn set(doc: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let mut names = pool();
+    let rows = array_offsets(&doc,pos)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = string(&doc,rows[i])?;
+        let id = intern(&mut names,&k)?;
+        if id != i { return None; }
+    }
+    Some(names)
+}
+
+fn input(t: &mut Table, doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let limit = end(&doc,pos);
+    if limit <= pos || limit > doc.len() { return None; }
+    load(&mut t,&doc[pos..limit])
+}
+
+fn machine(doc: &[u8], sig: usize, c: bool) -> Option<Machine> uses alloc {
+    let mut t = table();
+    let unit = text(&mut t,b"UNIT")?;
+    let yes = text(&mut t,b"true")?;
+    let no = text(&mut t,b"false")?;
+    let empty = load(&mut t,b"[]")?;
+    let zero = integer(&mut t,0)?;
+    let single = integer(&mut t,1)?;
+    let label = string(&doc,field(&doc,sig,b"name"))?;
+    let params = input(&mut t,&doc,field(&doc,sig,b"parameters"))?;
+    let finite = input(&mut t,&doc,field(&doc,sig,b"finite"))?;
+    Some(Machine { c: c, t: t, sig: label, params: params, finite: finite, names: pool(),
+        units: vec_new(), widths: vec_new(), frames: 0, replies: vec_new(),
+        casts: vec_new(), wraps: vec_new(), narrow: vec_new(), assumptions: vec_new(),
+        guards: empty, visited: vec_new(), unit: unit, yes: yes, no: no,
+        empty: empty, zero: zero, single: single })
+}
+
+fn fork(env: &Frame) -> Option<Frame> uses alloc {
+    let mut values: Vec<usize> = vec_new();
+    append(&mut values,&env.values)?;
+    Some(Frame { values: values, out: vec_new() })
+}
+
+fn assign(values: &mut Vec<usize>, x: usize, id: usize) -> Option<()> uses alloc {
+    if x == usize::MAX { return None; }
+    let start = values.len();
+    if start < x { for j in start..x { push(&mut values,usize::MAX)?; } }
+    if x == values.len() { return push(&mut values,id); }
+    if x >= values.len() { return None; }
+    values[x] = id;
+    Some(())
+}
+
+fn bind(m: &mut Machine, env: &mut Frame, k: &[u8], id: usize) -> Option<()> uses alloc {
+    let x = intern(&mut m.names,&k)?;
+    assign(&mut env.values,x,id)
+}
+
+fn value(values: &[usize], x: usize) -> usize {
+    if x >= values.len() { return usize::MAX; }
+    values[x]
+}
+
+fn lookup(m: &Machine, env: &Frame, k: &[u8]) -> usize {
+    match locate(&m.names,&k) {
+        Some(x) => value(&env.values,x),
+        None => usize::MAX,
+    }
+}
+
+fn initialize(m: &mut Machine) -> Option<Frame> uses alloc {
+    let mut env = Frame { values: vec_new(), out: vec_new() };
+    let n = length(&m.t,m.params)?;
+    let column = if m.c { 1usize } else { 0usize };
+    for i in 0usize..n {
+        let row = get(&m.t,m.params,i)?;
+        let k = key(&m.t,row,column)?;
+        let index = integer(&mut m.t,i as BigInt)?;
+        let arg = one(&mut m.t,b"arg",index)?;
+        bind(&mut m,&mut env,&k,arg)?;
+    }
+    Some(env)
+}
+
+// Give each physical narrowing its own ordinal, including repeated
+// subtrees. A guard evaluated twice still visits the same physical call.
+fn mark(t: &mut Table, visits: &mut Vec<usize>, id: usize, fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(k) => k, None => { return Some(id); }, };
+    let mut args: Vec<usize> = vec_new();
+    let mut changed = false;
+    for i in 0usize..n {
+        let child = get(&t,id,i)?;
+        let x = mark(&mut t,&mut visits,child,fuel-1)?;
+        if x != child { changed = true; }
+        push(&mut args,x)?;
+    }
+    if has_tag(&t,id,b"call") {
+        if n != 3 { return None; }
+        if is(&t,get(&t,id,1)?,b"CONVERT_OF:mach_int:sail_int") {
+            let index = integer(&mut t,visits.len() as BigInt)?;
+            push(&mut visits,0)?;
+            push(&mut args,index)?;
+            changed = true;
+        }
+    }
+    if !changed { return Some(id); }
+    array(&mut t,&args)
+}
+
+fn observe(m: &mut Machine, index: usize, seen: usize) -> Option<()> uses alloc {
+    if index >= m.visited.len() { return None; }
+    m.visited[index] = 1;
+    if m.guards != m.empty {
+        let at = integer(&mut m.t,m.narrow.len() as BigInt)?;
+        let guards = m.guards;
+        let note = pair(&mut m.t,at,guards)?;
+        push(&mut m.assumptions,note)?;
+    }
+    push(&mut m.narrow,seen)
+}
+
+fn request(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary, k: &[u8], args: &[usize])
+    -> Option<usize> uses alloc
+{
+    if !in_set(&vocab.events,&k) { return None; }
+    let n = integer(&mut m.t,m.replies.len() as BigInt)?;
+    let label = text(&mut m.t,&k)?;
+    let values = array(&mut m.t,&args)?;
+    let event = three(&mut m.t,b"call",n,label,values)?;
+    push(&mut env.out,event)?;
+    push(&mut m.replies,event)?;
+    one(&mut m.t,b"reply",n)
+}
+
+fn write(m: &mut Machine, env: &mut Frame, k: &[u8], v: usize) -> Option<()> uses alloc {
+    let label = text(&mut m.t,&k)?;
+    let event = two(&mut m.t,b"write",label,v)?;
+    push(&mut env.out,event)
+}
+
+fn read_event(m: &mut Machine, env: &mut Frame, label: &[u8], track: bool)
+    -> Option<usize> uses alloc
+{
+    let n = integer(&mut m.t,m.replies.len() as BigInt)?;
+    let loc = text(&mut m.t,&label)?;
+    let event = two(&mut m.t,b"read",n,loc)?;
+    push(&mut env.out,event)?;
+    push(&mut m.replies,if track { event } else { usize::MAX })?;
+    one(&mut m.t,b"reply",n)
+}
+
+fn belongs(k: &[u8], prefixes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < prefixes.len() decreases prefixes.len()-i {
+        let span = match word(&prefixes,i) { Some(s) => s, None => { return false; }, };
+        if starts_with(&k,&prefixes[span.start..span.end]) { return true; }
+        i = span.next;
+    }
+    false
+}
+
+fn enum_name(k: &[u8]) -> bool {
+    among(&k,b"AArch32_NonDebugState AArch32_DebugState")
+        || belongs(&k,b"ReduceOp_ AccessType_ BranchType_ InstrSet_ SRType_ M32_ MemAtomicOp_ MemOp_")
+        || belongs(&k,b"DebugHalt_ FPRounding_ SS_ WFxType_ FPUnaryOp_ FPConvOp_ CountOp_ MoveWideOp_")
+        || belongs(&k,b"TMFailure_ MOPSStage_ MBReqDomain_ MBReqTypes_ SecurityState_ GCSInstType_")
+        || belongs(&k,b"Unpredictable_ Constraint_")
+}
+
+fn word_chars(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let x = s[i];
+        if x != 95 && !(48 <= x && x <= 57) && !(65 <= x && x <= 90)
+            && !(97 <= x && x <= 122) { return false; }
+    }
+    true
+}
+
+fn register(k: &[u8]) -> bool {
+    if starts_with(&k,b"SPSR_") && k.len() > 5 { return word_chars(&k[5..k.len()]); }
+    among(&k,b"FPSID SCR FPSR RGSR_EL1 HCR_EL2 HCRX_EL2 SCTLR_EL1 SCTLR_EL2 SCTLR_EL3")
+        || among(&k,b"GCR_EL1 GMID_EL1 DCZID_EL0 ACCDATA_EL1 SCR_EL3 ELR_EL1 ELR_EL2 ELR_EL3")
+        || among(&k,b"DLR_EL0 DSPSR_EL0 LR_mon ESR_EL1 ESR_EL2 ESR_EL3")
+}
+
+fn variable(m: &mut Machine, env: &mut Frame, k: &[u8], fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    let n = k.len();
+    if fuel == 0 || n == 0 { return None; }
+    let prefix = m.c && k[0] == 122;
+    let start = if prefix { 1usize } else { 0usize };
+    if start > n { return None; }
+    if !m.c || prefix {
+        let bare = copy(&k[start..n])?;
+        if starts_with(&bare,b"EL") && k[n-1] >= 48 && k[n-1] <= 51 {
+            if bare.len() != 3 { return None; }
+            let label = encode(&bare,false)?;
+            return text(&mut m.t,&label);
+        }
+        if equal(&bare,b"LOG2_TAG_GRANULE") { return integer(&mut m.t,4); }
+        if equal(&bare,b"TAG_GRANULE") { return integer(&mut m.t,16); }
+    }
+    if equal(&k,b"zFPSR.zbits") { return read_event(&mut m,&mut env,&k,false); }
+    if m.c && n >= 5 && ends_with(&k,b".bits") {
+        return variable(&mut m,&mut env,&k[0..n-5],fuel-1);
+    }
+    if !m.c && n >= 5 && starts_with(&k,b"loop_") && m.frames > 0 {
+        let id = lookup(&m,&env,&k[5..n]);
+        if has_tag(&m.t,id,b"index") && natural(&m.t,get(&m.t,id,1)?)? == m.frames-1 {
+            return Some(id);
+        }
+    }
+    if (!m.c || prefix) && enum_name(&k[start..n]) {
+        let label = encode(&k[start..n],false)?;
+        return text(&mut m.t,&label);
+    }
+    if m.c && n >= 6 && ends_with(&k,b".zbits") {
+        let id = lookup(&m,&env,&k[0..n-6]);
+        if id != usize::MAX { return Some(id); }
+    }
+    let dot = find(&k,b".",0);
+    if dot < start { return None; }
+    let track = (!m.c || prefix) && among(&k[start..dot],b"PSTATE TSTATE SPESampleInFlight InGuardedPage");
+    if track || register(&k[start..dot]) {
+        if m.c { return read_event(&mut m,&mut env,&k,track); }
+        let label = encode(&k,true)?;
+        return read_event(&mut m,&mut env,&label,track);
+    }
+    if m.c && equal(&k,b"UINT64_MAX") { return integer(&mut m.t,18446744073709551615); }
+    if among(&k,b"true false UNIT") { return text(&mut m.t,&k); }
+    let first = if m.c { ends_with(&k,b".zfirst") } else { ends_with(&k,b".first") };
+    let access = if m.c { ends_with(&k,b".zacctype") } else { ends_with(&k,b".acctype") };
+    if first || access {
+        let base = variable(&mut m,&mut env,&k[0..dot],fuel-1)?;
+        if first { return one(&mut m.t,b"first",base); }
+        return one(&mut m.t,b"acctype",base);
+    }
+    let id = lookup(&m,&env,&k);
+    if id != usize::MAX { return Some(id); }
+    if m.c && n-dot > 5 && starts_with(&k[dot..n],b".ztup") && word_chars(&k[0..dot]) {
+        let base = variable(&mut m,&mut env,&k[0..dot],fuel-1)?;
+        let index = parse_integer(&k[dot+5..n])?;
+        if index < 0 { return None; }
+        let field_id = integer(&mut m.t,index)?;
+        return two(&mut m.t,b"field",base,field_id);
+    }
+    let name_id = locate(&m.names,&k)?;
+    position(&m.units,name_id)?;
+    Some(m.unit)
+}
+
+fn read(m: &mut Machine, env: &mut Frame, k: &[u8]) -> Option<usize> uses alloc {
+    variable(&mut m,&mut env,&k,256)
+}
+
+// Widths are used only to recognize generated concatenations. An unknown
+// width preserves the original bitwise expression instead.
+fn width(m: &Machine, x: usize, fuel: usize) -> Option<BigInt> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    if x == m.single { return Some(1); }
+    if x == m.zero && contains(&m.sig,b"_VFMA_bf") { return Some(16); }
+    let op = key(&m.t,x,0)?;
+    let left = get(&m.t,x,1)?;
+    if equal(&op,b"arg") {
+        let index = natural(&m.t,left)?;
+        let row = get(&m.t,m.params,index)?;
+        let ty = key(&m.t,row,2)?;
+        if ty.len() <= 6 || !starts_with(&ty,b"bits(") || !ends_with(&ty,b")") { return None; }
+        let n = parse_integer(&ty[5..ty.len()-1])?;
+        if n < 0 { return None; }
+        return Some(n);
+    }
+    if equal(&op,b"slice") {
+        let high = num(&m.t,get(&m.t,x,2)?)?;
+        let low = num(&m.t,get(&m.t,x,3)?)?;
+        return Some(high-low+1);
+    }
+    if equal(&op,b"@") {
+        let a = width(&m,left,fuel-1)?;
+        let b = width(&m,get(&m.t,x,2)?,fuel-1)?;
+        return Some(a+b);
+    }
+    if among(&op,b"get_N get_Z get_C get_V") { return Some(1); }
+    if equal(&op,b"reply") {
+        let event = value(&m.replies,natural(&m.t,left)?);
+        let k = key(&m.t,event,2)?;
+        if among(&k,b"zIsZeroBit zPSTATE.zN zPSTATE.zZ zPSTATE.zC zPSTATE.zV") { return Some(1); }
+        if among(&k,b"zR_read zS_read zMemA_read zMemU_read__1") { return Some(32); }
+        if among(&k,b"zROL zROR") {
+            let args = get(&m.t,event,3)?;
+            return width(&m,get(&m.t,args,0)?,fuel-1);
+        }
+    }
+    if equal(&op,b"EOR") { return width(&m,left,fuel-1); }
+    None
+}
+
+fn disjoin(m: &mut Machine, lhs: usize, rhs: usize) -> Option<usize> uses alloc {
+    if has_tag(&m.t,lhs,b"<<") {
+        let a = get(&m.t,lhs,1)?;
+        let b = get(&m.t,lhs,2)?;
+        if a == m.zero && b == m.single && has_tag(&m.t,rhs,b"field")
+            && get(&m.t,rhs,2)? == m.single { return two(&mut m.t,b"@",a,rhs); }
+        if equals(&m.t,b,2) && rhs == m.zero && (contains(&m.sig,b"integer_logical")
+            || contains(&m.sig,b"VJCVT") || contains(&m.sig,b"float_convert_int")) {
+            return two(&mut m.t,b"@",a,rhs);
+        }
+        if a == m.zero && equals(&m.t,b,16) && starts_with(&m.sig,b"execute_aarch32_instrs_V")
+            && has_tag(&m.t,rhs,b"reply") { return two(&mut m.t,b"@",a,rhs); }
+        match width(&m,rhs,512) {
+            Some(n) => { if equals(&m.t,b,n) { return two(&mut m.t,b"@",a,rhs); } },
+            None => (),
+        }
+    }
+    two(&mut m.t,b"|",lhs,rhs)
+}
+
+fn slice56(t: &Table, v: usize) -> bool uses alloc {
+    if !has_tag(&t,v,b"slice") { return false; }
+    match get(&t,v,2) {
+        Some(hi) => match get(&t,v,3) {
+            Some(lo) => equals(&t,hi,55) && equals(&t,lo,0),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn conjunction(m: &mut Machine, lhs: usize, rhs: usize) -> Option<usize> uses alloc {
+    let mut wrap = false;
+    if has_tag(&m.t,lhs,b"+") {
+        if equals(&m.t,rhs,72057594037927935) && slice56(&m.t,get(&m.t,lhs,1)?)
+            && slice56(&m.t,get(&m.t,lhs,2)?) { wrap = true; }
+        if equals(&m.t,rhs,65535) && among(&m.sig,
+            b"execute_aarch32_instrs_SXTAB16_Op_A_txt execute_aarch32_instrs_UXTAB16_Op_A_txt") {
+            wrap = true;
+        }
+    }
+    let w32 = equals(&m.t,rhs,4294967295);
+    let w64 = equals(&m.t,rhs,18446744073709551615);
+    if w32 || w64 {
+        match key(&m.t,lhs,0) {
+            Some(op) => {
+                if among(&op,b"+ - not_vec & | EOR <<") {
+                    let narrow = (starts_with(&m.sig,b"execute_aarch32_")
+                        && !(equal(&op,b"not_vec") && starts_with(&m.sig,b"execute_aarch32_instrs_V")))
+                        || (contains(&m.sig,b"_vector_crypto_") && !contains(&m.sig,b"_sha512_"));
+                    if narrow != w32 { return None; }
+                    wrap = true;
+                }
+            },
+            None => (),
+        }
+    }
+    if !wrap { return mask(&mut m.t,lhs,rhs); }
+    let witness = pair(&mut m.t,lhs,rhs)?;
+    push(&mut m.wraps,witness)?;
+    Some(lhs)
+}
+
+// Pure helper names and the generated spellings for algebraic operators.
+fn pure(k: &[u8]) -> bool {
+    among(&k,b"ASR Abs Bit DIV EOR Elem_read Elem_set FPZero LSL LSR MOD Max Min Replicate SInt SignExtend UInt ZeroExtend Zeros __UNKNOWN_bits not not_bool not_vec")
+}
+
+fn operator(k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if among(&k,b"zneq_anyzIEFPUnaryOpz5zK zneq_anyzIEMBReqDomainz5zK zneq_anyzIEMOPSStagez5zK zneq_anyzIEMemOpz5zK zneq_anyzIESecurityStatez5zK zneq_bool zneq_int") { return copy(b"!="); }
+    if among(&k,b"and_bits and_sbits") { return copy(b"&"); }
+    if equal(&k,b"mult_int") { return copy(b"*"); }
+    if among(&k,b"add_bits add_bits_int add_int add_sbits") { return copy(b"+"); }
+    if among(&k,b"sub_bits sub_bits_int sub_int sub_sbits") { return copy(b"-"); }
+    if equal(&k,b"lt") { return copy(b"<"); }
+    if among(&k,b"shl_int z_shl_int_general") { return copy(b"<<"); }
+    if equal(&k,b"lteq") { return copy(b"<="); }
+    if among(&k,b"eq_bool eq_int eq_sbits eq_zBranchType eq_zConstraint eq_zCountOp eq_zFPConvOp eq_zInstrSet eq_zMBReqDomain eq_zMOPSStage eq_zMemOp eq_zMoveWideOp eq_zSecurityState") { return copy(b"=="); }
+    if equal(&k,b"gt") { return copy(b">"); }
+    if equal(&k,b"gteq") { return copy(b">="); }
+    if among(&k,b"shr_int shr_mach_int z_shr_int_general") { return copy(b">>"); }
+    if equal(&k,b"append") { return copy(b"@"); }
+    if among(&k,b"arith_shiftr zASR") { return copy(b"ASR"); }
+    if among(&k,b"abs_int zAbs") { return copy(b"Abs"); }
+    if equal(&k,b"zAlign_bits") { return copy(b"Align"); }
+    if equal(&k,b"zreverse_endianness") { return copy(b"BigEndianReverse"); }
+    if equal(&k,b"zBit") { return copy(b"Bit"); }
+    if among(&k,b"ediv_int zDIV zfdiv_int") { return copy(b"DIV"); }
+    if among(&k,b"xor_bits xor_sbits zEOR") { return copy(b"EOR"); }
+    if equal(&k,b"zElem_read") { return copy(b"Elem_read"); }
+    if equal(&k,b"zElem_set") { return copy(b"Elem_set"); }
+    if equal(&k,b"zFPZero") { return copy(b"FPZero"); }
+    if among(&k,b"shiftl zLSL") { return copy(b"LSL"); }
+    if among(&k,b"shiftr zLSR") { return copy(b"LSR"); }
+    if among(&k,b"emod_int zMOD zfmod_int") { return copy(b"MOD"); }
+    if among(&k,b"max_int zMax") { return copy(b"Max"); }
+    if among(&k,b"min_int zMin") { return copy(b"Min"); }
+    if equal(&k,b"to_real") { return copy(b"Real"); }
+    if among(&k,b"replicate_bits zReplicate") { return copy(b"Replicate"); }
+    if among(&k,b"sail_signed zSInt") { return copy(b"SInt"); }
+    if among(&k,b"sign_extend zSignExtend") { return copy(b"SignExtend"); }
+    if among(&k,b"sail_unsigned zUInt") { return copy(b"UInt"); }
+    if among(&k,b"zZeroExtend zero_extend") { return copy(b"ZeroExtend"); }
+    if equal(&k,b"zZeros") { return copy(b"Zeros"); }
+    if equal(&k,b"z__UNKNOWN_bits") { return copy(b"__UNKNOWN_bits"); }
+    if among(&k,b"bitvector_access vector_access_zz5vecz8z5bvz9 zinteger_access") { return copy(b"at"); }
+    if equal(&k,b"neg_int") { return copy(b"neg"); }
+    if among(&k,b"not znot") { return copy(b"not"); }
+    if equal(&k,b"znot_bool") { return copy(b"not_bool"); }
+    if among(&k,b"not_bits not_sbits znot_vec") { return copy(b"not_vec"); }
+    if equal(&k,b"pow2") { return copy(b"pow2"); }
+    if equal(&k,b"vector_update_zz5vecz8z5bvz9") { return copy(b"put"); }
+    if equal(&k,b"safe_rshift") { return copy(b"safe_rshift"); }
+    if among(&k,b"vector_subrange_lbits zinteger_subrange") { return copy(b"slice"); }
+    if equal(&k,b"UNDEFINED:lbits") { return copy(b"undef"); }
+    if equal(&k,b"update_lbits") { return copy(b"update"); }
+    if equal(&k,b"UNDEFINED:vector_zz5vecz8z5bvz9") { return copy(b"vector"); }
+    if equal(&k,b"div_real") { return copy(b"wireDiv"); }
+    if equal(&k,b"wireNot") { return copy(b"wireNot"); }
+    if equal(&k,b"vector_update_subrange_lbits") { return copy(b"with"); }
+    if among(&k,b"or_bits or_sbits") { return copy(b"|"); }
+    None
+}
+
+fn sail_call(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary, k: &[u8],
+             raw: usize, args: &[usize]) -> Option<usize> uses alloc
+{
+    if equal(&k,b"X_read") && args.len() == 2 && equals(&m.t,args[0],31) && equals(&m.t,args[1],64) {
+        return Some(m.zero);
+    }
+    if equal(&k,b"return") {
+        if !ends_with(&m.sig,b"_system_hints") || args.len() != 0 { return None; }
+        return Some(m.unit);
+    }
+    if starts_with(&k,b"Mk_") && args.len() == 1 && args[0] == m.zero { return Some(m.zero); }
+    if among(&k,b"MemCpyZeroSizeCheck MemSetZeroSizeCheck") { return Some(m.no); }
+    if equal(&k,b"MaxBlockSizeCopiedBytes") { return Some(m.single); }
+    if among(&k,b"Hint_Yield Hint_DGH Hint_CLRBHB SendEvent ConsumptionOfSpeculativeDataBarrier")
+        || among(&k,b"GCSSynchronizationBarrier ProfilingSynchronizationBarrier SynchronizeContext")
+        || among(&k,b"TraceSynchronizationBarrier InstructionSynchronizationBarrier EncodingSpecificOperations")
+        || among(&k,b"SynchronizeErrors CommitTransactionalWrites ClearExclusiveLocal SpeculativeStoreBypassBarrierToVA")
+        || among(&k,b"SpeculativeStoreBypassBarrierToPA StartTrackingTransactionalReadsWrites") {
+        return Some(m.unit);
+    }
+    if among(&k,b"ProcessorID ExclusiveMonitorsStatus") { return Some(m.zero); }
+    if equal(&k,b"Replicate") && args.len() == 1 {
+        let vl = read(&mut m,&mut env,b"VL")?;
+        return two(&mut m.t,b"sizedRepeat",vl,args[0]);
+    }
+    if equal(&k,b"div") { return term(&mut m.t,b"DIV",&args); }
+    if equal(&k,b"negate") { return term(&mut m.t,b"neg",&args); }
+    if equal(&k,b"throw") {
+        let target = get(&m.t,raw,0)?;
+        if args.len() == 0 || !has_tag(&m.t,target,b"call") { return None; }
+        let ex = key(&m.t,target,1)?;
+        if !among(&ex,b"Error_Undefined Error_Unpredictable") { return None; }
+        let action = one(&mut m.t,b"throw",args[0])?;
+        push(&mut env.out,action)?;
+        return Some(m.unit);
+    }
+    if equal(&k,b"constraint") {
+        if args.len() != 1 { return None; }
+        return Some(args[0]);
+    }
+    if equal(&k,b"assert") { return request(&mut m,&mut env,&vocab,&k,&args); }
+    if pure(&k) || among(&k,b"BigEndianReverse Real Align pow2") { return term(&mut m.t,&k,&args); }
+    let label = encode(&k,false)?;
+    request(&mut m,&mut env,&vocab,&label,&args)
+}
+
+fn cast(m: &mut Machine, k: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if k.len() < 11 || args.len() == 0 { return None; }
+    let split = find(&k,b":",11);
+    if split < 11 || split >= k.len() || find(&k,b":",split+1) != k.len() { return None; }
+    if among(&k[11..split],b"mach_int sail_int") {
+        if !among(&k,b"CONVERT_OF:mach_int:sail_int CONVERT_OF:sail_int:mach_int") || args.len() != 1 {
+            return None;
+        }
+    } else if equal(&k[split+1..k.len()],b"fbits") {
+        if args.len() != 3 || args[2] != m.yes { return None; }
+        let bits = num(&m.t,args[1])?;
+        if bits < 0 || bits > 64 { return None; }
+    } else {
+        if args.len() != 2 || args[1] != m.yes { return None; }
+    }
+    let label = text(&mut m.t,&k)?;
+    let tail = array(&mut m.t,&args[1..args.len()])?;
+    let witness = pair(&mut m.t,label,tail)?;
+    push(&mut m.casts,witness)?;
+    Some(args[0])
+}
+
+fn c_value(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary, k: &[u8], dest: usize,
+           raw: usize, args: &[usize]) -> Option<usize> uses alloc
+{
+    if equal(&k,b"append_sf") {
+        if args.len() != 3 || !equals(&m.t,args[2],32) { return None; }
+        return two(&mut m.t,b"@",args[0],args[1]);
+    }
+    if starts_with(&k,b"z_get_") && !in_set(&vocab.events,&k) {
+        if args.len() != 1 { return None; }
+        let mut last = 0usize;
+        for i in 0usize..k.len() { if k[i] == 95 { last = i+1; } }
+        if last > k.len() { return None; }
+        let op = concat(b"get_",&k[last..k.len()])?;
+        return term(&mut m.t,&op,&args);
+    }
+    if starts_with(&k,b"zundefined_") {
+        if k.len() < 11 || args.len() != 1 || args[0] != m.unit { return None; }
+        let op = concat(b"initial_",&k[11..k.len()])?;
+        return tagged(&mut m.t,&op,&args[0..0]);
+    }
+    if equal(&k,b"append_fs") {
+        if args.len() != 3 || !equals(&m.t,args[1],32) { return None; }
+        return two(&mut m.t,b"@",args[0],args[2]);
+    }
+    if equal(&k,b"z_update_FPSCR_Type_QC") { return term(&mut m.t,b"setQC",&args); }
+    if equal(&k,b"zReplicate__1") { return term(&mut m.t,b"sizedRepeat",&args); }
+    if equal(&k,b"wireNot") {
+        let values = array(&mut m.t,&args)?;
+        let witness = one(&mut m.t,b"complement",values)?;
+        push(&mut m.wraps,witness)?;
+        return term(&mut m.t,b"not_vec",&args);
+    }
+    if equal(&k,b"update_fbits") && args.len() >= 2 && args[0] == m.zero && args[1] == m.zero {
+        if args.len() < 3 { return None; }
+        let bit = args[2];
+        let v = get(&m.t,bit,1)?;
+        let i = get(&m.t,bit,2)?;
+        if has_tag(&m.t,bit,b"slice") {
+            if i != get(&m.t,bit,3)? { return None; }
+        } else if !has_tag(&m.t,bit,b"at") { return None; }
+        return three(&mut m.t,b"slice",v,i,i);
+    }
+    if equal(&k,b"append_64") {
+        if args.len() < 2 || args[1] != m.zero || (args[0] != m.zero && !has_tag(&m.t,args[0],b"Zeros")) {
+            return None;
+        }
+        let first = get(&m.t,raw,1)?;
+        if !has_tag(&m.t,first,b"var") || get(&m.t,first,1)? != dest { return None; }
+        let dst = name(&m.t,dest)?;
+        let idx = locate(&m.names,&dst)?;
+        let n = num(&m.t,value(&m.widths,idx))?;
+        let width_id = integer(&mut m.t,n+64)?;
+        return one(&mut m.t,b"Zeros",width_id);
+    }
+    if starts_with(&k,b"CONVERT_OF:") { return cast(&mut m,&k,&args); }
+    if starts_with(&k,b"COPY:") || among(&k,b"INT64_C UINT64_C z__id") {
+        if args.len() != 1 { return None; }
+        return Some(args[0]);
+    }
+    if in_set(&vocab.events,&k) {
+        if args.len() == 1 && args[0] == m.unit {
+            return request(&mut m,&mut env,&vocab,&k,&args[0..0]);
+        }
+        return request(&mut m,&mut env,&vocab,&k,&args);
+    }
+    let op = operator(&k)?;
+    term(&mut m.t,&op,&args)
+}
+
+fn c_call(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary, expr: usize, k: &[u8],
+          dest: usize, raw: usize, args: &[usize]) -> Option<usize> uses alloc
+{
+    let v = c_value(&mut m,&mut env,&vocab,&k,dest,raw,&args)?;
+    let mut returned = v;
+    if dest != usize::MAX {
+        let dst = name(&m.t,dest)?;
+        if in_set(&vocab.stores,&dst) {
+            write(&mut m,&mut env,&dst,v)?;
+        } else {
+            let idx = intern(&mut m.names,&dst)?;
+            let mut width_id = usize::MAX;
+            if equal(&k,b"CONVERT_OF:lbits:fbits") && v == m.zero {
+                if args.len() < 2 { return None; }
+                width_id = args[1];
+            }
+            if equal(&k,b"append_64") { width_id = get(&m.t,v,1)?; }
+            assign(&mut m.widths,idx,width_id)?;
+            assign(&mut env.values,idx,v)?;
+        }
+        returned = m.unit;
+    }
+    if equal(&k,b"CONVERT_OF:mach_int:sail_int") {
+        let index = natural(&m.t,get(&m.t,expr,3)?)?;
+        observe(&mut m,index,returned)?;
+    }
+    Some(returned)
+}
+
+fn record(p: &mut Pool, k: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut p,&k)?;
+    Some(())
+}
+
+fn assigned(t: &Table, c: bool, id: usize, out: &mut Pool, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(k) => k, None => { return Some(()); }, };
+    for i in 0usize..n {
+        assigned(&t,c,get(&t,id,i)?,&mut out,fuel-1)?;
+    }
+    let op = match key(&t,id,0) { Some(k) => k, None => { return Some(()); }, };
+    if equal(&op,b"assign") {
+        let k = key(&t,id,1)?;
+        if ends_with(&k,b".first") || ends_with(&k,b".zfirst") {
+            let end_at = find(&k,b".",0);
+            return record(&mut out,&k[0..end_at]);
+        }
+        return record(&mut out,&k);
+    }
+    if c && equal(&op,b"call") {
+        let raw = get(&t,id,2)?;
+        if length(&t,raw)? > 0 {
+            let first = get(&t,raw,0)?;
+            let k = key(&t,id,1)?;
+            if has_tag(&t,first,b"ref") && !starts_with(&k,b"KILL:") {
+                let dst = key(&t,first,1)?;
+                return record(&mut out,&dst);
+            }
+        }
+    }
+    if c { return Some(()); }
+    if equal(&op,b"pairwrite") {
+        record(&mut out,b"x")?;
+        return record(&mut out,b"y");
+    }
+    if equal(&op,b"tuple") && n == 4 {
+        let names = get(&t,id,1)?;
+        let count = length(&t,names)?;
+        if count != 0 {
+            let first = key(&t,names,0)?;
+            if !among(&first,b"var lit call at slice") {
+                for j in 0usize..count {
+                    let k = key(&t,names,j)?;
+                    record(&mut out,&k)?;
+                }
+            }
+        }
+    }
+    if equal(&op,b"replace") {
+        let target = get(&t,id,1)?;
+        let base = get(&t,target,1)?;
+        let kind = key(&t,target,0)?;
+        if !among(&kind,b"at slice") || !has_tag(&t,base,b"var") { return None; }
+        let k = key(&t,base,1)?;
+        return record(&mut out,&k);
+    }
+    Some(())
+}
+
+// The archived cell order compares the tuple spelling of the previous
+// value and then the variable name. It matters for raw conversion terms,
+// before live cells are renumbered by first use.
+fn spelling(t: &Table, id: usize, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    match length(&t,id) {
+        Some(n) => {
+            put(&mut out,b"(");
+            for j in 0usize..n {
+                if j != 0 { put(&mut out,b", "); }
+                spelling(&t,get(&t,id,j)?,&mut out,fuel-1)?;
+            }
+            if n == 1 { put(&mut out,b","); }
+            put(&mut out,b")");
+        },
+        None => {
+            let bytes = encoded(&t,id)?;
+            if bytes.len() == 0 { return None; }
+            if bytes[0] == 34 {
+                if bytes.len() < 2 || contains(&bytes,b"'") || contains(&bytes,b"\\") { return None; }
+                put(&mut out,b"'");
+                put(&mut out,&bytes[1..bytes.len()-1]);
+                put(&mut out,b"'");
+            } else { put(&mut out,&bytes); }
+        },
+    }
+    Some(())
+}
+
+fn cells(m: &Machine, env: &Frame, writes: &Pool, skip: usize, by_value: bool)
+    -> Option<Vec<usize>> uses alloc
+{
+    let mut keys = pool();
+    let mut items: Vec<usize> = vec_new();
+    for i in 0usize..env.values.len() {
+        if i == skip || env.values[i] == usize::MAX { continue; }
+        let k = entry(&m.names,i)?;
+        if !in_set(&writes,&k) { continue; }
+        let mut key_bytes = writer();
+        if by_value {
+            spelling(&m.t,env.values[i],&mut key_bytes,512)?;
+            put(&mut key_bytes,b"\x00");
+        }
+        put(&mut key_bytes,&k);
+        let complete = finish(key_bytes)?;
+        let id = intern(&mut keys,&complete)?;
+        if id != items.len() { return None; }
+        push(&mut items,i)?;
+    }
+    let order = ordered(&keys)?;
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() || order[i] >= items.len() { return None; }
+        push(&mut ids,items[order[i]])?;
+    }
+    Some(ids)
+}
+
+struct Header {
+    frame: usize,
+    names: Vec<usize>,
+    initial: usize,
+    counter: usize,
+    index: usize,
+}
+
+fn next_frame(m: &mut Machine) -> Option<usize> uses alloc {
+    if m.frames == usize::MAX { return None; }
+    let f = m.frames;
+    m.frames += 1;
+    integer(&mut m.t,f as BigInt)
+}
+
+fn header(m: &mut Machine, scope: &mut Frame, body: usize, var: usize)
+    -> Option<Header> uses alloc
+{
+    let f = next_frame(&mut m)?;
+    let mut writes = pool();
+    assigned(&m.t,m.c,body,&mut writes,512)?;
+    let mut counter = usize::MAX;
+    let mut index = usize::MAX;
+    if var != usize::MAX {
+        let k = name(&m.t,var)?;
+        counter = intern(&mut m.names,&k)?;
+        index = one(&mut m.t,b"index",f)?;
+        assign(&mut scope.values,counter,index)?;
+    }
+    let names = cells(&m,&scope,&writes,counter,var != usize::MAX)?;
+    let mut initial: Vec<usize> = vec_new();
+    for j in 0usize..names.len() {
+        if j >= names.len() { return None; }
+        let x = names[j];
+        if x >= scope.values.len() { return None; }
+        push(&mut initial,scope.values[x])?;
+        let k = integer(&mut m.t,j as BigInt)?;
+        let carried = two(&mut m.t,b"carry",f,k)?;
+        assign(&mut scope.values,x,carried)?;
+    }
+    let init = array(&mut m.t,&initial)?;
+    Some(Header { frame: f, names: names, initial: init, counter: counter, index: index })
+}
+
+fn branch_body(t: &mut Table, guard: usize, body: usize, empty: usize)
+    -> Option<usize> uses alloc
+{
+    let branch = three(&mut t,b"branch",guard,body,empty)?;
+    sole(&mut t,branch)
+}
+
+fn close_loop(m: &mut Machine, parent: &mut Frame, h: &Header, after: &Frame,
+              lo: usize, hi: usize, step: usize, guard: usize) -> Option<()> uses alloc
+{
+    if h.counter != usize::MAX && value(&after.values,h.counter) != h.index { return None; }
+    let mut back: Vec<usize> = vec_new();
+    for j in 0usize..h.names.len() {
+        if j >= h.names.len() { return None; }
+        let x = h.names[j];
+        let v = value(&after.values,x);
+        if v == usize::MAX { return None; }
+        let k = integer(&mut m.t,j as BigInt)?;
+        if guard != usize::MAX {
+            let carried = two(&mut m.t,b"carry",h.frame,k)?;
+            let next = select(&mut m.t,guard,v,carried)?;
+            push(&mut back,next)?;
+        } else { push(&mut back,v)?; }
+        let finished = two(&mut m.t,b"exit",h.frame,k)?;
+        assign(&mut parent.values,x,finished)?;
+    }
+    let mut ops = array(&mut m.t,&after.out)?;
+    if guard != usize::MAX {
+        let empty = m.empty;
+        ops = branch_body(&mut m.t,guard,ops,empty)?;
+    }
+    let last = array(&mut m.t,&back)?;
+    let terms = [h.frame,lo,hi,step,h.initial,ops,last];
+    let event = tagged(&mut m.t,b"loop",&terms)?;
+    push(&mut parent.out,event)?;
+    if m.c && h.counter != usize::MAX { assign(&mut parent.values,h.counter,usize::MAX)?; }
+    Some(())
+}
+
+fn merge(m: &mut Machine, parent: &mut Frame, condition: usize, left: &Frame, right: &Frame)
+    -> Option<()> uses alloc
+{
+    let mut merged = false;
+    if left.out.len() == 1 && right.out.len() == 1 {
+        let a = left.out[0];
+        let b = right.out[0];
+        if has_tag(&m.t,a,b"write") && has_tag(&m.t,b,b"write")
+            && get(&m.t,a,1)? == get(&m.t,b,1)? {
+            let k = get(&m.t,a,1)?;
+            let x = get(&m.t,a,2)?;
+            let y = get(&m.t,b,2)?;
+            let v = select(&mut m.t,condition,x,y)?;
+            let event = two(&mut m.t,b"write",k,v)?;
+            push(&mut parent.out,event)?;
+            merged = true;
+        }
+    }
+    if !merged && (left.out.len() != 0 || right.out.len() != 0) {
+        let a = array(&mut m.t,&left.out)?;
+        let b = array(&mut m.t,&right.out)?;
+        let event = three(&mut m.t,b"branch",condition,a,b)?;
+        push(&mut parent.out,event)?;
+    }
+    let mut n = parent.values.len();
+    if m.c && n < left.values.len() { n = left.values.len(); }
+    for i in 0usize..n {
+        let a = value(&left.values,i);
+        let b = value(&right.values,i);
+        if !m.c && value(&parent.values,i) == usize::MAX { continue; }
+        if a == usize::MAX || b == usize::MAX { assign(&mut parent.values,i,usize::MAX)?; }
+        else {
+            let updated = select(&mut m.t,condition,a,b)?;
+            assign(&mut parent.values,i,updated)?;
+        }
+    }
+    Some(())
+}
+
+fn literal(t: &Table, id: usize, expected: &[u8]) -> bool uses alloc {
+    match encoded(&t,id) {
+        Some(bytes) => equal(&bytes,&expected),
+        None => false,
+    }
+}
+
+fn labelled(t: &Table, id: usize, op: &[u8], arg: &[u8]) -> bool uses alloc {
+    if !has_tag(&t,id,&op) { return false; }
+    match get(&t,id,1) {
+        Some(x) => is(&t,x,&arg),
+        None => false,
+    }
+}
+
+fn checked_guard(m: &Machine, env: &Frame, guard: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&m.t,guard) { Some(k) => k, None => { return Some(()); }, };
+    if has_tag(&m.t,guard,b"var") {
+        let k = key(&m.t,guard,1)?;
+        let v = lookup(&m,&env,&k);
+        if !has_tag(&m.t,v,b"arg") { return None; }
+        let index = natural(&m.t,get(&m.t,v,1)?)?;
+        let param = get(&m.t,m.params,index)?;
+        if get(&m.t,param,0)? != get(&m.t,guard,1)? { return None; }
+    }
+    for j in 0usize..n {
+        checked_guard(&m,&env,get(&m.t,guard,j)?,fuel-1)?;
+    }
+    Some(())
+}
+
+fn constant(m: &mut Machine, env: &Frame, guard: usize) -> Option<u8> uses alloc {
+    let finite = m.finite;
+    let row = pair(&mut m.t,finite,guard)?;
+    let doc = encoded(&m.t,row)?;
+    let choice = possibilities(&doc,item(&doc,0,0),item(&doc,0,1))?;
+    if choice == 1 || choice == 2 { checked_guard(&m,&env,guard,512)?; }
+    Some(choice)
+}
+
+fn eval_block(t: &mut Table, expr: usize) -> Option<usize> uses alloc {
+    let instruction = one(&mut t,b"eval",expr)?;
+    sole(&mut t,instruction)
+}
+
+fn short(t: &Table, left: usize, right: usize) -> Option<bool> uses alloc {
+    let a = key(&t,left,0)?;
+    let b = key(&t,right,0)?;
+    if among(&a,b"> < >= <= == != in") || among(&b,b"> < >= <= == !=") { return Some(true); }
+    if equal(&a,b"var") {
+        let k = key(&t,left,1)?;
+        if among(&k,b"last break prow_0 prow_1 acquire") { return Some(true); }
+    }
+    if equal(&a,b"&") && labelled(&t,get(&t,left,1)?,b"var",b"prow_0") { return Some(true); }
+    if among(&b,b"& |") {
+        let k = key(&t,get(&t,right,1)?,0)?;
+        if among(&k,b"== !=") { return Some(true); }
+    }
+    if equal(&b,b"var") {
+        let k = key(&t,right,1)?;
+        return Some(among(&k,b"fault faulted sat1 sat2 active last"));
+    }
+    if equal(&b,b"call") {
+        let k = key(&t,right,1)?;
+        return Some(among(&k,b"ActivePredicateElement ConstrainUnpredictableBool AnyActiveElement AlignmentEnforced")
+            || among(&k,b"is_ones_subrange IsMerging not_bool not GCSPCREnabled AArch32_SysRegReadCanWriteAPSR")
+            || among(&k,b"AArch64_IsUnprivAccessPriv EL2Enabled IsHCRXEL2Enabled HaveFeatXS BRBEBranchOnISB AArch64_HVCEnabled"));
+    }
+    Some(false)
+}
+
+fn numeral(t: &mut Table, x: usize) -> Option<usize> uses alloc {
+    let bytes = digits(x as u64)?;
+    let atom = text(&mut t,&bytes)?;
+    one(&mut t,b"lit",atom)
+}
+
+// The supported patterns are a bound test, a five-bit prefix, a
+// numeric spelling, or a single named constructor.
+fn pattern(m: &mut Machine, env: &mut Frame, pat: usize, subject: usize) -> Option<usize> uses alloc {
+    if has_tag(&m.t,pat,b"bound") { return get(&m.t,pat,1); }
+    match length(&m.t,pat) {
+        Some(n) => {
+            if n != 5 { return None; }
+            let mut prefix = 0usize;
+            let mut expected = 0usize;
+            for i in 0usize..5usize {
+                let k = key(&m.t,pat,i)?;
+                if equal(&k,b"_") { continue; }
+                if prefix != i || !among(&k,b"bitzero bitone") || expected > 31 { return None; }
+                prefix = i+1;
+                expected = 2*expected;
+                if equal(&k,b"bitone") { expected += 1; }
+            }
+            if prefix == 0 || prefix >= 5 { return None; }
+            let high = numeral(&mut m.t,4)?;
+            let low = numeral(&mut m.t,5-prefix)?;
+            let v = three(&mut m.t,b"slice",subject,high,low)?;
+            let w = numeral(&mut m.t,expected)?;
+            return two(&mut m.t,b"==",v,w);
+        },
+        None => (),
+    }
+    let name_bytes = name(&m.t,pat)?;
+    if name_bytes.len() == 0 { return None; }
+    if name_bytes[0] >= 48 && name_bytes[0] <= 57 {
+        let v = one(&mut m.t,b"lit",pat)?;
+        return two(&mut m.t,b"==",subject,v);
+    }
+    let label = encode(&name_bytes,false)?;
+    let tag = text(&mut m.t,&label)?;
+    bind(&mut m,&mut env,&name_bytes,tag)?;
+    let var = one(&mut m.t,b"var",pat)?;
+    two(&mut m.t,b"==",var,subject)
+}
+
+fn patterns(m: &mut Machine, env: &mut Frame, subject: usize, arms: usize)
+    -> Option<usize> uses alloc
+{
+    if !has_tag(&m.t,subject,b"var") { return None; }
+    let n = length(&m.t,arms)?;
+    if n == 0 { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    let mut singletons = true;
+    for j in 0usize..n {
+        let arm = get(&m.t,arms,j)?;
+        if length(&m.t,arm)? != 2 { return None; }
+        let pat = get(&m.t,arm,0)?;
+        match position(&seen,pat) { Some(_) => { return None; }, None => (), }
+        if let Some(_) = length(&m.t,pat) { singletons = false; }
+        push(&mut seen,pat)?;
+    }
+    if seen.len() != n { return None; }
+    let mut value_id = subject;
+    if !singletons {
+        let k = key(&m.t,subject,1)?;
+        let v = read(&mut m,&mut env,&k)?;
+        bind(&mut m,&mut env,b"wireBound",v)?;
+        let bound = text(&mut m.t,b"wireBound")?;
+        value_id = one(&mut m.t,b"var",bound)?;
+    }
+    let keys = array(&mut m.t,&seen)?;
+    if !is(&m.t,seen[n-1],b"_") && !literal(&m.t,keys,b"[\"0b0\",\"0b1\"]")
+        && !literal(&m.t,keys,b"[\"0b00\",\"0b01\",\"0b10\",\"0b11\"]") {
+        let a = name(&m.t,seen[0])?;
+        let upper = find(&a,b"_",0);
+        for i in 0usize..seen.len() {
+            if i >= seen.len() || upper > a.len() { return None; }
+            let k = name(&m.t,seen[i])?;
+            let dot = find(&k,b"_",0);
+            if !equal(&a[0..upper],&k[0..dot]) { return None; }
+        }
+    }
+    let mut alternative = get(&m.t,get(&m.t,arms,n-1)?,1)?;
+    for i in 1usize..n {
+        let j = n-1-i;
+        if j >= seen.len() { return None; }
+        let q = pattern(&mut m,&mut env,seen[j],value_id)?;
+        let body = get(&m.t,get(&m.t,arms,j)?,1)?;
+        let branch = three(&mut m.t,b"if",q,body,alternative)?;
+        alternative = sole(&mut m.t,branch)?;
+    }
+    Some(alternative)
+}
+
+fn subarray(t: &mut Table, id: usize, first: usize, stop: usize) -> Option<usize> uses alloc {
+    if first > stop || stop > length(&t,id)? { return None; }
+    let mut terms: Vec<usize> = vec_new();
+    for j in first..stop { push(&mut terms,get(&t,id,j)?)?; }
+    array(&mut t,&terms)
+}
+
+fn plus(i: usize, n: usize) -> Option<usize> {
+    if i > usize::MAX-n { return None; }
+    Some(i+n)
+}
+
+fn label(t: &Table, block: usize, target: usize) -> Option<usize> uses alloc {
+    let n = length(&t,block)?;
+    let mut found = usize::MAX;
+    for i in 0usize..n {
+        let row = get(&t,block,i)?;
+        if has_tag(&t,row,b"label") && get(&t,row,1)? == target {
+            if found != usize::MAX { return None; }
+            found = i;
+        }
+    }
+    if found == usize::MAX { return None; }
+    Some(found)
+}
+
+fn transfer(t: &Table, row: usize, prefix: &[u8]) -> Option<usize> uses alloc {
+    if !has_tag(&t,row,b"goto") || length(&t,row)? != 2 { return None; }
+    let k = key(&t,row,1)?;
+    if !starts_with(&k,&prefix) { return None; }
+    get(&t,row,1)
+}
+
+fn edge(t: &Table, block: usize, k: usize, start: usize) -> bool uses alloc {
+    if k == 0 { return false; }
+    match get(&t,block,k-1) {
+        Some(row) => match transfer(&t,row,b"") { Some(id) => id == start, None => false, },
+        None => false,
+    }
+}
+
+fn throw_source(t: &Table, block: usize, i: usize, call: usize) -> Option<usize> uses alloc {
+    let raw = get(&t,call,2)?;
+    if length(&t,raw)? != 2 || !literal(&t,get(&t,raw,0)?,b"[\"var\",\"current_exception\"]") {
+        return None;
+    }
+    let flag = get(&t,block,i)?;
+    if !literal(&t,flag,b"[\"assign\",\"have_exception\",[\"var\",\"true\"],false]") { return None; }
+    let extra = get(&t,block,plus(i,1)?)?;
+    let kill = get(&t,block,plus(i,2)?)?;
+    if !has_tag(&t,extra,b"eval") || !labelled(&t,get(&t,extra,1)?,b"call",b"COPY:sail_string")
+        || !has_tag(&t,kill,b"eval") || !labelled(&t,get(&t,kill,1)?,b"call",b"KILL:zexception") {
+        return None;
+    }
+    transfer(&t,get(&t,block,plus(i,3)?)?,b"end_block_exception_")?;
+    get(&t,raw,1)
+}
+
+struct WhileParts {
+    guard: usize,
+    test: usize,
+    body: usize,
+    next: usize,
+}
+
+fn while_parts(t: &mut Table, block: usize, start: usize, i: usize)
+    -> Option<WhileParts> uses alloc
+{
+    let n = length(&t,block)?;
+    if i >= n { return None; }
+    let mut stop = usize::MAX;
+    let mut target = usize::MAX;
+    for j in i..n {
+        let row = get(&t,block,j)?;
+        if j > i && has_tag(&t,row,b"label") && edge(&t,block,j,start) {
+            let k = key(&t,row,1)?;
+            if starts_with(&k,b"wend_") {
+                if stop != usize::MAX { return None; }
+                stop = j;
+                target = get(&t,row,1)?;
+            }
+        }
+    }
+    if stop >= n || stop <= i { return None; }
+    let mut pos = usize::MAX;
+    for j in i..stop {
+        let row = get(&t,block,j)?;
+        if has_tag(&t,row,b"if") {
+            let yes = get(&t,row,2)?;
+            let no = get(&t,row,3)?;
+            if length(&t,yes)? == 1 && length(&t,no)? == 0 {
+                let jump = get(&t,yes,0)?;
+                if has_tag(&t,jump,b"goto") && get(&t,jump,1)? == target {
+                    if pos != usize::MAX { return None; }
+                    pos = j;
+                }
+            }
+        }
+    }
+    if pos >= stop { return None; }
+    let negated = get(&t,get(&t,block,pos)?,1)?;
+    let test = get(&t,negated,1)?;
+    if !has_tag(&t,negated,b"not") || !has_tag(&t,test,b"var") { return None; }
+    let guard = subarray(&mut t,block,i,pos)?;
+    let body = subarray(&mut t,block,pos+1,stop-1)?;
+    Some(WhileParts { guard: guard, test: test, body: body, next: stop+1 })
+}
+
+struct ForParts {
+    counter: usize,
+    upper: usize,
+    stride: usize,
+    ascending: bool,
+    body: usize,
+    next: usize,
+}
+
+fn for_parts(t: &mut Table, block: usize, start: usize, i: usize)
+    -> Option<ForParts> uses alloc
+{
+    let row = get(&t,block,i)?;
+    if !has_tag(&t,row,b"if") || length(&t,row)? != 4 { return None; }
+    let test = get(&t,row,1)?;
+    let yes = get(&t,row,2)?;
+    let no = get(&t,row,3)?;
+    let var = get(&t,test,1)?;
+    let up = has_tag(&t,test,b">");
+    if (!up && !has_tag(&t,test,b"<")) || !has_tag(&t,var,b"var")
+        || length(&t,yes)? != 1 || length(&t,no)? != 0 { return None; }
+    let target = transfer(&t,get(&t,yes,0)?,b"")?;
+    let stop = label(&t,block,target)?;
+    if stop <= i || stop-i <= 2 || !edge(&t,block,stop,start) { return None; }
+    let counter = get(&t,var,1)?;
+    let bump = get(&t,block,stop-2)?;
+    let update = get(&t,bump,2)?;
+    if !has_tag(&t,bump,b"assign") || get(&t,bump,1)? != counter
+        || get(&t,update,1)? != var { return None; }
+    if up && !has_tag(&t,update,b"+") { return None; }
+    if !up && !has_tag(&t,update,b"-") { return None; }
+    let stride = get(&t,update,2)?;
+    let limit = get(&t,test,2)?;
+    let body = subarray(&mut t,block,i+1,stop-2)?;
+    let mut writes = pool();
+    assigned(&t,true,body,&mut writes,512)?;
+    let controls = [stride,limit];
+    for j in 0usize..2usize {
+        if has_tag(&t,controls[j],b"var") {
+            let k = key(&t,controls[j],1)?;
+            if in_set(&writes,&k) { return None; }
+        }
+    }
+    Some(ForParts { counter: counter, upper: limit, stride: stride, ascending: up,
+                    body: body, next: plus(stop,1)? })
+}
+
+fn is_case(t: &Table, test: usize, yes: usize) -> Option<bool> uses alloc {
+    if !has_tag(&t,test,b"!=") && !has_tag(&t,test,b"not") { return Some(false); }
+    if length(&t,yes)? == 0 { return Some(false); }
+    let first = get(&t,yes,0)?;
+    if !has_tag(&t,first,b"goto") { return Some(false); }
+    let k = key(&t,first,1)?;
+    Some(starts_with(&k,b"case_"))
+}
+
+struct Split {
+    test: usize,
+    yes: usize,
+    no: usize,
+    next: usize,
+}
+
+fn case_parts(m: &mut Machine, env: &mut Frame, block: usize, i: usize,
+              test: usize, yes: usize, no: usize) -> Option<Split> uses alloc
+{
+    let lhs = get(&m.t,test,1)?;
+    if !has_tag(&m.t,lhs,b"var") || length(&m.t,yes)? != 1 || length(&m.t,no)? != 0 { return None; }
+    let jump = get(&m.t,yes,0)?;
+    let pos = label(&m.t,block,get(&m.t,jump,1)?)?;
+    if pos <= i { return None; }
+    let mut last = pos-1;
+    let mut then_end = last;
+    if labelled(&m.t,lhs,b"var",b"zSystemHintOp_NOP") {
+        if pos-i != 7 { return None; }
+        let assign_row = get(&m.t,block,i)?;
+        let goto_row = get(&m.t,block,i+1)?;
+        let label_row = get(&m.t,block,i+4)?;
+        if !has_tag(&m.t,assign_row,b"assign") || !labelled(&m.t,get(&m.t,assign_row,2)?,b"var",b"UNIT")
+            || transfer(&m.t,goto_row,b"")? != get(&m.t,label_row,1)? { return None; }
+        transfer(&m.t,get(&m.t,block,i+5)?,b"end_function_")?;
+        last = i+2;
+        then_end = i+1;
+    }
+    let tail = transfer(&m.t,get(&m.t,block,last)?,b"finish_match_")?;
+    let stop = label(&m.t,block,tail)?;
+    if stop <= pos { return None; }
+    let mut q = lhs;
+    if has_tag(&m.t,test,b"!=") {
+        let k = key(&m.t,lhs,1)?;
+        if k.len() < 2 || k[0] != 122 || k[1] < 65 || k[1] > 90
+            || lookup(&m,&env,&k) != usize::MAX { return None; }
+        let v = get(&m.t,lhs,1)?;
+        bind(&mut m,&mut env,&k,v)?;
+        let args = children(&m.t,test,1)?;
+        q = tagged(&mut m.t,b"==",&args)?;
+    }
+    let left = subarray(&mut m.t,block,i,then_end)?;
+    let next = plus(stop,1)?;
+    let right = subarray(&mut m.t,block,plus(pos,1)?,next)?;
+    Some(Split { test: q, yes: left, no: right, next: next })
+}
+
+fn pending(t: &Table, yes: usize, no: usize) -> Option<()> uses alloc {
+    if length(&t,no)? != 0 { return None; }
+    let n = length(&t,yes)?;
+    for i in 0usize..n {
+        if has_tag(&t,get(&t,yes,i)?,b"goto") { return Some(()); }
+    }
+    None
+}
+
+// The search loop advances only until the first active element. The
+// memory loop uses a distinct finite budget and emits an explicit cutoff
+// when its pure guard still holds after the last permitted iteration.
+fn search_var(m: &Machine, env: &Frame, guard: usize, body: usize)
+    -> Option<usize> uses alloc
+{
+    let mut writes = pool();
+    assigned(&m.t,m.c,body,&mut writes,512)?;
+    let carried = cells(&m,&env,&writes,usize::MAX,false)?;
+    if carried.len() != 1 { return None; }
+    let id = carried[0];
+    let k = entry(&m.names,id)?;
+    if !m.c && !equal(&k,b"next") { return None; }
+    assigned(&m.t,m.c,guard,&mut writes,512)?;
+    let extra = cells(&m,&env,&writes,id,false)?;
+    if extra.len() != 0 { return None; }
+    Some(id)
+}
+
+fn close_search(m: &mut Machine, parent: &mut Frame, guard: &Frame, after: &Frame,
+                test: usize, id: usize, f: usize, before: usize, current: usize)
+    -> Option<()> uses alloc
+{
+    if guard.out.len() != 1 || after.out.len() != 0 { return None; }
+    let event = guard.out[0];
+    if !has_tag(&m.t,event,b"branch") || get(&m.t,event,3)? != m.empty { return None; }
+    let limit = get(&m.t,event,1)?;
+    let yes = get(&m.t,event,2)?;
+    if !has_tag(&m.t,limit,b"<") || get(&m.t,limit,1)? != current
+        || length(&m.t,yes)? != 1 { return None; }
+    let call = get(&m.t,yes,0)?;
+    if !has_tag(&m.t,call,b"call") || !is(&m.t,get(&m.t,call,2)?,b"zActivePredicateElement")
+        || get(&m.t,get(&m.t,call,3)?,1)? != current { return None; }
+    let k = key(&m.t,test,1)?;
+    let cond = lookup(&m,&guard,&k);
+    let index = get(&m.t,call,1)?;
+    let response = one(&mut m.t,b"reply",index)?;
+    let more = one(&mut m.t,b"not",response)?;
+    let check = two(&mut m.t,b"andThen",limit,more)?;
+    let single = m.single;
+    let increment = two(&mut m.t,b"+",current,single)?;
+    if cond != check || value(&after.values,id) != increment { return None; }
+    let counter = one(&mut m.t,b"index",f)?;
+    let active = two(&mut m.t,b"==",current,counter)?;
+    let empty = m.empty;
+    let body = branch_body(&mut m.t,active,yes,empty)?;
+    let again = two(&mut m.t,b"andThen",active,more)?;
+    let changed = three(&mut m.t,b"ite",again,increment,current)?;
+    let back = sole(&mut m.t,changed)?;
+    let init = sole(&mut m.t,before)?;
+    let upper = get(&m.t,limit,2)?;
+    let last = two(&mut m.t,b"-",upper,single)?;
+    let args = [f,before,last,single,init,body,back];
+    let step = tagged(&mut m.t,b"loop",&args)?;
+    push(&mut parent.out,step)?;
+    let zero = m.zero;
+    let exit = two(&mut m.t,b"exit",f,zero)?;
+    assign(&mut parent.values,id,exit)
+}
+
+fn cutoff(m: &mut Machine, parent: &mut Frame, more: usize) -> Option<()> uses alloc {
+    let stop = load(&mut m.t,b"[[\"cutoff\"]]")?;
+    let empty = m.empty;
+    let step = three(&mut m.t,b"branch",more,stop,empty)?;
+    push(&mut parent.out,step)
+}
+
+fn sail_while(m: &mut Machine, test: usize, body: usize) -> Option<usize> uses alloc {
+    if contains(&m.sig,b"_memory_mcpymset_") {
+        let args = [m.empty,test,body];
+        return array(&mut m.t,&args);
+    }
+    if !has_tag(&m.t,test,b"&")
+        || !literal(&m.t,get(&m.t,test,1)?,b"[\"<\",[\"var\",\"next\"],[\"var\",\"elements\"]]") {
+        return None;
+    }
+    let k = text(&mut m.t,b"$guard")?;
+    let flag = load(&mut m.t,b"true")?;
+    let note = three(&mut m.t,b"assign",k,test,flag)?;
+    let guard = sole(&mut m.t,note)?;
+    let cond = one(&mut m.t,b"var",k)?;
+    let args = [guard,cond,body];
+    array(&mut m.t,&args)
+}
+
+fn enter_guard(m: &mut Machine, guard: usize) -> Option<()> uses alloc {
+    if !has_tag(&m.t,guard,b"<") { return Some(()); }
+    let mut guards = children(&m.t,m.guards,0)?;
+    push(&mut guards,guard)?;
+    m.guards = array(&mut m.t,&guards)?;
+    Some(())
+}
+
+fn set_first(m: &mut Machine, env: &mut Frame, k: &[u8], base: usize, rhs: usize)
+    -> Option<()> uses alloc
+{
+    let dot = find(&k,b".",0);
+    let value_id = two(&mut m.t,b"setFirst",base,rhs)?;
+    bind(&mut m,&mut env,&k[0..dot],value_id)
+}
+
+fn first_value(m: &mut Machine, env: &mut Frame, k: &[u8]) -> Option<usize> uses alloc {
+    let dot = find(&k,b".",0);
+    read(&mut m,&mut env,&k[0..dot])
+}
+
+fn store(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary, k: &[u8], rhs: usize)
+    -> Option<()> uses alloc
+{
+    if m.c {
+        if in_set(&vocab.stores,&k) { return write(&mut m,&mut env,&k,rhs); }
+        if k.len() >= 6 && ends_with(&k,b".zbits") {
+            return bind(&mut m,&mut env,&k[0..k.len()-6],rhs);
+        }
+    } else if !equal(&k,b"$guard") {
+        let label = encode(&k,true)?;
+        if in_set(&vocab.stores,&label) { return write(&mut m,&mut env,&label,rhs); }
+    }
+    bind(&mut m,&mut env,&k,rhs)
+}
+
+fn flags(m: &mut Machine, env: &mut Frame, v: usize) -> Option<()> uses alloc {
+    let names = b"NZCV";
+    for j in 0usize..4usize {
+        let k = concat(b"zPSTATE.z",&names[j..j+1])?;
+        let bit = integer(&mut m.t,(3-j) as BigInt)?;
+        let selected = three(&mut m.t,b"slice",v,bit,bit)?;
+        write(&mut m,&mut env,&k,selected)?;
+    }
+    Some(())
+}
+
+fn write_pair(m: &mut Machine, env: &mut Frame, target: usize, v: usize) -> Option<()> uses alloc {
+    let sig = ascii_lowercase(&m.sig)?;
+    if !literal(&m.t,target,b"[\"@\",[\"var\",\"y\"],[\"var\",\"x\"]]") || !contains(&sig,b"sha1") { return None; }
+    let hi = integer(&mut m.t,159)?;
+    let mid = integer(&mut m.t,128)?;
+    let lo = integer(&mut m.t,127)?;
+    let zero = m.zero;
+    let y = three(&mut m.t,b"slice",v,hi,mid)?;
+    let x = three(&mut m.t,b"slice",v,lo,zero)?;
+    bind(&mut m,&mut env,b"y",y)?;
+    bind(&mut m,&mut env,b"x",x)
+}
+
+fn unpack(m: &mut Machine, env: &mut Frame, keys: usize, v: usize) -> Option<()> uses alloc {
+    let n = length(&m.t,keys)?;
+    let tuple = has_tag(&m.t,v,b"tuple");
+    for j in 0usize..n {
+        let k = key(&m.t,keys,j)?;
+        if !equal(&k,b"_") {
+            let mut item_id = usize::MAX;
+            if tuple { item_id = get(&m.t,v,j+1)?; }
+            else {
+                let index = integer(&mut m.t,j as BigInt)?;
+                item_id = two(&mut m.t,b"field",v,index)?;
+            }
+            bind(&mut m,&mut env,&k,item_id)?;
+        }
+    }
+    Some(())
+}
+
+fn special_write(m: &mut Machine, env: &mut Frame, target: usize, current: usize, rhs: usize)
+    -> Option<()> uses alloc
+{
+    let dest = key(&m.t,get(&m.t,target,1)?,1)?;
+    let label = encode(&dest,false)?;
+    let dst = concat(&label,b".zbits")?;
+    let mut high = m.zero;
+    let mut low = m.zero;
+    if equal(&dst,b"zFPSR.zbits") {
+        high = integer(&mut m.t,27)?;
+        low = high;
+    } else if equal(&dst,b"zRGSR_EL1.zbits") { high = integer(&mut m.t,3)?; }
+    let args = [current,high,low,rhs];
+    let updated = tagged(&mut m.t,b"with",&args)?;
+    write(&mut m,&mut env,&dst,updated)
+}
+
+fn signed_literal(token: &[u8]) -> Option<BigInt> {
+    if token.len() == 0 { return None; }
+    if token[0] == 45 { return Some(-unsigned(&token[1..token.len()])?); }
+    if token[0] == 43 { return unsigned(&token[1..token.len()]); }
+    unsigned(&token)
+}
+
+fn expression(t: &Table, id: usize) -> bool uses alloc {
+    match key(&t,id,0) { Some(_) => true, None => false, }
+}
+
+fn membership(t: &mut Table, tests: &[usize], yes: usize) -> Option<usize> uses alloc {
+    let n = tests.len();
+    if n == 0 { return None; }
+    let mut out = tests[n-1];
+    for i in 1usize..n {
+        out = select(&mut t,tests[n-1-i],yes,out)?;
+    }
+    Some(out)
+}
+
+// The one recursive walk shares frame and reply counters across syntactic
+// forms. Modes 0 and 1 evaluate expressions and blocks. Modes 2 through 5
+// handle a conditional, a counted loop, a while loop, and its pure guard.
+// Synthetic nodes are constructed internally and never decoded as input
+// statements. Each descent consumes fuel, including generated match arms.
+fn evaluate(m: &mut Machine, env: &mut Frame, vocab: &Vocabulary,
+            root: usize, mode: u8, fuel: usize) -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let rest = fuel-1;
+    let unit = m.unit;
+    let zero = m.zero;
+    let single = m.single;
+    let c = m.c;
+    if mode == 2 {
+        let test = get(&m.t,root,1)?;
+        let yes = get(&m.t,root,2)?;
+        let no = get(&m.t,root,3)?;
+        let mut guard = usize::MAX;
+        if c && has_tag(&m.t,test,b"var") {
+            let k = key(&m.t,test,1)?;
+            guard = lookup(&m,&env,&k);
+        }
+        let q = evaluate(&mut m,&mut env,&vocab,test,0,rest)?;
+        let mut left = fork(&env)?;
+        let saved = m.guards;
+        enter_guard(&mut m,guard)?;
+        let x = evaluate(&mut m,&mut left,&vocab,yes,1,rest)?;
+        m.guards = saved;
+        let mut right = fork(&env)?;
+        let y = evaluate(&mut m,&mut right,&vocab,no,1,rest)?;
+        merge(&mut m,&mut env,q,&left,&right)?;
+        return select(&mut m.t,q,x,y);
+    }
+    if mode == 3 {
+        let var = get(&m.t,root,0)?;
+        let first = get(&m.t,root,1)?;
+        let last = get(&m.t,root,2)?;
+        let step = get(&m.t,root,3)?;
+        let body = get(&m.t,root,4)?;
+        let mut scope = fork(&env)?;
+        let h = header(&mut m,&mut scope,body,var)?;
+        evaluate(&mut m,&mut scope,&vocab,body,1,rest)?;
+        close_loop(&mut m,&mut env,&h,&scope,first,last,step,usize::MAX)?;
+        return Some(unit);
+    }
+    if mode == 4 {
+        let guard = get(&m.t,root,0)?;
+        let test = get(&m.t,root,1)?;
+        let body = get(&m.t,root,2)?;
+        let mut scope = fork(&env)?;
+        if contains(&m.sig,b"_memory_mcpymset_") {
+            let h = header(&mut m,&mut scope,body,usize::MAX)?;
+            let q = evaluate(&mut m,&mut scope,&vocab,root,5,rest)?;
+            evaluate(&mut m,&mut scope,&vocab,body,1,rest)?;
+            let budget = one(&mut m.t,b"budget",h.frame)?;
+            let limit = two(&mut m.t,b"-",budget,single)?;
+            close_loop(&mut m,&mut env,&h,&scope,zero,limit,single,q)?;
+            let more = evaluate(&mut m,&mut env,&vocab,root,5,rest)?;
+            cutoff(&mut m,&mut env,more)?;
+        } else {
+            let id = search_var(&m,&env,guard,body)?;
+            let k = entry(&m.names,id)?;
+            let f = next_frame(&mut m)?;
+            let before = read(&mut m,&mut env,&k)?;
+            let current = two(&mut m.t,b"carry",f,zero)?;
+            assign(&mut scope.values,id,current)?;
+            let mut local = fork(&scope)?;
+            evaluate(&mut m,&mut local,&vocab,guard,1,rest)?;
+            evaluate(&mut m,&mut scope,&vocab,body,1,rest)?;
+            close_search(&mut m,&mut env,&local,&scope,test,id,f,before,current)?;
+        }
+        return Some(unit);
+    }
+    if mode == 5 {
+        let guard = get(&m.t,root,0)?;
+        let test = get(&m.t,root,1)?;
+        let mut local = fork(&env)?;
+        evaluate(&mut m,&mut local,&vocab,guard,1,rest)?;
+        if local.out.len() != 0 { return None; }
+        let tick = m.replies.len();
+        let q = evaluate(&mut m,&mut local,&vocab,test,0,rest)?;
+        if tick != m.replies.len() { return None; }
+        return Some(q);
+    }
+    if mode == 1 {
+        let n = length(&m.t,root)?;
+        let mut resume = 0usize;
+        let mut answer = unit;
+        for i in 0usize..n {
+            if i < resume { continue; }
+            let next = plus(i,1)?;
+            let row = get(&m.t,root,i)?;
+            let op = key(&m.t,row,0)?;
+            let a = get(&m.t,row,1)?;
+            answer = unit;
+            if equal(&op,b"assign") {
+                let k = name(&m.t,a)?;
+                if c && equal(&k,b"have_exception") { return None; }
+                let rhs = get(&m.t,row,2)?;
+                if (c && ends_with(&k,b".zfirst")) || (!c && ends_with(&k,b".first")) {
+                    let base = first_value(&mut m,&mut env,&k)?;
+                    let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                    set_first(&mut m,&mut env,&k,base,v)?;
+                } else {
+                    let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                    store(&mut m,&mut env,&vocab,&k,v)?;
+                }
+            } else if equal(&op,b"eval") {
+                if c && labelled(&m.t,a,b"call",b"COPY:zexception") {
+                    let source = throw_source(&m.t,root,next,a)?;
+                    let v = evaluate(&mut m,&mut env,&vocab,source,0,rest)?;
+                    let action = one(&mut m.t,b"throw",v)?;
+                    push(&mut env.out,action)?;
+                    break;
+                }
+                let v = evaluate(&mut m,&mut env,&vocab,a,0,rest)?;
+                if !c { answer = v; }
+            } else if c {
+                if equal(&op,b"declare") {
+                    let k = name(&m.t,a)?;
+                    let id = intern(&mut m.names,&k)?;
+                    assign(&mut env.values,id,usize::MAX)?;
+                    if is(&m.t,get(&m.t,row,2)?,b"unit") { push(&mut m.units,id)?; }
+                } else if equal(&op,b"return") {
+                    if !has_tag(&m.t,a,b"var") { return None; }
+                    break;
+                } else if equal(&op,b"label") {
+                    let k = name(&m.t,a)?;
+                    if starts_with(&k,b"while_") {
+                        let w = while_parts(&mut m.t,root,a,next)?;
+                        let args = [w.guard,w.test,w.body];
+                        let task = array(&mut m.t,&args)?;
+                        evaluate(&mut m,&mut env,&vocab,task,4,rest)?;
+                        resume = w.next;
+                    } else if starts_with(&k,b"for_start_") {
+                        let f = for_parts(&mut m.t,root,a,next)?;
+                        let d = evaluate(&mut m,&mut env,&vocab,f.stride,0,rest)?;
+                        if d != single { return None; }
+                        let variable_name = name(&m.t,f.counter)?;
+                        let first = read(&mut m,&mut env,&variable_name)?;
+                        let last = evaluate(&mut m,&mut env,&vocab,f.upper,0,rest)?;
+                        let step = if f.ascending { single } else { integer(&mut m.t,-1)? };
+                        let args = [f.counter,first,last,step,f.body];
+                        let task = array(&mut m.t,&args)?;
+                        evaluate(&mut m,&mut env,&vocab,task,3,rest)?;
+                        resume = f.next;
+                    }
+                } else if equal(&op,b"goto") {
+                    let k = name(&m.t,a)?;
+                    if starts_with(&k,b"end_function_") && ends_with(&m.sig,b"_system_hints") { break; }
+                    if !starts_with(&k,b"finish_match_") { return None; }
+                    let pos = label(&m.t,root,a)?;
+                    if pos < next { return None; }
+                    resume = plus(pos,1)?;
+                } else if equal(&op,b"if") {
+                    let yes = get(&m.t,row,2)?;
+                    let no = get(&m.t,row,3)?;
+                    if is_case(&m.t,a,yes)? {
+                        let split = case_parts(&mut m,&mut env,root,next,a,yes,no)?;
+                        let task = three(&mut m.t,b"if",split.test,split.yes,split.no)?;
+                        evaluate(&mut m,&mut env,&vocab,task,2,rest)?;
+                        resume = split.next;
+                    } else if labelled(&m.t,a,b"var",b"have_exception") {
+                        pending(&m.t,yes,no)?;
+                    } else {
+                        evaluate(&mut m,&mut env,&vocab,row,2,rest)?;
+                    }
+                } else { return None; }
+            } else if equal(&op,b"pairwrite") {
+                let rhs = get(&m.t,row,2)?;
+                let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                write_pair(&mut m,&mut env,a,v)?;
+            } else if equal(&op,b"flags") {
+                let v = evaluate(&mut m,&mut env,&vocab,a,0,rest)?;
+                flags(&mut m,&mut env,v)?;
+            } else if equal(&op,b"match") {
+                let arms = get(&m.t,row,2)?;
+                let body = patterns(&mut m,&mut env,a,arms)?;
+                answer = evaluate(&mut m,&mut env,&vocab,body,1,rest)?;
+            } else if equal(&op,b"tuple") {
+                let rhs = get(&m.t,row,2)?;
+                let body = get(&m.t,row,3)?;
+                let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                unpack(&mut m,&mut env,a,v)?;
+                if length(&m.t,body)? > 0 { answer = evaluate(&mut m,&mut env,&vocab,body,1,rest)?; }
+            } else if equal(&op,b"replace") {
+                let base = get(&m.t,a,1)?;
+                let kind = key(&m.t,a,0)?;
+                if !has_tag(&m.t,base,b"var") || !among(&kind,b"at slice") { return None; }
+                let k = key(&m.t,base,1)?;
+                let rhs = get(&m.t,row,2)?;
+                let mut existing = usize::MAX;
+                if literal(&m.t,a,b"[\"at\",[\"var\",\"SCR\"],[\"var\",\"NS\"]]")
+                    || literal(&m.t,a,b"[\"at\",[\"var\",\"RGSR_EL1\"],[\"var\",\"TAG\"]]") {
+                    let label = concat(&k,b".bits")?;
+                    existing = read(&mut m,&mut env,&label)?;
+                } else if literal(&m.t,a,b"[\"at\",[\"var\",\"FPSR\"],[\"var\",\"QC\"]]") {
+                    existing = read(&mut m,&mut env,b"zFPSR.zbits")?;
+                }
+                if existing != usize::MAX {
+                    let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                    special_write(&mut m,&mut env,a,existing,v)?;
+                } else {
+                    let mut args: Vec<usize> = vec_new();
+                    let count = length(&m.t,a)?;
+                    for j in 0usize..count {
+                        if j != 0 {
+                            let operand = get(&m.t,a,j)?;
+                            let x = evaluate(&mut m,&mut env,&vocab,operand,0,rest)?;
+                            push(&mut args,x)?;
+                        }
+                    }
+                    let value_id = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+                    push(&mut args,value_id)?;
+                    let mut action = text(&mut m.t,b"with")?;
+                    if equal(&kind,b"at") {
+                        if labelled(&m.t,rhs,b"call",b"Bit") { action = text(&mut m.t,b"update")?; }
+                        else { action = text(&mut m.t,b"put")?; }
+                    }
+                    let label = name(&m.t,action)?;
+                    let updated = term(&mut m.t,&label,&args)?;
+                    store(&mut m,&mut env,&vocab,&k,updated)?;
+                }
+            } else if equal(&op,b"if") {
+                answer = evaluate(&mut m,&mut env,&vocab,row,0,rest)?;
+            } else if equal(&op,b"while") {
+                let body = get(&m.t,row,2)?;
+                let task = sail_while(&mut m,a,body)?;
+                evaluate(&mut m,&mut env,&vocab,task,4,rest)?;
+            } else if equal(&op,b"each") {
+                let lower = get(&m.t,row,2)?;
+                let upper = get(&m.t,row,3)?;
+                let stride = get(&m.t,row,4)?;
+                let order = get(&m.t,row,5)?;
+                let body = get(&m.t,row,6)?;
+                let first = evaluate(&mut m,&mut env,&vocab,lower,0,rest)?;
+                let last = evaluate(&mut m,&mut env,&vocab,upper,0,rest)?;
+                let d = evaluate(&mut m,&mut env,&vocab,stride,0,rest)?;
+                if d != single { return None; }
+                let step = if is(&m.t,order,b"inc") { single } else { integer(&mut m.t,-1)? };
+                let args = [a,first,last,step,body];
+                let task = array(&mut m.t,&args)?;
+                evaluate(&mut m,&mut env,&vocab,task,3,rest)?;
+            } else { return None; }
+        }
+        return Some(answer);
+    }
+    if mode != 0 { return None; }
+    let op = key(&m.t,root,0)?;
+    if equal(&op,b"unit") { return Some(unit); }
+    if equal(&op,b"var") {
+        let k = key(&m.t,root,1)?;
+        return read(&mut m,&mut env,&k);
+    }
+    if equal(&op,b"lit") {
+        let token = key(&m.t,root,1)?;
+        let n = signed_literal(&token)?;
+        return integer(&mut m.t,n);
+    }
+    if equal(&op,b"call") {
+        let k = key(&m.t,root,1)?;
+        let raw = get(&m.t,root,2)?;
+        let n = length(&m.t,raw)?;
+        if !c && equal(&k,b"ConstrainUnpredictableBool") {
+            if n != 1 { return None; }
+            let expr = get(&m.t,raw,0)?;
+            let constraint = key(&m.t,expr,1)?;
+            if !has_tag(&m.t,expr,b"var") || !among(&constraint,
+                b"Unpredictable_CHECKSPNONEACTIVE Unpredictable_SVELDNFDATA Unpredictable_SVELDNFZERO Unpredictable_WFxTDEBUG Unpredictable_IESBinDebug") {
+                return None;
+            }
+            return Some(m.no);
+        }
+        let mut dest = usize::MAX;
+        let mut skip = 0usize;
+        if c {
+            if n > 0 && has_tag(&m.t,get(&m.t,raw,0)?,b"ref") {
+                dest = get(&m.t,get(&m.t,raw,0)?,1)?;
+                let target = name(&m.t,dest)?;
+                if in_set(&vocab.stores,&target) && !among(&target,b"zTSTATE.zdepth zTSTATE.zRt") {
+                    return None;
+                }
+                skip = 1;
+            }
+            if equal(&k,b"CONVERT_OF:sail_int:sail_string") {
+                if n != 2 || !literal(&m.t,get(&m.t,raw,1)?,b"[\"string\",\"\\\"18446744073709551616\\\"\"]") {
+                    return None;
+                }
+                let dst = name(&m.t,dest)?;
+                let v = integer(&mut m.t,18446744073709551616)?;
+                bind(&mut m,&mut env,&dst,v)?;
+                return Some(unit);
+            }
+            if equal(&k,b"sail_assert") {
+                let message = get(&m.t,raw,plus(skip,1)?)?;
+                if n != plus(skip,2)? || !has_tag(&m.t,message,b"string") { return None; }
+                let arg = get(&m.t,raw,skip)?;
+                let v = evaluate(&mut m,&mut env,&vocab,arg,0,rest)?;
+                let args = [v];
+                return request(&mut m,&mut env,&vocab,b"assert",&args);
+            }
+            if belongs(&k,b"CREATE: RECREATE: KILL:") {
+                if n != 1 { return None; }
+                let dst = name(&m.t,dest)?;
+                bind(&mut m,&mut env,&dst,usize::MAX)?;
+                return Some(unit);
+            }
+        }
+        let mut args: Vec<usize> = vec_new();
+        for i in 0usize..n {
+            if i >= skip {
+                let arg = get(&m.t,raw,i)?;
+                let v = evaluate(&mut m,&mut env,&vocab,arg,0,rest)?;
+                push(&mut args,v)?;
+            }
+        }
+        if c { return c_call(&mut m,&mut env,&vocab,root,&k,dest,raw,&args); }
+        return sail_call(&mut m,&mut env,&vocab,&k,raw,&args);
+    }
+    if equal(&op,b"if") {
+        if !c {
+            let q = get(&m.t,root,1)?;
+            let a = get(&m.t,root,2)?;
+            let b = get(&m.t,root,3)?;
+            let choice = constant(&mut m,&env,q)?;
+            if choice == 1 || choice == 2 {
+                let arm = if choice == 2 { a } else { b };
+                let submode = if expression(&m.t,arm) { 0u8 } else { 1u8 };
+                return evaluate(&mut m,&mut env,&vocab,arm,submode,rest);
+            }
+            if expression(&m.t,a) {
+                let left = eval_block(&mut m.t,a)?;
+                let right = eval_block(&mut m.t,b)?;
+                let task = three(&mut m.t,b"if",q,left,right)?;
+                return evaluate(&mut m,&mut env,&vocab,task,2,rest);
+            }
+        }
+        return evaluate(&mut m,&mut env,&vocab,root,2,rest);
+    }
+    if !c && equal(&op,b"at") {
+        let index = get(&m.t,root,2)?;
+        if has_tag(&m.t,index,b"var") {
+            let k = key(&m.t,index,1)?;
+            if among(&k,b"TGE EE SDD FnXS BSU HCE HCD SPAN E2H Exclude BS NS RRND TAG IESB SMD SCD NMEA TALLINT TME TME0 TMT0 TMT N Z C V") {
+                let base = get(&m.t,root,1)?;
+                let v = evaluate(&mut m,&mut env,&vocab,base,0,rest)?;
+                let field_name = concat(b"get_",&k)?;
+                return one(&mut m.t,&field_name,v);
+            }
+        }
+    }
+    if !c && equal(&op,b"typed") {
+        let case_node = get(&m.t,root,1)?;
+        let arms = get(&m.t,case_node,2)?;
+        if !is(&m.t,get(&m.t,root,2)?,b"bool") || !has_tag(&m.t,case_node,b"case")
+            || !literal(&m.t,arms,b"[[[\"bitzero\",\"_\",\"bitzero\",\"bitzero\"],[[\"eval\",[\"var\",\"true\"]]]],[\"_\",[[\"eval\",[\"var\",\"false\"]]]]]") {
+            return None;
+        }
+        let base = get(&m.t,case_node,1)?;
+        let v = evaluate(&mut m,&mut env,&vocab,base,0,rest)?;
+        let hi = integer(&mut m.t,3)?;
+        let a = three(&mut m.t,b"slice",v,hi,hi)?;
+        let b = three(&mut m.t,b"slice",v,single,zero)?;
+        let x = two(&mut m.t,b"==",a,zero)?;
+        let y = two(&mut m.t,b"==",b,zero)?;
+        return two(&mut m.t,b"andThen",x,y);
+    }
+    if !c && equal(&op,b"block") {
+        let body = get(&m.t,root,1)?;
+        return evaluate(&mut m,&mut env,&vocab,body,1,rest);
+    }
+    if !c && equal(&op,b"member") && is(&m.t,get(&m.t,root,2)?,b"bits") {
+        let base = get(&m.t,root,1)?;
+        return evaluate(&mut m,&mut env,&vocab,base,0,rest);
+    }
+    if !c && equal(&op,b"with") {
+        let index = get(&m.t,root,2)?;
+        if index == get(&m.t,root,3)? && labelled(&m.t,index,b"var",b"QC") {
+            let base = get(&m.t,root,1)?;
+            let rhs = get(&m.t,root,4)?;
+            let x = evaluate(&mut m,&mut env,&vocab,base,0,rest)?;
+            let y = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+            return two(&mut m.t,b"setQC",x,y);
+        }
+    }
+    if !c && equal(&op,b"wirePower") && labelled(&m.t,get(&m.t,root,1)?,b"lit",b"2") {
+        let exponent = get(&m.t,root,2)?;
+        let x = evaluate(&mut m,&mut env,&vocab,exponent,0,rest)?;
+        return one(&mut m.t,b"pow2",x);
+    }
+    if !c && equal(&op,b"pack") {
+        let at = get(&m.t,root,1)?;
+        if !has_tag(&m.t,at,b"at") { return None; }
+        let base = get(&m.t,at,1)?;
+        let index = get(&m.t,at,2)?;
+        let x = evaluate(&mut m,&mut env,&vocab,base,0,rest)?;
+        let y = evaluate(&mut m,&mut env,&vocab,index,0,rest)?;
+        return three(&mut m.t,b"slice",x,y,y);
+    }
+    if !c && equal(&op,b"in") {
+        let lhs = get(&m.t,root,1)?;
+        let group = get(&m.t,root,2)?;
+        if !has_tag(&m.t,lhs,b"var") || !has_tag(&m.t,group,b"set") { return None; }
+        let a = evaluate(&mut m,&mut env,&vocab,lhs,0,rest)?;
+        let members = get(&m.t,group,1)?;
+        let n = length(&m.t,members)?;
+        let mut tests: Vec<usize> = vec_new();
+        for i in 0usize..n {
+            let e = get(&m.t,members,i)?;
+            let b = evaluate(&mut m,&mut env,&vocab,e,0,rest)?;
+            let q = two(&mut m.t,b"==",a,b)?;
+            push(&mut tests,q)?;
+        }
+        let yes = m.yes;
+        return membership(&mut m.t,&tests,yes);
+    }
+    if among(&op,b"& |") {
+        let lhs = get(&m.t,root,1)?;
+        let rhs = get(&m.t,root,2)?;
+        if c {
+            let a = evaluate(&mut m,&mut env,&vocab,lhs,0,rest)?;
+            let b = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+            if equal(&op,b"&") { return conjunction(&mut m,a,b); }
+            return disjoin(&mut m,a,b);
+        }
+        if short(&m.t,lhs,rhs)? {
+            let yes = eval_block(&mut m.t,rhs)?;
+            let mut task = usize::MAX;
+            if equal(&op,b"&") {
+                let no = load(&mut m.t,b"[[\"eval\",[\"var\",\"false\"]]]")?;
+                task = three(&mut m.t,b"if",lhs,yes,no)?;
+            } else {
+                let constant_true = load(&mut m.t,b"[[\"eval\",[\"var\",\"true\"]]]")?;
+                task = three(&mut m.t,b"if",lhs,constant_true,yes)?;
+            }
+            return evaluate(&mut m,&mut env,&vocab,task,2,rest);
+        }
+    }
+    if !c && equal(&op,b"undefined") {
+        let ty = get(&m.t,root,1)?;
+        if has_tag(&m.t,ty,b"var") {
+            let k = key(&m.t,ty,1)?;
+            if equal(&k,b"int") { return Some(zero); }
+            if equal(&k,b"bool") { return Some(m.no); }
+            if !among(&k,b"MBReqDomain MBReqTypes ELR_hyp_Type GCSInstruction Constraint AccessDescriptor") {
+                return None;
+            }
+            let label = concat(b"initial_",&k)?;
+            let no_args: Vec<usize> = vec_new();
+            return tagged(&mut m.t,&label,&no_args);
+        }
+        if labelled(&m.t,ty,b"call",b"range") { return Some(zero); }
+        let dimensions = get(&m.t,ty,2)?;
+        let count = get(&m.t,dimensions,0)?;
+        let bits = get(&m.t,dimensions,1)?;
+        if !labelled(&m.t,ty,b"call",b"vector") || !labelled(&m.t,bits,b"call",b"bits") { return None; }
+        let size_id = get(&m.t,get(&m.t,bits,2)?,0)?;
+        let a = evaluate(&mut m,&mut env,&vocab,count,0,rest)?;
+        let b = evaluate(&mut m,&mut env,&vocab,size_id,0,rest)?;
+        let unknown = one(&mut m.t,b"undef",b)?;
+        return two(&mut m.t,b"vector",a,unknown);
+    }
+    if !c && equal(&op,b"let") {
+        let k = key(&m.t,root,1)?;
+        let rhs = get(&m.t,root,2)?;
+        let body = get(&m.t,root,3)?;
+        let previous = lookup(&m,&env,&k);
+        if previous == usize::MAX { return None; }
+        let v = evaluate(&mut m,&mut env,&vocab,rhs,0,rest)?;
+        if previous != v { return None; }
+        return evaluate(&mut m,&mut env,&vocab,body,1,rest);
+    }
+    if !among(&op,b"wireXor + - * == != < > <= >= << >> not neg slice at undef & | @ with tuple wireDiv") {
+        return None;
+    }
+    let mut args: Vec<usize> = vec_new();
+    let n = length(&m.t,root)?;
+    for i in 0usize..n {
+        if i != 0 {
+            let arg = get(&m.t,root,i)?;
+            let x = evaluate(&mut m,&mut env,&vocab,arg,0,rest)?;
+            push(&mut args,x)?;
+        }
+    }
+    if equal(&op,b"wireXor") { return term(&mut m.t,b"EOR",&args); }
+    term(&mut m.t,&op,&args)
+}
+
+fn record_trace(m: &mut Machine, env: &Frame) -> Option<Vec<u8>> uses alloc {
+    let raw = array(&mut m.t,&env.out)?;
+    let frames = m.frames;
+    let canonical = normalize(&mut m.t,raw,frames)?;
+    let casts = array(&mut m.t,&m.casts)?;
+    let wraps = array(&mut m.t,&m.wraps)?;
+    let narrow = array(&mut m.t,&m.narrow)?;
+    let assumptions = array(&mut m.t,&m.assumptions)?;
+    let mut hits = 0BigInt;
+    for i in 0usize..m.visited.len() {
+        if m.visited[i] == 1 { hits += 1; }
+    }
+    let count = m.visited.len() as BigInt;
+    let total = integer(&mut m.t,count)?;
+    let visited = integer(&mut m.t,hits)?;
+    let covered = if hits == count { load(&mut m.t,b"true")? } else { load(&mut m.t,b"false")? };
+    let coverage = [total,visited,covered];
+    let report = array(&mut m.t,&coverage)?;
+    let terms = [raw,canonical,casts,wraps,narrow,assumptions,report];
+    let packet = array(&mut m.t,&terms)?;
+    encoded(&m.t,packet)
+}
+
+fn execution(doc: &[u8], row: usize, vocab: &Vocabulary, c: bool) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,row)?;
+    if fields.len() != 2 { return None; }
+    let mut m = machine(&doc,fields[0],c)?;
+    let mut env = initialize(&mut m)?;
+    let mut body = input(&mut m.t,&doc,fields[1])?;
+    if c { body = mark(&mut m.t,&mut m.visited,body,512)?; }
+    evaluate(&mut m,&mut env,&vocab,body,1,512)?;
+    record_trace(&mut m,&env)
+}
+
+pub fn terms(doc: &[u8], c: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let packet = array_offsets(&doc,0)?;
+    if packet.len() != 3 { return None; }
+    let events = set(&doc,packet[0])?;
+    let stores = set(&doc,packet[1])?;
+    let vocab = Vocabulary { events: events, stores: stores };
+    let rows = array_offsets(&doc,packet[2])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let trace = execution(&doc,rows[i],&vocab,c)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&trace);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

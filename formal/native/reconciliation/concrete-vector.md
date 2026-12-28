@@ -15,11 +15,17 @@ are identical in both models.
 
 ## Replay
 
-Run from the repository root. Each command after the first uses
-the preceding evidence.
+Run from the repository root with a Kamotsu built from this checkout.
+The [trial generator](simd_trials/src/main.mkt) emits the setup instructions,
+exception states, all 111 words of each snapshot and the observer sources.
+The [adapter](concrete_vector_cases.py) passes raw register values and
+answers from the independent arithmetic oracles. The standalone test
+checks the four initial frames and both trap paths without a Sail build.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/simd_trials/test.sh"
 q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
@@ -92,7 +98,7 @@ and all eight width and index arms of vector insert. Static call counts
 follow the decoded tag and selected arm. There is no instrumentation
 inside the object.
 
-[The hardware observer](concrete_vector_arm.py) executes each candidate
+[The hardware observer](simd_trials/observer.c.in) executes each candidate
 on four input frames. It records SIGILL or the resulting X0–X3, V0–V3,
 NZCV, FPCR and FPSR. It exercises 2,275 accepted words directly. For
 the other 66 accepted words the host lacks the needed extensions.

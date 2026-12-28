@@ -19,6 +19,7 @@ as `py`. Both output directories must be new.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
 "$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --complete --out "$work/projection"

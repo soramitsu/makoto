@@ -4,6 +4,7 @@ Archive validation is data-only. Supply local tools for a fresh release
 and --interpreter for the production interpreter differential check.
 """
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -79,11 +80,18 @@ def freeze(tool, destination, pin):
 
 
 def controls(work, tool, source, pkg, env, mutations=MUTATIONS):
-    for i, (old, new, goal) in enumerate(mutations):
+    cases = []
+    for old, new, goal in mutations:
         require(source.count(old) == 1, "missing control site")
+        cases.append((source.replace(old, new), goal))
+    return control_cases(work, tool, cases, pkg, env)
+
+
+def control_cases(work, tool, cases, pkg, env):
+    for i, (changed, goal) in enumerate(cases):
         case = work/f"case{i}"
         shutil.copytree(HERE/"fixture", case, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
-        (case/"src/main.mkt").write_bytes(source.replace(old,new))
+        (case/"src/main.mkt").write_bytes(changed)
         (case/"src/main.spec.mkt").write_bytes(b"")
         run = subprocess.run([tool, "--message-format", "json", "build", "--release", "--unreviewed"],
                              env=env, cwd=case, capture_output=True)
@@ -101,7 +109,7 @@ def controls(work, tool, source, pkg, env, mutations=MUTATIONS):
     messages = list(map(json.loads,run.stdout.splitlines()))
     require(run.returncode != 0 and [m["code"] for m in messages if m["kind"] == "diagnostic"
                                       and m["severity"] == "error"] == ["O0804"], "altered proof not refused")
-    return [goal for _,_,goal in mutations]+["O0804"]
+    return [goal for _, goal in cases] + ["O0804"]
 
 
 def produce(work, out, compiler, observer, *, fixture="LoanCounter.mkt", mutations=MUTATIONS):
@@ -130,20 +138,38 @@ def produce(work, out, compiler, observer, *, fixture="LoanCounter.mkt", mutatio
 TRACE = "8b82b502f95033a78e5e2fdcb28d56e4848f3b4a107ea31075fe6117e749013d"
 
 
-def check_trace(raw, *, trace=TRACE, counts=lambda x: (47+49*x,6+8*x)):
+CASES = HERE / "loan_cases"
+
+
+@lru_cache(maxsize=2)
+def build_cases(package):
+    folder = tempfile.TemporaryDirectory(prefix="s1-" + package + "-")
+    subprocess.run(["sh", HERE / package / "build.sh", folder.name], check=True)
+    return folder
+
+
+def observe(mode, *inputs, package="loan_cases"):
+    variable = {"loan_cases": "S1_LOAN_DRIVER", "open_cases": "S1_OPEN_DRIVER"}[package]
+    driver = os.environ.get(variable) or Path(build_cases(package).name) / ("target/debug/s1_" + package)
+    with tempfile.TemporaryDirectory(prefix="s1-inputs-") as tmp:
+        args = [driver, mode]
+        for i, value in enumerate(inputs):
+            if isinstance(value, bytes):
+                path = Path(tmp) / str(i)
+                path.write_bytes(value)
+                args.append(path)
+            else:
+                args.append(value)
+        run = subprocess.run(args, capture_output=True)
+    require(run.returncode == 0 and run.stdout, f"{mode} failed: {run.stderr[-1000:]!r}")
+    return run.stdout
+
+
+def check_trace(raw, *, trace=TRACE):
     require(digest(raw) == trace, "unexpected interpreter trace")
-    results = json.loads(raw)
-    require([row[:4] for row in results] == [[9,x,*counts(x)] for x in range(256)] +
-            [[10,x,43,6] for x in range(1,256)], "unexpected execution profile")
-    for f, x, _, _, data, answer, output in results:
-        expected = [(x+i*89) % 256 for i in range(28)]
-        require(data == expected and answer == (x if f == 9 else x-1), "scalar input or result")
-        expected[14] = expected[21] = data[13]
-        expected[16] = expected[22] = 8
-        expected[20] = expected[27] = 9
-        require(output == expected, "wrong mutation")
-    return dict(count=256, step=255, steps=sum(r[2] for r in results),
-                checks=sum(r[3] for r in results), trace=digest(raw))
+    result = json.loads(observe("trace", raw))
+    # Keep the terminal summary in execution order. Reports use sorted keys.
+    return {name: result[name] for name in ("count", "step", "steps", "checks", "trace")}
 
 
 def interpreter(work, folder, trace, *, verify=check_trace):

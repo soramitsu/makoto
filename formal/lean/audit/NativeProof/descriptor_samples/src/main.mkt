@@ -1,0 +1,68 @@
+mod route;
+mod verify;
+mod variants;
+mod edits;
+use route::routes;
+use verify::verify;
+use variants::variants;
+use edits::edits;
+use edits::repair;
+use std::decimal::canonical_u64;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut d = [0u8;32];
+    let n = os_arg(1,&mut d);
+    n > 0 && n <= 32 && equal(&d[0..n as usize],&name)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let rows = read_argument(2,1048576)?;
+    if arg(b"program") || arg(b"harness") {
+        let mut reason = [0u8;1];
+        let data = variants(&rows,arg(b"harness"),&mut reason);
+        if reason[0] == 1 { put(&mut err,b"review changed local assignment"); }
+        if reason[0] == 2 { put(&mut err,b"review local drop"); }
+        if reason[0] == 3 { put(&mut err,b"review local controls"); }
+        return data;
+    }
+    let owners = read_argument(3,1048576)?;
+    let data = read_argument(4,1048576)?;
+    if arg(b"routes") { return routes(&rows,&owners,&data,false); }
+    let plans = routes(&rows,&owners,&data,true)?;
+    if arg(b"edits") { return edits(&data,&plans); }
+    if arg(b"repair") {
+        let raw = read_argument(5,8)?;
+        let k = canonical_u64(&raw)?;
+        return repair(&data,&plans,k as usize);
+    }
+    let failed = verify(&data,&plans)?;
+    if failed != 0 {
+        if failed == 36 { put(&mut err,b"wrong local observation coverage"); }
+        else { put(&mut err,b"wrong local route at call "); number(&mut err,failed as u64); }
+        return None;
+    }
+    if !arg(b"verify") { return None; }
+    Some(vec_new())
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let result_data = run(&mut err);
+    match result_data {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

@@ -1,218 +1,292 @@
-"""Certify bounded progress of the linked public SIMD UTF-8 validator, including its actual short scalar entry."""
+"""Replay the linked Text memory calls and UTF-8 progress certificates with Lean."""
 import argparse
-from collections import deque
-from graphlib import TopologicalSorter
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
-HERE=Path(__file__).resolve().parent
-sys.path.insert(0,str(HERE.parent))
-from flow import PIN,linkage,signed,words
-from macho import Image,require
-from norito import sha,write_json
-import utf8
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+from crc16 import Offset
+from flow import PIN, annotate, linkage, words
+from macho import Image, require
+from norito import sha, write_json
+from release.acyclic_progress import compile_module as compile_dependent, get_report
+from release.guards import compile_module
+from utf8 import Routine, Scalar, ShiftedRoutine, Simd, check_scalar, run as verify_utf8
 
-W=2**64
-
-
-def op_at(code,base,pc,memcpy,scalar):
-    i=(pc-base)//4; w=code[i]
-    def target(w,n):return pc+4*signed((w>>5)%2**n,n)
-    if pc==scalar:return ('scalar',)
-    if w==0xd65f03c0:return ('ret',)
-    if w&0xffc003ff==0xf100005f:
-        k=w>>10&4095;b=code[i+1]
-        require(b&0xff000010==0x54000000,'nonconditional X2 comparison')
-        t=target(b,19)+4
-        if b%16==2:return ('atLeast',k,t,pc+8)
-        if b%16==3:return ('atLeast',k,pc+8,t)
-        if b%16==8:return ('atLeast',k+1,t,pc+8)
-        raise ValueError('unknown UTF count branch')
-    if w&0xffc003ff==0xd1000042:return ('subtract',w>>10&4095,pc+4)
-    if w&0xfff8001f==0x37380008:return ('choose',target(w,14),pc+4)
-    if w&0xff00001f==0xb4000002:return ('atLeast',1,pc+4,target(w,19))
-    if w>>26==5:return ('next',pc+4*signed(w%2**26,26))
-    if w>>26==37:
-        require(pc+4*signed(w%2**26,26)==memcpy,'unknown returning callee')
-        return ('libc',pc+4)
-    return ('next',pc+4)  # Every such proposal must pass Lean's independent quiet decoder.
+PUBLIC = "simdutf8::valid_utf8"
+PRIVATE = "simdutf8::utf8_words"
+FIRST, LIMIT, HEAD = 0x220, 0x430, 0x370
 
 
-def next_bounds(op,lo,hi):
-    kind,*a=op
-    if kind in ('scalar','ret'): return []
-    if kind=='libc':return [(a[0],0,W-1)]
-    if kind=='next':return [(a[0],lo,hi)]
-    if kind=='choose':return [(t,lo,hi) for t in a]
-    if kind=='subtract':
-        k,t=a;require(k>0 and k<=lo,'X2 subtraction can wrap or stall')
-        return [(t,lo-k,hi-k)]
-    k,yes,no=a
-    return [(t,l,h) for t,l,h in ((yes,max(lo,k),hi),(no,lo,min(hi,k-1))) if l<=h]
+def proof(mode, observation, *models):
+    templates = [HERE / name for name in models]
+    templates.append(HERE / "utf8_bounds" / (mode + ".lean.inc"))
+    return json.loads(run_checker("release/utf8_bounds", [mode], [encoded(observation)], trailing=templates))
 
 
-def certificate(base,code,memcpy,*,entries=(0x1d8,0x414,0x370)):
-    fast,early,scalar=(base+offset for offset in entries)
-    intervals={};ops={}
-    work=deque([(fast,1,W-1),(early,0,W-1)])
-    while work:
-        pc,lo,hi=work.popleft()
-        require(base<=pc<base+4*len(code) and (pc-base)%4==0,'unbounded control transfer')
-        old=intervals.get(pc)
-        if old and old[0]<=lo and hi<=old[1]:continue
-        if old:lo,hi=min(lo,old[0]),max(hi,old[1])
-        intervals[pc]=lo,hi; op=op_at(code,base,pc,memcpy,scalar);ops[pc]=op
-        work.extend(next_bounds(op,lo,hi))
-    require(set(ops.values())>={('scalar',),('ret',)} and len([1 for op in ops.values() if op[0]=='libc'])==1,
-            'missing reachable UTF terminal or tail copy')
-    graph={p:tuple(t for t,_,_ in next_bounds(op,*intervals[p])) if op[0]!='subtract' else () for p,op in ops.items()}
-    credits={}
-    for p in TopologicalSorter(graph).static_order():
-        credits[p]=1+max((credits[q] for q in graph[p]),default=0)
-    # After the tail import the count is caller-scratch. Erasing it from this
-    # suffix's ranking proof permits every possible returning libc register value.
-    lib,=[p for p,op in ops.items() if op[0]=='libc']; pending=[lib+4,early];dead=set()
-    while pending:
-        p=pending.pop()
-        if p not in dead:
-            dead.add(p);require(ops[p][0] in ('next','ret'),'tail reads caller-clobbered X2')
-            pending.extend(graph[p])
-    return ops,intervals,credits,dead
+def entry(image, core, name):
+    index, = [i for i, fn in enumerate(core["fns"])
+              if "::".join(fn["name"][k] for k in ("module", "name")) == name]
+    return image.core_entries(core)[index]
 
 
-def rank_theorems(base,memcpy,scalar,ops,iv,credit,dead,decode="decode"):
-    """Prove each proposed control rank and bind every row to the target instruction decoder."""
-    lines=[]
-    pts=sorted(ops)
-    for p in pts:
-        op,*fields=ops[p];a=' '.join(map(str,fields))
-        l,h=iv[p];live=str(p not in dead).lower()
-        lines.append(f'def r{p} : Row := ⟨.{op} {a},{l},{h},{credit[p]},{live}⟩')
-    lines+=['def table : Nat → Option Row',*[f'  | {p} => some r{p}' for p in pts],'  | _ => none']
-    for p in pts:
-        op,*a=ops[p]
-        lines += [f'theorem local{p} : Safe table scale r{p} := by','  intro n b clobber lo hi',
-                  f'  change {iv[p][0]} ≤ n at lo',f'  change n ≤ {iv[p][1]} at hi']
-        if op=='subtract':
-            k=a[0]
-            lines += [f'  have subtract : (n+2^64-{k})%2^64 = n-{k} := by omega']
-        if op=='libc':lines.append('  have bound := clobber.isLt')
-        # Keep the lookup opaque outside of the closed concrete `rfl`. Expanding
-        # a hundred-way instruction table at every arithmetic proof is costly.
-        def premise(q,indent,branch=None):
-            dst=f'r{q}'
-            if branch:
-                lines.append(indent+f'simp only [r{p},eval,{branch}]')
-            lines.append(indent+f'refine ⟨{dst},rfl,?_,?_,?_⟩')
-            simp=f'r{p},{dst},rank,scale'
-            if op=='subtract': simp+=',subtract'
-            lines.append(indent+f'all_goals simp [{simp}] <;> omega')
-        if op=='choose':
-            lines.append('  cases b')
-            lines.append('  case false =>')
-            premise(a[1],'    ')
-            lines.append('  case true =>')
-            premise(a[0],'    ')
-        elif op=='atLeast':
-            lines.append(f'  by_cases bound : {a[0]} ≤ n')
-            lines.append('  case pos =>')
-            if iv[p][1]<a[0]:lines.append('    omega')
-            else:premise(a[1],'    ','if_pos bound')
-            lines.append('  case neg =>')
-            if a[0]<=iv[p][0]:lines.append('    omega')
-            else:premise(a[2],'    ','if_neg bound')
-        elif op in ('subtract','next','libc'):
-            premise(a[-1],'  ')
-        elif op=='scalar':lines.append('  exact ⟨by omega,by omega⟩')
-        else:lines.append('  trivial')
-    lines+=['theorem safe : ∀ p r, table p = some r → Safe table scale r := by',
-            '  intro p r found','  unfold table at found','  split at found']
-    lines.extend(f'  · cases found; exact local{p}' for p in pts)
-    lines+=['  · contradiction',
-            f'def decodedTable (pc : Nat) : Option Row := do',
-            '  let r ← table pc',
-            f'  let op ← {decode} raw {base} {memcpy} {scalar} pc',
-            '  guard (op == r.op)','  return r',
-            'theorem authenticated : decodedTable = table := by','  funext pc','  unfold decodedTable table','  split']
-    lines.extend('  · decide +kernel' for _ in pts)
-    return [*lines, '  · rfl']
+def vector_observation(image, base, raw):
+    memcpy, = [p for p, sym in linkage(image)[0].items() if sym == "_memcpy"]
+    return dict(base=base, code=words(raw), memcpy=memcpy)
 
 
-def module_source(base,code,memcpy,ops,iv,credit,dead):
-    scale=max(credit.values())+1
-    lines=['import Flow','import Std.Tactic','set_option linter.unusedVariables false','set_option linter.unusedSimpArgs false','set_option maxRecDepth 32768',
-           'set_option maxHeartbeats 6000000',(HERE/'text_imports.lean.inc').read_text(),
-           (HERE/'utf8_progress.lean.inc').read_text(),'namespace Norito.Release.Utf8Progress',
-           f'def raw : Array Nat := #{code}',f'def scale : Nat := {scale}']
-    lines.extend(rank_theorems(base,memcpy,base+0x370,ops,iv,credit,dead))
-    lines+=[f'def prefixWords : List Nat := {code[:19]}',
-            f'def entry (first last size : Nat) := Norito.Release.TextImports.validPrelude {base} prefixWords first last size',
-            f'theorem enters (first last size : Nat) : entry first last size = some (if first ≤ last ∧ last ≤ size ∧ first < last then {base+0x1d8} else {base+0x414}) := by',
-            '  by_cases under : last < first <;> by_cases over : size < last <;> by_cases empty : last-first = 0',
-            '  all_goals first | omega | simp [entry,prefixWords,Norito.Release.TextImports.validPrelude,',
-            '    Norito.Release.TextImports.condTarget,Norito.Native.Flow.bits,Norito.Native.Flow.target,',
-            '    Norito.Native.Flow.signed,guard,under,over,empty] <;> omega',
-            'def entryCount (first last size : Nat) := if last < first ∨ size < last then last else last-first',
-            f'theorem vectorOrScalarExit (first last size : Nat) (domain : first < 2^64 ∧ last < 2^64 ∧ size < 2^64) :',
-            f'    ∃ pc, entry first last size = some pc ∧ Reaches decodedTable ({scale}*(last-first)+{scale}) pc (entryCount first last size) := by',
-            '  rw [enters,authenticated]','  split <;> rename_i h',
-            f'  · refine ⟨_,rfl,exits table scale safe _ _ _ r{base+0x1d8} rfl ?_ ?_ ?_⟩',
-            f'    all_goals simp [r{base+0x1d8},rank,scale,entryCount] <;> first | omega | split <;> omega',
-            f'  · refine ⟨_,rfl,exits table scale safe _ _ _ r{base+0x414} rfl ?_ ?_ ?_⟩',
-            f'    all_goals simp [r{base+0x414},rank,scale,entryCount] <;> first | omega | split <;> omega']
-    copy,=[p for p,o in ops.items() if o[0]=='libc']
-    setup=[base+0x224,base+0x228,base+0x22c]
-    lines.extend([
-        f'theorem tailCount (n : Nat) (lo : r{copy}.low ≤ n) (hi : n ≤ r{copy}.high) : 1 ≤ n ∧ n ≤ 15 := ⟨lo,hi⟩',
-        f'theorem tailABI (sp src len pos n : Nat) (frame : 128 ≤ sp ∧ sp < 2^64)',
-        '    (address : src+len < 2^64) (inside : pos+n ≤ len) (tail : n ≤ 15)',
-        '    (separate : src+len ≤ sp-128 ∨ sp ≤ src) :',
-        '    src+pos+n < 2^64 ∧ sp-32+n ≤ sp ∧ (src+pos+n ≤ sp-32 ∨ sp-32+n ≤ src+pos) := by omega',
-        f'theorem scalarSetup : raw[{(setup[0]-base)//4}]! = 0x52800028 ∧ raw[{(setup[1]-base)//4}]! = 0x52800020 ∧',
-        f'    decode raw {base} {memcpy} {base+0x370} {setup[2]} = some (.next {base+0x370}) := by decide +kernel',
-    ])
-    # Actual TBNZ tests W8 bit 7. Redirect its taken edge back to itself
-    # without touching a register, the pointer or memory. 64 input bytes of
-    # FF make the previously verified UMAXV/OR classifier take that edge.
-    pc,=[p for p,o in ops.items() if o[0]=='choose'];i=(pc-base)//4;bad=code[i]&~(0x3fff<<5)
-    lines += [f'theorem mutationDecoded : decode (raw.set! {i} {bad}) {base} {memcpy} {base+0x370} {pc} = some (.choose {pc} {pc+4}) := by decide +kernel',
-              f'theorem mutationSelf (n : Nat) (clobber : BitVec 64) : eval (.choose {pc} {pc+4}) n true clobber = .next {pc} n := rfl',
-              f'def mutatedTable (p : Nat) := if p={pc} then some {{r{pc} with op := .choose {pc} {pc+4}}} else table p',
-              f'theorem mutatedDoesNotReturn (n fuel : Nat) : ¬ Reaches mutatedTable fuel {pc} n := by',
-              '  induction fuel with','  | zero => simp [Reaches]','  | succ k ih =>',
-              '    rintro ⟨r,h,step⟩','    simp [mutatedTable] at h; subst r',
-              '    exact ih (step true 0)',
-              'end Norito.Release.Utf8Progress']
-    return '\n'.join(lines)+'\n',dict(pc=pc,original=code[i],mutant=bad)
+def vector_proof(image, base, raw):
+    return proof("vector", vector_observation(image, base, raw), "text_imports.lean.inc", "utf8_progress.lean.inc")
 
 
-def run(image,core,out):
-    out=Path(out).resolve();out.mkdir(parents=True,exist_ok=True)
-    native=utf8.run(image,core,release=True)
-    entries=image.core_entries(core)
-    fid,=[i for i,f in enumerate(core['fns']) if f['name']=={'module':'simdutf8','name':'valid_utf8'}]
-    base,raw=entries[fid];code=words(raw);imports,_=linkage(image)
-    memcpy,=[p for p,s in imports.items() if s=='_memcpy']
-    ops,iv,credit,dead=certificate(base,code,memcpy)
-    source,mutation=module_source(base,code,memcpy,ops,iv,credit,dead)
-    env=dict(os.environ,LEAN_PATH=str(out))
-    for name,txt in [('Flow',(HERE.parent/'Flow.lean').read_text()),('Utf8Progress',source)]:
-        f=out/(name+'.lean');f.write_text(txt)
-        subprocess.run(['lean','-j1','-DwarningAsError=true','-R',out,'-o',f.with_suffix('.olean'),f],cwd=PIN,env=env,check=True)
-        subprocess.run(['leanchecker',name],cwd=PIN,env=env,check=True)
-    bound=max(credit.values())+1
-    rpt=dict(name='simdutf8::valid_utf8',start=base,image_sha256=sha(image.data),source_sha256=sha(source.encode()),
-             checked_control_points=len(ops),scale=bound,scalar_entry=base+0x370,tail_copy=next(p for p,q in ops.items() if q[0]=='libc'),
-             vector_or_scalar_step_bound=f'{2*bound}*(last-first)+{2*bound+19}',
-             body_semantics=native,mutation=mutation,
-             premise='valid readable slice and 128-byte private stack; bounded Darwin tail memcpy returns')
-    write_json(out/'utf8-progress.json',rpt);return rpt
+def run(image, core, out):
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    native = verify_utf8(image, core, release=True)
+    source, report = vector_proof(image, *entry(image, core, PUBLIC))
+    for name, text in [("Flow", (HERE.parent / "Flow.lean").read_text()), ("Utf8Progress", source)]:
+        path = out / (name + ".lean")
+        path.write_text(text)
+        compile_module(path, out)
+    report.update(image_sha256=sha(image.data), source_sha256=sha(source.encode()), body_semantics=native)
+    write_json(out / "utf8-progress.json", report)
+    return report
 
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser(description=__doc__)
-    for k in ('image','core','out'):p.add_argument('--'+k,type=Path,required=True)
-    a=p.parse_args(); print(run(Image(a.image),json.loads(a.core.read_bytes()),a.out)['checked_control_points'],'UTF control points')
+def counterexample(base, raw):
+    # One instruction mutation to B.NE . in the inner continuation loop. A
+    # valid three-byte sequence leaves X12=1 and Z clear at the first backedge.
+    relative = 0x40c
+    raw = bytearray(raw)
+    original = struct.unpack_from("<I", raw, relative)[0]
+    require(original == 0x54ffff81, "unexpected continuation branch")
+    replacement = original & ~(0x7ffff << 5)
+    struct.pack_into("<I", raw, relative, replacement)
+    routine = ShiftedRoutine(Routine(base, bytes(raw)), 8)
+    data = bytes([0xe1, 0x80, 0x80])
+    state = Scalar(routine, {1: Offset("input"), 2: len(data)}, data)
+    pc = HEAD - 8
+    for cost in range(60):
+        if pc + 8 == relative:
+            break
+        pc = state.step(pc)
+    require(pc + 8 == relative and state.x[12] == 1 and state.flags[1] is False,
+            "missing concrete loop witness")
+    before = state.x.copy(), state.flags
+    require(state.step(pc) == pc and (state.x, state.flags) == before, "mutant can escape")
+    return dict(pc=base + relative, original=original, replacement=replacement, bytes=data.hex(),
+                prefix_instructions=cost, remaining=state.x[2], need=state.x[9], left=state.x[12])
+
+
+def run_scalar(image, core, out, *, checked_inputs=False):
+    """Compare every supplied scalar input module before reusing its compiled form."""
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    base, data = entry(image, core, PUBLIC)
+    routine = Routine(base, data)
+    scalar = ShiftedRoutine(routine, 8)
+    check_scalar(scalar)
+    scalar.fixed(0x40c, [0xa9477bfd, 0x910203ff, 0xd65f03c0, 0x52800000,
+                         0xa9477bfd, 0x910203ff, 0xd65f03c0])
+    routine.fixed(FIRST, [0xb4000082, 0x52800028, 0x52800020, 0x14000051, 0x52800020,
+                          0xa9477bfd, 0x910203ff, 0xd65f03c0])
+    observation = dict(base=base, code=words(data[FIRST:LIMIT]), mutation=counterexample(base, data))
+    code, *rows, source, report = proof("scalar", observation)
+
+    def module(name, content):
+        path = out / (name + ".lean")
+        if checked_inputs:
+            require(path.read_bytes() == content and path.with_suffix(".olean").is_file(),
+                    f"missing or stale checked scalar input: {path.name}")
+        else:
+            path.write_bytes(content)
+        return path
+
+    model = module("Utf8ScalarModel", (HERE / "utf8_progress_scalar.lean.inc").read_bytes())
+    data_module = module("Utf8ScalarCode", code.encode())
+    parts = [module(f"Utf8ScalarRows{i}", row.encode()) for i, row in zip(range(8), rows, strict=True)]
+    if not checked_inputs:
+        compile_module(model, out)
+        compile_module(data_module, out)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda path: compile_module(path, out), parts))
+    path = out / "Utf8ScalarProgress.lean"
+    path.write_text(source)
+    compile_module(path, out)
+    report.update(image_sha256=sha(image.data), proof_sha256=sha(path.read_bytes()),
+                  model_sha256=sha(model.read_bytes()),
+                  certificate_modules_sha256={p.name: sha(p.read_bytes()) for p in [data_module, *parts]})
+    write_json(out / "utf8-scalar-progress.json", report)
+    return report
+
+
+def check_high_bit(image, base, data, start, stop, *, private):
+    state = Simd(Routine(base, data), image)
+    state.data = [255] * 64
+    state.x[1] = 0
+    state.run(start, stop)
+    if private:
+        require(state.reads == [(0, 32), (32, 32)], "unexpected high-bit witness loads")
+    require(state.x[8] == ("le32", (("max", (255,) * 16), 0, 0, 0)),
+            "concrete 64-byte input does not set the TBNZ condition")
+
+
+def finish(image, core, out, vector, scalar):
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    vector, scalar = Path(vector).resolve(), Path(scalar).resolve()
+    checksum = sha(image.data)
+    v = json.loads((vector / "utf8-progress.json").read_bytes())
+    s = json.loads((scalar / "utf8-scalar-progress.json").read_bytes())
+    require(v["image_sha256"] == s["image_sha256"] == checksum, "mixed UTF-8 candidate images")
+    base, raw = entry(image, core, PUBLIC)
+    wrap, payload = entry(image, core, "payload::valid_utf8")
+    check_high_bit(image, base, raw, 0x1e8, 0x204, private=False)
+    obs = vector_observation(image, base, raw)
+    obs.update(wrapper=wrap, payload=words(payload), vector=v, scalar=s)
+    source, report = proof("complete", obs, "utf8_progress_complete.lean.inc")
+    path = out / "Utf8Complete.lean"
+    path.write_text(source)
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, [out, vector, scalar])))
+    proc = subprocess.run(["lean", "-j1", "-DwarningAsError=true", "-R", out, "-o", path.with_suffix(".olean"), path],
+                          cwd=PIN, env=env, capture_output=True, text=True)
+    if proc.returncode:
+        raise ValueError(proc.stdout + proc.stderr)
+    (out / "axiom-audit.log").write_text(proc.stdout)
+    subprocess.run(["leanchecker", path.stem], cwd=PIN, env=env, check=True)
+    report.update(image_sha256=checksum, source_sha256=sha(path.read_bytes()))
+    write_json(out / "utf8-complete.json", report)
+    return report
+
+
+def run_complete(image, core, out):
+    out = Path(out)
+    run(image, core, out / "vector")
+    run_scalar(image, core, out / "scalar")
+    return finish(image, core, out, out / "vector", out / "scalar")
+
+
+def run_words(image, core, out, utf8, *, vector=None, scalar=None):
+    out, utf8 = Path(out).resolve(), Path(utf8).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    checksum = sha(image.data)
+    previous = get_report(utf8, "utf8-complete.json", checksum)
+    vector = (vector or utf8 / "vector").resolve()
+    scalar = (scalar or utf8 / "scalar").resolve()
+    deps = [out, vector, scalar]
+    ref, public = entry(image, core, PUBLIC)
+    require(ref == previous["start"], "wrong public validator in scan proof")
+    native = verify_utf8(image, core, release=True)
+    expected, _ = vector_proof(image, ref, public)
+    require((vector / "Utf8Progress.lean").read_bytes() == expected.encode(),
+            "vector decoder or public control certificate differs from its linked code")
+    model = HERE / "utf8_progress_scalar.lean.inc"
+    require((scalar / "Utf8ScalarModel.lean").read_bytes() == model.read_bytes(),
+            "scalar semantics differs from the checked public decoder")
+    base, data = entry(image, core, PRIVATE)
+    obs = vector_observation(image, base, data)
+    setup, *chunks, source, report = proof("words", obs)
+    load, = [i for i, w in enumerate(obs["code"]) if w == 0xad400420]
+    check_high_bit(image, base, data, load * 4, report["mutation"]["pc"] - base, private=True)
+    compile_dependent(out, "WordsModel", (HERE / "utf8_words.lean.inc").read_text(), deps)
+    compile_dependent(out, "WordsImage", setup, deps)
+
+    def check(pair):
+        i, text = pair
+        compile_dependent(out, f"WordsTailRows{i}", text, deps)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(check, zip(range(4), chunks, strict=True)))
+    digest = compile_dependent(out, "WordsComplete", source, deps)
+    report.update(image_sha256=checksum, machine_sha256=sha(data),
+                  reachable_semantics_words=native[PRIVATE], proof_sha256=digest)
+    write_json(out / "utf8-words-progress.json", report)
+    return report
+
+
+def run_imports(image, core, out):
+    """Replay Text memory calls and the fallback exclusions in both validators."""
+    from text_copy import run as copy_proofs
+    from text_object import run as object_proofs
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    imports, probes = linkage(image)
+    names = ("text::empty", "text::assign", "text::copy", PUBLIC, PRIVATE,
+             "simdutf8::utf8_block", "payload::valid_utf8")
+    routines = []
+    for name in names:
+        base, body = entry(image, core, name)
+        code = words(body)
+        depths = []
+        if name in (PUBLIC, PRIVATE):
+            depths, _ = annotate(base, code, set(image.starts), imports, probes)
+        routines.append([base, code, depths])
+    observed = dict(routines=routines, starts=list(image.starts),
+                    imports=list(imports.items()), probes=sorted(probes))
+    models = [HERE / "text_imports.lean.inc"]
+    models.extend(HERE / "text_calls" / (key + ".lean.inc")
+                  for key in ("constructor", "dispatch", "setup", "changed", "tail", "roots", "marshal"))
+    packet = run_checker("release/text_calls", [], [encoded(observed)], trailing=models)
+    header, source = packet.split(b"\n", 1)
+    report = json.loads(header)
+
+    # Retain the separate Core, copy and SIMD interpreters. Each one
+    # checks its local postconditions on the linked instructions.
+    copies = out / "copy"
+    copies.mkdir(exist_ok=True)
+    copy_result = copy_proofs(image, core, copies)
+    obj = object_proofs(image, core, out / "object", release=True)
+    validators = verify_utf8(image, core, release=True)
+    candidate = out / "TextImportCandidate.lean"
+    candidate.write_bytes(source)
+    env = dict(os.environ, LEAN_PATH=str(out))
+    for file in (HERE.parent / "Flow.lean", candidate):
+        subprocess.run(["lean", "-j1", "-DwarningAsError=true", "-R", file.parent,
+                        "-o", out / (file.stem + ".olean"), file], env=env, cwd=PIN, check=True)
+    subprocess.run(["leanchecker", "TextImportCandidate"], env=env, cwd=PIN, check=True)
+    report.update(image_sha256=sha(image.data), core_structural_sha256=sha(encoded(core)),
+                  proof_sha256=sha(candidate.read_bytes()),
+                  scoped_text={**obj, **validators, "text::copy": copy_result},
+                  hypotheses=["valid disjoint Makoto loans, nonwrapping native object and private stack ranges",
+                              "initialized input slice and Darwin ABI preserving callee-saved registers; "
+                              "libSystem memcpy/memmove memory contracts"])
+    write_json(out / "text-imports.json", report)
+    return report
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mode", choices=("vector", "scalar", "complete", "words", "imports"), default="vector")
+    for key in ("image", "core", "out"):
+        p.add_argument("--" + key, type=Path, required=True)
+    for key in ("utf8", "vector", "scalar"):
+        p.add_argument("--" + key, type=Path)
+    a = p.parse_args()
+    if a.mode == "words" and not a.utf8:
+        p.error("--mode words requires --utf8")
+    if a.mode != "words" and any((a.utf8, a.vector, a.scalar)):
+        p.error("--utf8, --vector and --scalar apply only to --mode words")
+    linked = Image(a.image)
+    core = json.loads(a.core.read_bytes())
+    if a.mode == "imports":
+        report = run_imports(linked, core, a.out)
+        print(f'Checked {len(report["memory_sites"])} memory and {len(report["internal_sites"])} internal transfer sites')
+    elif a.mode == "words":
+        report = run_words(linked, core, a.out, a.utf8, vector=a.vector, scalar=a.scalar)
+        keys = ("image_sha256", "name", "start", "machine_sha256", "words", "reachable_semantics_words",
+                "scalar_states", "vector_rows", "scalar_maximum", "linear_bound", "domain", "mutation", "proof_sha256")
+        print({key: report[key] for key in keys})
+    elif a.mode == "complete":
+        print(run_complete(linked, core, a.out)["main_instruction_bound"])
+    elif a.mode == "scalar":
+        report = run_scalar(linked, core, a.out)
+        print(f"Checked {report['checked_states']} states with at most {report['scalar_linear']['maximum']} nonempty-tail instructions")
+    else:
+        print(run(linked, core, a.out)["checked_control_points"], "UTF control points")

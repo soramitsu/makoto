@@ -8,7 +8,8 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from flow import annotate, linkage, words
+from core_binding import encoded, run_checker
+from flow import PIN, annotate, linkage, words
 from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
@@ -156,9 +157,73 @@ def run(image, out, control, guards):
     return result
 
 
+def guard_inputs(flow, guards):
+    normal = (guards / "normal/normal-guards.json").read_bytes()
+    return {
+        "flow": json.loads((flow / "failure-flow.json").read_bytes()),
+        "proof_sha256": sha((flow / "FailureExcluded.lean").read_bytes()),
+        "normal": json.loads(normal),
+        "normal_sha256": sha(normal),
+        "reload": json.loads((guards / "reload/reload.json").read_bytes()),
+    }
+
+
+def linked_guards(flow, guards, control, out):
+    flow, guards, control, out = (p.resolve() for p in (flow, guards, control, out))
+    out.mkdir(parents=True, exist_ok=True)
+    generated = json.loads(run_checker("release/guard_goals", ["linked"], [encoded(guard_inputs(flow, guards))]))
+    path = [out, flow, control, guards / "reload", PIN / ".lake/build/lib/lean"]
+    compile_module(out, "GuardFetch", (HERE / "linked_guards.lean.inc").read_text(), path)
+    digest = compile_module(out, "ProtectedNoFailure", generated["source"], path)
+    report = generated["report"]
+    require(digest == report["proof_sha256"], "changed linked guard theorem")
+    write_json(out / "linked-guards.json", report)
+    return report
+
+
+def guard_contracts(flow, linked, guards, control, out):
+    from release.guard_package import NORMAL_REPORTS
+
+    flow, linked, guards, control, out = (p.resolve() for p in (flow, linked, guards, control, out))
+    out.mkdir(parents=True, exist_ok=True)
+    data = guard_inputs(flow, guards)
+    groups = [guards / kind for kind in NORMAL_REPORTS]
+    data.update(linked=json.loads((linked / "linked-guards.json").read_bytes()),
+                linked_sha256=sha((linked / "ProtectedNoFailure.lean").read_bytes()),
+                sources={p.stem: sha(p.read_bytes()) for p in (guards / "normal").glob("GuardNormal*.lean")},
+                groups=[json.loads((guards / kind / file).read_bytes()) for kind, file in NORMAL_REPORTS.items()])
+    generated = json.loads(run_checker("release/guard_goals", ["typed"], [encoded(data)]))
+    report = generated["report"]
+
+    def check(job):
+        i, name, model, source = job
+        group = groups[i]
+        path = [out, linked, flow, guards / "normal", group, group / "domains", group / "object",
+                guards / "reload", guards / "final", control, PIN / ".lake/build/lib/lean"]
+        digest = compile_module(out, "Admitted" + model, source, path)
+        require(digest == report["entries"][name]["proof_sha256"], "changed guard contract")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(check, generated["jobs"]))
+    write_json(out / "failure-guard-contracts.json", report)
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("image","out","control","guards"):
-        parser.add_argument(key,type=Path)
+    parser.add_argument("--mode", choices=("flow", "linked", "typed"), default="flow")
+    parser.add_argument("inputs", nargs="+", type=Path)
     args = parser.parse_args()
-    print(run(Image(args.image),args.out,args.control,args.guards))
+    if args.mode == "typed":
+        if len(args.inputs) != 5:
+            parser.error("typed requires FLOW LINKED GUARDS CONTROL OUT")
+        print(guard_contracts(*args.inputs)["typed_variants"])
+    elif args.mode == "linked":
+        if len(args.inputs) != 4:
+            parser.error("linked requires FLOW GUARDS CONTROL OUT")
+        print(linked_guards(*args.inputs))
+    else:
+        if len(args.inputs) != 4:
+            parser.error("flow requires IMAGE OUT CONTROL GUARDS")
+        image, out, control, guards = args.inputs
+        print(run(Image(image), out, control, guards))

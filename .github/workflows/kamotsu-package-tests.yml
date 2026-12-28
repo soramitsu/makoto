@@ -27,8 +27,69 @@ on:
       - 'libraries/kagemusha/src/kg_refusal*.mkt'
       - 'libraries/serde_urlencoded/src/ue_tables*.mkt'
       - 'formal/lean/**'
+      - 'formal/native/binding_controls/**'
+      - 'formal/native/copy_loop/**'
+      - 'formal/native/core_axioms.lean.inc'
+      - 'formal/native/core_binding.py'
+      - 'formal/native/core_controls/**'
+      - 'formal/native/core_lrat.sh'
+      - 'formal/native/core_tables/**'
+      - 'formal/native/core_tree/**'
+      - 'formal/native/core_verify.py'
+      - 'formal/native/encoder_controls/**'
+      - 'formal/native/frame_obligations/**'
+      - 'formal/native/image_controls/**'
+      - 'formal/native/inventory/**'
+      - 'formal/native/kvstore/**'
+      - 'formal/native/prepared_frame.py'
+      - 'formal/native/rup.cpp'
+      - 'formal/native/rup_check/**'
+      - 'formal/native/release/span_paths/**'
+      - 'formal/native/release/writer_trace/**'
+      - 'formal/native/saniwa/scalar_checks/**'
+      - 'formal/native/saniwa/span_checks/**'
+      - 'formal/native/saniwa/verify.py'
+      - 'formal/native/signed_abi/**'
+      - 'formal/native/span_calls.py'
+      - 'formal/native/text_copy.py'
       - 'formal/native/reconciliation/path_evidence.py'
-      - 'formal/native/reconciliation/retail_kernel*.py'
+      - 'formal/native/reconciliation/boot_monitor/**'
+      - 'formal/native/reconciliation/retail_seed_audit.py'
+      - 'formal/native/reconciliation/retail_seed_tests.py'
+      - 'formal/native/reconciliation/retail_trace/**'
+      - 'formal/native/reconciliation/segment_frames/**'
+      - 'formal/native/reconciliation/seed_chunks/**'
+      - 'formal/native/reconciliation/RetailPrefixes.lean'
+      - 'formal/native/reconciliation/vector_segmented.py'
+      - 'formal/native/reconciliation/vector_segmented_tests.py'
+      - 'formal/native/reconciliation/vector_schedule.py'
+      - 'formal/native/reconciliation/vector_continuous.py'
+      - 'formal/native/reconciliation/vector_continuous.h'
+      - 'formal/native/reconciliation/vector_sail.c'
+      - 'formal/native/reconciliation/vector_trace.h'
+      - 'formal/native/reconciliation/simd_trials/**'
+      - 'formal/native/reconciliation/concrete_vector*.py'
+      - 'formal/native/reconciliation/trajectory_blocks/**'
+      - 'formal/native/reconciliation/trajectory_pages/**'
+      - 'formal/native/reconciliation/trajectory_sources/**'
+      - 'formal/native/reconciliation/path_evidence_tests.py'
+      - 'formal/native/reconciliation/retail_kernel.sh'
+      - 'formal/native/reconciliation/kernel_bundle/**'
+      - 'formal/native/reconciliation/column_tests.sh'
+      - 'formal/native/reconciliation/column_controls/**'
+      - 'formal/native/reconciliation/count_projection/**'
+      - 'formal/native/reconciliation/recorder_checks/**'
+      - 'formal/native/reconciliation/regenerated_recorder.py'
+      - 'formal/native/reconciliation/regenerated_stream.py'
+      - 'formal/native/reconciliation/regenerated_run.h'
+      - 'formal/native/reconciliation/step_stream.h'
+      - 'formal/native/reconciliation/count_trace_tests.sh'
+      - 'formal/native/reconciliation/count_archive.py'
+      - 'formal/native/reconciliation/CountTrace.lean'
+      - 'formal/native/reconciliation/room_archive.py'
+      - 'formal/native/reconciliation/ColumnMemory.lean'
+      - 'formal/native/reconciliation/RecordMemory.lean'
+      - 'formal/native/reconciliation/ByteBatch.lean'
       - 'formal/native/reconciliation/trajectory*.py'
       - 'formal/native/reconciliation/Body*.lean'
       - 'formal/native/reconciliation/CarryBody*.lean'
@@ -128,11 +189,10 @@ jobs:
         with:
           python-version: '3.13'
       - run: rustup toolchain install 1.94.1 --profile minimal
-      - name: Reject malformed JSON writer replies and unauthenticated kernel bundles
+      - name: Reject malformed JSON writer replies
         run: |
           python3 -IB scripts/services-json-rust/test_reference.py
           python3 -IB scripts/services-json-rust/test_receipt.py
-          python3 -B formal/native/reconciliation/retail_kernel_tests.py
       - &pinned_libraries
         name: Fetch and verify the pinned generator and services libraries
         working-directory: libraries
@@ -221,6 +281,26 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   print("ready=true", file=out)
           PY
+      - name: Check linked image controls and refutation replay
+        run: |
+          export KAMOTSU="$PWD/target/release/kamotsu"
+          for package in binding_controls copy_loop core_controls inventory image_controls \
+                         encoder_controls frame_obligations rup_check \
+                         signed_abi release/span_paths release/writer_trace \
+                         saniwa/scalar_checks saniwa/span_checks \
+                         windows/build_identity windows/receipt_checks reconciliation/simd_trials \
+                         reconciliation/boot_monitor reconciliation/retail_trace \
+                         reconciliation/segment_frames reconciliation/seed_chunks \
+                         reconciliation/column_controls reconciliation/count_projection \
+                         reconciliation/recorder_checks reconciliation/kernel_bundle \
+                         reconciliation/trajectory_blocks reconciliation/trajectory_pages \
+                         reconciliation/trajectory_sources \
+                         kvstore/listing kvstore/read_controls kvstore/history_audit \
+                         kvstore/simulator kvstore/ownership kvstore/store_audit; do
+            sh "formal/native/$package/test.sh"
+          done
+          python3 -B formal/native/core_binding.py --controls
+          python3 -B formal/native/reconciliation/path_evidence_tests.py
       - name: Check the Makoto bootstrap compiler and its examples
         run: target/release/kamotsu --package selfhost test
       - name: Rebuild the compiler in Makoto and compare both generations
@@ -394,6 +474,7 @@ jobs:
     timeout-minutes: 90
     env: &proof_environment
       RUSTUP_TOOLCHAIN: 1.94.1
+      KAMOTSU: ${{ github.workspace }}/target/release/kamotsu
       CARGO_BUILD_JOBS: '2'
       KAMOTSU_JOBS: '2'
       KAMOTSU_EVIDENCE_CACHE: 'off'
@@ -475,11 +556,11 @@ jobs:
       - name: Check S1 execution, generated rules and independently verified 0.2 releases
         run: python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2 --kamotsu target/release/kamotsu
       - name: Check S1 reservation, allocation failure and storage lifetimes
-        run: python3 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 --kamotsu target/release/kamotsu
+        run: python3 -B formal/lean/audit/S1/check.py --reserve-storage --release --jobs 1 --kamotsu target/release/kamotsu
       - name: Check S1 task ownership, join progress and the worker release
-        run: python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 --kamotsu target/release/kamotsu
+        run: python3 -B formal/lean/audit/S1/check.py --task-rights --release --jobs 1 --kamotsu target/release/kamotsu
       - name: Check S1 loan restoration and array and vector releases
-        run: python3 -B formal/lean/audit/S1/loan_regions.py --release --jobs 1 --kamotsu target/release/kamotsu
+        run: python3 -B formal/lean/audit/S1/nested_loans.py --regions --release --jobs 1 --kamotsu target/release/kamotsu
 
   s1-core-vc:
     if: github.event_name != 'workflow_dispatch'
@@ -498,15 +579,15 @@ jobs:
       - name: Derive execution from ordered rules 2 statements and check three faulty programs
         run: python3 -OB formal/lean/audit/S1/core_vc.py --release --controls --jobs 2 --kamotsu target/release/kamotsu
       - name: Check the eleven integer carriers, interval endpoints and signed negation
-        run: python3 -OB formal/lean/audit/S1/core_vc_widths.py --release --jobs 2 --kamotsu target/release/kamotsu
+        run: python3 -OB formal/lean/audit/S1/core_vc.py --widths --release --jobs 2 --kamotsu target/release/kamotsu
       - name: Check mixed-width function tables and acyclic calls
-        run: python3 -OB formal/lean/audit/S1/core_vc_calls.py --release --jobs 2 --kamotsu target/release/kamotsu
+        run: python3 -OB formal/lean/audit/S1/core_vc.py --calls --release --jobs 2 --kamotsu target/release/kamotsu
       - name: Check direct recursion and both lexicographic termination controls
-        run: python3 -OB formal/lean/audit/S1/core_vc_rec.py --release --jobs 2 --kamotsu target/release/kamotsu
+        run: python3 -OB formal/lean/audit/S1/core_vc.py --rec --release --jobs 2 --kamotsu target/release/kamotsu
       - name: Check loop invariant entry, preservation and termination
-        run: python3 -OB formal/lean/audit/S1/core_vc_loop.py --release --jobs 2 --kamotsu target/release/kamotsu
+        run: python3 -OB formal/lean/audit/S1/core_vc.py --loop --release --jobs 2 --kamotsu target/release/kamotsu
       - name: Replay typed nested loan histories and check the five Core inventories
-        run: python3 -B formal/lean/audit/S1/nested_loan_program.py --release --jobs 2 --kamotsu target/release/kamotsu
+        run: python3 -B formal/lean/audit/S1/nested_loans.py --program --release --jobs 2 --kamotsu target/release/kamotsu
 
   s1-direct-receipts:
     if: github.event_name != 'workflow_dispatch'
@@ -544,17 +625,17 @@ jobs:
           out="$RUNNER_TEMP/s1-receipts"
           python3 -B formal/lean/audit/S1/corevc_native.py \
             --kamotsu "$out/kamotsu" --harness "$out/harness" --output "$out/minimum"
-          python3 -B formal/lean/audit/S1/corevc_inventory.py \
+          python3 -B formal/lean/audit/S1/corevc_native.py --inventory --kamotsu "$out/kamotsu" \
             --checked "$out/minimum" --report "$out/minimum.json"
       - name: Check Distance, loop and recursive receipts using only local Minimum imports
         run: |
           out="$RUNNER_TEMP/s1-receipts"
           for program in distance loop rec; do
-            python3 -B formal/lean/audit/S1/corevc_native_short.py --program "$program" \
+            python3 -B formal/lean/audit/S1/corevc_native.py --program "$program" \
               --kamotsu "$out/kamotsu" --harness "$out/harness" \
               --reuse-imports "$out/minimum" --output "$out/$program"
           done
-          python3 -B formal/lean/audit/S1/corevc_inventory.py \
+          python3 -B formal/lean/audit/S1/corevc_native.py --inventory --kamotsu "$out/kamotsu" \
             --checked "$out/distance" --distance --report "$out/distance.json"
 
   linux-host-contracts:
@@ -754,8 +835,6 @@ jobs:
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
       - &review_dependencies
         run: 'python -m pip install --only-binary=:all: cryptography'
-      - name: Test Windows manifests and proof archive bytes on the producer
-        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Preserve pinned library bytes with Git for Windows
         run: python -B -m unittest libraries.test_checkout.CheckoutTests.test_checkout_preserves_lf_with_automatic_crlf_enabled
       # The checked instruction sequences and stack offsets depend on codegen.
@@ -787,18 +866,24 @@ jobs:
             & "$bin/$tool" --version
             if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
           }
+      - run: cargo build --release --locked -p kamotsu -p makotoc
       - name: Compare Windows declarations with the SDK and test native byte order
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: |
           python -B formal/native/windows/sdk_abi.py --architecture ${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw "Windows SDK comparison failed" }
-          python -B formal/native/windows/clocks.py --architecture ${{ matrix.arch }}
+          python -B formal/native/windows/scheduler.py clocks --architecture ${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw "Windows clock object comparison failed" }
-          python -B formal/native/windows/scheduler_machine.py --architecture ${{ matrix.arch }}
+          python -B formal/native/windows/scheduler.py machine --architecture ${{ matrix.arch }}
           if ($LASTEXITCODE -ne 0) { throw "Windows worker yield object comparison failed" }
           rustc --edition 2021 -O formal/native/windows/byte_order.rs -o "$env:RUNNER_TEMP/byte_order.exe"
           if ($LASTEXITCODE -ne 0) { throw "Cannot build byte order control" }
           & "$env:RUNNER_TEMP/byte_order.exe"
-      - run: cargo build --release --locked -p kamotsu -p makotoc
+      - name: Test Windows manifests and proof archive bytes on the producer
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Run workspace unit tests on native Windows
         run: cargo unit --release
       - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
@@ -806,6 +891,8 @@ jobs:
       - name: Check the freestanding Windows services ABI and link closure
         run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
       - name: Exercise cancellation and completion races on Windows
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: python -B formal/native/windows/scheduler.py --architecture ${{ matrix.arch }}
       - name: Test Windows review policies with disposable keys
         run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
@@ -826,6 +913,8 @@ jobs:
         if: &trusted_windows_run >-
           github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-reviewed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -841,6 +930,8 @@ jobs:
         run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --reader-inputs target/windows-reader --pair-statuses target/windows-pair.status
       - name: Bind the variable-read export to this producer
         if: *trusted_windows_run
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-reader
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -848,7 +939,9 @@ jobs:
           path: target/windows-reader
           if-no-files-found: error
       - name: Exercise Windows I/O failures on the verified executables
-        run: python -B formal/native/windows/native_io.py ${{ matrix.arch }} --inputs target/windows-inputs
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+        run: python -B formal/native/windows/scheduler.py native-io --architecture ${{ matrix.arch }} --inputs target/windows-inputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: native-pair-${{ matrix.arch }}-${{ github.run_attempt }}
@@ -856,6 +949,8 @@ jobs:
           if-no-files-found: error
       - name: Record all verified Windows inputs for attestation
         if: *trusted_windows_run
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-inputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -937,6 +1032,8 @@ jobs:
         run: python -B scripts/check-windows-reviews.py --operator-env --group provider --match target/windows-provider
       - name: Record provider releases for attestation
         if: *trusted_windows_run
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
         run: python -B formal/native/windows/provenance.py create ${{ matrix.arch }} target/windows-provider
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -1018,18 +1115,21 @@ jobs:
           python-version: '3.13'
       - *pinned_lean
       - *review_dependencies
-      - name: Test the PE loader, runtime and attestation policy
-        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - name: Build a fresh Core interpreter
         run: |
           rustup toolchain install 1.94.1 --profile minimal
           cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit
+      - name: Test the PE loader, runtime and attestation policy
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
+        run: python -B -m unittest discover -s formal/native/windows -p '*_tests.py'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-reader-${{ matrix.arch }}-${{ github.run_attempt }}
           path: target/windows-reader
       - name: Prove the linked Windows entries
         env:
+          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
           MAKOTO_WINDOWS_POLICIES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_POLICIES || '' }}
@@ -1058,8 +1158,10 @@ jobs:
             --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 \
             --output "target/windows-proofs/$ARCH/reader"
       - name: Check all ten Core entries and compare every short pair input with the compiled Lean model
+        env:
+          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
         run: |
-          python -B formal/native/windows/pair_sweep.py "${{ matrix.arch }}" target/windows-inputs/pair.exe \
+          python -B formal/native/windows/refine.py pair-sweep "${{ matrix.arch }}" target/windows-inputs/pair.exe \
             --core-runner target/debug/examples/windows_pair_audit \
             --statuses "target/windows-proofs/${{ matrix.arch }}/pair.status" \
             --report "target/windows-proofs/${{ matrix.arch }}/results.json"
@@ -1097,6 +1199,12 @@ jobs:
         with:
           name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
           path: target/windows-proofs
+      - name: Build the Makoto diagnostic schedule reader
+        if: matrix.audit == 'diagnostics'
+        run: &windows_checker_build |
+          rustup toolchain install 1.94.1 --profile minimal
+          cargo +1.94.1 build --locked -p kamotsu -p makotoc
+          echo "KAMOTSU=$PWD/target/debug/kamotsu" >> "$GITHUB_ENV"
       - name: Prove all modeled write responses through ExitProcess
         env:
           ARCH: ${{ matrix.arch }}
@@ -1138,6 +1246,8 @@ jobs:
         with:
           python-version: '3.13'
       - *review_dependencies
+      - name: Build the Makoto pair comparison reader
+        run: *windows_checker_build
       - name: Recheck the Windows exports and compare the linked proofs
         env:
           GH_TOKEN: ${{ github.token }}

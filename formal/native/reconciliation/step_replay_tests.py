@@ -106,7 +106,7 @@ class Packets(unittest.TestCase):
                 replay.copy_record(fd, path.name, 712, self.tmp/"out")
 
     def test_instrumentation(self):
-        for name in step_capture.retail_monitor.ADAPTER:
+        for name in step_capture.continuous.ADAPTER:
             (self.run/name).write_bytes((step_capture.HERE/name).read_bytes())
         source = self.run/"vector_continuous.h"
         source.write_bytes(source.read_bytes()+b" ")

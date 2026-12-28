@@ -10,7 +10,7 @@ sys.path.insert(0, str(HERE.parent))
 from flow import PIN
 from macho import Image, require
 from norito import digest, sha, write_json
-from release.module_identity import assert_objects, closure
+from core_binding import assert_objects, closure
 from release.string_results import archived
 from saniwa import concrete_a2 as a2
 

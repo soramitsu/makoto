@@ -1,0 +1,170 @@
+use arithmetic::large;
+use arithmetic::generate;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::fs::write_new;
+use std::fs::read;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::replace_unique;
+
+fn rows(doc: &[u8], group: &[u8], expected: usize) -> Option<Vec<usize>> uses alloc {
+    let data = array_offsets(&doc,field(&doc,0,&group))?;
+    if data.len() != expected { return None; }
+    Some(data)
+}
+
+fn edit(source: &[u8], doc: &[u8], row: usize, index: usize) -> Option<Vec<u8>> uses alloc {
+    if index > 1 { return None; }
+    let before = string(&doc,item(&doc,row,index))?;
+    let after = string(&doc,item(&doc,row,index+1))?;
+    if before.len() == 0 || equal(&before,&after) { return None; }
+    replace_unique(&source,&before,&after)
+}
+
+fn path(work: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&work,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn save(work: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let output = path(&work,&name)?;
+    match write_new(&output,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn load(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let input = path(&work,&name)?;
+    match read(&input,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+pub fn selection(big: &[u8], template: &[u8], doc: &[u8]) -> Option<Vec<u8>> {
+    if big.len() == 0 || template.len() == 0 { return None; }
+    large(&big,&template)?;
+    let edits = rows(&doc,b"selection",8)?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let pos = edits[i];
+        if count(&doc,pos)? != 2 { return None; }
+        let changed = edit(&big,&doc,pos,0)?;
+        match large(&changed,&template) { Some(_) => { return None; }, None => {}, }
+    }
+    copy(b"Refused 8 changes to the selection and fold of big integer examples.\n")
+}
+
+// Keep a successful baseline and a fresh Lean source for each proof change.
+// The proof runner checks a located rejection in the named consumer module.
+pub fn proofs(work: &[u8], big: &[u8], template: &[u8], doc: &[u8], lean: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if work.len() == 0 || big.len() == 0 { return None; }
+    let edits = rows(&doc,b"proofs",4)?;
+    let exact = large(&big,&template)?;
+    let baseline = generate(&lean,&values,&exact)?;
+    save(&work,b"0.lean",&baseline)?;
+    let mut out = writer();
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let pos = edits[i];
+        if count(&doc,pos)? != 3 { return None; }
+        let changed = edit(&big,&doc,pos,0)?;
+        let altered = large(&changed,&template)?;
+        let generated = generate(&lean,&values,&altered)?;
+        if equal(&baseline,&generated) { return None; }
+        let id = digits((i+1) as u64)?;
+        let unit = concat(&id,b".lean")?;
+        let target = concat(&id,b".broken")?;
+        let name = string(&doc,item(&doc,pos,2))?;
+        if !equal(&name,b"GroundValues") { return None; }
+        save(&work,&unit,&generated)?;
+        save(&work,&target,&name)?;
+        let before = string(&doc,item(&doc,pos,0))?;
+        let after = string(&doc,item(&doc,pos,1))?;
+        put(&mut out,b"Mutation rejected by ");
+        put(&mut out,&name);
+        put(&mut out,b": ");
+        put(&mut out,&before);
+        put(&mut out,b" -> ");
+        put(&mut out,&after);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn variants(source: &[u8], doc: &[u8], edits: &[usize], names: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut current = copy(&source)?;
+    for i in 0usize..edits.len() {
+        let pos = edits[i];
+        if count(&doc,pos)? != 3 { return None; }
+        let key = string(&doc,item(&doc,pos,0))?;
+        if key.len() == 0 || equal(&key,b"off") { return None; }
+        for j in 0usize..key.len() {
+            if j >= key.len() { return None; }
+            let b = key[j];
+            if b != 45 && b != 95 && !(97 <= b && b <= 122) { return None; }
+        }
+        let after = string(&doc,item(&doc,pos,2))?;
+        let wanted = concat(b"(\"",&key)?;
+        let call = concat(&wanted,b"\")")?;
+        if occurrences(&after,&call) != 1 { return None; }
+        current = edit(&current,&doc,pos,1)?;
+        put(&mut names,&key);
+        put(&mut names,b"\n");
+    }
+    Some(current)
+}
+
+pub fn stage(work: &[u8], ground: &[u8], extra: &[u8], tail: &[u8], doc: &[u8], raw: bool) -> Option<Vec<u8>> {
+    if work.len() == 0 || ground.len() == 0 || extra.len() == 0 || tail.len() == 0 { return None; }
+    let mut names = writer();
+    let edits = if raw { rows(&doc,b"raw",7)? } else { rows(&doc,b"ground",7)? };
+    let changed = variants(&ground,&doc,&edits,&mut names)?;
+    let probe = concat(&changed,&tail)?;
+    save(&work,b"src/ground.rs",&probe)?;
+    if raw {
+        let library = concat(&extra,b"\npub use ground::audit_raw_eval;\n")?;
+        save(&work,b"src/lib.rs",&library)?;
+    } else {
+        let big = rows(&doc,b"big",5)?;
+        let altered = variants(&extra,&doc,&big,&mut names)?;
+        save(&work,b"src/ground/big_examples.rs",&altered)?;
+    }
+    finish(names)
+}
+
+// Raw probes must complete. Ground assertions can also detect a mutant
+// by panicking. A missing executable or an unrelated signal is an error.
+pub fn assess(work: &[u8], raw: bool) -> Option<Vec<u8>> {
+    if work.len() == 0 { return None; }
+    let baseline = load(&work,b"off")?;
+    if baseline.len() == 0 { return None; }
+    if !raw {
+        let production = load(&work,b"stock")?;
+        if !equal(&baseline,&production) { return None; }
+    }
+    let statuses = load(&work,b"statuses")?;
+    let n = if raw { 7usize } else { 12usize };
+    let mut pos = 0usize;
+    for i in 0usize..n {
+        let row = line(&statuses,pos)?;
+        let code = canonical_u64(&statuses[pos..row.end])?;
+        let id = digits(i as u64)?;
+        let observed = load(&work,&id)?;
+        if code == 0 {
+            if equal(&baseline,&observed) { return None; }
+        } else if raw || code != 101 { return None; }
+        pos = row.next;
+    }
+    if pos != statuses.len() { return None; }
+    if raw { return Some(baseline); }
+    copy(b"Twelve independently enabled Rust mutations changed or invalidated concrete results.\n")
+}

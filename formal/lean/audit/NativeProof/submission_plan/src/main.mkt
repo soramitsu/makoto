@@ -1,0 +1,505 @@
+// Reconstruct C stdio calls from each independently validated destination.
+// Each record uses the five-byte observer header and an exact byte payload.
+// Zero is a placeholder for a file descriptor, checked by the capture host.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json::is_value;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::little_endian::load16;
+use std::little_endian::store16;
+
+struct Plan {
+    dest: u8,
+    calls: Writer,
+}
+
+fn record(out: &mut Writer, op: u8, fd: u8, dest: u8, data: &[u8]) -> Option<()> uses alloc {
+    if data.len() > 4096 { return None; }
+    let mut header = [op, fd, dest, 0u8, 0u8];
+    let stored = store16(&mut header, 3, data.len() as u16);
+    if !stored { return None; }
+    put(&mut out, &header);
+    put(&mut out, &data);
+    Some(())
+}
+
+fn write(plan: &mut Plan, op: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if op.len() != 1 || data.len() == 0 { return None; }
+    let dest = plan.dest;
+    record(&mut plan.calls, op[0], 0, dest, &data)
+}
+
+fn at(offsets: &[usize], i: usize) -> Option<usize> {
+    if i >= offsets.len() { return None; }
+    Some(offsets[i])
+}
+
+fn items(out: &mut Plan, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    let values = array_offsets(&data, pos)?;
+    for i in 0usize..values.len() {
+        let value = at(&values, i)?;
+        let stop = end(&data, value);
+        if value == 0 || stop <= value || stop > data.len() { return None; }
+        // The comma is part of the same printf as the number or owner pair.
+        let start = if i == 0 { value } else { value - 1 };
+        write(&mut out, b"p", &data[start..stop])?;
+    }
+    Some(())
+}
+
+fn array(out: &mut Plan, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    write(&mut out, b"t", b"[")?;
+    items(&mut out, &data, pos)?;
+    write(&mut out, b"t", b"]")
+}
+
+fn buckets(out: &mut Plan, data: &[u8], reply: bool) -> Option<()> uses alloc {
+    let all = array_offsets(&data, field(&data, 0, b"buckets"))?;
+    for i in 0usize..all.len() {
+        if i > 0 { write(&mut out, b"t", b",")?; }
+        if reply {
+            // In the snapshot every pair and vector has its own putchar delimiters.
+            write(&mut out, b"t", b"[")?;
+            let entries = array_offsets(&data, at(&all, i)?)?;
+            for j in 0usize..entries.len() {
+                if j > 0 { write(&mut out, b"t", b",")?; }
+                let pair = array_offsets(&data, at(&entries, j)?)?;
+                if pair.len() != 2 { return None; }
+                write(&mut out, b"t", b"[")?;
+                array(&mut out, &data, pair[0])?;
+                write(&mut out, b"t", b",")?;
+                array(&mut out, &data, pair[1])?;
+                write(&mut out, b"t", b"]")?;
+            }
+            write(&mut out, b"t", b"]")?;
+        } else { array(&mut out, &data, at(&all, i)?)?; }
+    }
+    Some(())
+}
+
+fn formatted(out: &mut Plan, buf: Writer) -> Option<()> uses alloc {
+    let bytes = finish(buf)?;
+    write(&mut out, b"p", &bytes)
+}
+
+fn owner(out: &mut Plan, data: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let pos = field(&data, 0, &key);
+    if is_value(&data, pos, b"null") { return write(&mut out, b"s", b"null"); }
+    let mut buf = writer();
+    number(&mut buf, unsigned(&data, pos)?);
+    formatted(&mut out, buf)
+}
+
+fn arena(out: &mut Plan, data: &[u8]) -> Option<()> uses alloc {
+    let cleanup = field(&data, 0, b"cleanup");
+    if cleanup < data.len() {
+        write(&mut out, b"s", b"{\"cleanup\":")?;
+        array(&mut out, &data, cleanup)?;
+        write(&mut out, b"s", b",\"payload_cleanup\":")?;
+        array(&mut out, &data, field(&data, 0, b"payload_cleanup"))?;
+        return write(&mut out, b"s", b"}\n");
+    }
+    let mut key = writer();
+    put(&mut key, b"{\"key\":");
+    number(&mut key, unsigned(&data, field(&data, 0, b"key"))?);
+    put(&mut key, b",\"value\":");
+    formatted(&mut out, key)?;
+    owner(&mut out, &data, b"value")?;
+    let mut request = writer();
+    put(&mut request, b",\"request\":");
+    number(&mut request, unsigned(&data, field(&data, 0, b"request"))?);
+    put(&mut request, b",\"grant\":");
+    number(&mut request, unsigned(&data, field(&data, 0, b"grant"))?);
+    put(&mut request, b",\"error\":");
+    let error = field(&data, 0, b"error");
+    if is_value(&data, error, b"true") { put(&mut request, b"true"); }
+    else if is_value(&data, error, b"false") { put(&mut request, b"false"); }
+    else { return None; }
+    put(&mut request, b",\"previous\":");
+    formatted(&mut out, request)?;
+    owner(&mut out, &data, b"previous")?;
+    write(&mut out, b"s", b",\"inside\":")?;
+    array(&mut out, &data, field(&data, 0, b"inside"))?;
+    write(&mut out, b"s", b",\"caller\":")?;
+    array(&mut out, &data, field(&data, 0, b"caller"))?;
+    write(&mut out, b"s", b",\"retired\":")?;
+    array(&mut out, &data, field(&data, 0, b"retired"))?;
+    write(&mut out, b"s", b",\"buckets\":[")?;
+    buckets(&mut out, &data, false)?;
+    write(&mut out, b"s", b"],\"storage\":[")?;
+    items(&mut out, &data, field(&data, 0, b"storage"))?;
+    write(&mut out, b"s", b"]}\n")
+}
+
+fn reply(out: &mut Plan, data: &[u8]) -> Option<()> uses alloc {
+    let mut head = writer();
+    put(&mut head, b"{\"attempts\":");
+    number(&mut head, unsigned(&data, field(&data, 0, b"attempts"))?);
+    put(&mut head, b",\"requests\":[");
+    formatted(&mut out, head)?;
+    items(&mut out, &data, field(&data, 0, b"requests"))?;
+    let mut response = writer();
+    put(&mut response, b"],\"reply\":");
+    let start = field(&data, 0, b"reply");
+    let stop = end(&data, start);
+    if stop <= start || stop > data.len() { return None; }
+    put(&mut response, &data[start..stop]);
+    put(&mut response, b",\"previous\":");
+    formatted(&mut out, response)?;
+    let previous = field(&data, 0, b"previous");
+    // The reply prints null using printf, whereas the owner uses fputs.
+    if is_value(&data, previous, b"null") { write(&mut out, b"p", b"null")?; }
+    else { array(&mut out, &data, previous)?; }
+    write(&mut out, b"p", b",\"buckets\":[")?;
+    buckets(&mut out, &data, true)?;
+    write(&mut out, b"p", b"],\"capacity\":[")?;
+    items(&mut out, &data, field(&data, 0, b"capacity"))?;
+    write(&mut out, b"p", b"]}\n")
+}
+
+fn contains(set: &[u8], byte: u8) -> bool {
+    let part = [byte];
+    find(&set, &part, 0) < set.len()
+}
+
+fn previous_space(data: &[u8], start: usize) -> Option<usize> {
+    if start > data.len() { return None; }
+    let mut i = start;
+    while i > 0
+        invariant i <= data.len()
+        decreases i
+    {
+        i -= 1;
+        if data[i] == 32 { return Some(i); }
+    }
+    None
+}
+
+fn transfer(out: &mut Plan, text: &[u8]) -> Option<()> uses alloc {
+    if text.len() < 3 || text[1] != 32 { return None; }
+    let tag = text[0];
+    if contains(b"TBEL", tag) {
+        let last = previous_space(&text, text.len())?;
+        if last >= text.len() { return None; }
+        if tag == 84 {
+            let second = previous_space(&text, last)?;
+            let first = previous_space(&text, second)?;
+            if first >= second || second >= last { return None; }
+            write(&mut out, b"p", &text[0..first+1])?;
+            write(&mut out, b"s", &text[first+1..second])?;
+            write(&mut out, b"p", &text[second..last+1])?;
+        } else { write(&mut out, b"p", &text[0..last+1])?; }
+        // Each transfer_hex is one fputs, including "-" on a zero-byte move.
+        write(&mut out, b"s", &text[last+1..text.len()])?;
+    } else {
+        if !contains(b"UGDFWS", tag) { return None; }
+        write(&mut out, b"p", &text)?;
+    }
+    write(&mut out, b"t", b"\n")
+}
+
+fn fields(out: &mut Plan, text: &[u8], start: usize, n: usize) -> Option<usize> uses alloc {
+    let mut i = start;
+    for j in 0usize..n {
+        if i >= text.len() || text[i] != 32 { return None; }
+        let stop = find(&text, b" ", i+1);
+        if stop <= i+1 || stop > text.len() { return None; }
+        i = stop;
+    }
+    if i <= start || i > text.len() { return None; }
+    write(&mut out, b"p", &text[start..i])?;
+    Some(i)
+}
+
+fn search(out: &mut Plan, data: &[u8], lookup: bool) -> Option<()> uses alloc {
+    if data.len() < 4 || data[1] != 32 { return None; }
+    let tag = data[0];
+    let stop = data.len()-1;
+    // Print tag, row and tick together. A key or vector contributes four
+    // arguments to a single later printf.
+    let first = find(&data, b" ", 2);
+    if first >= stop { return None; }
+    let mut i = find(&data, b" ", first+1);
+    if i >= stop { return None; }
+    write(&mut out, b"p", &data[0..i])?;
+    if lookup && tag == 75 {
+        i = fields(&mut out, &data[0..stop], i, 1)?;
+        i = fields(&mut out, &data[0..stop], i, 4)?;
+        while i < stop
+            decreases stop - i
+        {
+            let next = fields(&mut out, &data[0..stop], i, 1)?;
+            if next <= i || next > stop { return None; }
+            i = next;
+        }
+        return write(&mut out, b"t", b"\n");
+    }
+    if tag == 81 || (!lookup && contains(b"CR", tag)) {
+        i = fields(&mut out, &data[0..stop], i, 4)?;
+        if tag == 67 {
+            if i >= stop { return None; }
+            write(&mut out, b"p", &data[i..stop])?;
+        }
+        if tag != 82 { return write(&mut out, b"t", b"\n"); }
+    } else if lookup && tag == 72 {
+        // A lookup read precedes a separate hash of the new slot.
+        i = fields(&mut out, &data[0..stop], i, 3)?;
+    } else if lookup {
+        if !contains(b"BPCE", tag) { return None; }
+    } else if !contains(b"TSPE", tag) { return None; }
+    if i >= stop { return None; }
+    write(&mut out, b"p", &data[i..data.len()])
+}
+
+fn step(out: &mut Plan, data: &[u8]) -> Option<()> uses alloc {
+    if data.len() < 2 || data[data.len()-1] != 10 { return None; }
+    let stop = data.len() - 1;
+    let dest = out.dest;
+    if dest == 65 && data[0] != 123 {
+        if !contains(b"BAFD", data[0]) { return None; }
+        return write(&mut out, b"p", &data);
+    }
+    if dest == 65 || dest == 82 {
+        let doc = compact(&data[0..stop])?;
+        if !equal(&doc, &data[0..stop]) { return None; }
+        if dest == 65 { return arena(&mut out, &doc); }
+        return reply(&mut out, &doc);
+    }
+    if dest == 84 { return transfer(&mut out, &data[0..stop]); }
+    if dest == 76 || dest == 80 { return search(&mut out, &data, dest == 76); }
+    None
+}
+
+struct Event {
+    op: u8,
+    fd: u8,
+    dest: u8,
+    start: usize,
+    stop: usize,
+}
+
+fn event(data: &[u8], i: usize) -> Option<Event> {
+    if i > data.len() || data.len() - i < 5 { return None; }
+    let n = load16(&data, i+3) as usize;
+    if n > 4096 || n > data.len()-i-5 { return None; }
+    Some(Event { op: data[i], fd: data[i+1], dest: data[i+2], start: i+5, stop: i+5+n })
+}
+
+fn recipe(data: &[u8], dest: u8) -> Option<Vec<u8>> uses alloc {
+    let mut plan = Plan { dest: dest, calls: writer() };
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let span = line(&data, i)?;
+        if span.next <= i || span.next > data.len() { return None; }
+        step(&mut plan, &data[i..span.next])?;
+        i = span.next;
+    }
+    let buf = mem_replace(&mut plan.calls, writer());
+    let calls = finish(buf)?;
+    // Reject a recipe which normalizes any bytes or leaves a field unprinted.
+    let mut cursor = 0usize;
+    let mut pos = 0usize;
+    while pos < calls.len()
+        decreases calls.len()-pos
+    {
+        let e = event(&calls, pos)?;
+        if e.start >= e.stop || e.stop > calls.len() || e.stop <= pos { return None; }
+        let n = e.stop - e.start;
+        if cursor > data.len() || n > data.len() - cursor { return None; }
+        if !equal(&calls[e.start..e.stop], &data[cursor..cursor+n]) { return None; }
+        cursor += n;
+        pos = e.stop;
+    }
+    if cursor != data.len() { return None; }
+    Some(calls)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    read_argument(i, 16 * 1024 * 1024)
+}
+
+fn plan(first: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    let tags = b"APRTL";
+    if first > 3 { return None; }
+    let mut out = writer();
+    for i in 0usize..5usize {
+        let data = input(first+i)?;
+        let calls = recipe(&data, tags[i])?;
+        put(&mut out, &calls);
+    }
+    finish(out)
+}
+
+// Ignore descriptors, open/close calls and readback records here. They
+// are checked independently. Compare write primitives, payloads and order
+// within each destination without depending on cross-file interleaving.
+fn agrees(raw: &[u8], expected: &[u8]) -> Option<bool> uses alloc {
+    let tags = b"APRTL";
+    let mut calls = writer();
+    for j in 0usize..5usize {
+        let mut pos = 0usize;
+        while pos < raw.len()
+            decreases raw.len()-pos
+        {
+            let e = event(&raw, pos)?;
+            if e.start > e.stop || e.stop > raw.len() || e.stop <= pos { return None; }
+            if !contains(b"waco", e.op) {
+                if !contains(b"pstb", e.op) || !contains(&tags, e.dest) { return None; }
+                if e.dest == tags[j] {
+                    record(&mut calls, e.op, 0, e.dest, &raw[e.start..e.stop])?;
+                }
+            }
+            pos = e.stop;
+        }
+    }
+    let actual = finish(calls)?;
+    Some(equal(&actual, &expected))
+}
+
+fn swap_primitives(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut printf = false;
+    let mut puts = false;
+    let mut out = writer();
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let e = event(&raw, pos)?;
+        if e.start > e.stop || e.stop > raw.len() || e.stop <= pos { return None; }
+        let mut op = e.op;
+        if !printf && e.op == 112 { printf = true; op = 115; }
+        else if !puts && e.op == 115 { puts = true; op = 112; }
+        record(&mut out, op, e.fd, e.dest, &raw[e.start..e.stop])?;
+        pos = e.stop;
+    }
+    if !printf || !puts { return None; }
+    finish(out)
+}
+
+fn paired(out: &mut Writer, e: &Event, data: &[u8]) -> Option<()> uses alloc {
+    record(&mut out, e.op, e.fd, e.dest, &data)?;
+    record(&mut out, 111, e.fd, e.dest, &data)
+}
+
+fn move_byte(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    // Move the last byte of a printf to its successor. Change both the
+    // observer and descriptor readback, keeping the files and LF order.
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let left = event(&raw, pos)?;
+        if left.start > left.stop || left.stop > raw.len() || left.stop <= pos { return None; }
+        if left.op == 112 && left.stop - left.start >= 2 && raw[left.stop-1] != 10 {
+            let echo = event(&raw, left.stop)?;
+            let right = event(&raw, echo.stop)?;
+            if right.op == left.op && right.fd == left.fd && right.dest == left.dest {
+                let last = event(&raw, right.stop)?;
+                if right.start > right.stop || right.stop > raw.len() || last.stop > raw.len() { return None; }
+                let mut buf = writer();
+                put(&mut buf, &raw[left.stop-1..left.stop]);
+                put(&mut buf, &raw[right.start..right.stop]);
+                let extended = finish(buf)?;
+                let mut out = writer();
+                put(&mut out, &raw[0..pos]);
+                paired(&mut out, &left, &raw[left.start..left.stop-1])?;
+                paired(&mut out, &right, &extended)?;
+                put(&mut out, &raw[last.stop..raw.len()]);
+                return finish(out);
+            }
+        }
+        pos = left.stop;
+    }
+    None
+}
+
+// First-refusal and two-call tests construct expected lines from address
+// and ownership models. Expand their requests in a batch. For lines split
+// by other writes, the first two fields select a half-open call range.
+fn expand(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let query = event(&raw, pos)?;
+        if query.start > query.stop || query.stop > raw.len() || query.stop <= pos { return None; }
+        if contains(b"wac", query.op) {
+            if query.start != query.stop { return None; }
+            record(&mut out, query.op, 0, query.dest, b"")?;
+        } else {
+            let calls = recipe(&raw[query.start..query.stop], query.dest)?;
+            let mut cursor = 0usize;
+            let mut i = 0usize;
+            while cursor < calls.len()
+                invariant i <= cursor
+                decreases calls.len()-cursor
+            {
+                let e = event(&calls, cursor)?;
+                if e.stop <= cursor || e.stop > calls.len() { return None; }
+                if i >= query.op as usize && (query.fd == 255 || i < query.fd as usize) {
+                    put(&mut out, &calls[cursor..e.stop]);
+                }
+                cursor = e.stop;
+                i += 1;
+            }
+            if i < query.op as usize || (query.fd != 255 && (query.fd < query.op || i < query.fd as usize)) {
+                return None;
+            }
+        }
+        pos = query.stop;
+    }
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<u8> uses alloc, fs, env, io {
+    if equal(&mode, b"plan") {
+        let expected = plan(2)?;
+        print_bytes(&expected);
+        return Some(0);
+    }
+    let raw = input(2)?;
+    if equal(&mode, b"expand") {
+        let calls = expand(&raw)?;
+        print_bytes(&calls);
+        return Some(0);
+    }
+    let controls = equal(&mode, b"controls");
+    if !controls && !equal(&mode, b"check") { return None; }
+    let expected = plan(3)?;
+    if !agrees(&raw, &expected)? {
+        eprint_bytes(b"wrong stdio primitive or call boundary\n");
+        return Some(1);
+    }
+    if controls {
+        let swapped = swap_primitives(&raw)?;
+        if agrees(&swapped, &expected)? { return None; }
+        let moved = move_byte(&raw)?;
+        if agrees(&moved, &expected)? { return None; }
+        print_bytes(b"2\n");
+    }
+    Some(0)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 32 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(status) => { status },
+        None => { eprint_bytes(b"invalid stdio recipe or submission\n"); 1 },
+    }
+}

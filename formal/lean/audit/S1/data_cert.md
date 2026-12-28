@@ -1,7 +1,8 @@
 # Accepted certificates make a program correct
 
 [Valid obligations](data_goal.md) make a run correct. The
-[direct checker](../NativeProof/MixedReceipt.lean) proves that accepted
+[direct checker](../NativeProof/MixedReceipt.lean) and the
+[bounds checker](../NativeProof/BoundsReceipt.lean) prove that accepted
 certificate bytes make a raw goal true. This packet joins the two. For the
 scalar fragment, the bytes of a package and accepted certificates imply that
 each run returns with its postconditions or exhausts its budget. If termination
@@ -53,6 +54,136 @@ do not use them. A certificate that was made for another goal is good
 evidence if the checker accepts it for this one.
 
 All proofs use at most `propext`, `Classical.choice` and `Quot.sound`.
+
+## Direct and bounds evidence in the same run
+
+[DataCertBounds](DataCertBounds.lean) adds `Bounds.covers`. Each evidence
+item chooses the existing direct replay or a bounds replay. Both regenerate
+the question from the original obligation and check the selector in the
+serialized certificate. For `bounds`, the checker must first establish the
+claim by interval inference. Only then can the constant matrix `[[-1]]` and
+the supplied weights pass the audited Core checker.
+
+* Without a selected fact, [RawBounds](../NativeProof/RawBounds.lean)
+  checks comparisons and conjunctions, starting with unknown variable ranges.
+* With a selected fact, [RawBoundFacts](../NativeProof/RawBoundFacts.lean)
+  checks one comparison using `0 ≤ x` or `x ≥ 0` at the given index in the
+  retained premises. The variable must be a declared integer. `slot_true`
+  proves that the comparison still holds at the extra evaluation depth used
+  by the premise checker.
+
+`Bounds.certified` proves validity of the original obligation.
+`Bounds.run` and `Bounds.total` transfer a full list of these certificates
+to the run and termination theorems above. [DataPackageBounds](DataPackageBounds.lean)
+instantiates the package checker with the same replay. `Package.boundsRow`
+proves that its row check equals `Bounds.coversAll` and
+`Package.boundsCorrect` proves correctness for the decoded package.
+
+[DataCertBoundCases](DataCertBoundCases.lean) uses canonical test certificates
+and the checker from `DataCertSteps`. The kernel checks `0 ≤ x % 8 < 8`
+for every integer and `0 ≤ x / 3` using either form of the nonnegative
+premise. It rejects the stricter upper bound 7, an absent, misplaced,
+out-of-range or reversed premise, a zero weight, insufficient depth,
+empty evidence bytes and a missing certificate. The identifiers and digests
+are fixture data. These examples add no measured release receipts to the
+direct-only comparison below.
+
+[ProductBounds](ProductBounds.lean) also processes several integer premises
+in order. An equality or non-strict inequality can narrow a variable on
+either side. The proof maintains containment of the original assignment at
+each update. This check applies to both `bounds` receipts from `product`,
+for the third invariant at entry and the overflow check at site 7.
+[The replay](product_bounds.py) checked the two files from a fresh native
+proof report. The kernel checked the generated questions and certificates.
+The evaluator compared the questions with those regenerated from Core.
+Four changes per receipt and six archive changes were refused.
+
+From a frozen Linux or WSL source tree with its own Cargo target, run
+
+```sh
+cargo build --release --locked --offline -p kamotsu -p makotoc --bins
+cargo test --release --locked --offline -p kamotsu --lib --no-run
+export KAMOTSU="$PWD/target/release/kamotsu"
+python3 -B formal/lean/audit/S1/product_bounds.py --compiler "$PWD" --work /tmp/product-fresh
+python3 -B formal/lean/audit/S1/product_bounds.py --archive /tmp/product-fresh --work /tmp/product-again
+```
+
+This route uses `prove --native-proofs` and requires no linker for the product
+package. The process host builds the [Makoto proof generator](../../../native/s1_product/src/product.mkt)
+with the local Kamotsu and uses a separately checked kernel declaration.
+The [matrix check](../../../native/s1_product/src/matrix.mkt) reconstructs
+each host call from the signed coefficients and weights. It retains all
+rows in the generated proof and passes only selected rows to the kernel.
+
+During the port, a fresh proof report and an independently verified
+Ofuda release of the fixture agreed on all 39 shared archive files.
+Both produced identical Lean source for each of the three stages. The
+locked rebuild also reproduced the release binary, Ofuda and 18 receipts.
+These comparisons cover the fixtures generated during the port. They
+do not authenticate any earlier archive.
+
+## Replay all 18 product receipts
+
+Use the same archive for the [four loop receipts](../../../native/s1_product/templates/replay.item.lean.in)
+and the [complete package](../../../native/s1_product/templates/package.lean.in).
+Run the following commands
+from the same source tree with Lean 4.30.0 and `leanchecker` on the path.
+Each `--work` directory must be new. The two stages can run independently.
+Omit `--reuse` to rebuild dependencies. Supply only trusted directories
+from earlier checks when reusing compiled modules.
+
+```sh
+python3 -B formal/lean/audit/S1/product_bounds.py --stage replay \
+  --archive /tmp/product-fresh --work /tmp/product-rules \
+  --reuse /tmp/product-fresh/lean --jobs 1
+python3 -B formal/lean/audit/S1/product_bounds.py --stage package \
+  --archive /tmp/product-fresh --work /tmp/product-package \
+  --reuse /tmp/product-fresh/lean --reuse /tmp/product-rules --jobs 1
+```
+
+The larger arithmetic reductions run in separate processes with a
+12,800 MB Lean memory limit. Increase `--jobs` only if several such
+processes can run together. Each stage records its input digests,
+theorem audit and results in `report.json` under its work directory.
+
+| Selector | Receipt indices, starting at zero | What the replay checks |
+| --- | --- | --- |
+| `direct` | 0, 1, 3, 4, 6, 7, 8, 10, 11, 13, 15, 16 | Regenerated affine branches, stopping when two inequalities contradict each other |
+| `bounds` | 2, 14 | Initial product invariant and the overflow check at site 7 |
+| `sliced` | 9, 17 | Entry to the inner loop and the postcondition after the outer loop exits |
+| `cases` | 5 | Preservation of the outer invariant, with one polynomial component |
+| `polynomial` | 12 | Preservation of the inner invariant after both increments |
+
+[The loop rules](ProductRules.lean) check the claim, the operand
+identities and the required premises of the raw question. For instance,
+the outer invariant uses the inner loop's false guard and upper bound
+to establish equality at exit. [The equations](ProductEquations.lean)
+relate each sign of a failed equality to the rows used by the arithmetic
+checker. [Replay](ProductReplay.lean) checks canonical receipt bytes
+and compares the call arguments built from each full archived branch
+with those from its nonzero rows. Rows with zero weight contribute no
+cells to that call. The generated `ProductArchive.lean` proves the four
+raw questions and all four receipt verdicts in the Lean kernel. The
+separate bounds driver proves the other two specialized verdicts.
+
+[The package theorem](ProductPackage.lean) applies
+[`Package.correct`](DataPackage.lean) to all five selectors. In the
+generated `ProductTable.lean`, `ifAccepted` specializes the implication to
+the archived Core and table. Success identifies the decoded program
+uniquely and gives [the S1 safety and termination guarantees](data_package.md)
+for admissible inputs satisfying the preconditions, for each interpretation
+of the specification functions. The [evaluator](ProductPackageVM.lean)
+ran `Package.verify` on seven function rows and matched all 18 unfiltered
+questions with Ukehi. It rejected nine changes to Core, the table,
+the receipt bytes, the identity or the selector. The loop replay also
+rejected eight changes per receipt, including missing premises and
+changed active rows.
+
+The full table's success is an executable observation. The kernel checks
+the implication from success. The four loop rules cover these specific
+forms of invariants, guards and assignments. General selector lowering,
+equivalence to the production verifier and execution of a Windows image
+remain outside this check.
 
 ## The fragment
 
@@ -149,7 +280,8 @@ These are finite checks by a program.
 | `bump`, `twice` and `down`, which call each other and themselves | 12 | 12 | 12 | 12 |
 
   The other six certificates of `product` have the selectors `bounds` (2),
-  `sliced` (2), `cases` (1) and `polynomial` (1). They are not covered here.
+  `sliced` (2), `cases` (1) and `polynomial` (1). The separate
+  [package replay](#replay-all-18-product-receipts) covers all six.
   `productValid` proves all obligations in Lean for the program of that module,
   which the production builders write and not the front end. For the third package
   the program also evaluates the static check for calls and `layered`. So all
@@ -200,8 +332,9 @@ Lean.
 
 ## Not covered
 
-* The selectors `sparse`, `bounds`, `sliced`, `cases`, `polynomial`,
-  `contextual` and all others. Such an obligation needs a Lean proof.
+* Bounds inference beyond the supported integer comparisons and interval
+  operations, and other selectors such as `sparse`, `sliced`, `cases`,
+  `polynomial` and `contextual`. These obligations still need a Lean proof.
 * That Ukehi equals `goals` for every program. The equality of the raw goals is
   proved for `twice` and tested for the other two packages.
 * That a certificate exists for each valid obligation
@@ -215,6 +348,14 @@ Lean.
 
 ## Reproduction
 
+Run [the package audit](data_package.md) for the mixed replay, the bounds regressions and the
+package theorem.
+
+```
+python3 -B formal/lean/audit/S1/data_package.py --work NEW-DIRECTORY
+```
+
+The original direct-only release audit has a separate pinned report.
 Lean 4.30.0, `leanchecker` and an offline Rust toolchain must be on the path. The
 Rust sources come from this repository, or from the folder after `--source`.
 The report pins each source file of the compiler, with every file of

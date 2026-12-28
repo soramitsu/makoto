@@ -1,0 +1,451 @@
+// This is a structural audit of one C harness. Only proven sites may
+// update clock state or decay the event array. All other references to
+// these globals must be lvalue-to-rvalue conversions.
+use expr::qual;
+use expr::child;
+use expr::children;
+use expr::project;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::Writer;
+use std::bytes::equal;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::source_text::replace_span;
+
+struct Clock {
+    globals: [usize;9], bodies: [usize;12],
+    sites: usize, starts: [usize;20], stops: [usize;20],
+}
+
+fn global_slot(d: &[u8], name: usize) -> usize {
+    if is_value(&d,name,b"\"row\"") { return 0; }
+    if is_value(&d,name,b"\"inside\"") { return 1; }
+    if is_value(&d,name,b"\"event_count\"") { return 2; }
+    if is_value(&d,name,b"\"events\"") { return 3; }
+    if is_value(&d,name,b"\"transfer_tick\"") { return 4; }
+    if is_value(&d,name,b"\"transfer_width\"") { return 5; }
+    if is_value(&d,name,b"\"transfer_log\"") { return 6; }
+    if is_value(&d,name,b"\"lookup_log\"") { return 7; }
+    if is_value(&d,name,b"\"plain_log\"") { return 8; }
+    9
+}
+
+fn function_slot(d: &[u8], name: usize) -> usize {
+    if is_value(&d,name,b"\"capture_event\"") { return 0; }
+    if is_value(&d,name,b"\"print_events\"") { return 1; }
+    if is_value(&d,name,b"\"fresh\"") { return 2; }
+    if is_value(&d,name,b"\"release\"") { return 3; }
+    if is_value(&d,name,b"\"main\"") { return 4; }
+    if is_value(&d,name,b"\"transfer_begin\"") { return 5; }
+    if is_value(&d,name,b"\"transfer_open\"") { return 6; }
+    if is_value(&d,name,b"\"transfer_close\"") { return 7; }
+    if is_value(&d,name,b"\"lookup_begin\"") { return 8; }
+    if is_value(&d,name,b"\"lookup_end\"") { return 9; }
+    if is_value(&d,name,b"\"plain_begin\"") { return 10; }
+    if is_value(&d,name,b"\"plain_result\"") { return 11; }
+    12
+}
+
+fn type_matches(d: &[u8], decl: usize, slot: usize) -> bool {
+    let t = qual(&d,decl);
+    if slot == 1 { return is_value(&d,t,b"\"int\""); }
+    if slot == 3 { return is_value(&d,t,b"\"ArenaEvent[80]\""); }
+    if slot >= 6 { return is_value(&d,t,b"\"FILE *\""); }
+    is_value(&d,t,b"\"size_t\"")
+}
+
+fn declarations(d: &[u8], nodes: &[usize], observed: bool, err: &mut Writer)
+    -> Option<Clock> uses alloc
+{
+    // No top-level declaration can be at offset zero, the opening '['.
+    let mut c = Clock { globals: [0usize;9], bodies: [0usize;12],
+        sites: 0, starts: [0usize;20], stops: [0usize;20] };
+    let needed = if observed { 9usize } else { 4usize };
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let p = nodes[i];
+        let kind = field(&d,p,b"kind");
+        if is_value(&d,kind,b"\"VarDecl\"") {
+            let slot = global_slot(&d,field(&d,p,b"name"));
+            if slot < needed && slot < 9 { c.globals[slot] = p; }
+        }
+        if !is_value(&d,kind,b"\"FunctionDecl\"") { continue; }
+        let slot = function_slot(&d,field(&d,p,b"name"));
+        if slot >= 12 { continue; }
+        let parts = children(&d,p)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            if is_value(&d,field(&d,parts[j],b"kind"),b"\"CompoundStmt\"") {
+                c.bodies[slot] = parts[j];
+            }
+        }
+    }
+    for i in 0usize..needed {
+        if i >= 9 || c.globals[i] == 0 {
+            put(&mut err,b"missing clock declaration");
+            return None;
+        }
+    }
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let p = nodes[i];
+        if !is_value(&d,field(&d,p,b"kind"),b"\"VarDecl\"") { continue; }
+        let name = field(&d,p,b"name");
+        let slot = global_slot(&d,name);
+        if slot >= needed || slot >= 9 || p != c.globals[slot] { continue; }
+        let init = field(&d,p,b"inner");
+        if !is_value(&d,field(&d,p,b"storageClass"),b"\"static\"") ||
+           !type_matches(&d,p,slot) || (init < d.len() && !is_value(&d,init,b"[]")) {
+            let text = string(&d,name)?;
+            put(&mut err,b"changed clock declaration ");
+            put(&mut err,&text);
+            return None;
+        }
+    }
+    Some(c)
+}
+
+// Clang location IDs can repeat in copied expressions. Keep exact
+// source spans for the approved references, never a set of node IDs.
+fn site(c: &mut Clock, d: &[u8], p: usize, expected: &[u8], label: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    match project(&d,p,false) {
+        Ok(actual) => {
+            if !equal(&actual,&expected) {
+                put(&mut err,b"changed clock site ");
+                put(&mut err,&label);
+                return None;
+            }
+        },
+        Err(msg) => { put(&mut err,&msg); return None; },
+    }
+    if c.sites >= 20 { return None; }
+    c.starts[c.sites] = p;
+    c.stops[c.sites] = end(&d,p);
+    c.sites += 1;
+    Some(())
+}
+
+// Match the diagnostic shape, allowing the source line and strings to
+// vary with the translation unit. The event bound and exit are fixed.
+fn diagnostic(d: &[u8], observed: bool) -> Option<bool> uses alloc {
+    let block = item(&d,0,1);
+    let branch = item(&d,block,1);
+    let body = item(&d,branch,2);
+    let call = item(&d,body,1);
+    if count(&d,0)? != 3 || !is_value(&d,item(&d,0,0),b"\"DoStmt\"") ||
+       !is_value(&d,item(&d,0,2),b"0") || count(&d,block)? != 2 ||
+       !is_value(&d,item(&d,block,0),b"\"CompoundStmt\"") || count(&d,branch)? != 3 ||
+       !is_value(&d,item(&d,branch,0),b"\"IfStmt\"") ||
+       !is_value(&d,item(&d,branch,1),b"[\"!\",[\"<\",\"event_count\",[\"enum\",\"LIMIT\"]]]") ||
+       count(&d,body)? != 3 || !is_value(&d,item(&d,body,0),b"\"CompoundStmt\"") ||
+       !is_value(&d,item(&d,body,2),b"[\"call\",\"exit\",1]") ||
+       count(&d,call)? != 7 || !is_value(&d,item(&d,call,0),b"\"call\"") ||
+       !is_value(&d,item(&d,call,2),b"\"__stderrp\"") || !is_value(&d,item(&d,call,4),b"\"row\"") {
+        return None;
+    }
+    let fmt = string(&d,item(&d,call,3))?;
+    let line = unsigned(&d,item(&d,call,5))?;
+    let text = string(&d,item(&d,call,6))?;
+    let fn_name = item(&d,call,1);
+    if (observed && !is_value(&d,fn_name,b"\"output_fprintf\"")) ||
+       (!observed && !is_value(&d,fn_name,b"\"fprintf\"")) {
+        return Some(false);
+    }
+    Some(true)
+}
+
+fn tail(d: &[u8], p: usize, back: usize) -> Option<usize> {
+    let items = field(&d,p,b"inner");
+    let n = count(&d,items)?;
+    if back == 0 || back > n { return None; }
+    Some(item(&d,items,n-back))
+}
+
+fn operations(c: &mut Clock, d: &[u8], observed: bool, err: &mut Writer) -> Option<()> uses alloc {
+    let capture = children(&d,c.bodies[0])?;
+    let emit = children(&d,c.bodies[1])?;
+    if capture.len() != 2 || emit.len() != 2 {
+        put(&mut err,b"changed clock bodies");
+        return None;
+    }
+    match project(&d,capture[0],false) {
+        Ok(expr) => {
+            match diagnostic(&expr,observed) {
+                Some(ok) => {
+                    if !ok { put(&mut err,b"changed clock diagnostic"); return None; }
+                },
+                None => { put(&mut err,b"changed clock bound"); return None; },
+            }
+        },
+        Err(msg) => { put(&mut err,&msg); return None; },
+    }
+    site(&mut c,&d,capture[1],
+        b"[\"=\",[\"[]\",\"events\",[\"post++\",\"event_count\"]],[\"CompoundLiteralExpr\",\"ArenaEvent\",[\"InitListExpr\",\"ArenaEvent\",\"op\",[\".\",[\"*\",\"b\"],\"id\"],[\"cast\",\"uintptr_t\",[\".\",[\"*\",\"b\"],\"ptr\"]],[\".\",[\"*\",\"b\"],\"size\"]]]]",b"append",&mut err)?;
+    if observed {
+        site(&mut c,&d,emit[0],
+            b"[\"ForStmt\",[\"VarDecl\",\"i\",\"size_t\",0],[null],[\"<\",\"i\",\"event_count\"],[\"++\",\"i\"],[\"CompoundStmt\",[\"VarDecl\",\"e\",\"ArenaEvent\",[\"[]\",\"events\",\"i\"]],[\"call\",\"output_fprintf\",\"__stderrp\",\"\\\"%c %zu %lu %zu\\\\n\\\"\",[\".\",\"e\",\"op\"],[\".\",\"e\",\"id\"],[\".\",\"e\",\"address\"],[\".\",\"e\",\"size\"]]]]",b"emit",&mut err)?;
+    } else {
+        site(&mut c,&d,emit[0],
+            b"[\"ForStmt\",[\"VarDecl\",\"i\",\"size_t\",0],[null],[\"<\",\"i\",\"event_count\"],[\"++\",\"i\"],[\"CompoundStmt\",[\"VarDecl\",\"e\",\"ArenaEvent\",[\"[]\",\"events\",\"i\"]],[\"call\",\"fprintf\",\"__stderrp\",\"\\\"%c %zu %lu %zu\\\\n\\\"\",[\".\",\"e\",\"op\"],[\".\",\"e\",\"id\"],[\".\",\"e\",\"address\"],[\".\",\"e\",\"size\"]]]]",b"emit",&mut err)?;
+    }
+    site(&mut c,&d,emit[1],
+        b"[\"=\",\"event_count\",0]",b"reset",&mut err)?;
+    let allocation = tail(&d,c.bodies[2],2)?;
+    let release = child(&d,c.bodies[3],2);
+    site(&mut c,&d,allocation,
+        b"[\"call\",\"capture_event\",65,\"b\"]",b"allocation",&mut err)?;
+    site(&mut c,&d,release,
+        b"[\"call\",\"capture_event\",70,\"b\"]",b"release",&mut err)?;
+
+    let main_body = children(&d,c.bodies[4])?;
+    let mut loops = 0usize;
+    let mut at = 0usize;
+    for i in 0usize..main_body.len() {
+        if i >= main_body.len() { return None; }
+        if is_value(&d,field(&d,main_body[i],b"kind"),b"\"ForStmt\"") {
+            if loops >= 2 { break; }
+            loops += 1;
+            at = i;
+        }
+    }
+    if loops != 1 || at >= main_body.len() || main_body.len()-at <= 7 {
+        put(&mut err,b"changed clock loop"); return None;
+    }
+    let row_loop = main_body[at];
+    site(&mut c,&d,child(&d,row_loop,0),
+        b"[\"=\",\"row\",1]",b"first row",&mut err)?;
+    site(&mut c,&d,child(&d,row_loop,2),
+        b"[\"<=\",\"row\",\"count\"]",b"row bound",&mut err)?;
+    site(&mut c,&d,child(&d,row_loop,3),
+        b"[\"++\",\"row\"]",b"next row",&mut err)?;
+    let run = child(&d,row_loop,4);
+    let enter = if observed { 24usize } else { 22usize };
+    let leave = if observed { 30usize } else { 24usize };
+    site(&mut c,&d,child(&d,run,enter),
+        b"[\"=\",\"inside\",1]",b"enter",&mut err)?;
+    site(&mut c,&d,child(&d,run,leave),
+        b"[\"=\",\"inside\",0]",b"leave",&mut err)?;
+    site(&mut c,&d,tail(&d,run,2)?,
+        b"[\"call\",\"print_events\"]",b"row flush",&mut err)?;
+    site(&mut c,&d,main_body[at+7],
+        b"[\"call\",\"print_events\"]",b"cleanup flush",&mut err)?;
+    if !observed { return Some(()); }
+
+    let begin = c.bodies[5];
+    site(&mut c,&d,child(&d,begin,2),
+        b"[\"=\",\"transfer_tick\",\"event_count\"]",b"tick",&mut err)?;
+    site(&mut c,&d,child(&d,begin,3),
+        b"[\"=\",\"transfer_width\",\"n\"]",b"width",&mut err)?;
+    let transfer_open = child(&d,c.bodies[6],1);
+    let transfer_close = tail(&d,c.bodies[7],1)?;
+    site(&mut c,&d,transfer_open,
+        b"[\"=\",\"transfer_log\",[\"call\",\"output_open\",\"\\\"transfer.log\\\"\",\"\\\"a\\\"\"]]",b"transfer_open",&mut err)?;
+    site(&mut c,&d,transfer_close,
+        b"[\"=\",\"transfer_log\",[\"cast\",\"void *\",0]]",b"transfer_close",&mut err)?;
+    let lookup_begin = child(&d,c.bodies[8],1);
+    let lookup_end = tail(&d,c.bodies[9],1)?;
+    site(&mut c,&d,lookup_begin,
+        b"[\"=\",\"lookup_log\",[\"call\",\"output_open\",\"\\\"lookup.log\\\"\",[\"ConditionalOperator\",\"char *\",[\"==\",\"row\",1],\"\\\"w\\\"\",\"\\\"a\\\"\"]]]",b"lookup_begin",&mut err)?;
+    site(&mut c,&d,lookup_end,
+        b"[\"=\",\"lookup_log\",[\"cast\",\"void *\",0]]",b"lookup_end",&mut err)?;
+    let plain_begin = child(&d,c.bodies[10],1);
+    let plain_result = tail(&d,c.bodies[11],1)?;
+    site(&mut c,&d,plain_begin,
+        b"[\"=\",\"plain_log\",[\"call\",\"output_open\",\"\\\"plain.search\\\"\",[\"ConditionalOperator\",\"char *\",[\"==\",\"row\",1],\"\\\"w\\\"\",\"\\\"a\\\"\"]]]",b"plain_begin",&mut err)?;
+    site(&mut c,&d,plain_result,
+        b"[\"=\",\"plain_log\",[\"cast\",\"void *\",0]]",b"plain_result",&mut err)?;
+    Some(())
+}
+
+fn allowed(c: &Clock, p: usize) -> bool {
+    for i in 0usize..c.sites {
+        if i >= 20 { return false; }
+        if c.starts[i] <= p && p < c.stops[i] { return true; }
+    }
+    false
+}
+
+// Parentheses preserve the enclosing conversion. Every reference must
+// resolve to the original declaration, including those at allowed sites.
+fn references(c: &Clock, d: &[u8], p: usize, read: bool, fuel: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let kind = field(&d,p,b"kind");
+    if is_value(&d,kind,b"\"VarDecl\"") || is_value(&d,kind,b"\"ParmVarDecl\"") ||
+       is_value(&d,kind,b"\"EnumConstantDecl\"") {
+        let slot = global_slot(&d,field(&d,p,b"name"));
+        if slot < 9 && c.globals[slot] != 0 && c.globals[slot] != p {
+            put(&mut err,b"shadowed clock declaration"); return None;
+        }
+    }
+    if is_value(&d,kind,b"\"DeclRefExpr\"") {
+        let decl = field(&d,p,b"referencedDecl");
+        let name = field(&d,decl,b"name");
+        let slot = global_slot(&d,name);
+        if slot < 9 && c.globals[slot] != 0 {
+            if !same(&d,field(&d,decl,b"id"),field(&d,c.globals[slot],b"id")) {
+                put(&mut err,b"wrong clock binding"); return None;
+            }
+            if !read && !allowed(&c,p) {
+                let text = string(&d,name)?;
+                put(&mut err,b"unexpected clock lvalue ");
+                put(&mut err,&text);
+                return None;
+            }
+        }
+        if function_slot(&d,name) < 2 && !allowed(&c,p) {
+            put(&mut err,b"extra clock operation"); return None;
+        }
+    }
+    let args = children(&d,p)?;
+    if args.len() == 0 { return Some(()); }
+    let conversion = if is_value(&d,kind,b"\"ParenExpr\"") { read }
+        else { is_value(&d,field(&d,p,b"castKind"),b"\"LValueToRValue\"") };
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        references(&c,&d,args[i],conversion,fuel-1,&mut err)?;
+    }
+    Some(())
+}
+
+fn check(d: &[u8], observed: bool, err: &mut Writer) -> Option<Clock> uses alloc {
+    let nodes = array_offsets(&d,0)?;
+    let mut c = declarations(&d,&nodes,observed,&mut err)?;
+    operations(&mut c,&d,observed,&mut err)?;
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        references(&c,&d,nodes[i],false,256,&mut err)?;
+    }
+    Some(c)
+}
+// Find the same syntax nodes used by the controls, in pre-order.
+fn target(d: &[u8], p: usize, want: usize, fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    if want == 0 && is_value(&d,field(&d,p,b"opcode"),b"\"++\"") { return Some(p); }
+    if want == 1 && is_value(&d,field(&d,p,b"kind"),b"\"IntegerLiteral\"") { return Some(p); }
+    let decl = field(&d,p,b"referencedDecl");
+    if want == 2 && is_value(&d,field(&d,decl,b"name"),b"\"event_count\"") { return Some(decl); }
+    let nodes = children(&d,p)?;
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        match target(&d,nodes[i],want,fuel-1) {
+            Some(hit) => { return Some(hit); },
+            None => {},
+        }
+    }
+    None
+}
+
+fn edit(d: &[u8], p: usize, key: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&d,p,&key);
+    let stop = end(&d,start);
+    if start >= stop { return None; }
+    replace_span(&d,start,stop,&after)
+}
+
+// Four extra statements followed by three independent changes to the
+// reviewed operations. Each edit starts from the untouched syntax tree.
+fn mutate(c: &Clock, d: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let append = child(&d,c.bodies[0],1);
+    let inc = target(&d,append,0,256)?;
+    if i == 4 { return edit(&d,inc,b"isPostfix",b"false"); }
+    if i == 5 {
+        let reset = target(&d,child(&d,c.bodies[1],1),1,256)?;
+        return edit(&d,reset,b"value",b"\"1\"");
+    }
+    if i == 6 {
+        let reference = target(&d,append,2,256)?;
+        let id = field(&d,c.globals[0],b"id");
+        let stop = end(&d,id);
+        if id >= stop || stop > d.len() { return None; }
+        return edit(&d,reference,b"id",&d[id..stop]);
+    }
+
+    let mut w = writer();
+    put(&mut w,b",");
+    if i == 0 { put_json(&mut w,&d,inc)?; }
+    else if i == 1 {
+        let stop = end(&d,inc);
+        if inc >= stop || stop > d.len() { return None; }
+        let address = edit(&d[inc..stop],0,b"opcode",b"\"&\"")?;
+        let prefix = edit(&address,0,b"isPostfix",b"false")?;
+        put(&mut w,&prefix);
+    } else if i == 2 {
+        let row = c.globals[0];
+        let stop = end(&d,row);
+        if row >= stop || stop > d.len() { return None; }
+        let shadow = edit(&d[row..stop],0,b"id",b"\"shadow\"")?;
+        put(&mut w,&shadow);
+    } else if i == 3 {
+        put_json(&mut w,&d,tail(&d,c.bodies[2],2)?)?;
+    } else { return None; }
+    let insertion = finish(w)?;
+    let body = field(&d,c.bodies[4],b"inner");
+    let after = end(&d,body);
+    if after <= body || after > d.len() || d[after-1] != 93 { return None; }
+    replace_span(&d,after-1,after-1,&insertion)
+}
+
+fn reason(i: usize, got: &[u8]) -> bool {
+    if i < 2 { return equal(&got,b"unexpected clock lvalue event_count"); }
+    if i == 2 { return equal(&got,b"shadowed clock declaration"); }
+    if i == 3 { return equal(&got,b"extra clock operation"); }
+    if i == 4 { return equal(&got,b"changed clock site append"); }
+    if i == 5 { return equal(&got,b"changed clock site reset"); }
+    i == 6 && equal(&got,b"wrong clock binding")
+}
+
+fn controls_pass(c: &Clock, d: &[u8], observed: bool, err: &mut Writer) -> Option<()> uses alloc {
+    for i in 0usize..7 {
+        let changed = mutate(&c,&d,i)?;
+        let mut rejection = writer();
+        let tested = check(&changed,observed,&mut rejection);
+        match tested {
+            Some(_) => { put(&mut err,b"accepted clock control"); return None; },
+            None => {
+                let msg = finish(rejection)?;
+                if !reason(i,&msg) {
+                    put(&mut err,b"unexpected clock rejection: ");
+                    put(&mut err,&msg);
+                    return None;
+                }
+            },
+        }
+    }
+    Some(())
+}
+
+pub fn audit(d: &[u8], observed: bool, controls: bool) -> Result<usize,Vec<u8>> {
+    let mut err = writer();
+    if d.len() > 0 {
+        let checked = check(&d,observed,&mut err);
+        match checked {
+            Some(c) => {
+                if !controls { return Ok(0); }
+                let passed = controls_pass(&c,&d,observed,&mut err);
+                match passed { Some(_) => { return Ok(7); }, None => {}, }
+            },
+            None => {},
+        }
+    }
+    match finish(err) {
+        Some(msg) => Err(msg),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

@@ -1,0 +1,45 @@
+// The replacement is specific to the authenticated 0.19 library. Check
+// the original, the number of matching bodies and the complete result
+// before emitting either source or patch.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::line_diff::unified;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let source = read_argument(2,1048576)?;
+    let base = b"d5770a018f6fe7b4dae2eea68c1bbd807b1f3176009d91df33adc9f442bacb52";
+    let fixed = b"6039a7dea71d6d06f95578187aa64555a515c1330c98d05a770eefe6370a331f";
+    let header = b"void arith_shiftr(lbits *rop, const lbits op1, const sail_int op2)\n{\n  rop->len = op1.len;\n  mp_bitcnt_t shift_amt = mpz_get_ui(op2);\n";
+    let original = concat(&header,b"  mp_bitcnt_t sign_bit = op1.len - 1;\n  mpz_fdiv_q_2exp(*rop->bits, *op1.bits, shift_amt);\n  if(mpz_tstbit(*op1.bits, sign_bit) != 0) {\n    /* */\n    for(; shift_amt > 0; shift_amt--) {\n      mpz_setbit(*rop->bits, sign_bit - shift_amt + 1);\n    }\n  }")?;
+    let new = concat(&header,b"  if (shift_amt > op1.len) shift_amt = op1.len;\n  mpz_fdiv_q_2exp(*rop->bits, *op1.bits, shift_amt);\n  if (op1.len > 0 && mpz_tstbit(*op1.bits, op1.len - 1) != 0) {\n    for (; shift_amt > 0; shift_amt--) {\n      mpz_setbit(*rop->bits, op1.len - shift_amt);\n    }\n  }")?;
+    let digest = hex(&source);
+    if equal(&mode,b"validate") {
+        let full = concat(&new,b"\n}")?;
+        if !equal(&digest,&fixed) || !unique(&source,&full) { return None; }
+        return copy(b"ok");
+    }
+    if !equal(&digest,&base) { return None; }
+    let candidate = replace_unique(&source,&original,&new)?;
+    let changed = hex(&candidate);
+    if !equal(&changed,&fixed) { return None; }
+    if equal(&mode,b"repair") { return Some(candidate); }
+    if equal(&mode,b"patch") {
+        return unified(&source,&candidate,b"a/lib/sail.c",b"b/lib/sail.c",3);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"different Sail 0.19 arithmetic shift implementation\n"); 1 },
+    }
+}

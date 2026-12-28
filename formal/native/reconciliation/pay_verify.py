@@ -8,12 +8,12 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import (arm, carry_run, compare_batches, pay_arm,
+    from . import (arm, carry_run, carry_verify, pay_arm,
                    pay_core, source, verify)
 else:
     import arm
     import carry_run
-    import compare_batches
+    import carry_verify
     import pay_arm
     import pay_core
     import source
@@ -58,7 +58,7 @@ def check_source(package, base, expected):
 
 
 def generate(base, carry, root, out):
-    names, report = compare_batches.join(base, carry, out)
+    names, report = carry_verify.join(base, carry, out)
     raw = mixes.check_inputs(root, mixes.pay_fixture(root))
     entry, iteration, proof = pay_arm.lift(raw)
     core, proof["core"] = pay_core.generate(root / "package", base / "package", True)
@@ -67,7 +67,7 @@ def generate(base, carry, root, out):
     linked = linked.replace("@ENTRY@", entry).replace("@ITERATION@", iteration)
     machine, proof["execution"] = arm.batch_module("image", raw, "PayExecution.lean.in", entry, iteration)
     controls, proof["controls"] = arm.batch_module("pay", raw, "PayControls.lean.in")
-    compare_batches.check_driver(root, proof, out)
+    verify.check_driver(root, proof, out)
     for name, text in [("PayCore", core), ("PayLinked", linked),
                        ("PayExecution", machine), ("PayControls", controls)]:
         (out / (name + ".lean")).write_text(text, encoding="utf-8")
@@ -107,7 +107,7 @@ def main():
         with ThreadPoolExecutor(max_workers=1) as pool:
             replay = pool.submit(carry_run.check, root, base, tools, work / "replay",
                                  expected_obligations=TOTAL, project_source=check_source)
-            proof["modules"] = compare_batches.build(names, out, args.lean_bin.absolute())
+            proof["modules"] = verify.prove_modules(names, out, args.lean_bin.absolute())
             report = replay.result()
         source.expect("linked function", report["rebuild"]["function_sha256"],
                       proof["payment"]["execution"]["sha256"])

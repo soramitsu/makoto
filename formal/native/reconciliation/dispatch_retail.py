@@ -104,7 +104,7 @@ def main():
             if args.trusted:
                 logs = warm(base,support,extra,lean,work,args.trusted)
             else:
-                all_logs = trajectory.kernel.replay(deps|extra,work/"lean",lean,args.jobs,stack=262144)
+                all_logs = trajectory.replay(deps|extra,work/"lean",lean,args.jobs,stack=262144,progress=None)
                 logs = {k:all_logs[k] for k in extra}
         report = record(base,support,extra,logs,len(deps) if args.trusted else 0)
         args.out.mkdir()

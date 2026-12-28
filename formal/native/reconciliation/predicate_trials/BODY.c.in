@@ -1,0 +1,45 @@
+
+    sail_int nums[8];
+    for(int i=0;i<8;i++) CREATE(sail_int)(&nums[i]);
+    mpz_t bank[4],pred[4];
+    for(int i=0;i<4;i++){ mpz_init(bank[i]); mpz_init(pred[i]); }
+    int64_t fields[12];
+    uint64_t data[144];
+    for(;;) {
+        size_t len=fread(fields,1,sizeof fields,stdin);
+        if(!len && feof(stdin)) break;
+        if(len!=sizeof fields || fread(data,1,sizeof data,stdin)!=sizeof data) return 12;
+        int target=fields[0],d=fields[1];
+        const int64_t *a=fields+4;
+        if(d<0 || d>=16 || a[0]<128 || a[0]>2048) return 13;
+        for(int i=0;i<4;i++) {
+            mpz_import(bank[i],32,-1,8,0,0,data+i*32);
+            mpz_import(pred[i],4,-1,8,0,0,data+128+i*4);
+        }
+        for(int i=0;i<32;i++) mpz_set(*z_Z.data[i].bits,bank[i%4]);
+        for(int i=0;i<16;i++) mpz_set(*z_P.data[i].bits,pred[i%4]);
+        for(int i=0;i<8;i++) mpz_set_si(nums[i],a[i]);
+        flags(fields[3]);
+        struct zProcState pst=zPSTATE;
+        zZCR_EL3.zbits=(a[0]/128)-1;
+        if(zCurrentVL_read(UNIT)!=a[0] || have_exception) return 14;
+        unit result=invoke(target,a,nums);
+        if(result!=UNIT || have_exception || z_PC!=pc || zSP_EL0!=sp ||
+           zCurrentVL_read(UNIT)!=a[0] || z_Z.len!=32 || z_P.len!=16) return 15;
+        for(int i=0;i<31;i++) if(*gprs[i]!=101+i) return 17;
+        for(int i=0;i<32;i++)
+            if(z_Z.data[i].len!=2048 || mpz_cmp(*z_Z.data[i].bits,bank[i%4])) return 18;
+        for(int i=0;i<16;i++)
+            if(z_P.data[i].len!=256 || (i!=d && mpz_cmp(*z_P.data[i].bits,pred[i%4]))) return 19;
+        if(mpz_sgn(*z_P.data[d].bits)<0 || mpz_size(*z_P.data[d].bits)>4) return 20;
+        for(int j=0;j<4;j++) output(mpz_getlimbn(*z_P.data[d].bits,j));
+        if(zPSTATE.zN>1 || zPSTATE.zZ>1 || zPSTATE.zC>1 || zPSTATE.zV>1) return 21;
+        output((zPSTATE.zN<<3)|(zPSTATE.zZ<<2)|(zPSTATE.zC<<1)|zPSTATE.zV);
+        flags(fields[3]);
+        if(memcmp(&pst,&zPSTATE,sizeof pst)!=0) return 16;
+    }
+    for(int i=0;i<4;i++){ mpz_clear(pred[i]); mpz_clear(bank[i]); }
+    for(int i=0;i<8;i++) KILL(sail_int)(&nums[i]);
+    model_fini();
+    return fflush(stdout)!=0;
+}

@@ -38,13 +38,15 @@ pub fn token(s: &[u8], p: usize) {
     if p < stop && stop <= s.len() { print_bytes(&s[p..stop]); }
 }
 
-// Result keeps the nominal type of a Copy error record in the
-// low part of its code. Such errors require inline storage.
+// An inline error record needs a separate slot. A byte vector with
+// an enum error uses the same layout so the success arm keeps sole
+// ownership of the vector without aliasing the error payload.
 pub fn record_error(t: usize) -> bool {
     if t < 240000000 || t > 671092876777316 { return false; }
     // Immutable Shared<T>, its loan and its option use these
     // three otherwise unassigned Result quotients.
     if t >= 2480000000 && t < 2600000000 { return false; }
+    if t >= 820000100 && t <= 836777316 { return true; }
     let err: usize = t % 40000000;
     return err >= 100 && err <= 16777316;
 }
@@ -108,6 +110,30 @@ pub fn optional_resource(t: usize) -> usize {
     if t >= 2680000100 && t <= 2696777316 { return t - 2680000000; }
     if t >= 2720000100 && t <= 2736777316 { return t - 2720000000; }
     return 0;
+}
+
+// A transport choice contains either of two distinct linear records.
+// Keep the full nominal identities in declaration order. The next
+// band is the read-only loan of exactly the same disjoint sum.
+// The third band is reserved for a nested consuming match arm.
+pub fn choice_item(t: usize, success: bool) -> usize {
+    if t < 4600000000000000 || t >= 5800000000000000 { return 0; }
+    let word = (t - 4600000000000000) % 400000000000000;
+    let first = word / 20000000;
+    let second = word % 20000000;
+    if first < 100 || first > 16777316 || second < 100 || second > 16777316 { return 0; }
+    if success { return first; }
+    return second;
+}
+
+// A shared Result of two linear records exposes the raw sum
+// only after validating both nominal payloads. Its type remains
+// distinct from a loan of an optional Result.
+pub fn choice_loan(t: usize) -> usize {
+    if t < 5800000000000000 || t >= 6200000000000000 { return 0; }
+    let kind = t - 400000000000000;
+    if choice_item(kind, true) == 0 { return 0; }
+    return kind;
 }
 
 // Separate the value and shared-reference bands. The type codes
@@ -199,6 +225,11 @@ fn emit_composite(t: usize) {
         print_str(" ");
     }
     else if atomic_item(t) != 0 { emit_atomic(t, atomic_item(t)); }
+    else if t >= 3000000100 && t <= 3016777316 {
+        print_str("const m_enum_");
+        print_uint((t - 400000000) as u64);
+        print_str(" *");
+    }
     else if t >= 2600000100 && t <= 2616777316 {
         print_str("m_enum_");
         print_uint(t as u64);
@@ -209,7 +240,32 @@ fn emit_composite(t: usize) {
         print_uint(t as u64);
         print_str(" ");
     }
-    else if t >= 1000000000000000 {
+    else if t >= 6200000000000000 && t < 6600000000000000 {
+        print_str("m_outcome_");
+        print_uint((t - 800000000000000) as u64);
+        print_str(" ");
+    }
+    else if t >= 5800000000000000 && t < 6200000000000000 {
+        print_str("const m_choice_");
+        print_uint((t - 1200000000000000) as u64);
+        print_str(" *");
+    }
+    else if t >= 4600000000000000 && t < 5800000000000000 {
+        if t >= 5400000000000000 {
+            print_str("m_choice_");
+            print_uint((t - 800000000000000) as u64);
+            print_str(" ");
+        } else if t >= 5000000000000000 {
+            print_str("const m_choice_");
+            print_uint((t - 400000000000000) as u64);
+            print_str(" *");
+        } else {
+            print_str("m_choice_");
+            print_uint(t as u64);
+            print_str(" ");
+        }
+    }
+    else if t >= 1000000000000000 && t < 4600000000000000 {
         print_str("m_pair_");
         print_uint(t as u64);
         print_str(" ");
@@ -355,9 +411,28 @@ pub fn runtime(network: bool, legacy: bool, secure: bool) {
     signed_runtime();
     integer_runtime();
     u16_runtime();
-    print_str("typedef struct { m_z data[32]; m_usize len; } m_seq;\n");
+    print_str("typedef struct { m_usize used,cap; m_z data[]; } seq_buffer;\n");
+    print_str("typedef struct { m_z *data; m_usize len; seq_buffer *buffer; } m_seq;\n");
     print_str("static m_z seq_get(m_seq a,m_usize i){check(i<a.len);return a.data[i];}\n");
     print_str("#ifdef MAKOTO_MODEL_INTEGER\n");
+    // Integer sequences can escape a recursive model call. The enclosing
+    // proof owns both their backing arrays and any wide element limbs.
+    // Append to the unused suffix only if this is the longest version.
+    // A branch from any older prefix gets its own storage. Existing
+    // visible elements never change, even when an inner proof returns.
+    print_str("static m_seq seq_room(m_usize n,m_bool extend){\n");
+    print_str("if(!n)return (m_seq){0};m_usize max=(SIZE_MAX-sizeof(seq_buffer))/sizeof(m_z);check(n<=max);\n");
+    print_str("m_usize extra=extend?n/2+8:0; m_usize cap=extra<=max-n?n+extra:n;\n");
+    print_str("seq_buffer *b=proof_storage(1,sizeof(seq_buffer)+cap*sizeof(m_z));b->used=n;b->cap=cap;\n");
+    print_str("return (m_seq){b->data,n,b};}\n");
+    print_str("static m_seq seq_new(m_usize n){return seq_room(n,0);}\n");
+    print_str("static m_seq seq_push(m_seq a,m_z v){check(a.len<SIZE_MAX);\n");
+    print_str("if(a.buffer&&a.len==a.buffer->used&&a.len<a.buffer->cap){\n");
+    print_str("a.data[a.len]=v;a.buffer->used=++a.len;return a;}\n");
+    print_str("m_seq b=seq_room(a.len+1,1);\n");
+    print_str("if(a.len)memcpy(b.data,a.data,a.len*sizeof(m_z));b.data[a.len]=v;return b;}\n");
+    print_str("static m_seq seq_update(m_seq a,m_usize i,m_z v){check(i<a.len);m_seq b=seq_new(a.len);\n");
+    print_str("memcpy(b.data,a.data,a.len*sizeof(m_z));b.data[i]=v;return b;}\n");
     print_str("static m_bool seq_eq(m_seq a,m_seq b){if(a.len!=b.len)return 0;for(m_usize i=0;i<a.len;i++)if(zcmp(a.data[i],b.data[i]))return 0;return 1;}\n#endif\n");
     print_str("static m_u64 shr(m_u64 a,m_u32 b,m_u64 max){check(b<(max==255?8:max==65535?16:max==UINT32_MAX?32:64));return a>>b;}\n");
     print_str("static int input(void){int c=getchar();check(c!=EOF || !ferror(stdin));return c;}\n");
@@ -1422,6 +1497,7 @@ fn integer_runtime() uses io {
     print_str("typedef struct { m_bool some; m_i32 value; } m_opt_i32;\n");
     print_str("static m_u64 shl(m_u64 a,m_u32 b,m_u64 max){check(b<(max==255?8:max==65535?16:max==UINT32_MAX?32:64) && a<=(max>>b));return a<<b;}\n");
     print_str("static m_i32 narrow32(m_i64 n){check(n>=INT32_MIN && n<=INT32_MAX);return (m_i32)n;}\n");
+    print_str("static m_i32 fit_small(m_i32 a,m_i32 lo,m_i32 hi){check(lo<=a && a<=hi);return a;}\n");
     print_str("static m_i32 wneg(m_i32 a){check(a!=INT32_MIN);return -a;}\n");
     // Arithmetic right shift rounds towards negative infinity. Use a
     // nonnegative complementary magnitude instead of shifting a negative.
@@ -1497,6 +1573,12 @@ fn model_integers() uses io {
     print_str("zstore *p=calloc(1,sizeof(zstore)+size*sizeof(m_u32));check(p!=NULL);p->len=size;return p;}\n");
     // Sequence extension preserves the input even if the operand
     // is a slice into an earlier extension in the same predicate.
+    print_str("static m_slice byte_join(const m_slice *parts,m_usize count){\n");
+    print_str("m_usize n=0;for(m_usize i=0;i<count;i++){check(parts[i].len<=SIZE_MAX-n);n+=parts[i].len;}\n");
+    print_str("zstore *p=zbuffer(n/sizeof(m_u32)+1);p->prev=zhead;zhead=p;\n");
+    print_str("m_u8 *d=(m_u8 *)p->data;m_usize off=0;\n");
+    print_str("for(m_usize i=0;i<count;i++)if(parts[i].len){memcpy(d+off,parts[i].data,parts[i].len);off+=parts[i].len;}\n");
+    print_str("return (m_slice){d,n};}\n");
     print_str("static m_slice byte_concat(m_slice a,m_slice b){\n");
     print_str("check(a.len<=SIZE_MAX-b.len);m_usize n=a.len+b.len;\n");
     print_str("zstore *p=zbuffer(n/sizeof(m_u32)+1);p->prev=zhead;zhead=p;\n");
@@ -1508,6 +1590,8 @@ fn model_integers() uses io {
     map_runtime();
     print_str("static m_vec model_vec(m_slice a){\n");
     print_str("m_slice s=byte_concat(a,(m_slice){0});return (m_vec){(m_u8*)s.data,s.len,s.len};}\n");
+    print_str("static m_slice byte_update(m_slice a,m_usize i,m_u8 b){\n");
+    print_str("check(i<a.len);m_vec copy=model_vec(a);copy.data[i]=b;return view(copy);}\n");
     // A record returned by a model can outlive the literal's stack
     // array. Keep a typed copy until the enclosing contract completes.
     print_str("static m_slots model_slots(m_words a){\n");

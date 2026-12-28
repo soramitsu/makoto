@@ -150,10 +150,12 @@ constructor audit. The [reviewed lists](inventory/rules) bind each Rust
 enum and Lean constructor family to its source file. The 24 controls
 include operator expansion, renamed constructors, mismatched host and heap
 operations and the six excluded arbitrary-precision constructors. The
-[host audit](inventory/hosts/src/main.mkt) compares 51 Rust records with
-standard declarations, models the built-in wipe operation separately, and
-checks 13 declaration edits and seven changes to the Rust records. A new
-host operation requires review of both the inventory and the Lean model.
+[host audit](inventory/hosts/src/main.mkt) checks 52 Rust records against
+51 standard declarations and the built-in wipe rule. It generates
+`HostTable.lean` from the contract clauses and `HostObserved.lean` from
+the Rust signatures. The Windows audit reads the same status and write
+bounds with `--shapes`. A new host operation requires review of both
+the inventory and the Lean model.
 
 The [evidence renderer](render/README.md) covers 75 programs and 136
 source edits across 13 families, including Array, Cross and Multi from the
@@ -257,15 +259,31 @@ their results separately.
   primitive transitions, loan boundaries and grants. [Host](Host.lean)
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
-  H4 argument tuple. The [host table check](inventory/hosts/src/main.mkt) compares all 51
-  Rust signatures, return types and effects with the 50 standard declarations
+  H4 argument tuple. The [host table check](inventory/hosts/src/main.mkt) compares all 52
+  Rust signatures, return types and effects with the 51 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
   The controls change 13 declarations and seven Rust records individually.
   Four changed shapes still parse, and Lean checks that they disagree with
-  the model.
+  the model. [HostBuffers](HostBuffers.lean) proves the corresponding
+  integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
+  applies the random-byte case to a loop and checks two released statements.
+  The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
+  checks all 52 host signatures against Rust and visits the 57 call sites
+  in the five Windows rules v2 programs. The same archive command checks
+  [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
+  updates and immediate reuse after success or error. The
+  [call machine](real_goals.md#host-calls-in-the-call-machine) proves a
+  bounded host rule and executes the decoded Gate draw and Crypto
+  signing wrapper under the declared reply contracts. The
+  [mixed engine](host_box.md) tracks fresh and retired identities across
+  ordinary calls with both host and box operations.
 * [Tasks](Tasks.lean) defines the task and cell tables and scheduling relation.
+  The [Echo audit](real_goals.md#echo-mutex-callback) follows lock
+  acquisition, callback execution, publication and unlock on released Core.
+  The [counter test](real_goals.md#echo-exclusive-counter-updates) checks
+  the three original bodies and four exclusive updates together.
   [Stacks](Stacks.lean) proves safety for arbitrary interleavings of
   resumable calls, branches and loops under a compatible primitive driver.
   The entry postcondition retains its original input. A join can use the
@@ -370,12 +388,16 @@ This is a separate replay from the main audit and `--heap-only`. Use
 the same toolchain and observer prerequisites as for the direct calls.
 
 ```sh
-python3 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 \
+python3 -B formal/lean/audit/S1/check.py --reserve-storage --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
-With the controls below, the driver replays 28 modules and checks the
-assumptions of 74 conclusions.
+The [Makoto planner](render/src/reserve.mkt) combines the heap proof
+inventory with the [storage modules and conclusions](render/fixtures/Reservation.json).
+It selects the qualified assumption checker and places the reserve site
+theorem after the guarded and unguarded wrapper proofs. With the controls
+below, the driver replays 28 modules and checks the assumptions of 74
+conclusions.
 
 [HeapReserve](HeapReserve.lean) relates the S1 transition to the
 [64-bit growth plan](../NativeProof/WideReserve.lean). It checks the
@@ -1753,6 +1775,21 @@ absolute paths. The current schema also records `clear_registers`, so
 the readers refuse this tree. The proof modules that need no generated
 input compile against it. Recording a new packet needs a fresh run and
 a new report digest.
+
+[Windows file and counter proofs](real_goals.md#released-file-and-counter-statements)
+check the original file example and the three Echo counter functions.
+The corresponding semantic lemmas cover the read window and both
+assignments to ordered counters.
+
+[The combined audit](real_goals.md#direct-coverage-of-the-remaining-windows-questions)
+accounts for each Windows rules v2 question by ID, including direct
+proofs for all 199 that the general generator omitted. The
+[constructor rule](real_goals.md#ordered-counter-constructors) proves a
+separate validity and execution equivalence for ordered records.
+
+[Box allocation inside blocks](data_box_nested.md) checks both branches,
+switch arms, loop heads and repeated loop bodies in one activation. It
+uses the existing oracle and reserves at most one fresh owner per step.
 
 ## Remaining boundary
 

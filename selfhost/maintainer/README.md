@@ -6,6 +6,43 @@ and a C compiler. Set `BIN` to select another bootstrap directory. Use
 an immutable source checkout, a trusted export catalog, and an unused
 output path outside the inputs.
 
+## Current library sources
+
+Set `LIBRARY_REPOS` to a directory of local Git clones containing
+the revisions in [sources.toml](../../libraries/sources.toml).
+Use a trusted, immutable checkout. The [staging script](current-sources.sh)
+verifies all 76 Git trees with the Makoto package driver before
+resolving consumers. It adds the same local library and standard
+roots as the export check and includes the nested Kasumi padding
+package. It also tests refusal of the missing external locale package.
+
+```sh
+export BIN=$PWD/target/selfhost SANITIZE=1 GIT_NO_LAZY_FETCH=1
+work=$(mktemp -d)
+sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/current"
+sh selfhost/maintainer/current-sources.sh "$LIBRARY_REPOS" "$work/dev" --ports
+sh selfhost/maintainer/current-libraries-test.sh "$work/current"
+sh selfhost/maintainer/current-libraries-test.sh "$work/dev" --ports
+sh selfhost/maintainer/kasumi-package-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$work/current/makoto/libraries"
+sh selfhost/maintainer/websocket-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$work/current/makoto/libraries" libraries/patches current
+```
+
+The [Kasumi client](kasumi-package-test.sh) runs offline against the
+current source closure. It checks 43 modules, 43 specification files
+and seven proof files, runs 22 tests and checks 1,031 proposals. A
+separate executable exercises the public client API in both modes.
+Set `OPENSSL_PREFIX` when OpenSSL is outside the compiler search path.
+
+The second tree adds the 34 development patches selected in
+[ports.toml](../../libraries/patches/ports.toml). The package driver
+checks every revision and patch digest before the script applies the
+first patch. Patches affect only disposable copies. In each directory
+`resolved.tsv` records a lock for every resolved root. The
+[library tests](current-libraries-test.sh) compare locked builds
+with the standalone compiler and run both modes. The proposal counts
+cover the example forms selected by the bootstrap. WebSocket runs
+on the current tree use the original files.
+
 ## Prepare the 76 exports
 
 If you already have a directory of unmodified Git exports at the exact
@@ -255,4 +292,57 @@ do
     sh "selfhost/$suite-test.sh" "$BIN/makoto-seed" "$BIN/makoto-checked"
 done
 sh selfhost/maintainer/actix-server-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$CATALOG"
+```
+
+### Tonic workers and Actix transport
+
+The [Tonic test](tonic-test.sh) uses the locked source stream of the
+exported package. It checks the test names, output and number of
+compiled examples for all 21 modules. It then replaces the empty
+entry point in a temporary copy. A client starts one worker, clones
+the pool and closes it through the clone before submitting a request.
+The host monitor waits for the detached thread to finish and checks
+the allocation count. This exercises pool startup and shutdown
+without a remote endpoint.
+
+The [Actix transport client](actix-transport-test.sh) adds socket
+types and a retained server to the server tests. The [full Actix
+test](actix-package-test.sh) checks 26 locked modules, binary output
+from 17 offline tests and 482 checked proposals. A separate client
+exercises connection state and HTTP parsing. Use the same OpenSSL
+settings as the [local transport tests](#local-transport-tests).
+
+```sh
+export SANITIZE=1
+sh selfhost/maintainer/tonic-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$CATALOG"
+sh selfhost/maintainer/actix-transport-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$CATALOG"
+sh selfhost/maintainer/actix-package-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$CATALOG"
+sh selfhost/maintainer/disjoint-transport-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$CATALOG"
+for suite in optional-choice linear-choice linear-rewrap linear-payload retained-option detached-task linear-token linear-handover disjoint-outcome
+do
+    sh "selfhost/maintainer/$suite-test.sh" "$BIN/makoto-seed" "$BIN/makoto-checked"
+done
+```
+
+### WebSocket transport
+
+The catalog pairs WebSocket with a Base64 export that lacks
+`decoded_len` and a Getrandom manifest that declares `io`. The
+[fixture](websocket-test.sh) first checks the original source lock.
+It applies the repository's Getrandom service patch in a temporary
+tree, adds [the length query](websocket/length.mkt) and reuses the
+validity and size definitions from the Base64 release patch.
+Its second source lock covers these changes. The original decoder
+remains available for comparison on all 256 final bytes in five
+positions or profiles and four additional inputs.
+
+The 28 modules include the original WebSocket, HTTP/1 and Tokio sources.
+The checked examples include 23 vacant transport cases. The separate
+[enum tests](../linear-enum-test.sh) exercise two distinct active
+payloads. Use the [transport setup](#local-transport-tests) for OpenSSL.
+
+```sh
+export SANITIZE=1
+sh selfhost/linear-enum-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked"
+sh selfhost/maintainer/websocket-test.sh "$BIN/makoto-seed" "$BIN/makoto-checked" "$BIN/makoto-package" "$CATALOG"
 ```

@@ -1,0 +1,80 @@
+mod tables;
+use tables::rows;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+mod contracts;
+use contracts::scanner;
+use contracts::validators;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut arg = [0u8;16];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&arg[0..n as usize], b"samples") {
+        let second = os_arg(2, &mut extra);
+        if second != -2 { return None; }
+        return samples();
+    }
+    let raw = read_argument(2, 16777216)?;
+    if equal(&arg[0..n as usize], b"rows") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        return rows(&raw);
+    }
+    let doc = compact(&raw)?;
+    if equal(&arg[0..n as usize], b"validators") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        return validators(&doc);
+    }
+    if equal(&arg[0..n as usize], b"words") {
+        let fourth = os_arg(4, &mut extra);
+        if fourth != -2 { return None; }
+        let code = read_argument(3, 65536)?;
+        return scanner(&doc, &code);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid UTF-8 result check\n"); 1 },
+    }
+}
+
+// One group is evaluated for every possible input byte. Each entry
+// names the initial PC, cutpoints, input pointer register, live numeric
+// registers and registers observed when the independent evaluator stops.
+fn samples() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for n in 1usize..16 {
+        if n != 1 { put(&mut out, b","); }
+        put(&mut out, b"[872,[868,1048,924],1,[[2,");
+        number(&mut out, n as u64);
+        put(&mut out, b"]],[1,2,9]]");
+    }
+    for b in 194usize..245 {
+        put(&mut out, b",[924,[1048,1012],1,[[9,");
+        if b >= 240 { put(&mut out, b"3"); }
+        else if b >= 224 { put(&mut out, b"2"); }
+        else { put(&mut out, b"1"); }
+        put(&mut out, b"],[10,");
+        number(&mut out, b as u64);
+        put(&mut out, b"]],[]]");
+    }
+    for count in 1usize..4 {
+        put(&mut out, b",[1012,[1048,1012,864],10,[[12,");
+        number(&mut out, count as u64);
+        put(&mut out, b"]],[10,12]]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}

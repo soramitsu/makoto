@@ -1,0 +1,266 @@
+// Generate in-memory controls for the independent two-call C reader.
+// Keep the destination and exact expected rejection with each altered file.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::file_args::read_argument;
+use std::little_endian::load16;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    read_argument(i, 1024 * 1024)
+}
+
+fn hex(out: &mut Writer, data: &[u8]) uses alloc {
+    for i in 0usize..data.len() { hexadecimal(&mut out, data[i] as u64, 2); }
+}
+
+fn edit(out: &mut Writer, target: &[u8], reason: &[u8], data: &[u8], start: usize, limit: usize,
+        replacement: &[u8]) -> Option<()> uses alloc {
+    if start > limit || limit > data.len() || equal(&data[start..limit], &replacement) { return None; }
+    put(&mut out, &target);
+    put(&mut out, b"|");
+    put(&mut out, &reason);
+    put(&mut out, b"|");
+    hex(&mut out, &data[0..start]);
+    hex(&mut out, &replacement);
+    hex(&mut out, &data[limit..data.len()]);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn field(data: &[u8], row: &Span, index: usize) -> Option<Span> {
+    let mut i = row.start;
+    for j in 0usize..index {
+        let w = word(&data, i)?;
+        i = w.next;
+    }
+    let w = word(&data, i)?;
+    if w.start >= w.end || w.end > row.end { return None; }
+    Some(w)
+}
+
+fn alter(out: &mut Writer, data: &[u8], row: &Span, column: usize, value: &[u8], reason: &[u8])
+    -> Option<()> uses alloc
+{
+    let token = field(&data, &row, column)?;
+    edit(&mut out, b"stderr", &reason, &data, token.start, token.end, &value)
+}
+
+fn flip(out: &mut Writer, name: &[u8], reason: &[u8], data: &[u8], stop: usize) -> Option<()> uses alloc {
+    if stop == 0 || stop > data.len() { return None; }
+    let value = if data[stop-1] == 48 { 49u8 } else { 48u8 };
+    let digit = [value];
+    edit(&mut out, &name, &reason, &data, stop-1, stop, &digit)
+}
+
+fn owners(out: &mut Writer, data: &[u8], row: &Span, before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    if row.start > row.end || row.end > data.len() { return None; }
+    let changed = replace_unique(&data[row.start..row.end], &before, &after)?;
+    edit(&mut out, b"stderr", b"changed C owners", &data, row.start, row.end, &changed)
+}
+
+fn removal(out: &mut Writer, data: &[u8], row: &Span, reason: &[u8]) -> Option<()> uses alloc {
+    edit(&mut out, b"stderr", &reason, &data, row.start, row.next, b"")
+}
+
+fn events(out: &mut Writer, data: &[u8], grant: bool, refused: bool) -> Option<()> uses alloc {
+    let mut heads = [0usize;3];
+    let mut used = 0usize;
+    let mut i = 0usize;
+    let mut previous = 0usize;
+    let mut last = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let r = line(&data, i)?;
+        if r.next <= i || r.next > data.len() { return None; }
+        if data[i] == 123 {
+            if used >= 3 { return None; }
+            heads[used] = i;
+            if used == 2 { last = previous; }
+            used += 1;
+        }
+        previous = i;
+        i = r.next;
+    }
+    if used != 3 { return None; }
+    let first = line(&data, heads[0])?;
+    let second = line(&data, heads[1])?;
+    let cleanup = line(&data, heads[2])?;
+    let start = line(&data, second.next)?;
+    let serial = b"wrong arena event or serial";
+    let count = b"wrong arena event count";
+    let range = b"wrong live range on release";
+    if first.start > first.end || first.end > data.len() { return None; }
+    edit(&mut out, b"stderr", b"changed C owners", &data, second.start, second.end, &data[first.start..first.end])?;
+    alter(&mut out, &data, &start, 1, b"1", &serial)?;
+    removal(&mut out, &data, &start, &count)?;
+    if grant {
+        // The inserted pair has IDs 3 and 4. Its bucket has grant 5.
+        let next = line(&data, start.next)?;
+        let bucket = line(&data, next.next)?;
+        let ptr = field(&data, &start, 2)?;
+        if ptr.start > ptr.end || ptr.end > data.len() { return None; }
+        owners(&mut out, &data, &second, b"\"grant\":5", b"\"grant\":3")?;
+        alter(&mut out, &data, &bucket, 1, b"3", &serial)?;
+        alter(&mut out, &data, &bucket, 3, b"24", b"wrong arena grant")?;
+        alter(&mut out, &data, &bucket, 2, &data[ptr.start..ptr.end], b"overlapping live allocations")?;
+        let mut p = bucket.next;
+        for j in 0usize..2usize {
+            let cell = line(&data, p)?;
+            removal(&mut out, &data, &cell, b"wrong arena field count")?;
+            alter(&mut out, &data, &cell, 1, &data[ptr.start..ptr.end], b"wrong arena field position")?;
+            flip(&mut out, b"stderr", b"arena field does not match its live payload", &data, cell.end)?;
+            p = cell.next;
+        }
+        owners(&mut out, &data, &cleanup, b"3,4,5", b"5,3,4")?;
+        let drop_key = line(&data, cleanup.next)?;
+        let value = line(&data, drop_key.next)?;
+        let storage = line(&data, value.next)?;
+        if value.start > storage.start || storage.start > storage.next || storage.next != data.len() { return None; }
+        alter(&mut out, &data, &storage, 3, b"1", &range)?;
+        removal(&mut out, &data, &storage, &count)?;
+        let mut pair = writer();
+        put(&mut pair, &data[storage.start..storage.next]);
+        put(&mut pair, &data[value.start..storage.start]);
+        let reversed = finish(pair)?;
+        edit(&mut out, b"stderr", &serial, &data, value.start, data.len(), &reversed)?;
+    } else {
+        if refused {
+            owners(&mut out, &data, &second, b"\"inside\":[3,4],\"caller\":[]", b"\"inside\":[],\"caller\":[3,4]")?;
+        } else {
+            owners(&mut out, &data, &second, b"\"inside\":[],\"caller\":[3]", b"\"inside\":[3],\"caller\":[]")?;
+        }
+        let free = line(&data, last)?;
+        alter(&mut out, &data, &free, 1, b"1", &serial)?;
+        alter(&mut out, &data, &free, 3, b"8", &range)?;
+    }
+    Some(())
+}
+
+// Alter an operand of every second-row and final destructor record.
+fn stream(out: &mut Writer, name: &[u8], reason: &[u8], data: &[u8], transfer: bool)
+    -> Option<()> uses alloc
+{
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let r = line(&data, i)?;
+        if r.end <= i || r.end >= data.len() || r.next <= r.end || r.next > data.len() { return None; }
+        let row = field(&data, &r, 1)?;
+        if row.start >= row.end || row.end > data.len() { return None; }
+        if !equal(&data[row.start..row.end], b"1") {
+            let tag = data[i];
+            if transfer && tag == 83 {
+                edit(&mut out, &name, &reason, &data, i, r.next, b"")?;
+            } else if transfer && tag == 85 {
+                let operand = field(&data, &r, 3)?;
+                if operand.start >= operand.end || operand.end > data.len() { return None; }
+                let other = if data[operand.start] == 69 { 66u8 } else { 69u8 };
+                let changed = [other];
+                edit(&mut out, &name, &reason, &data, operand.start, operand.end, &changed)?;
+            } else { flip(&mut out, &name, &reason, &data, r.end)?; }
+            if transfer && tag == 84 {
+                let columns = [4usize,6usize,7usize];
+                for j in 0usize..3usize {
+                    let argument = field(&data, &r, columns[j])?;
+                    flip(&mut out, &name, &reason, &data, argument.end)?;
+                }
+            }
+            if transfer && tag == 70 {
+                let address = field(&data, &r, 4)?;
+                edit(&mut out, &name, &reason, &data, address.start, address.end, b"0")?;
+                edit(&mut out, &name, &reason, &data, i, r.next, b"")?;
+            }
+            if transfer && tag == 71 {
+                let site = field(&data, &r, 3)?;
+                if site.start >= site.end || site.end > data.len() { return None; }
+                if equal(&data[site.start..site.end], b"9") {
+                    edit(&mut out, &name, &reason, &data, i, i, &data[i..r.next])?;
+                }
+            }
+        }
+        i = r.next;
+    }
+    Some(())
+}
+
+fn next(raw: &[u8], i: usize) -> Option<usize> {
+    if i > raw.len() || raw.len()-i < 5 { return None; }
+    let n = load16(&raw, i+3) as usize;
+    if n > 4096 || n > raw.len()-i-5 { return None; }
+    Some(i+5+n)
+}
+
+fn submissions(out: &mut Writer, data: &[u8], marker: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    let mut at = data.len();
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let stop = next(&data, i)?;
+        if stop <= i || stop > data.len() || stop-i < 5 { return None; }
+        let start = i+5;
+        if data[i] == 112 && marker.len() <= stop-start &&
+           equal(&data[start..start+marker.len()], &marker) { at = i; }
+        i = stop;
+    }
+    if at >= data.len() { return None; }
+    let reason = b"wrong primitive or submission order";
+    edit(&mut out, b"submissions", &reason, &data, at, at+1, b"s")?;
+    // Move the append-open ahead of the other owner fragment. Keep every
+    // readback pair, all five files, and the LF completion sequence intact.
+    let start = next(&data, next(&data, at)?)?;
+    let open = next(&data, next(&data, start)?)?;
+    let stop = next(&data, open)?;
+    if start > open || open >= stop || stop > data.len() || data[open] != 97 { return None; }
+    let mut buf = writer();
+    put(&mut buf, &data[open..stop]);
+    put(&mut buf, &data[start..open]);
+    let moved = finish(buf)?;
+    edit(&mut out, b"submissions", &reason, &data, start, stop, &moved)
+}
+
+fn run() -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 32 { return None; }
+    let grant = equal(&mode[0..n as usize], b"grant");
+    let refused = equal(&mode[0..n as usize], b"refused");
+    if !grant && !refused && !equal(&mode[0..n as usize], b"miss") { return None; }
+    let stdout = input(2)?;
+    let stderr = input(3)?;
+    let transfer = input(4)?;
+    let search = input(5)?;
+    let lookup = input(6)?;
+    let journal = input(7)?;
+    let calls = input(8)?;
+    let mut out = writer();
+    let first = line(&stdout, 0)?;
+    edit(&mut out, b"stdout", b"wrong reply or bucket contents", &stdout, first.next, stdout.len(), b"")?;
+    events(&mut out, &stderr, grant, refused)?;
+    stream(&mut out, b"transfer", b"wrong transfer stream", &transfer, true)?;
+    stream(&mut out, b"search", b"wrong search stream", &search, false)?;
+    stream(&mut out, b"lookup", b"wrong lookup stream", &lookup, false)?;
+    submissions(&mut out, &calls, b"{\"key\":3,")?;
+    submissions(&mut out, &calls, b",\"request\":")?;
+    if journal.len() == 0 { return None; }
+    edit(&mut out, b"journal", b"unaccounted completion order", &journal, journal.len()-1, journal.len(), b"")?;
+    finish(out)
+}
+
+fn main() -> u8 uses fs, env, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid second-call capture or control\n"); 1 },
+    }
+}

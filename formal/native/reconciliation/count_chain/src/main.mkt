@@ -1,0 +1,298 @@
+// Match the 64 count families to the original decoder order. Calls may
+// be interleaved, so keep each family's choices in their input order.
+use std::bytes::equal;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::member;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+
+fn token(out: &mut Writer, data: &[u8], p: usize) -> Option<()> uses alloc {
+    let stop = end(&data, p);
+    if p >= stop || stop > data.len() || data[p] != 34 { return None; }
+    put(&mut out, &data[p..stop]);
+    Some(())
+}
+
+fn same(data: &[u8], a: usize, b: usize) -> bool {
+    let stop = end(&data, b);
+    if b >= stop || stop > data.len() { return false; }
+    is_value(&data, a, &data[b..stop])
+}
+
+fn op(out: &mut Writer, data: &[u8], p: usize) -> Option<()> uses alloc {
+    let text = string(&data, p)?;
+    if text.len() == 0 { return None; }
+    for i in 0usize..text.len() {
+        if i >= text.len() { return None; }
+        let c = text[i];
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) {
+            return None;
+        }
+    }
+    put(&mut out, b".");
+    put(&mut out, &text);
+    Some(())
+}
+
+fn slot(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let fields = array_offsets(&d, p)?;
+    if fields.len() != 12 { return None; }
+    put(&mut out, b"\xe2\x9f\xa8");
+    for i in 0usize..12 {
+        if i >= fields.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        let pos = fields[i];
+        if i == 1 || i == 3 { token(&mut out, &d, pos)?; }
+        else if i == 6 || i == 7 { op(&mut out, &d, pos)?; }
+        else if i == 11 {
+            if is_value(&d, pos, b"\"true\"") { put(&mut out, b"true"); }
+            else if is_value(&d, pos, b"\"false\"") { put(&mut out, b"false"); }
+            else { return None; }
+        } else { number(&mut out, unsigned(&d, pos)?); }
+    }
+    put(&mut out, b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn bank(out: &mut Writer, d: &[u8], rows: &[usize], side: usize) -> Option<()> uses alloc {
+    if side == 0 { put(&mut out, b"def fromSail"); } else { put(&mut out, b"def fromC"); }
+    put(&mut out, b" (vl size : Nat) : List Nat := match vl, size with\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&d, rows[i])? != 3 { return None; }
+        let r = rows[i];
+        put(&mut out, b"  | ");
+        number(&mut out, unsigned(&d, item(&d, r, 0))?);
+        put(&mut out, b",");
+        number(&mut out, unsigned(&d, item(&d, r, 1))?);
+        put(&mut out, b" => [");
+        let pairs = array_offsets(&d, item(&d, r, 2))?;
+        for j in 0usize..pairs.len() {
+            if j >= pairs.len() || count(&d, pairs[j])? != 2 { return None; }
+            if j != 0 { put(&mut out, b", "); }
+            number(&mut out, unsigned(&d, item(&d, pairs[j], side))?);
+        }
+        put(&mut out, b"]\n");
+    }
+    put(&mut out, b"  | _,_ => []\n");
+    Some(())
+}
+
+fn effects(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d, 0)? != 2 { return None; }
+    let sites = array_offsets(&d, item(&d, 0, 0))?;
+    let banks = array_offsets(&d, item(&d, 0, 1))?;
+    let mut out = writer();
+    bank(&mut out, &d, &banks, 0)?;
+    bank(&mut out, &d, &banks, 1)?;
+    put(&mut out, b"def sites : List Site := [\n");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut out, b",\n"); }
+        put(&mut out, b"  ");
+        slot(&mut out, &d, sites[i])?;
+    }
+    put(&mut out, b"]");
+    let bytes = finish(out)?;
+    replace_unique(&template, b"@TABLES@", &bytes)
+}
+
+fn feature(d: &[u8], e: usize) -> Option<usize> {
+    if !is_value(&d, item(&d, e, 3), b"[]") || !is_value(&d, item(&d, e, 4), b"[]") { return None; }
+    let early = item(&d, e, 2);
+    let event = item(&d, early, 0);
+    let fault = item(&d, event, 3);
+    if count(&d, early)? != 1 || count(&d, event)? != 4 || count(&d, fault)? != 4 ||
+        !is_value(&d, item(&d, event, 2), b"\"e5\"") || !is_value(&d, item(&d, fault, 0), b"\"error\"") ||
+        !is_value(&d, item(&d, fault, 1), b"\"Undefined\"") || !is_value(&d, item(&d, fault, 2), b"\"\"") {
+        return None;
+    }
+    Some(item(&d, fault, 3))
+}
+
+fn operations(out: &mut Writer, d: &[u8], row: usize, target: usize) -> Option<()> uses alloc {
+    if count(&d, row)? != 3 || !same(&d, item(&d, row, 0), target) ||
+       !is_value(&d, item(&d, row, 2), b"[]") { return None; }
+    let ops = array_offsets(&d, item(&d, row, 1))?;
+    put(&mut out, b"[");
+    for i in 0usize..ops.len() {
+        if i >= ops.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        op(&mut out, &d, ops[i])?;
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn family(out: &mut Writer, d: &[u8], i: usize, h: usize, e: usize, tails: usize, calls: &[usize])
+    -> Option<()> uses alloc
+{
+    let k = item(&d, h, 0);
+    let target = item(&d, h, 1);
+    let offset = unsigned(&d, item(&d, h, 2))?;
+    let n = unsigned(&d, item(&d, h, 3))?;
+    let program = item(&d, h, 5);
+    if boolean(&d, item(&d, h, 4))? ||
+       !(n == 1 && is_value(&d, program, b"null") || n == 5 && is_value(&d, program, b"0")) { return None; }
+    let span = feature(&d, e)?;
+    put(&mut out, b"\xe2\x9f\xa8\xe2\x9f\xa8");
+    number(&mut out, i as u64);
+    put(&mut out, b",by decide\xe2\x9f\xa9,");
+    token(&mut out, &d, k)?;
+    put(&mut out, b",");
+    token(&mut out, &d, target)?;
+    put(&mut out, b",");
+    token(&mut out, &d, span)?;
+    put(&mut out, b",\xe2\x9f\xa8");
+    number(&mut out, offset);
+    if n == 1 { put(&mut out, b",by decide\xe2\x9f\xa9,false,by decide,["); }
+    else { put(&mut out, b",by decide\xe2\x9f\xa9,true,by decide,["); }
+    let mut j = 0usize;
+    let lengths = [128u64,256,512,1024,2048];
+    let mut ops = writer();
+    for p in 0usize..calls.len() {
+        if p >= calls.len() { return None; }
+        let row = calls[p];
+        if same(&d, item(&d, row, 1), k) {
+            if j >= 5 || j as u64 >= n || offset > u64::MAX-5 { return None; }
+            let vl = if n == 1 { 0u64 } else { lengths[j] };
+            if unsigned(&d, item(&d, row, 0))? != offset + (j as u64) ||
+               unsigned(&d, item(&d, row, 2))? != j as u64 ||
+               !same(&d, item(&d, row, 3), target) || unsigned(&d, item(&d, row, 8))? != vl { return None; }
+            if j != 0 { put(&mut out, b","); put(&mut ops, b","); }
+            slot(&mut out, &d, row)?;
+            operations(&mut ops, &d, item(&d, tails, j), target)?;
+            j += 1;
+        }
+    }
+    if j as u64 != n { return None; }
+    let bytes = finish(ops)?;
+    put(&mut out, b"],[");
+    put(&mut out, &bytes);
+    put(&mut out, b"]\xe2\x9f\xa9");
+    Some(())
+}
+
+fn object_start(d: &[u8], p: usize) -> Option<usize> {
+    if p >= d.len() || d[p] != 123 { return None; }
+    Some(p+1)
+}
+
+fn assemble(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d, 0)? != 4 { return None; }
+    let headers = array_offsets(&d, item(&d, 0, 0))?;
+    let calls = array_offsets(&d, item(&d, 0, 1))?;
+    if calls.len() != 176 { return None; }
+    let mut names = pool();
+    for j in 0usize..calls.len() {
+        if j >= calls.len() { return None; }
+        let name = string(&d, item(&d, calls[j], 1))?;
+        let id = intern(&mut names, &name)?;
+    }
+    if size(&names) != 64 { return None; }
+    let mut a = object_start(&d, item(&d, 0, 2))?;
+    let mut b = object_start(&d, item(&d, 0, 3))?;
+    let mut out = writer();
+    let mut seen = pool();
+    let mut groups = 0usize;
+    for i in 0usize..headers.len() {
+        if i >= headers.len() { return None; }
+        let h = headers[i];
+        let e = member(&d, a)?;
+        let t = member(&d, b)?;
+        let k = item(&d, h, 0);
+        if count(&d, h)? != 6 || count(&d, e.value)? != 5 ||
+           !same(&d, e.key, k) || !same(&d, t.key, k) { return None; }
+        let n = unsigned(&d, item(&d, h, 3))?;
+        if !same(&d, item(&d, e.value, 0), item(&d, h, 4)) ||
+           unsigned(&d, item(&d, e.value, 1))? != n || count(&d, t.value)? as u64 != n { return None; }
+        let key = string(&d, k)?;
+        let ordinal = intern(&mut seen, &key)?;
+        if ordinal != i { return None; }
+        match locate(&names, &key) {
+            None => (),
+            Some(id) => {
+                if groups >= 64 { return None; }
+                if groups > 0 { put(&mut out, b",\n  "); }
+                family(&mut out, &d, i, h, e.value, t.value, &calls)?;
+                groups += 1;
+            },
+        }
+        a = e.next;
+        b = t.next;
+    }
+    if a >= d.len() || b >= d.len() || d[a] != 125 || d[b] != 125 || groups != 64 { return None; }
+    finish(out)
+}
+
+fn rejected(d: &[u8], p: usize, change: &[u8]) -> Option<()> uses alloc {
+    let limit = end(&d, p);
+    if p >= limit || limit > d.len() || equal(&d[p..limit], &change) { return None; }
+    let edited = replace_span(&d, p, limit, &change)?;
+    match assemble(&edited) {
+        None => Some(()),
+        Some(_) => None,
+    }
+}
+
+fn controls(d: &[u8]) -> Option<()> uses alloc {
+    let first = item(&d, item(&d, 0, 0), 0);
+    let gate = item(&d, first, 4);
+    if boolean(&d, gate)? { rejected(&d, gate, b"false")?; }
+    else { rejected(&d, gate, b"true")?; }
+    let call = item(&d, item(&d, 0, 1), 0);
+    let key = string(&d, item(&d, call, 1))?;
+    let ordinal = item(&d, call, 0);
+    let index = unsigned(&d, ordinal)?;
+    if index == u64::MAX { return None; }
+    let mut out = writer();
+    number(&mut out, index+1);
+    let next = finish(out)?;
+    rejected(&d, ordinal, &next)?;
+    rejected(&d, item(&d, call, 8), b"2048")?;
+    let e = field(&d, item(&d, 0, 2), &key);
+    let early = item(&d, item(&d, e, 2), 0);
+    rejected(&d, item(&d, early, 2), b"\"e4\"")?;
+    let t = field(&d, item(&d, 0, 3), &key);
+    rejected(&d, item(&d, item(&d, t, 0), 2), b"null")?;
+    Some(())
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let raw = read_argument(2, 128*1024*1024)?;
+    let d = compact(&raw)?;
+    let template = read_argument(3, 1024*1024)?;
+    if equal(&mode, b"effects") { return effects(&d, &template); }
+    if !equal(&mode, b"chain") { return None; }
+    let groups = assemble(&d)?;
+    controls(&d)?;
+    replace_unique(&template, b"@GROUPS@", &groups)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid count family or site binding\n"); 1 },
+    }
+}

@@ -1,0 +1,196 @@
+// Independent inventory summary for the maintainer's Ukehi identity
+// observer. No certificate, proof verdict or replay digest is an input.
+// Accept only the unselected compact export used by the toolchain tests.
+mod files;
+mod digest;
+
+use files::argument;
+use files::argument_absent;
+use files::read_file;
+use files::append_bytes;
+use files::bytes_equal;
+use digest::digest_append;
+use digest::print_digest;
+
+fn byte() -> usize uses io {
+    match read_byte() { Some(c) => { return c as usize; }, None => { return 256; } }
+}
+
+fn expect(text: &[u8]) -> bool uses io {
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if byte() != text[i] as usize { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// A NUL separates successive fields. The observer never writes a raw
+// control byte. Decode only the escapes used in canonical statements.
+fn field(dst: &mut Vec<u8>, limit: usize) -> bool uses io, alloc {
+    if limit > 67108864 || byte() != 34 { return false; }
+    let mut remaining = limit + 1;
+    while remaining > 0
+        decreases remaining
+    {
+        let mut c = byte();
+        if c < 32 || c > 255 || dst.len() >= 67108864 { return false; }
+        if c == 92 {
+            c = byte();
+            if c == 110 { c = 10; }
+            else if c != 92 && c != 34 { return false; }
+        } else if c == 34 { c = 0; }
+        let room = vec_try_reserve(&mut dst, 1);
+        if !room { return false; }
+        vec_push(&mut dst, c as u8);
+        if c == 0 { return true; }
+        remaining -= 1;
+    }
+    return false;
+}
+
+// Keep both declaration and body obligations of one procedure in its
+// group. All examples, across modules, form the final group.
+fn key(id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut i: usize = 0;
+    if id.len() < 6 || id.len() > 1025 || id[id.len()-1] != 0 { return false; }
+    let mut name: usize = 0;
+    while i < id.len() && id[i] != 35
+        decreases id.len() - i
+    {
+        if id[i] == 58 {
+            if name == i || id.len() - i < 2 || id[i + 1] != 58 { return false; }
+            i += 2;
+            name = i;
+        } else {
+            let c = id[i];
+            if c != 95 && (c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122)
+                && (c != 64 || i != name) { return false; }
+            i += 1;
+        }
+    }
+    if name < 3 || name >= i || i >= id.len() || id.len() - i < 3 { return false; }
+    let mut j = i + 1;
+    while j < id.len() - 1
+        decreases id.len() - j
+    {
+        let c = id[j];
+        if c != 46 && c != 95 && (c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122) { return false; }
+        j += 1;
+    }
+    if id[name] == 64 {
+        if i - name < 9 || !bytes_equal(&id[name..name + 8], b"@example") { return false; }
+        j = name + 8;
+        while j < i
+            decreases i - j
+        {
+            if id[j] < 48 || id[j] > 57 { return false; }
+            j += 1;
+        }
+        return append_bytes(&mut dst, b"@example");
+    }
+    return append_bytes(&mut dst, &id[0..i]);
+}
+
+fn add_id(dst: &mut Vec<u8>, id: &[u8]) -> bool uses alloc {
+    if id.len() > 65536 || dst.len() > 67108864 - id.len() { return false; }
+    let room = vec_try_reserve(&mut dst, id.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut dst, &id);
+    return true;
+}
+
+// The first identifier of each group has already been read. Save just
+// that identifier for the next group and release the full statement
+// buffer when returning. Return 0 for failure, 1 for end, 2 for more.
+fn group(keys: &mut Vec<u8>, start: usize, totals: &mut [usize; 1], hashes: &mut Vec<u8>) -> usize uses io, alloc {
+    if start >= keys.len() { return 0; }
+    let mut name: Vec<u8> = vec_new();
+    let mut block: Vec<u8> = vec_new();
+    let stop = keys.len();
+    let named = key(&keys[start..stop], &mut name);
+    if !named { return 0; }
+    let added = add_id(&mut block, &keys[start..stop]);
+    if !added { return 0; }
+    let mut left: usize = 262144;
+    while left > 0
+        decreases left
+    {
+        let old_len = block.len();
+        if old_len >= 67108864 || byte() != 44 { return 0; }
+        let statement = field(&mut block, 16777216);
+        if !statement || block.len() <= old_len + 1 || byte() != 93 || totals[0] >= 262144 { return 0; }
+        totals[0] += 1;
+        let sep = byte();
+        if sep == 93 {
+            if byte() != 125 || byte() != 256 { return 0; }
+            let last = digest_append(&block, &mut hashes);
+            if !last { return 0; }
+            return 1;
+        }
+        let mut id: Vec<u8> = vec_new();
+        let mut next_name: Vec<u8> = vec_new();
+        if sep != 44 || byte() != 91 { return 0; }
+        let read_id = field(&mut id, 1024);
+        if !read_id { return 0; }
+        let identified = key(&id, &mut next_name);
+        if !identified { return 0; }
+        if !bytes_equal(&name, &next_name) {
+            if bytes_equal(&name, b"@example") { return 0; }
+            let queued = append_bytes(&mut keys, &id);
+            if !queued { return 0; }
+            let saved = digest_append(&block, &mut hashes);
+            if !saved { return 0; }
+            return 2;
+        }
+        let extended = add_id(&mut block, &id);
+        if !extended { return 0; }
+        left -= 1;
+    }
+    return 0;
+}
+
+fn main() -> u8 uses io, fs, env, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let mut source: Vec<u8> = vec_new();
+    let mut defs: Vec<u8> = vec_new();
+    let mut keys: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    let arg = argument(1, &mut path);
+    if !arg || !argument_absent(2) { return 2; }
+    let loaded = read_file(&path, &mut source);
+    if !loaded || source.len() == 0 { return 2; }
+    if !expect(b"{\"definitions\":") { return 1; }
+    let definitions = field(&mut defs, 16777216);
+    if !definitions || defs.len() <= 1 || !expect(b",\"selected\":null,\"selections\":null,\"statements\":[[") { return 1; }
+    let first = field(&mut keys, 1024);
+    if !first { return 1; }
+    let source_hash = digest_append(&source, &mut hashes);
+    if !source_hash { return 1; }
+    let defs_hash = digest_append(&defs, &mut hashes);
+    if !defs_hash { return 1; }
+    let mut totals: [usize; 1] = [0; 1];
+    let mut start: usize = 0;
+    let mut remaining: usize = 262144;
+    while remaining > 0
+        decreases remaining
+    {
+        let next_key = keys.len();
+        let status = group(&mut keys, start, &mut totals, &mut hashes);
+        if status == 0 { return 1; }
+        if status == 1 {
+            if hashes.len() > 16777216 || totals[0] == 0 { return 1; }
+            print_str("makoto-inventory-stream/1 ");
+            print_uint(totals[0] as u64);
+            print_str(" sha256:");
+            print_digest(&hashes);
+            print_str("\n");
+            return 0;
+        }
+        start = next_key;
+        remaining -= 1;
+    }
+    return 1;
+}

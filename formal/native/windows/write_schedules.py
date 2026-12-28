@@ -10,11 +10,11 @@ import shutil
 import subprocess
 import tempfile
 
-import contract_check
 import core_link
 import pe
 import receipt
 import refine
+from core_binding import encoded, run_checker
 
 
 # One length per linked fwrite. The emitter may combine adjacent prints.
@@ -37,92 +37,32 @@ MODEL = (*refine.MODEL, "WriteTrace", "WriteGraph", "WriteGenerator")
 PROOF = ("WriteInstructions", "WriteCalls", "WriteSeek", "WritePlan", "WriteProof", "WriteSuccess")
 
 
+def render(mode, **fields):
+    request = dict(mode=mode, prelude=refine.PRELUDE, batch=BATCH, **fields)
+    return json.loads(run_checker("windows/write_sources", [], [encoded(request)]))
+
+
 def split_output(name, output):
-    lengths = CHUNKS[name]
-    if sum(lengths) != len(output):
-        raise ValueError(f"unexpected output length for {name}")
-    rows = []
-    offset = 0
-    for length in lengths:
-        rows.append(list(output[offset:offset + length]))
-        offset += length
-    return rows
+    return render("split", name=name, lengths=CHUNKS[name], data=output.hex())
 
 
 def parse_graph(lines):
-    """Check the enumerator's framing before submitting any hints to Lean."""
-    if not lines:
-        raise ValueError("missing writer graph")
-    size, edges = map(int, lines[0].split())
-    if size <= 0 or edges <= 0 or len(lines) != size + 1:
-        raise ValueError("bad writer graph size")
-    frames, links = [], []
-    for line in lines[1:]:
-        children, literal = line.split("\t", 1)
-        indices = list(map(int, children.split()))
-        if not literal or any(not 0 <= i < size for i in indices):
-            raise ValueError("bad writer graph index or frame")
-        frames.append(literal)
-        links.append(indices)
-    if sum(map(len, links)) != edges:
-        raise ValueError("bad writer response count")
-    return frames, links
-
-
-def tree(start, end):
-    """Generate logarithmic lookup without a linear scan of packed states."""
-    if end == start + 1:
-        return f"frame{start}"
-    mid = (start + end) // 2
-    return f"(if i < {mid} then {tree(start, mid)} else {tree(mid, end)})"
+    """Check enumerator framing before submitting any hints to Lean."""
+    return tuple(render("parse", lines=lines))
 
 
 def graph_data(arch, binary, rows, frames):
-    code = "import PE\nimport WriteIndexed\n" + refine.PRELUDE + refine.program(arch, binary)
-    code += f"def chunks : List (List Nat) := {rows}\n"
-    return code + lookup_source(frames) + f"def frames := frameRange lookupFrame 0 {len(frames)}\n"
-
-
-def lookup_source(frames):
-    code = "".join(f"def frame{i} := {literal}\n" for i, literal in enumerate(frames))
-    return code + f"def lookupFrame (i : Nat) : WriteFrame := {tree(0, len(frames))}\n"
+    return render("data", diagnostic=False, scope=refine.PRELUDE, arch=arch,
+                  binary=binary.hex(), chunks=rows, frames=frames)
 
 
 def graph_part(module, size, start, links):
-    code = f"import {module}Data\n" + refine.PRELUDE
-    names = []
-    for offset in range(0, len(links), BATCH):
-        first = start + offset
-        batch = links[offset:offset+BATCH]
-        names.append(f"range{first}")
-        code += f"""
-theorem range{first} : framePart (program.map normalized) frames
-    (frameRange lookupFrame {first} {len(batch)}) = true :=
-  checkedRange (file := program.map normalized) (get := lookupFrame)
-    (size := {size}) (start := {first}) (rows := {batch}) (by decide +kernel)
-"""
-    return code, names
-
-
-def join_ranges(names, theorem):
-    while len(names) > 1:
-        names = [f"({theorem} {a} {b})" for a, b in zip(names[::2], names[1::2])] + (
-            names[-1:] if len(names) % 2 else [])
-    return names[0]
+    return tuple(render("part", diagnostic=False, scope=refine.PRELUDE, module=module,
+                        size=size, start=start, links=links))
 
 
 def graph_join(modules, names):
-    imports = "".join(f"import {name}\n" for name in modules)
-    return imports + refine.PRELUDE + f"""
-theorem closed_graph : graphOk program chunks frames = true := by
-  rw [graphOk, Bool.and_eq_true]
-  refine ⟨by decide +kernel, ?_⟩
-  have checked := {join_ranges(names, "joinRange")}
-  rw [normalizeFile] at checked
-  exact checked
-
-#print axioms closed_graph
-"""
+    return render("join", diagnostic=False, scope=refine.PRELUDE, modules=modules, names=names)
 
 
 def prove_graph(directory, arch, name, binary, rows, frames, links, pool):
@@ -153,21 +93,7 @@ def source(name):
 
 
 def mixed_proof(arch, name, binary, rows):
-    # Independently of table closure, replay a complete execution
-    # with varying limits, a transient failure, a stall and recovery.
-    title = f"{name}_mixed_writes"
-    code = "import PE\nimport Entries\nimport WritePlan\n" + refine.PRELUDE + refine.program(arch, binary)
-    code += f"""
-def chunks : List (List Nat) := {rows}
-def schedule : Scenario := {{writes := [.limit 1, .failure, .limit 0, .limit 2]}}
-
-theorem {title} : Checks program schedule ⟨writeOutput schedule [] 0 chunks, 0, [], []⟩ := by
-  apply checks_of_observe
-  decide +kernel
-
-#print axioms {title}
-"""
-    return title, code
+    return tuple(render("mixed", arch=arch, name=name, binary=binary.hex(), chunks=rows))
 
 
 def check_mixed(directory, arch, name, binary, rows):
@@ -178,17 +104,8 @@ def check_mixed(directory, arch, name, binary, rows):
 
 
 def generator_source(inputs, arch):
-    main = "import WriteGenerator\n" + refine.PRELUDE
-    arms = []
-    for name, (binary, rows) in inputs.items():
-        main += refine.program(arch, binary, f"pe_{name}")
-        arms.append(f'  | "{name}" => generateWrites pe_{name} {rows} (emit == "1")')
-    main += """
-def main (args : List String) : IO Unit := do
-  let [name, emit] := args | throw (IO.userError "expected writer and mode")
-  match name with
-""" + "\n".join(arms) + '\n  | _ => throw (IO.userError "unknown writer")\n'
-    return main
+    images = [[name, binary.hex(), rows] for name, (binary, rows) in inputs.items()]
+    return render("generator", arch=arch, images=images)
 
 
 def compile_generator(directory, inputs, arch):
@@ -225,17 +142,7 @@ def load_inputs(directory, arch, report):
 
 
 def core_theorem(name):
-    return f"""import WriterPrograms
-import {name.capitalize()}Writes
-open Windows
-set_option maxRecDepth 30000
-set_option maxHeartbeats 8000000
-
-theorem {name}_core : Writer.Agrees {name}Source program chunks :=
-  ⟨0, by decide +kernel, {name}_writes, {name}_successful_writes⟩
-
-#print axioms {name}_core
-"""
+    return render("core", name=name)
 
 
 def prove_core(directory, programs):
@@ -262,7 +169,7 @@ def prove_releases(directory, archive, entries, *, writers):
         expected = [name + "_contract_checked", title, name + "_validated", name + "_certified"]
         if log != list(map(refine.axioms, expected)):
             raise ValueError(f"unexpected release proof dependencies for {name}")
-    contract_check.controls(directory, archive, entries, writers=writers)
+    refine.contract_controls(directory, archive, entries, writers=writers)
     return results
 
 
@@ -304,26 +211,7 @@ def run(args, directory):
 
 
 def output_proof(name, chunks):
-    title = f"{name}_writes"
-    full = f"{name}_successful_writes"
-    output = [b for chunk in chunks for b in chunk]
-    code = f"""import {name.capitalize()}Graph
-import WriteSuccess
-open Windows
-
-theorem {title} (cfg : Scenario) :
-    Checks program cfg ⟨writeOutput cfg [] 0 chunks, 0, [], []⟩ :=
-  writes_of_graph closed_graph cfg
-
-#print axioms {title}
-
-theorem {full} (cfg : Scenario) (good : SuccessfulWrites cfg) :
-    Checks program cfg ⟨{output}, 0, [], []⟩ :=
-  successful_writes_of_graph closed_graph cfg good
-
-#print axioms {full}
-"""
-    return title, full, code
+    return tuple(render("output", name=name, chunks=chunks))
 
 
 def prove_outputs(directory, entries):

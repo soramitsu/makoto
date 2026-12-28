@@ -9,20 +9,21 @@ set_option maxRecDepth 65536
 set_option maxHeartbeats 3000000
 
 def different : List Stmt :=
-  [.bounds 11 (.copy 2) ⟨0,none⟩, .letv 12 (.load ⟨0,some 11⟩),
-   .bounds 13 (.copy 2) ⟨1,none⟩, .letv 14 (.load ⟨1,some 13⟩),
-   .letv 15 (.binary .gt (.copy 12) (.copy 14)), .ret (.copy 15)]
+  [.bounds 12 (.copy 2) ⟨0,none⟩, .letv 13 (.load ⟨0,some 12⟩),
+   .bounds 14 (.copy 2) ⟨1,none⟩, .letv 15 (.load ⟨1,some 14⟩),
+   .letv 16 (.binary .gt (.copy 13) (.copy 15)), .ret (.copy 16)]
 
-def choice : Stmt := .branch (.copy 10) different []
+def choice : Stmt := .branch (.copy 11) different []
 
 def loop : Stmt := .loop [.letv 3 (.binary .gt (.copy 2) (.const (.word 0)))] (.copy 3)
-  [.letv 4 (.load ⟨2,none⟩), .letv 5 (.binary .sub (.copy 4) (.const (.word 1))),
-   .assign ⟨2,none⟩ (.copy 5), .bounds 6 (.copy 2) ⟨0,none⟩,
-   .letv 7 (.load ⟨0,some 6⟩), .bounds 8 (.copy 2) ⟨1,none⟩,
-   .letv 9 (.load ⟨1,some 8⟩), .letv 10 (.binary .ne (.copy 7) (.copy 9)), choice]
+  [.letv 4 (.binary .gt (.copy 2) (.const (.word 7))), .branch (.copy 4) [.ret (.const (.flag false))] [],
+   .letv 5 (.load ⟨2,none⟩), .letv 6 (.binary .sub (.copy 5) (.const (.word 1))),
+   .assign ⟨2,none⟩ (.copy 6), .bounds 7 (.copy 2) ⟨0,none⟩,
+   .letv 8 (.load ⟨0,some 7⟩), .bounds 9 (.copy 2) ⟨1,none⟩,
+   .letv 10 (.load ⟨1,some 9⟩), .letv 11 (.binary .ne (.copy 8) (.copy 10)), choice]
 
 def tailCode : List Stmt := [loop, .ret (.const (.flag false))]
-def compiled : Fn := ⟨16, .letv 2 (.use (.const (.word 7))) :: tailCode⟩
+def compiled : Fn := ⟨17, .letv 2 (.use (.const (.word 7))) :: tailCode⟩
 
 structure Digits where
   a : Nat
@@ -39,15 +40,16 @@ def Digits.atD (l : Digits) (k : Nat) := l.words[k]?.getD 0
 abbrev Scratch := Nat → Val
 def frame (x y : Digits) (i : Nat) (s : Scratch) : Frame :=
   #[.words x.words, .words y.words, .word i, s 3, s 4, s 5, s 6, s 7, s 8, s 9, s 10,
-    s 11, s 12, s 13, s 14, s 15]
+    s 11, s 12, s 13, s 14, s 15, s 16]
 
 def nextScratch (k a b : Nat) (unequal : Bool) (s : Scratch) : Scratch
   | 3 => .flag true
-  | 4 => .word (k+1)
-  | 5 | 6 | 8 => .word k
-  | 7 => .word a
-  | 9 => .word b
-  | 10 => .flag unequal
+  | 4 => .flag false
+  | 5 => .word (k+1)
+  | 6 | 7 | 9 => .word k
+  | 8 => .word a
+  | 10 => .word b
+  | 11 => .flag unequal
   | j => s j
 
 def result (p : Nat → Option Fn) (n : Nat) (f : Frame) (body : List Stmt) : Option (Val × Option Val) := do
@@ -57,7 +59,7 @@ def result (p : Nat → Option Fn) (n : Nat) (f : Frame) (body : List Stmt) : Op
 def unequal (a b : Nat) := Val.word a != Val.word b
 
 private theorem headStep (p : Nat → Option Fn) (fuel k : Nat) (small : k < 7) (x y : Digits) (s : Scratch) :
-    result p (fuel+11) (frame x y (k+1) s) tailCode =
+    result p (fuel+13) (frame x y (k+1) s) tailCode =
     result p fuel (frame x y k (nextScratch k (x.atD k) (y.atD k) (unequal (x.atD k) (y.atD k)) s))
       (choice :: tailCode) := by
   have cases : k=0 ∨ k=1 ∨ k=2 ∨ k=3 ∨ k=4 ∨ k=5 ∨ k=6 := by omega
@@ -91,12 +93,12 @@ def compareAt (x y : Digits) : Nat → Bool
   | k+1 => if x.atD k = y.atD k then compareAt x y k else decide (x.atD k > y.atD k)
 
 private theorem loop_result (p : Nat → Option Fn) (x y : Digits) (i : Nat) (ok : i ≤ 7) (extra : Nat) (s : Scratch) :
-    result p (extra+12*i+8) (frame x y i s) tailCode = some (.flag (compareAt x y i), none) := by
+    result p (extra+14*i+8) (frame x y i s) tailCode = some (.flag (compareAt x y i), none) := by
   induction i generalizing s with
   | zero => simpa using endZero p (extra+4) x y s
   | succ k ih =>
     have small : k < 7 := by omega
-    rw [show extra+12*(k+1)+8 = (extra+12*k+8+1)+11 by omega, headStep _ _ _ small, choose]
+    rw [show extra+14*(k+1)+8 = (extra+14*k+8+1)+13 by omega, headStep _ _ _ small, choose]
     by_cases equal : x.atD k = y.atD k
     · have h : unequal (x.atD k) (y.atD k) = false := by simp [unequal, equal]
       rw [h, compareAt, if_pos equal]
@@ -105,7 +107,7 @@ private theorem loop_result (p : Nat → Option Fn) (x y : Digits) (i : Nat) (ok
     · have h : unequal (x.atD k) (y.atD k) = true := by simp [unequal, bne, equal]
       rw [h, compareAt, if_neg equal]
       simp only [↓reduceIte]
-      exact finish p (extra+12*k+2) k small x y _
+      exact finish p (extra+14*k+2) k small x y _
 
 private theorem start (p : Nat → Option Fn) (id fuel : Nat) (hfn : p id = some compiled)
     (x y : Digits) :
@@ -118,14 +120,14 @@ private theorem start (p : Nat → Option Fn) (id fuel : Nat) (hfn : p id = some
 returns the reference most-significant-first comparison. -/
 theorem all_digits (p : Nat → Option Fn) (id : Nat) (hfn : p id = some compiled)
     (x y : Digits) (extra : Nat) :
-    observe p (extra+93) id [.words x.words, .words y.words] none =
+    observe p (extra+107) id [.words x.words, .words y.words] none =
       some (.flag (Limbs.greater x.words.reverse y.words.reverse), none) := by
-  rw [start p id (extra+92) hfn, loop_result p x y 7 (by decide) extra]
+  rw [start p id (extra+106) hfn, loop_result p x y 7 (by decide) extra]
   rfl
 
 theorem word_order (p : Nat → Option Fn) (id : Nat) (hfn : p id = some compiled)
     (x y : Digits) (extra : Nat) (nx : Limbs.Normal x.words) (ny : Limbs.Normal y.words) :
-    observe p (extra+93) id [.words x.words, .words y.words] none =
+    observe p (extra+107) id [.words x.words, .words y.words] none =
       some (.flag (Limbs.eval y.words < Limbs.eval x.words), none) := by
   have hx : Limbs.Normal x.words.reverse := by simpa [Limbs.Normal] using nx
   have hy : Limbs.Normal y.words.reverse := by simpa [Limbs.Normal] using ny

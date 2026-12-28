@@ -11,7 +11,7 @@ fn component_source(s: &[u8]) -> bool {
     let mut i: usize = 0;
     let mut list: bool = false;
     let mut range: bool = false;
-    while i + 1 < s.len()
+    while i < s.len() - 1
         decreases s.len() - i
     {
         if s[i] == 10 { list = false; range = false; }
@@ -66,6 +66,7 @@ fn mark_component(infix: bool, a: &[u64], keep: &mut [u64; 1026]) -> usize {
     let mut i: usize = a[2] as usize;
     let end: usize = a[0] as usize;
     while i < end
+        invariant cost <= 512
         decreases end - i
     {
         if i > 65529 || n > 1025 { return 0; }
@@ -112,7 +113,7 @@ fn mark_component(infix: bool, a: &[u64], keep: &mut [u64; 1026]) -> usize {
         }
         i += 6;
     }
-    if n < 2 || n > 1025 || a[3] + 6 != a[0] { return 0; }
+    if n < 2 || n > 1025 || a[3] > 65529 || a[3] + 6 != a[0] { return 0; }
     // The last term is the conclusion. Start with every nonliteral
     // variable it mentions and propagate backwards through the premises.
     let mut j: usize = stop[n - 1] as usize;
@@ -172,12 +173,14 @@ fn mark_component(infix: bool, a: &[u64], keep: &mut [u64; 1026]) -> usize {
 // conclusion delimiters. Copy only complete premises and renumber h1...
 // in order. Hypothesis labels cannot occur in a formula. Reparse the
 // smaller statement to keep discarded terms out of congruence entirely.
-pub fn component_statement(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
-    return select_component(false, &s, &mut dst);
+pub fn component_statement(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
+    return select_component(false, false, &s, &mut dst);
 }
 
-fn select_component(infix: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
-    if s.len() > 65535 || !component_source(&s) { return false; }
+fn select_component(infix: bool, wide: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if !wide && s.len() > 65535 { return false; }
+    if !component_source(&s) { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let claim: usize = statement_tree(&s, &mut a);
     if claim == 0 { return false; }
@@ -188,6 +191,7 @@ fn select_component(infix: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc
     let mut i: usize = 0;
     let mut retained: u64 = 0;
     while k <= n
+        invariant retained <= k as u64
         decreases n + 1 - k
     {
         let begin: usize = i;
@@ -200,7 +204,7 @@ fn select_component(infix: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc
             let header: bool = append_bytes(&mut dst, &s[0..i]);
             if !header { return false; }
         } else if keep[k] == 1 {
-            if i - begin < 6 || s[begin] != 40 || s[begin + 1] != 104 { return false; }
+            if i < begin || i - begin < 6 || s[begin] != 40 || s[begin + 1] != 104 { return false; }
             let mut start: usize = begin + 2;
             while start < i && s[start] >= 48 && s[start] <= 57
                 decreases i - start
@@ -222,7 +226,8 @@ fn select_component(infix: bool, s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc
 // No package predicate applications are accepted by statement_tree.
 // Require the ordered-congruence shortcut on the actual reduced goal.
 // The fallback to focused arithmetic is outside this selector fragment.
-pub fn sliced_only(s: &[u8]) -> bool uses alloc {
+pub fn sliced_only(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
     let mut dst: Vec<u8> = vec_new();
     let ok: bool = component_statement(&s, &mut dst);
     return ok && ordered_only(&dst);
@@ -252,6 +257,8 @@ fn countdown_focus(a: &mut [u64; 65535], old_value: usize, new_value: usize) -> 
         let mut i: usize = a[2] as usize;
         let end: usize = a[0] as usize;
         while i < end
+            invariant visits <= 131072
+            invariant total <= i
             decreases end - i
         {
             if i > 65529 { return false; }
@@ -350,6 +357,7 @@ fn countdown_columns(a: &[u64], x: usize, y: usize) -> usize {
     let mut i: usize = a[2] as usize;
     let end: usize = a[0] as usize;
     while i < end
+        invariant columns <= i + 1
         decreases end - i
     {
         if i > 65529 { return 0; }
@@ -395,6 +403,7 @@ fn countdown_columns(a: &[u64], x: usize, y: usize) -> usize {
 // the same x >= 0 atom both required and denied. A propositionally empty
 // expansion emits a single -1 row padded with every retained column.
 pub fn focused_countdown(s: &[u8]) -> usize {
+    if s.len() == 0 { return 0; }
     if !component_source(&s) { return 0; }
     let mut a: [u64; 65535] = [0; 65535];
     let claim: usize = statement_tree(&s, &mut a);
@@ -414,8 +423,16 @@ pub fn focused_countdown(s: &[u8]) -> usize {
 
 // makoto-sliced-infix/1 changes only the conservative term estimate.
 // Still require a strictly smaller component and prove its actual claim.
-pub fn infix_only(s: &[u8]) -> bool uses alloc {
+pub fn infix_only(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
     let mut dst: Vec<u8> = vec_new();
-    let ok: bool = select_component(true, &s, &mut dst);
+    let ok: bool = select_component(true, false, &s, &mut dst);
     return ok && ordered_only(&dst);
+}
+
+// makoto-sliced-infix/2 uses the statement reader's full byte bound.
+// Dependency visits, term sizes and strict premise reduction are unchanged.
+pub fn sliced_premises(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
+    return select_component(true, true, &s, &mut dst);
 }

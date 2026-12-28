@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_expr import Terms, boolean
 from flow import linkage, signed, words
-from frame_kernel import audit_module
+from core_binding import audit_module
 from literal_cache import Cached, conjoin
 from literal_io import Literal, Sample, bind
 from macho import Image, require

@@ -1,0 +1,149 @@
+use std::json::is_value;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+
+fn value(d: &[u8], pos: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,pos,index))
+}
+
+fn index(d: &[u8], events: &[usize], marker: &[u8]) -> Option<usize> {
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        if is_value(&d,events[i],&marker) { return Some(i); }
+    }
+    None
+}
+
+struct Path { index: usize, out: Writer }
+
+fn decision(path: &mut Path, data: &[u8], observed: &[usize], position: usize,
+            tick: u64, site: u64, taken: bool) -> Option<()> uses alloc {
+    let i = path.index;
+    if i >= observed.len() { return None; }
+    let p = observed[i];
+    let bit = if taken { 1u64 } else { 0u64 };
+    if count(&data,p)? != 4 || value(&data,p,0)? != position as u64 || value(&data,p,1)? != tick ||
+       value(&data,p,2)? != site || value(&data,p,3)? != bit { return None; }
+    if i != 0 { put(&mut path.out,b","); }
+    put(&mut path.out,b"[");
+    number(&mut path.out,site);
+    put(&mut path.out,b",");
+    number(&mut path.out,bit);
+    put(&mut path.out,b"]");
+    path.index = i+1;
+    Some(())
+}
+
+fn pointer(inputs: &[u8], header: usize) -> Option<usize> uses alloc {
+    let writes = array_offsets(&inputs,item(&inputs,header,3))?;
+    let mut found = inputs.len();
+    for i in 0usize..writes.len() {
+        if i >= writes.len() { return None; }
+        let w = writes[i];
+        if value(&inputs,w,0)? == 1 {
+            if found != inputs.len() { return None; }
+            found = w;
+        }
+    }
+    if found >= inputs.len() { return None; }
+    Some(found)
+}
+
+fn expected(path: &mut Path, insert: bool, hit: bool, d: &[u8], call: usize,
+            inputs: &[u8], header: usize, data: &[u8], marks: usize, guards: usize) -> Option<()> uses alloc {
+    let events = array_offsets(&data,marks)?;
+    let observed = array_offsets(&data,guards)?;
+    let start = value(&inputs,header,1)?;
+    let finish = value(&inputs,header,4)?;
+    let present = !is_value(&d,field(&d,call,b"previous"),b"null");
+    let dispatch = index(&data,&events,b"[\"L\",\"2\"]")?;
+    let search = index(&data,&events,b"[\"S\",\"\"]")?;
+    let end = index(&data,&events,b"[\"E\",\"\"]")?;
+    if dispatch >= 2048 || search >= 2048 || end < 2 || end >= 2048 { return None; }
+    let which = if insert { 2u64 } else { 3u64 };
+    decision(&mut path,&data,&observed,dispatch+1,start,1,insert)?;
+    decision(&mut path,&data,&observed,search+1,start,which,hit)?;
+
+    // The payload at L24 is present even for a zero-length return.
+    // On replacement L23 reads the inner result before assigning old.
+    let before_old = if present { end-1 } else { end };
+    if insert {
+        let before_result = if present { end-2 } else { end };
+        if !hit {
+            let p = pointer(&inputs,header)?;
+            let ok = value(&inputs,p,5)?;
+            let sample = index(&data,&events,b"[\"L\",\"8\"]")?;
+            if ok > 1 || sample >= 2048 { return None; }
+            let time = value(&inputs,p,1)?;
+            decision(&mut path,&data,&observed,sample+1,time,4,ok == 0)?;
+            decision(&mut path,&data,&observed,before_result,finish,5,ok == 0)?;
+            decision(&mut path,&data,&observed,before_result,finish,6,ok == 0)?;
+        }
+        decision(&mut path,&data,&observed,before_result,finish,7,present)?;
+        let failed = boolean(&d,field(&d,call,b"error"))?;
+        decision(&mut path,&data,&observed,before_old,finish,8,!failed)?;
+    }
+    decision(&mut path,&data,&observed,before_old,finish,9,present)?;
+    decision(&mut path,&data,&observed,end+1,finish,10,!insert)?;
+    // Two nested sample records precede a possible free of the query.
+    let owned = unsigned(&d,field(&d,call,b"key"))? != 0;
+    let mut last = end+1;
+    let mut tick = finish;
+    if !insert {
+        last += 2;
+        if owned {
+            if tick == u64::MAX { return None; }
+            tick += 1;
+            last += 1;
+        }
+    }
+    decision(&mut path,&data,&observed,last,tick,11,hit)?;
+    if observed.len() != path.index { return None; }
+    Some(())
+}
+
+pub fn check(rows: &[u8], owners: &[u8], inputs: &[u8], data: &[u8], reason: &mut [usize;1])
+    -> Option<Vec<u8>>
+{
+    if rows.len() == 0 { return None; }
+    let entries = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let results = array_offsets(&inputs,item(&inputs,0,0))?;
+    let frames = array_offsets(&inputs,item(&inputs,0,1))?;
+    let marks = array_offsets(&data,item(&data,0,0))?;
+    let decisions = array_offsets(&data,item(&data,0,1))?;
+    if entries.len() != 35 || calls.len() != 35 || results.len() != 35 ||
+       frames.len() != 35 || marks.len() != 35 || decisions.len() != 35 { return None; }
+    let mut path = Path { index:0, out:writer() };
+    put(&mut path.out,b"[");
+    let mut total = 0usize;
+    for i in 0usize..35usize {
+        if i >= entries.len() || i >= calls.len() || i >= results.len() ||
+           i >= frames.len() || i >= marks.len() || i >= decisions.len() { return None; }
+        reason[0] = i+1;
+        if i != 0 { put(&mut path.out,b","); }
+        put(&mut path.out,b"[");
+        path.index = 0;
+        let op = field(&rows,entries[i],b"op");
+        let insert = is_value(&rows,op,b"\"insert\"");
+        if !insert && !is_value(&rows,op,b"\"remove\"") { return None; }
+        let hit = !is_value(&inputs,results[i],b"null");
+        expected(&mut path,insert,hit,&owners,calls[i],&inputs,frames[i],&data,marks[i],decisions[i])?;
+        if total > 2048 || path.index > 11 { return None; }
+        total += path.index;
+        put(&mut path.out,b"]");
+    }
+    if total != 262 { reason[0] = 36; return None; }
+    put(&mut path.out,b"]");
+    reason[0] = 0;
+    take(&mut path.out)
+}

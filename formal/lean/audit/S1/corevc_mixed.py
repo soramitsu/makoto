@@ -14,7 +14,6 @@ import core_vc
 import corevc_automatic as auto
 import corevc_identity as identity
 import corevc_native as base
-import corevc_native_short as short
 import corevc_verified as verified
 
 HERE = Path(__file__).resolve().parent
@@ -55,7 +54,7 @@ def goals(folder, dest):
         require(common == kernel, "different arithmetic kernel")
         source = base.unit(i,t,g,witness,parsed,matrices,stop_first=False,joins=True)
         (dest/f"CoreVCNativeGoal{i}.lean").write_text(source)
-        short.split(dest,i)
+        base.split(dest,i)
         (dest/f"CoreVCMixedStep{i}.lean").write_text(f"""import CoreVCNativeGoal{i}
 import CoreVCMixedReceipt
 namespace {base.NS}.Example.Verified

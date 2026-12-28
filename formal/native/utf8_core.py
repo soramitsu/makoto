@@ -8,7 +8,7 @@ import tempfile
 
 from core_expr import Terms, boolean, num
 from core_source import Core, inputs
-from core_lrat import replay
+from core_binding import replay
 
 
 HERE = Path(__file__).resolve().parent
@@ -63,7 +63,7 @@ def check(core, directory):
     subprocess.run(["lake","env","lean","-DwarningAsError=true","-o",str(path),"audit/Norito/Utf8Machine.lean"],
                    cwd=FORMAL,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","audit.Norito.Utf8Machine"],cwd=FORMAL,env=env,check=True)
-    subprocess.run(["lake","env","lean",f"-Dsat.solver={HERE/'core_lrat.py'}","-DwarningAsError=true",
+    subprocess.run(["lake","env","lean",f"-Dsat.solver={HERE/'core_lrat.sh'}","-DwarningAsError=true",
                     "-R",str(directory),"-o",str(directory/(name+".olean")),str(file)],cwd=FORMAL,env=env,check=True)
     subprocess.run(["lake","env","leanchecker",name],cwd=FORMAL,env=env,check=True)
     replay(directory/"problem.cnf",directory/"refutation.lrat")

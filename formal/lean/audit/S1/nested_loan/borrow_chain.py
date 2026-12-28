@@ -1,5 +1,7 @@
-"""Check ranked nested-call projections against seven compiler-produced Core programs."""
+"""Run the nested-borrow Makoto observer and its selected Lean or coverage audit."""
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,134 +16,153 @@ import check
 import nested_loans as nested
 import production
 
-PINS = {
-    "Baseline": "0b7db7df01a3418ec3f0878019ade103031c1622f18e38b5eadc89626db52e50",
-    "Copy": "69fd927179dfcaaa8a0f625e5dcb5f2b6c3b9f6258ddad28360d1673a4587440",
-    "Empty": "6a110dd6cc193978138f4afa007cc5e5a60f555fb684bf609de5d54bc86508fb",
-    "Overlap": "67f90978ac6dbdc9b9ed0ca2d1c2dd8b01d955759acae77afb2c1b6ffaa80af3",
-    "PastEnd": "e8c17a81c9edc8ee057a038ca47401345e916160b35b3618ab3f57390555ebb4",
-    "Dispatch": "219255076f09e65d2a368dec3c3be10d6aaf175b2c68e0ae024745a259c88a23",
-    "Conflict": "1ab8af7e3510b7b39afca4c842cb1b1c3173ee29f3e6d2d15b6940d0a09ebc00",
-}
-EXTRA = {
-    "Dispatch": "6dff64a7216b9692ed6d22b0d7605609ccdae371fc370b6291135d6f96ae46e1",
-    "Conflict": "dfb71ddeccadf26742b6a70802615607d17879c784005f5d41ed5d177a823f18",
-}
-INVENTORIES = nested.PINS | EXTRA
+BASE = [name for name in nested.MODULES if name != "NestedLoanControls"] + ["MixedTrace"]
+SUPPORT = ["AxiomCheck", "Makoto.Prelude", "CoreJson", "CoreBytes"]
+EXTRA = ("Dispatch", "Conflict")
 
 
-def cases():
-    for name, source, copy, high, pos, failures in nested.cases():
-        yield name, source, f"model {str(copy).lower()} {high} {pos}", 10 if copy else 6, failures
-    entry = b"fn main() {}"
-    relay = (HERE/"dispatch.mkt.inc").read_bytes()
-    extended = nested.change((HERE/"main.mkt").read_bytes(), entry, relay+b"\n"+entry)
-    yield "Dispatch", extended, "extended 0", 13, []
-    conflict = nested.change(extended, b"&p[0]", b"&p[1]")
-    yield "Conflict", conflict, "extended 1", 13, ["main::dispatch#s2.disjoint.1"]
+class Batch:
+    """Reviewed Lean imports and conclusions for one replay."""
+
+    def __init__(self, key, plan):
+        self.key = key
+        self.MODULES = plan["modules"]
+        self.GENERAL = plan["general"]
+        self.EXAMPLES = plan["examples"]
+        prefix = "Loans.Nested.Borrow." + ("" if key == "chain" else "Sequence.")
+        example = {"chain": "Example.", "sequence": "Demo.", "gate": ""}[key]
+        self.NAMES = [prefix + name for name in self.GENERAL]
+        self.NAMES += [prefix + example + name for name in self.EXAMPLES]
+        self.PINS = {n: nested.PLAN[n]["core"] for n in plan["cases"]}
+        self.INVENTORIES = {n: nested.PLAN[n]["inventory"] for n in plan["cases"]}
+
+    def cases(self):
+        for name in self.PINS:
+            plan = nested.PLAN[name]
+            yield name, nested.source_for(name), plan["count"], plan["missing"]
+
+    def generate(self, inputs):
+        if self.key == "chain":
+            return {"BorrowObserved": render(inputs, nested.CASES, "BorrowModel", "Example"),
+                    "BorrowDispatchObserved": render(inputs, EXTRA, "BorrowDispatch", "Example")}
+        modules = {"BorrowSequenceObserved": render(inputs, self.PINS, "BorrowSequenceDemo", "Sequence.Demo")}
+        if self.key == "gate":
+            raw, inventory, source = inputs["Series"]
+            modules["BorrowClaims"] = nested.checked("gate", 6, raw, inventory, source, *inputs["Late"][:2]).decode()
+        return modules
 
 
-def observed(name, raw, m, pins=PINS):
-    if sha256(raw).hexdigest() != pins[name]:
-        raise ValueError("different Core bytes for "+name)
-    return f"""
-namespace {name}
-private def witness : J := {production.tree(json.loads(raw))}
-def raw : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-private theorem encoded : CoreBytes.encode 64 witness = some raw := by decide +kernel
-private def decoded : Schema.Program :=
-  (Schema.decode witness).getD ⟨"",[],[],[],[],[],[],[],none⟩
-private theorem projected : CoreBytes.Projected raw Schema.decode decoded :=
-  ⟨64,witness,encoded,by core_refl⟩
-private theorem identified : graph decoded = some ({m}) := by core_refl
-theorem received : Received raw ({m}) := ⟨decoded,projected,identified⟩
-end {name}
-"""
+BATCHES = {name: Batch(name, plan)
+           for name, plan in json.loads((nested.OBSERVER / "proofs.json").read_bytes()).items()}
 
 
-def render(inputs, extra):
-    module = "BorrowDispatch" if extra else "BorrowModel"
-    code = [f"""import {module}
-namespace Makoto.S1.Loans.Nested.Borrow.Example
+def observed(name, raw):
+    return nested.native("witness", name, raw, nested.TEMPLATES / "observed.lean.in").decode()
+
+
+def render(inputs, names, module, namespace):
+    ns = "Makoto.S1.Loans.Nested.Borrow." + namespace
+    header = f"""import {module}
+namespace {ns}
 open NativeProof.CoreJson Windows
 set_option maxRecDepth 50000
 set_option maxHeartbeats 100000000
-"""]
-    for name, _, model, _, _ in cases():
-        if (name in EXTRA) == extra:
-            code.append(observed(name, inputs[name][0], model))
-    code.append("end Makoto.S1.Loans.Nested.Borrow.Example\n")
-    return "\n".join(code)
+"""
+    return "\n".join([header, *(observed(name, inputs[name][0]) for name in names), f"end {ns}\n"])
 
 
-MODULES = ["Borrow"+name for name in """
-Types Step Locals Bind Restore Chain Program Core Model Coverage Controls Observed Links Dispatch DispatchObserved DispatchLinks
-""".split()]
-BASE = [name for name in nested.MODULES if name != "NestedLoanControls"] + ["MixedTrace"]
-SUPPORT = ["AxiomCheck", "Makoto.Prelude", "CoreJson", "CoreBytes"]
-GENERAL = """
-member inferred supported projected checkedRef readable viewTyped sized unchanged sizes whole
-Keeps.refl Keeps.trans update accepted sourceTyped fetched placed
-freshened numbered measured step scanned
-checked Checked.unique Checked.bindings Checked.typed Keeps.returns Checked.replies
-Returns.trans Returns.reindex restoreShape outer respond
-availableFromPass childStart History.replay History.unique moreFuel History.exact
-linked wpLocals wpCall functionGoals allGoals correct conclude
-slotTypes discharged entire fromBytes reject
-""".split()
-EXAMPLES = """
-callOK overlap pastEnd empty tooShort badRank
-octet components row callerInputs helperInputs indexZero helperOK covered start observedOutput refused
-noOverlap noPastEnd noEmpty relayStart relayProof noSharedWrite noMoveBorrow noWrongType noResize noSharedAssignment
-sameTable payloadShape forwardingInputs dispatchInputs deepCovered outerStart dispatchOutput noConflict
-dispatchLink conflictLink verified rejected baselineLink copyLink overlapLink pastEndLink emptyLink
-""".split() + [name+".received" for name in PINS]
-NAMES = ["Loans.Nested.Borrow."+name for name in GENERAL+["Example."+key for key in EXAMPLES]]
+def indices():
+    return list(map(int, nested.native("indices", "series").splitlines()))
+
+
+def check_index(baseline, k, raw, inventory):
+    core, goals, source = baseline
+    nested.checked("index", k, core, goals, source, raw, inventory)
+
+
+def read(folder, name, source):
+    if (folder / (name + ".mkt")).read_bytes() != source:
+        raise ValueError("different source for " + name)
+    raw = (folder / (name + ".core.json")).read_bytes()
+    inventory = (folder / (name + ".inventory.json")).read_bytes()
+    return raw, inventory
+
+
+def save(folder, name, raw, inventory, source):
+    (folder / (name + ".core.json")).write_bytes(raw)
+    (folder / (name + ".inventory.json")).write_bytes(inventory)
+    (folder / (name + ".mkt")).write_bytes(source)
+
+
+def observe(work, exe, source, count, definitions):
+    raw, info = production.observe(exe, work, source, b"", aggregate=True,
+                                   flow_count=count, definitions=definitions)
+    return raw, production.canonical(info)
 
 
 def collect(work, args, batch):
     exe = None
     if args.bundle is None:
-        exe = production.observer(work, nested.HERE/"production.rs", args.release,
+        exe = production.observer(work, nested.HERE / "production.rs", args.release,
                                   extra_crates=("makoto_core", "serde_json"))
-    definitions = (HERE/"Definitions.lean.inc").read_text(encoding="utf-8")
+    definitions = (HERE / "Definitions.lean.inc").read_text()
     inputs = {}
-    for name, source, _, count, failures in batch.cases():
+    for name, source, count, failures in batch.cases():
         if exe is not None:
-            raw, info = production.observe(exe, work, source, b"", aggregate=True,
-                                           flow_count=count, definitions=definitions)
-            inventory = production.canonical(info)
+            raw, inventory = observe(work, exe, source, count, definitions)
         else:
-            folder = args.bundle/"s1"/"nested"
+            folder = args.bundle / "s1/nested"
             if name in EXTRA and args.dispatch is not None:
                 folder = args.dispatch
-            if (folder/(name+".mkt")).read_bytes() != source:
-                raise ValueError("different source for "+name)
-            raw = (folder/(name+".core.json")).read_bytes()
-            inventory = (folder/(name+".inventory.json")).read_bytes()
-            info = json.loads(inventory)
-        if sha256(raw).hexdigest() != batch.PINS[name] or sha256(inventory).hexdigest() != batch.INVENTORIES[name]:
-            raise ValueError("different checked Core or inventory for "+name)
-        if info["core"] != production.tagged("core", raw) or len(info["goals"]) != count:
-            raise ValueError("inconsistent inventory for "+name)
+            raw, inventory = read(folder, name, source)
+        nested.checked("check", name, raw, inventory)
         inputs[name] = (raw, inventory, source)
         print(f"{name} matched {count} obligations and {len(raw)} Core bytes.", flush=True)
         if args.kamotsu is not None:
-            production.verify_release(args.kamotsu, raw, info, sources=(source, b""),
+            production.verify_release(args.kamotsu, raw, json.loads(inventory), sources=(source, b""),
                                       open_ids=failures, definitions=definitions)
     if set(inputs) != set(batch.PINS):
         raise ValueError("different program inventory")
     if args.save:
         args.save.mkdir()
-        for name, (raw, inventory, source) in inputs.items():
-            (args.save/(name+".core.json")).write_bytes(raw)
-            (args.save/(name+".inventory.json")).write_bytes(inventory)
-            (args.save/(name+".mkt")).write_bytes(source)
+        for name, data in inputs.items():
+            save(args.save, name, *data)
     return inputs
 
 
-def generate(inputs):
-    return {"BorrowObserved": render(inputs, False), "BorrowDispatchObserved": render(inputs, True)}
+def measure(work, args):
+    tool = args.kamotsu.resolve(strict=True)
+    digest = sha256(tool.read_bytes()).hexdigest()
+    print(f"Checking native coverage with compiler SHA256 {digest}", flush=True)
+    exe = None
+    if args.bundle is None:
+        exe = production.observer(work, nested.HERE / "production.rs", False,
+                                  extra_crates=("makoto_core", "serde_json"))
+    if args.save:
+        args.save.mkdir()
+    definitions = (HERE / "Definitions.lean.inc").read_text()
+    results = []
+    for k in indices():
+        name = f"Index{k}"
+        source = nested.source_for(k)
+        if exe:
+            raw, inventory = observe(work, exe, source, 16, definitions)
+        else:
+            raw, inventory = read(args.bundle / "s1/nested-indices", name, source)
+        if k == 1:
+            baseline = raw, inventory, source
+        check_index(baseline, k, raw, inventory)
+        cover = nested.coverage(tool, source)
+        replayed = nested.check_coverage(k, inventory, cover)
+        results.append({"index": str(k), "source": sha256(source).hexdigest(),
+                        "core": sha256(raw).hexdigest(), "inventory": sha256(inventory).hexdigest(),
+                        "coverage": cover})
+        if args.save:
+            save(args.save, name, raw, inventory, source)
+        print(f"Index {k} matched Core, 16 statements and {replayed} successful replays.", flush=True)
+    if digest != sha256(tool.read_bytes()).hexdigest():
+        raise ValueError("different compiler")
+    return {"kamotsu": digest, "results": sorted(results, key=lambda r: int(r["index"]))}
 
 
 def replay(work, inputs, jobs, batch):
@@ -170,35 +191,141 @@ def replay(work, inputs, jobs, batch):
     return {"core": batch.PINS, "inventory": batch.INVENTORIES, "sources": sources, "conclusions": names}
 
 
-def main(batch):
-    parser = argparse.ArgumentParser(description=batch.__doc__)
+def run(work, args):
+    if args.audit == "indices":
+        return measure(work, args)
+    if args.audit == "gate":
+        term = "Makoto.Proof.Termination"
+        check.SUPPORT[term] = check.LEAN / "Makoto/Proof/Termination.lean"
+        SUPPORT.extend([term, "Makoto.V2"])
+    version = (check.LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
+    if not subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"):
+        raise SystemExit(f"expected Lean {version}")
+    if args.kamotsu:
+        digest = sha256(args.kamotsu.read_bytes()).hexdigest()
+        print(f"Checking native releases with compiler SHA256 {digest}", flush=True)
+    batch = BATCHES[args.audit]
+    inputs = collect(work, args, batch)
+    report = replay(work, inputs, args.jobs, batch)
+    if args.kamotsu:
+        if digest != sha256(args.kamotsu.read_bytes()).hexdigest():
+            raise ValueError("changed compiler during verification")
+        report["kamotsu"] = digest
+    return report
+
+
+COMPILER = "397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3"
+
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+
+def compare_report(bundle, name, expected):
+    data = (json.dumps(expected, sort_keys=True, indent=2)+"\n").encode()
+    if (bundle/f"borrow-{name}.json").read_bytes() != data:
+        raise ValueError(f"{name} report differs from regenerated manifest")
+
+
+def lean_sources(batch, inputs):
+    support = {module: check.SUPPORT[module] for module in SUPPORT}
+    if batch.key == "gate":
+        support["Makoto.V2"] = check.SUPPORT["Makoto.V2"]
+        support["Makoto.Proof.Termination"] = check.LEAN/"Makoto"/"Proof"/"Termination.lean"
+    sources = {name.replace(".", "/")+".lean": digest(path.read_bytes())
+               for name, path in support.items()}
+    for name in BASE:
+        sources[name+".lean"] = digest((nested.HERE/(name+".lean")).read_bytes())
+    generated = batch.generate(inputs)
+    for name in batch.MODULES:
+        raw = (generated[name].encode() if name in generated
+               else (HERE/(name+".lean")).read_bytes())
+        sources[name+".lean"] = digest(raw)
+    meta = production.canonical(dict(root=batch.MODULES[-1], names=batch.NAMES))
+    sources["Audit.lean"] = digest(nested.native("archive-audit", batch.key, meta))
+    return sources, len(support) + len(BASE) + len(batch.MODULES) + 1
+
+
+def archived_batch(bundle, compiler, batch):
+    mode = argparse.Namespace(bundle=bundle, dispatch=None, kamotsu=None, save=None)
+    with redirect_stdout(StringIO()):
+        inputs = collect(None, mode, batch)
+    definitions = (HERE / "Definitions.lean.inc").read_text()
+    if digest(definitions.encode()) != nested.PLAN["definitions"]:
+        raise ValueError("different declarations")
+    cases = []
+    for case, _, count, missing in batch.cases():
+        raw, inventory, _ = inputs[case]
+        rows = json.loads(inventory)["goals"]
+        production.verified_statements(definitions, [(r["id"], r["digest"], r["statement"]) for r in rows])
+        cases.append([case, count, len(raw), missing])
+    sources, expected = lean_sources(batch, inputs)
+    compare_report(bundle, batch.key, dict(kamotsu=compiler, core=batch.PINS, inventory=batch.INVENTORIES,
+                                          sources=sources, conclusions=batch.NAMES))
+    metadata = dict(compiler=compiler, cases=cases, sources=list(sources), count=expected,
+                    general=len(batch.GENERAL), examples=len(batch.EXAMPLES))
+    nested.native("archive-log", batch.key, production.canonical(metadata), bundle / f"borrow-{batch.key}.log")
+    print(f"{batch.key} matched {len(sources)} Lean source hashes, {len(batch.NAMES)} conclusions"
+          f" and {len(inputs)} observations.")
+    return inputs
+
+
+def archived_indices(bundle, compiler, programs):
+    rows = []
+    for k in indices():
+        source = nested.source_for(k)
+        raw, inventory = read(bundle / "s1/nested-indices", f"Index{k}", source)
+        check_index(programs["Series"], k, raw, inventory)
+        if k in (1, 6) and programs["Series" if k == 1 else "Late"] != (raw, inventory, source):
+            raise ValueError(f"mismatched byte link for index {k}")
+        coverage = json.loads(nested.native("archive-rows", k, inventory))
+        rows.append(dict(index=str(k), source=digest(source), core=digest(raw),
+                         inventory=digest(inventory), coverage=coverage))
+    compare_report(bundle, "indices", dict(kamotsu=compiler, results=sorted(rows, key=lambda r: int(r["index"]))))
+    nested.native("archive-log", "indices", production.canonical(dict(compiler=compiler)),
+                  bundle / "borrow-indices.log")
+    print("Matched 12 indexed programs, 192 formulas and 186 successful native coverage records.")
+
+
+def archive(bundle, compiler):
+    archived_batch(bundle, compiler, BATCHES["chain"])
+    programs = archived_batch(bundle, compiler, BATCHES["sequence"])
+    if programs != archived_batch(bundle, compiler, BATCHES["gate"]):
+        raise ValueError("gate and sequence have different programs")
+    archived_indices(bundle, compiler, programs)
+    print("Offline consistency check complete. No archived proof or compiler execution was performed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit", choices=[*BATCHES, "indices", "archive"], default="chain")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--bundle", type=Path, help="read pinned inputs in BUNDLE/s1/nested")
+    mode.add_argument("--bundle", type=Path, help="read pinned inputs in BUNDLE/s1")
     mode.add_argument("--release", action="store_true", help="compile the observer in release mode")
-    parser.set_defaults(dispatch=None)
-    if "Dispatch" in batch.PINS:
-        parser.add_argument("--dispatch", type=Path, help="read Dispatch and Conflict here with --bundle")
+    parser.add_argument("--dispatch", type=Path, help="read Dispatch and Conflict here with --bundle")
     parser.add_argument("--save", type=Path, help="write all source, Core and inventory triples")
     parser.add_argument("--kamotsu", type=Path, help="also check each native release or refusal")
     parser.add_argument("--report", type=Path, help="new source and conclusion inventory")
-    parser.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
+    parser.add_argument("--jobs", type=int, choices=range(1, 9))
+    parser.add_argument("--compiler-sha256", help="expected frozen compiler digest for --audit archive")
     args = parser.parse_args()
-    if args.dispatch and not args.bundle:
-        parser.error("--dispatch requires --bundle")
-    version = (check.LEAN/"lean-toolchain").read_text().strip().split(":v")[-1]
-    if not subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"):
-        raise SystemExit(f"expected Lean {version}")
+    if args.audit == "archive":
+        if not args.bundle or args.dispatch or args.kamotsu or args.save or args.report or args.jobs:
+            parser.error("--audit archive accepts --bundle and an optional --compiler-sha256")
+        archive(args.bundle, COMPILER if args.compiler_sha256 is None else args.compiler_sha256)
+        return
+    if args.compiler_sha256 is not None:
+        parser.error("--compiler-sha256 requires --audit archive")
+    if args.dispatch and (not args.bundle or args.audit != "chain"):
+        parser.error("--dispatch requires --bundle and --audit chain")
+    if args.audit == "indices":
+        if not args.report or not args.kamotsu:
+            parser.error("--audit indices requires --kamotsu and --report")
+        if args.release or args.jobs:
+            parser.error("--release and --jobs apply to Lean audits only")
+    args.jobs = args.jobs or 2
     with TemporaryDirectory(prefix="s1-borrow-chain-") as tmp:
-        work = Path(tmp)
-        if args.kamotsu:
-            digest = sha256(args.kamotsu.read_bytes()).hexdigest()
-            print(f"Checking native releases with compiler SHA256 {digest}", flush=True)
-        inputs = collect(work, args, batch)
-        report = replay(work, inputs, args.jobs, batch)
-        if args.kamotsu:
-            if digest != sha256(args.kamotsu.read_bytes()).hexdigest():
-                raise ValueError("changed compiler during verification")
-            report["kamotsu"] = digest
+        report = run(Path(tmp), args)
     if args.report:
         with args.report.open("x", encoding="utf-8") as f:
             json.dump(report, f, indent=2, sort_keys=True)
@@ -206,4 +333,4 @@ def main(batch):
 
 
 if __name__ == "__main__":
-    main(sys.modules[__name__])
+    main()

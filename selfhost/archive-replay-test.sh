@@ -2445,6 +2445,4862 @@ for edit in 's/v_Long | v_Short/v_Short | v_Long/' 's/| v_Unit/| v_Unit | v_Pack
 done
 echo 'Layout constructors, guarded capacity and bounds leaf controls passed.'
 
+
+join_defs='namespace MakotoPkg
+
+def m_sample.sf_slice (x0_seed : Int) (x0_data : List Int) (x0_begin : Int) (x0_end : Int) : Int :=
+  x0_seed
+
+end MakotoPkg
+'
+definitions=$join_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+join_single='∀ (x0_data : List Int) (x0_at : Int) (x1_at : Int) (t0_0 : Bool) (cr4 : Option Int) (t1_0 : Option Int),\n  (h1 : x0_data = ([(0 : Int), (255 : Int), (1 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_data) = (3 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (3 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int)))))) →\n  (h3 : x0_at = (0 : Int)) →\n  (h4 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (18446744073709551615 : Int))) →\n  (h5 : ((0 : Int) ≤ x1_at) ∧ (x1_at ≤ (18446744073709551615 : Int))) →\n  (h6 : t0_0 = (decide (x1_at ≤ (3 : Int)))) →\n  (h7 : t0_0 = true) →\n  (h8 : ∀ w0 : Int, (cr4 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h9 : match cr4 with | some b0_value => ((((0 : Int) ≤ x1_at) ∧ (x1_at ≤ (Makoto.Seq.len x0_data))) ∧ (b0_value = (MakotoPkg.m_sample.sf_slice (0 : Int) x0_data (0 : Int) x1_at))) | none => ((x1_at < (0 : Int)) ∨ (x1_at > (Makoto.Seq.len x0_data)))) →\n  (h10 : t1_0 = cr4) →\n  (h11 : (Option.isSome t1_0) = false) →\n  False'
+join_pair='∀ (x0_data : List Int) (x0_at : Int) (x1_at : Int) (t0_0 : Bool) (cr7 : Option Int) (t6_0 : Option Int) (x0_bad : Option Int) (cr8 : Option Int) (t7_0 : Option Int) (x0_over : Option Int),\n  (h1 : x0_data = ([(0 : Int), (255 : Int), (1 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_data) = (3 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (3 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int)))))) →\n  (h3 : x0_at = (0 : Int)) →\n  (h4 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (18446744073709551615 : Int))) →\n  (h5 : ((0 : Int) ≤ x1_at) ∧ (x1_at ≤ (18446744073709551615 : Int))) →\n  (h6 : t0_0 = (decide (x1_at ≤ (3 : Int)))) →\n  (h7 : t0_0 = false) →\n  (h8 : ∀ w0 : Int, (cr7 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h9 : match cr7 with | some b0_value => ((((3 : Int) ≤ (2 : Int)) ∧ ((2 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_value = (MakotoPkg.m_sample.sf_slice (11 : Int) x0_data (3 : Int) (2 : Int)))) | none => (((2 : Int) < (3 : Int)) ∨ ((2 : Int) > (Makoto.Seq.len x0_data)))) →\n  (h10 : t6_0 = cr7) →\n  (h11 : x0_bad = t6_0) →\n  (h12 : ∀ w0 : Int, (x0_bad = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h13 : ∀ w0 : Int, (cr8 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h14 : match cr8 with | some b0_value => ((((2 : Int) ≤ (4 : Int)) ∧ ((4 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_value = (MakotoPkg.m_sample.sf_slice (3 : Int) x0_data (2 : Int) (4 : Int)))) | none => (((4 : Int) < (2 : Int)) ∨ ((4 : Int) > (Makoto.Seq.len x0_data)))) →\n  (h15 : t7_0 = cr8) →\n  (h16 : x0_over = t7_0) →\n  (h17 : ∀ w0 : Int, (x0_over = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (x0_bad = (none : Option Int)) ∧ (x0_over = (none : Option Int))'
+for claim in "$join_single" "$join_pair"; do
+    relation "$claim" contextual
+    mode="archive-replay-v43"
+    test_archive v43-refuses-join 1
+    mode="archive-replay-v44"
+    test_archive join-original 0
+    for weights in '[]' '[[1,0]]' '[[0]]' '[[1],[1]]'; do
+        relation "$claim" contextual "$weights"
+        test_archive join-weights 1
+    done
+    for edit in 's/(255 : Int),/(256 : Int),/' 's/x0_data) = (3/x0_data) = (4/' 's/x0_at = (0/x0_at = (1/' 's/x1_at ≤ (3/x1_at ≤ (4/' 's/x1_at/x9_z0/g' 's/sf_slice/sf_missing/' 's/none =>/some =>/'; do
+        altered=$(printf '%s' "$claim" | sed "$edit")
+        [ "$altered" != "$claim" ]
+        relation "$altered" contextual
+        test_archive join-terms 1
+    done
+done
+for edit in 's/t0_0 = true/t0_0 = false/' 's/x1_at > (Makoto/x1_at ≥ (Makoto/' 's/isSome t1_0) = false/isSome t1_0) = true/' 's/False$/True/'; do
+    altered=$(printf '%s' "$join_single" | sed "$edit")
+    [ "$altered" != "$join_single" ]
+    relation "$altered" contextual
+    test_archive join-guard 1
+done
+for edit in 's/x0_over = t7_0/x0_bad = t7_0/' 's/(4 : Int)/(3 : Int)/g' 's/(2 : Int)/(3 : Int)/g' 's/x0_bad = (none : Option Int)/x0_bad = (some (0 : Int))/'; do
+    altered=$(printf '%s' "$join_pair" | sed "$edit")
+    [ "$altered" != "$join_pair" ]
+    relation "$altered" contextual
+    test_archive join-pair 1
+done
+for edit in 's/x0_end : Int/x0_begin : Int/' 's/x0_data : List Int/x0_data : Int/' 's/) : Int :=/) : Bool :=/'; do
+    definitions=$(printf '%s' "$join_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$join_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$join_single" contextual
+    test_archive join-declaration 1
+done
+echo 'Guarded option intervals, ordered aliases and complete witness rows passed.'
+
+
+prefix_defs='namespace MakotoPkg
+
+def m_copy.sf_update (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+definitions=$prefix_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+prefix_complete='∀ (x0_dest : List Int) (x0_at : Int) (x0_src : List Int) (x0_done : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_dest)) ∧ (((Makoto.Seq.len x0_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dest w0)) ∧ ((Makoto.Seq.get x0_dest w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h4 : (x0_at ≤ (Makoto.Seq.len x0_dest)) ∧ ((Makoto.Seq.len x0_src) ≤ ((Makoto.Seq.len x0_dest) - x0_at))) →\n  (h5 : x0_done = (0 : Int)) →\n  (h6 : ((0 : Int) ≤ x0_done) ∧ (x0_done ≤ (18446744073709551615 : Int))) →\n  (h7 : x0_done ≤ (Makoto.Seq.len x0_src)) →\n  (h8 : MakotoPkg.m_copy.sf_update x0_dest x0_dest x0_at (x0_at + x0_done)) →\n  ∀ b3_k : Int, (((0 : Int) ≤ b3_k) ∧ (b3_k < x0_done)) → ((Makoto.Seq.get x0_dest (x0_at + b3_k)) = (Makoto.Seq.get x0_src b3_k))'
+prefix_counted='∀ (x0_dest : List Int) (x0_at : Int) (x0_src : List Int) (x0_count : Int) (x0_done : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_dest)) ∧ (((Makoto.Seq.len x0_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dest w0)) ∧ ((Makoto.Seq.get x0_dest w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h4 : ((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (18446744073709551615 : Int))) →\n  (h5 : ((x0_at ≤ (Makoto.Seq.len x0_dest)) ∧ (x0_count ≤ ((Makoto.Seq.len x0_dest) - x0_at))) ∧ (x0_count ≤ (Makoto.Seq.len x0_src))) →\n  (h6 : x0_done = (0 : Int)) →\n  (h7 : ((0 : Int) ≤ x0_done) ∧ (x0_done ≤ (18446744073709551615 : Int))) →\n  (h8 : x0_done ≤ x0_count) →\n  ∀ b3_k : Int, (((0 : Int) ≤ b3_k) ∧ (b3_k < x0_done)) → ((Makoto.Seq.get x0_dest (x0_at + b3_k)) = (Makoto.Seq.get x0_src b3_k))'
+for claim in "$prefix_counted" "$prefix_complete"; do
+    relation "$claim" contextual
+    mode="archive-replay-v44"
+    test_archive v44-refuses-prefix 1
+    mode="archive-replay-v45"
+    test_archive copy-empty-prefix 0
+    for weights in '[]' '[[0]]' '[[1,0]]' '[[1],[1]]'; do
+        relation "$claim" contextual "$weights"
+        test_archive copy-prefix-weight 1
+    done
+    for edit in 's/x0_done = (0/x0_done = (1/' 's/b3_k < x0_done/b3_k ≤ x0_done/' 's/x0_at + b3_k/x0_at + x0_done/' 's/∀ b3_k/∀ b3_m/' 's/x0_done/x9_index/g' 's/(x0_done : Int)/(x0_done : Bool)/' 's/67108864/67108863/'; do
+        altered=$(printf '%s' "$claim" | sed "$edit")
+        [ "$altered" != "$claim" ]
+        relation "$altered" contextual
+        test_archive copy-prefix-term 1
+    done
+done
+for edit in 's/x0_dest x0_dest/x0_dest x0_src/' 's/x0_at + x0_done/x0_at + (1 : Int)/' 's/sf_update/sf_other/'; do
+    altered=$(printf '%s' "$prefix_complete" | sed "$edit")
+    [ "$altered" != "$prefix_complete" ]
+    relation "$altered" contextual
+    test_archive copy-prefix-frame 1
+done
+for edit in 's/x0_after b4_i/x0_before b4_i/' 's/x0_at ≤ x0_next/x0_at < x0_next/' 's/x0_next : Int/x0_at : Int/'; do
+    definitions=$(printf '%s' "$prefix_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$prefix_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$prefix_complete" contextual
+    test_archive copy-prefix-contract 1
+done
+echo 'Empty copy ranges, list reads, frame declaration and witness rows passed.'
+
+
+writer_defs='namespace MakotoPkg
+
+def m_early.sf_update (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_early.sf_word (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_early.sf_word x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$writer_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+writer_byte='∀ (x0_dst : List Int) (x0_position : Int) (x0_value : Bool) (t0_0 : Int) (t1_0 : Bool) (t2_0 : Option Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_dst)) ∧ (((Makoto.Seq.len x0_dst) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dst)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_position) ∧ (x0_position ≤ (18446744073709551615 : Int))) →\n  (h3 : t0_0 = (Makoto.Seq.len x0_dst)) →\n  (h4 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h5 : t1_0 = (decide (x0_position ≥ t0_0))) →\n  (h6 : t1_0 = true) →\n  (h7 : t2_0 = (none : Option Int)) →\n  (h8 : ∀ w0 : Int, (t2_0 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  match t2_0 with | some b0_n => (((MakotoPkg.m_early.sf_update x0_dst x0_dst x0_position b0_n) ∧ (b0_n = (x0_position + (1 : Int)))) ∧ ((Makoto.Seq.get x0_dst x0_position) = (if x0_value = true then (1 : Int) else (0 : Int)))) | none => ((x0_dst = x0_dst) ∧ (x0_position ≥ (Makoto.Seq.len x0_dst)))'
+writer_scalar='∀ (x0_dst : List Int) (x0_position : Int) (x0_value : Int) (t0_0 : Int) (cr1 : Bool) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Option Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_dst)) ∧ (((Makoto.Seq.len x0_dst) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dst)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_position) ∧ (x0_position ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (4294967295 : Int))) →\n  (h4 : t0_0 = x0_value) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : (cr1 = true) ↔ ((t0_0 ≤ (1114111 : Int)) ∧ ((t0_0 < (55296 : Int)) ∨ (t0_0 > (57343 : Int))))) →\n  (h7 : t1_0 = cr1) →\n  (h8 : t2_0 = (!t1_0)) →\n  (h9 : t2_0 = true) →\n  (h10 : t3_0 = (none : Option Int)) →\n  (h11 : ∀ w0 : Int, (t3_0 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  match t3_0 with | some b0_n => (((((MakotoPkg.m_early.sf_update x0_dst x0_dst x0_position b0_n) ∧ (b0_n = (x0_position + (4 : Int)))) ∧ (x0_value ≤ (1114111 : Int))) ∧ ((x0_value < (55296 : Int)) ∨ (x0_value > (57343 : Int)))) ∧ ((MakotoPkg.m_early.sf_word x0_dst x0_position (4 : Int)) = x0_value)) | none => ((x0_dst = x0_dst) ∧ ((((x0_position + (4 : Int)) > (Makoto.Seq.len x0_dst)) ∨ (x0_value > (1114111 : Int))) ∨ (((55296 : Int) ≤ x0_value) ∧ (x0_value ≤ (57343 : Int)))))'
+writer_pair='∀ (x0_dst : List Int) (x0_position : Int) (x0_low : Int) (x0_high : Int) (t0_0 : Int) (cr1 : Bool) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Option Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_dst)) ∧ (((Makoto.Seq.len x0_dst) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dst)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_position) ∧ (x0_position ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_low) ∧ (x0_low ≤ (18446744073709551615 : Int))) →\n  (h4 : ((0 : Int) ≤ x0_high) ∧ (x0_high ≤ (18446744073709551615 : Int))) →\n  (h5 : t0_0 = (Makoto.Seq.len x0_dst)) →\n  (h6 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h7 : (cr1 = true) ↔ ((x0_position + (16 : Int)) ≤ t0_0)) →\n  (h8 : t1_0 = cr1) →\n  (h9 : t2_0 = (!t1_0)) →\n  (h10 : t2_0 = true) →\n  (h11 : t3_0 = (none : Option Int)) →\n  (h12 : ∀ w0 : Int, (t3_0 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  match t3_0 with | some b0_n => ((((MakotoPkg.m_early.sf_update x0_dst x0_dst x0_position b0_n) ∧ (b0_n = (x0_position + (16 : Int)))) ∧ ((MakotoPkg.m_early.sf_word x0_dst x0_position (8 : Int)) = x0_low)) ∧ ((MakotoPkg.m_early.sf_word x0_dst (x0_position + (8 : Int)) (8 : Int)) = x0_high)) | none => ((x0_dst = x0_dst) ∧ ((x0_position + (16 : Int)) > (Makoto.Seq.len x0_dst)))'
+for claim in "$writer_byte" "$writer_scalar" "$writer_pair"; do
+    relation "$claim" contextual
+    mode="archive-replay-v45"
+    test_archive v45-refuses-return 1
+    mode="archive-replay-v46"
+    test_archive failed-write 0
+    for weights in '[]' '[[1,0]]' '[[0]]' '[[1],[1]]'; do
+        relation "$claim" contextual "$weights"
+        test_archive failed-write-weight 1
+    done
+    for edit in 's/(none : Option Int)/(some (1 : Int))/' 's/x0_position/x9_spec_result/g' 's/sf_update/sf_missing/' 's/(x0_position : Int)/(x0_position : Bool)/' 's/none =>/some =>/'; do
+        altered=$(printf '%s' "$claim" | sed "$edit")
+        [ "$altered" != "$claim" ]
+        relation "$altered" contextual
+        test_archive failed-write-term 1
+    done
+done
+for edit in 's/t1_0 = true/t1_0 = false/' 's/x0_position ≥ (Makoto/x0_position > (Makoto/'; do
+    altered=$(printf '%s' "$writer_byte" | sed "$edit")
+    [ "$altered" != "$writer_byte" ]
+    relation "$altered" contextual
+    test_archive failed-byte-guard 1
+done
+for edit in 's/1114111 : Int/1114112 : Int/' 's/55296 : Int/55297 : Int/' 's/t2_0 = true/t2_0 = false/'; do
+    altered=$(printf '%s' "$writer_scalar" | sed "$edit")
+    [ "$altered" != "$writer_scalar" ]
+    relation "$altered" contextual
+    test_archive failed-scalar-domain 1
+done
+for edit in 's/(16 : Int)/(15 : Int)/' 's/(!t1_0)/(t1_0)/' 's/(8 : Int)/(7 : Int)/' 's/x0_low : Int/x0_low : Bool/'; do
+    altered=$(printf '%s' "$writer_pair" | sed "$edit")
+    [ "$altered" != "$writer_pair" ]
+    relation "$altered" contextual
+    test_archive failed-pair-guard 1
+done
+for edit in 's/x0_after b4_i/x0_before b4_i/' 's/256 : Int/128 : Int/' 's/x0_width - (1/x0_width - (2/' 's/x0_data : List Int/x0_data : Int/'; do
+    definitions=$(printf '%s' "$writer_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$writer_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$writer_pair" contextual
+    test_archive failed-write-declaration 1
+done
+echo 'Failed byte, code point and paired word writes, guards and witness shapes passed.'
+
+
+array_defs='namespace MakotoPkg
+
+inductive m_sample.T_Order where
+  | v_Wide | v_Thin | v_Byte
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_sample.T_Order := ⟨MakotoPkg.m_sample.T_Order.v_Wide⟩
+
+def m_sample.sf_width (x0_layout : MakotoPkg.m_sample.T_Order) : Int :=
+  match x0_layout with | MakotoPkg.m_sample.T_Order.v_Wide => (9 : Int) | MakotoPkg.m_sample.T_Order.v_Thin => (2 : Int) | MakotoPkg.m_sample.T_Order.v_Byte => (1 : Int)
+
+def m_sample.sf_written (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_sample.sf_word (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_sample.sf_word x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_sample.sf_headers (x0_data : List Int) (x0_at : Int) (x0_count : Int) (x0_stride : Int) : Prop :=
+  (((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_count)) ∧ (x0_stride ≥ (1 : Int))) ∧ ((x0_at + (x0_count * x0_stride)) ≤ (Makoto.Seq.len x0_data))) ∧ ((x0_stride = (1 : Int)) ∨ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < x0_count)) → ((MakotoPkg.m_sample.sf_word x0_data (x0_at + (b0_i * x0_stride)) (x0_stride - (1 : Int))) = (1 : Int))))
+
+end MakotoPkg
+'
+definitions=$array_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+array_fixed='∀ (x0_src : List Int) (x0_dst : List Int) (t0_0 : MakotoPkg.m_sample.T_Order) (cr3 : Option Int) (cw3_0 : List Int) (x1_dst : List Int) (t1_0 : Option Int) (x0_selected : Option Int),\n  (h1 : x0_src = ([(17 : Int), (86 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_src) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int)))))) →\n  (h3 : x0_dst = (List.replicate (20 : Nat) (0 : Int))) →\n  (h4 : ((Makoto.Seq.len x0_dst) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int)))))) →\n  (h5 : t0_0 = MakotoPkg.m_sample.T_Order.v_Wide) →\n  (h6 : ∀ w0 : Int, (cr3 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h7 : ((0 : Int) ≤ (Makoto.Seq.len cw3_0)) ∧ (((Makoto.Seq.len cw3_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw3_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw3_0 w0)) ∧ ((Makoto.Seq.get cw3_0 w0) ≤ (255 : Int))))))) →\n  (h8 : (Makoto.Seq.len cw3_0) = (Makoto.Seq.len x0_dst)) →\n  (h9 : match cr3 with | some b0_n => ((((MakotoPkg.m_sample.sf_written x0_dst cw3_0 (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))))) ∧ (MakotoPkg.m_sample.sf_headers cw3_0 (0 : Int) (Makoto.Seq.len x0_src) (MakotoPkg.m_sample.sf_width t0_0))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_src))) → ((Makoto.Seq.get cw3_0 (((0 : Int) + ((b1_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t0_0))) - (1 : Int))) = (Makoto.Seq.get x0_src b1_i)))) | none => ((cw3_0 = x0_dst) ∧ (((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))) > (Makoto.Seq.len cw3_0)))) →\n  (h10 : x1_dst = cw3_0) →\n  (h11 : t1_0 = cr3) →\n  (h12 : x0_selected = t1_0) →\n  (h13 : ∀ w0 : Int, (x0_selected = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  ((((x0_selected = (some (18 : Int))) ∧ ((Makoto.Seq.get x1_dst (0 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (8 : Int)) = (17 : Int))) ∧ ((Makoto.Seq.get x1_dst (9 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (17 : Int)) = (86 : Int))'
+array_short='∀ (x0_src : List Int) (x0_dst : List Int) (t0_0 : MakotoPkg.m_sample.T_Order) (cr3 : Option Int) (cw3_0 : List Int) (x1_dst : List Int) (t1_0 : Option Int) (x0_selected : Option Int),\n  (h1 : x0_src = ([(17 : Int), (86 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_src) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int)))))) →\n  (h3 : x0_dst = (List.replicate (20 : Nat) (0 : Int))) →\n  (h4 : ((Makoto.Seq.len x0_dst) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int)))))) →\n  (h5 : t0_0 = MakotoPkg.m_sample.T_Order.v_Thin) →\n  (h6 : ∀ w0 : Int, (cr3 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h7 : ((0 : Int) ≤ (Makoto.Seq.len cw3_0)) ∧ (((Makoto.Seq.len cw3_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw3_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw3_0 w0)) ∧ ((Makoto.Seq.get cw3_0 w0) ≤ (255 : Int))))))) →\n  (h8 : (Makoto.Seq.len cw3_0) = (Makoto.Seq.len x0_dst)) →\n  (h9 : match cr3 with | some b0_n => ((((MakotoPkg.m_sample.sf_written x0_dst cw3_0 (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))))) ∧ (MakotoPkg.m_sample.sf_headers cw3_0 (0 : Int) (Makoto.Seq.len x0_src) (MakotoPkg.m_sample.sf_width t0_0))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_src))) → ((Makoto.Seq.get cw3_0 (((0 : Int) + ((b1_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t0_0))) - (1 : Int))) = (Makoto.Seq.get x0_src b1_i)))) | none => ((cw3_0 = x0_dst) ∧ (((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))) > (Makoto.Seq.len cw3_0)))) →\n  (h10 : x1_dst = cw3_0) →\n  (h11 : t1_0 = cr3) →\n  (h12 : x0_selected = t1_0) →\n  (h13 : ∀ w0 : Int, (x0_selected = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  ((((x0_selected = (some (4 : Int))) ∧ ((Makoto.Seq.get x1_dst (0 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (1 : Int)) = (17 : Int))) ∧ ((Makoto.Seq.get x1_dst (2 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (3 : Int)) = (86 : Int))'
+array_plain='∀ (x0_src : List Int) (x0_dst : List Int) (t0_0 : MakotoPkg.m_sample.T_Order) (cr3 : Option Int) (cw3_0 : List Int) (x1_dst : List Int) (t1_0 : Option Int) (x0_selected : Option Int),\n  (h1 : x0_src = ([(17 : Int), (86 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_src) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int)))))) →\n  (h3 : x0_dst = (List.replicate (20 : Nat) (0 : Int))) →\n  (h4 : ((Makoto.Seq.len x0_dst) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int)))))) →\n  (h5 : t0_0 = MakotoPkg.m_sample.T_Order.v_Byte) →\n  (h6 : ∀ w0 : Int, (cr3 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h7 : ((0 : Int) ≤ (Makoto.Seq.len cw3_0)) ∧ (((Makoto.Seq.len cw3_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw3_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw3_0 w0)) ∧ ((Makoto.Seq.get cw3_0 w0) ≤ (255 : Int))))))) →\n  (h8 : (Makoto.Seq.len cw3_0) = (Makoto.Seq.len x0_dst)) →\n  (h9 : match cr3 with | some b0_n => ((((MakotoPkg.m_sample.sf_written x0_dst cw3_0 (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))))) ∧ (MakotoPkg.m_sample.sf_headers cw3_0 (0 : Int) (Makoto.Seq.len x0_src) (MakotoPkg.m_sample.sf_width t0_0))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_src))) → ((Makoto.Seq.get cw3_0 (((0 : Int) + ((b1_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t0_0))) - (1 : Int))) = (Makoto.Seq.get x0_src b1_i)))) | none => ((cw3_0 = x0_dst) ∧ (((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))) > (Makoto.Seq.len cw3_0)))) →\n  (h10 : x1_dst = cw3_0) →\n  (h11 : t1_0 = cr3) →\n  (h12 : x0_selected = t1_0) →\n  (h13 : ∀ w0 : Int, (x0_selected = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  ((x0_selected = (some (2 : Int))) ∧ ((Makoto.Seq.get x1_dst (0 : Int)) = (17 : Int))) ∧ ((Makoto.Seq.get x1_dst (1 : Int)) = (86 : Int))'
+for claim in "$array_fixed" "$array_short" "$array_plain"; do
+    relation "$claim" concrete_encodings
+    mode="archive-replay-v46"
+    test_archive v46-refuses-array 1
+    mode="archive-replay-v47"
+    test_archive encoded-array 0
+    for weights in '[]' '[[1,0]]' '[[0]]' '[[1],[1]]'; do
+        relation "$claim" concrete_encodings "$weights"
+        test_archive array-weights 1
+    done
+    for edit in 's/17 : Int), (86/18 : Int), (86/' 's/x0_selected = t1_0/x0_selected = x0_selected/' 's/none =>/some =>/' 's/(255 : Int)/(256 : Int)/g' 's/(9 : Int))/(8 : Int))/g;s/(86 : Int))/(87 : Int))/g'; do
+        altered=$(printf '%s' "$claim" | sed "$edit")
+        [ "$altered" != "$claim" ]
+        relation "$altered" concrete_encodings
+        test_archive array-byte 1
+    done
+done
+for edit in 's/20 : Nat/17 : Nat/g;s/20 : Int/17 : Int/g' 's/v_Wide/v_Thin/' 's/(18 : Int)/(17 : Int)/' 's/b1_i < (/b1_i ≤ (/' 's/(8 : Int))/(7 : Int))/' 's/+ ((b1_i + (1/+ ((b1_i + (2/' 's/x1_dst (0 : Int)) = (1/x1_dst (0 : Int)) = (0/'; do
+    altered=$(printf '%s' "$array_fixed" | sed "$edit")
+    [ "$altered" != "$array_fixed" ]
+    relation "$altered" concrete_encodings
+    test_archive array-store 1
+done
+for edit in 's/v_Wide => (9/v_Wide => (8/' 's/v_Wide | v_Thin/v_Thin | v_Wide/' 's/256 : Int/16 : Int/' 's/x0_width - (1/x0_width - (2/' 's/x0_stride - (1/x0_stride - (2/' 's/b0_i < x0_count/b0_i ≤ x0_count/' 's/after b4_i/before b4_i/'; do
+    definitions=$(printf '%s' "$array_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$array_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$array_fixed" concrete_encodings
+    test_archive array-specification 1
+done
+echo 'Concrete array headers, payload offsets, aliases and width controls passed.'
+
+
+definitions=$array_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+array_read='∀ (x0_src : List Int) (x0_dst : List Int) (t0_0 : MakotoPkg.m_sample.T_Order) (cr3 : Option Int) (cw3_0 : List Int) (x1_dst : List Int) (t1_0 : Option Int) (x0_selected : Option Int) (x0_raw : List Int) (t2_0 : MakotoPkg.m_sample.T_Order) (cr8 : Option Int) (cw8_0 : List Int) (x1_raw : List Int) (t3_0 : Option Int) (x0_copied : Option Int),\n  (h1 : x0_src = ([(17 : Int), (86 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_src) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int)))))) →\n  (h3 : x0_dst = (List.replicate (20 : Nat) (0 : Int))) →\n  (h4 : ((Makoto.Seq.len x0_dst) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int)))))) →\n  (h5 : t0_0 = MakotoPkg.m_sample.T_Order.v_Wide) →\n  (h6 : ∀ w0 : Int, (cr3 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h7 : ((0 : Int) ≤ (Makoto.Seq.len cw3_0)) ∧ (((Makoto.Seq.len cw3_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw3_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw3_0 w0)) ∧ ((Makoto.Seq.get cw3_0 w0) ≤ (255 : Int))))))) →\n  (h8 : (Makoto.Seq.len cw3_0) = (Makoto.Seq.len x0_dst)) →\n  (h9 : match cr3 with | some b0_n => ((((MakotoPkg.m_sample.sf_written x0_dst cw3_0 (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))))) ∧ (MakotoPkg.m_sample.sf_headers cw3_0 (0 : Int) (Makoto.Seq.len x0_src) (MakotoPkg.m_sample.sf_width t0_0))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_src))) → ((Makoto.Seq.get cw3_0 (((0 : Int) + ((b1_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t0_0))) - (1 : Int))) = (Makoto.Seq.get x0_src b1_i)))) | none => ((cw3_0 = x0_dst) ∧ (((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))) > (Makoto.Seq.len cw3_0)))) →\n  (h10 : x1_dst = cw3_0) →\n  (h11 : t1_0 = cr3) →\n  (h12 : x0_selected = t1_0) →\n  (h13 : ∀ w0 : Int, (x0_selected = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h14 : ((((x0_selected = (some (18 : Int))) ∧ ((Makoto.Seq.get x1_dst (0 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (8 : Int)) = (17 : Int))) ∧ ((Makoto.Seq.get x1_dst (9 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (17 : Int)) = (86 : Int))) →\n  (h15 : x0_raw = (List.replicate (2 : Nat) (0 : Int))) →\n  (h16 : ((Makoto.Seq.len x0_raw) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_raw w0)) ∧ ((Makoto.Seq.get x0_raw w0) ≤ (255 : Int)))))) →\n  (h17 : t2_0 = MakotoPkg.m_sample.T_Order.v_Wide) →\n  (h18 : ∀ w0 : Int, (cr8 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h19 : ((0 : Int) ≤ (Makoto.Seq.len cw8_0)) ∧ (((Makoto.Seq.len cw8_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw8_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw8_0 w0)) ∧ ((Makoto.Seq.get cw8_0 w0) ≤ (255 : Int))))))) →\n  (h20 : (Makoto.Seq.len cw8_0) = (Makoto.Seq.len x0_raw)) →\n  (h21 : match cr8 with | some b0_n => ((((((0 : Int) ≤ b0_n) ∧ ((b0_n ≤ (18 : Int)) ∧ ((18 : Int) ≤ (Makoto.Seq.len x1_dst)))) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len cw8_0) * (MakotoPkg.m_sample.sf_width t2_0))))) ∧ (MakotoPkg.m_sample.sf_headers x1_dst (0 : Int) (Makoto.Seq.len cw8_0) (MakotoPkg.m_sample.sf_width t2_0))) ∧ (∀ b5_i : Int, (((0 : Int) ≤ b5_i) ∧ (b5_i < (Makoto.Seq.len cw8_0))) → ((Makoto.Seq.get cw8_0 b5_i) = (Makoto.Seq.get x1_dst (((0 : Int) + ((b5_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t2_0))) - (1 : Int)))))) | none => ((cw8_0 = x0_raw) ∧ ((((18 : Int) > (Makoto.Seq.len x1_dst)) ∨ (((0 : Int) + ((Makoto.Seq.len cw8_0) * (MakotoPkg.m_sample.sf_width t2_0))) > (18 : Int))) ∨ (¬(MakotoPkg.m_sample.sf_headers x1_dst (0 : Int) (Makoto.Seq.len cw8_0) (MakotoPkg.m_sample.sf_width t2_0)))))) →\n  (h22 : x1_raw = cw8_0) →\n  (h23 : t3_0 = cr8) →\n  (h24 : x0_copied = t3_0) →\n  (h25 : ∀ w0 : Int, (x0_copied = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (x0_copied = (some (18 : Int))) ∧ (x1_raw = x0_src)'
+array_damaged='∀ (x0_src : List Int) (x0_dst : List Int) (t0_0 : MakotoPkg.m_sample.T_Order) (cr3 : Option Int) (cw3_0 : List Int) (x1_dst : List Int) (t1_0 : Option Int) (x0_selected : Option Int) (t6_0 : Int) (x3_out : List Int) (t7_0 : List Int) (x2_raw : List Int) (t8_0 : MakotoPkg.m_sample.T_Order) (cr20 : Option Int) (cw20_0 : List Int) (x3_raw : List Int) (t9_0 : Option Int) (x0_bad : Option Int),\n  (h1 : x0_src = ([(17 : Int), (86 : Int)] : List Int)) →\n  (h2 : ((Makoto.Seq.len x0_src) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int)))))) →\n  (h3 : x0_dst = (List.replicate (20 : Nat) (0 : Int))) →\n  (h4 : ((Makoto.Seq.len x0_dst) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dst w0)) ∧ ((Makoto.Seq.get x0_dst w0) ≤ (255 : Int)))))) →\n  (h5 : t0_0 = MakotoPkg.m_sample.T_Order.v_Thin) →\n  (h6 : ∀ w0 : Int, (cr3 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h7 : ((0 : Int) ≤ (Makoto.Seq.len cw3_0)) ∧ (((Makoto.Seq.len cw3_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw3_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw3_0 w0)) ∧ ((Makoto.Seq.get cw3_0 w0) ≤ (255 : Int))))))) →\n  (h8 : (Makoto.Seq.len cw3_0) = (Makoto.Seq.len x0_dst)) →\n  (h9 : match cr3 with | some b0_n => ((((MakotoPkg.m_sample.sf_written x0_dst cw3_0 (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))))) ∧ (MakotoPkg.m_sample.sf_headers cw3_0 (0 : Int) (Makoto.Seq.len x0_src) (MakotoPkg.m_sample.sf_width t0_0))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_src))) → ((Makoto.Seq.get cw3_0 (((0 : Int) + ((b1_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t0_0))) - (1 : Int))) = (Makoto.Seq.get x0_src b1_i)))) | none => ((cw3_0 = x0_dst) ∧ (((0 : Int) + ((Makoto.Seq.len x0_src) * (MakotoPkg.m_sample.sf_width t0_0))) > (Makoto.Seq.len cw3_0)))) →\n  (h10 : x1_dst = cw3_0) →\n  (h11 : t1_0 = cr3) →\n  (h12 : x0_selected = t1_0) →\n  (h13 : ∀ w0 : Int, (x0_selected = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h14 : ((((x0_selected = (some (4 : Int))) ∧ ((Makoto.Seq.get x1_dst (0 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (1 : Int)) = (17 : Int))) ∧ ((Makoto.Seq.get x1_dst (2 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x1_dst (3 : Int)) = (86 : Int))) →\n  (h15 : t6_0 = (2 : Int)) →\n  (h16 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h17 : t6_0 < (Makoto.Seq.len x1_dst)) →\n  (h18 : x3_out = (Makoto.Seq.update x1_dst t6_0 (2 : Int))) →\n  (h19 : ((Makoto.Seq.len x3_out) = (20 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (20 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x3_out w0)) ∧ ((Makoto.Seq.get x3_out w0) ≤ (255 : Int)))))) →\n  (h20 : t7_0 = ([(55 : Int), (66 : Int)] : List Int)) →\n  (h21 : ((Makoto.Seq.len t7_0) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get t7_0 w0)) ∧ ((Makoto.Seq.get t7_0 w0) ≤ (255 : Int)))))) →\n  (h22 : x2_raw = t7_0) →\n  (h23 : ((Makoto.Seq.len x2_raw) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_raw w0)) ∧ ((Makoto.Seq.get x2_raw w0) ≤ (255 : Int)))))) →\n  (h24 : t8_0 = MakotoPkg.m_sample.T_Order.v_Thin) →\n  (h25 : ∀ w0 : Int, (cr20 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h26 : ((0 : Int) ≤ (Makoto.Seq.len cw20_0)) ∧ (((Makoto.Seq.len cw20_0) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw20_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw20_0 w0)) ∧ ((Makoto.Seq.get cw20_0 w0) ≤ (255 : Int))))))) →\n  (h27 : (Makoto.Seq.len cw20_0) = (Makoto.Seq.len x2_raw)) →\n  (h28 : match cr20 with | some b0_n => ((((((0 : Int) ≤ b0_n) ∧ ((b0_n ≤ (4 : Int)) ∧ ((4 : Int) ≤ (Makoto.Seq.len x3_out)))) ∧ (b0_n = ((0 : Int) + ((Makoto.Seq.len cw20_0) * (MakotoPkg.m_sample.sf_width t8_0))))) ∧ (MakotoPkg.m_sample.sf_headers x3_out (0 : Int) (Makoto.Seq.len cw20_0) (MakotoPkg.m_sample.sf_width t8_0))) ∧ (∀ b5_i : Int, (((0 : Int) ≤ b5_i) ∧ (b5_i < (Makoto.Seq.len cw20_0))) → ((Makoto.Seq.get cw20_0 b5_i) = (Makoto.Seq.get x3_out (((0 : Int) + ((b5_i + (1 : Int)) * (MakotoPkg.m_sample.sf_width t8_0))) - (1 : Int)))))) | none => ((cw20_0 = x2_raw) ∧ ((((4 : Int) > (Makoto.Seq.len x3_out)) ∨ (((0 : Int) + ((Makoto.Seq.len cw20_0) * (MakotoPkg.m_sample.sf_width t8_0))) > (4 : Int))) ∨ (¬(MakotoPkg.m_sample.sf_headers x3_out (0 : Int) (Makoto.Seq.len cw20_0) (MakotoPkg.m_sample.sf_width t8_0)))))) →\n  (h29 : x3_raw = cw20_0) →\n  (h30 : t9_0 = cr20) →\n  (h31 : x0_bad = t9_0) →\n  (h32 : ∀ w0 : Int, (x0_bad = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (x0_bad = (none : Option Int)) ∧ (x3_raw = ([(55 : Int), (66 : Int)] : List Int))'
+for claim in "$array_read" "$array_damaged"; do
+    relation "$claim" concrete_encodings
+    mode="archive-replay-v47"
+    test_archive v47-refuses-array-read 1
+    mode="archive-replay-v48"
+    test_archive decoded-array 0
+    for weights in '[]' '[[1,0]]' '[[0]]' '[[1],[1]]'; do
+        relation "$claim" concrete_encodings "$weights"
+        test_archive decoded-array-weights 1
+    done
+    for edit in 's/b5_i < (/b5_i ≤ (/' 's/b5_i + (1/b5_i + (2/' 's/sf_headers/sf_missing/' 's/b1_i + (1/b1_i + (2/'; do
+        altered=$(printf '%s' "$claim" | sed "$edit")
+        [ "$altered" != "$claim" ]
+        relation "$altered" concrete_encodings
+        test_archive array-reader-terms 1
+    done
+done
+for edit in 's/x1_raw = x0_src/x1_raw = x0_dst/' 's/t2_0 = MakotoPkg.m_sample.T_Order.v_Wide/t2_0 = MakotoPkg.m_sample.T_Order.v_Thin/' 's/18 : Int/17 : Int/g' 's/x0_raw = (List.replicate (2/x0_raw = (List.replicate (1/;s/len x0_raw) = (2/len x0_raw) = (1/'; do
+    altered=$(printf '%s' "$array_read" | sed "$edit")
+    [ "$altered" != "$array_read" ]
+    relation "$altered" concrete_encodings
+    test_archive array-reader-length 1
+done
+for edit in 's/t6_0 (2 : Int)/t6_0 (1 : Int)/' 's/t6_0 = (2/t6_0 = (3/' 's/x3_raw = (\[(55/x3_raw = ([(56/' 's/(none : Option Int)/(some (4 : Int))/' 's/x2_raw = t7_0/x2_raw = x0_src/'; do
+    altered=$(printf '%s' "$array_damaged" | sed "$edit")
+    [ "$altered" != "$array_damaged" ]
+    relation "$altered" concrete_encodings
+    test_archive array-damaged 1
+done
+echo 'Array reads, matching layouts, header corruption and preserved output checked.'
+
+
+sample_defs='namespace MakotoPkg
+
+def m_code.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_code.sf_word_width (x0_width : Int) : Prop :=
+  (((x0_width = (1 : Int)) ∨ (x0_width = (2 : Int))) ∨ (x0_width = (4 : Int))) ∨ (x0_width = (8 : Int))
+
+def m_code.sf_capacity (x0_radix : Int) (x0_n : Int) : Int :=
+  if g0 : (x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int)) then (if c1 : x0_n = (0 : Int) then (1 : Int) else (x0_radix * (MakotoPkg.m_code.sf_capacity x0_radix (x0_n - (1 : Int))))) else (0 : Int)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_code.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_code.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_code.sf_signed_word (x0_bits : Int) (x0_width : Int) : Int :=
+  if x0_bits < (if x0_width = (1 : Int) then (128 : Int) else (if x0_width = (2 : Int) then (32768 : Int) else (if x0_width = (4 : Int) then (2147483648 : Int) else (9223372036854775808 : Int)))) then x0_bits else (x0_bits - ((2 : Int) * (if x0_width = (1 : Int) then (128 : Int) else (if x0_width = (2 : Int) then (32768 : Int) else (if x0_width = (4 : Int) then (2147483648 : Int) else (9223372036854775808 : Int))))))
+
+end MakotoPkg
+'
+definitions=$sample_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+sample_signed='∀ (x0_number : Int) (x0_data : List Int) (cr8 : Option Int) (cw8_0 : List Int) (x1_data : List Int) (x0_count : Option Int),\n  (h1 : x0_number = (-32768 : Int)) →\n  (h2 : x0_data = (List.replicate (20 : Nat) (16 : Int))) →\n  (h3 : (Makoto.Seq.len cw8_0) = (Makoto.Seq.len x0_data)) →\n  (h4 : match cr8 with | some b0_end => ((((MakotoPkg.m_code.sf_wrote x0_data cw8_0 (1 : Int) b0_end) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ (b0_end = ((1 : Int) + (2 : Int)))) ∧ ((MakotoPkg.m_code.sf_signed_word (MakotoPkg.m_code.sf_le_value cw8_0 (1 : Int) (2 : Int)) (2 : Int)) = x0_number)) | none => ((cw8_0 = x0_data) ∧ ((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ (((1 : Int) + (2 : Int)) > (Makoto.Seq.len cw8_0))) ∨ (((2 : Int) * x0_number) < ((0 : Int) - (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int))))) ∨ (((2 : Int) * x0_number) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))))) →\n  (h5 : x1_data = cw8_0) →\n  (h6 : x0_count = cr8) →\n  (h7 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw8_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw8_0 w0)) ∧ ((Makoto.Seq.get cw8_0 w0) ≤ (255 : Int))))) →\n  ((x0_count = (some (3 : Int))) ∧ ((Makoto.Seq.get x1_data (1 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x1_data (2 : Int)) = (128 : Int))'
+sample_plain='∀ (x0_number : Int) (x0_data : List Int) (cr8 : Option Int) (cw8_0 : List Int) (x1_data : List Int) (x0_count : Option Int),\n  (h1 : x0_number = (65535 : Int)) →\n  (h2 : x0_data = (List.replicate (20 : Nat) (16 : Int))) →\n  (h3 : (Makoto.Seq.len cw8_0) = (Makoto.Seq.len x0_data)) →\n  (h4 : match cr8 with | some b0_end => (((((MakotoPkg.m_code.sf_wrote x0_data cw8_0 (1 : Int) b0_end) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ (b0_end = ((1 : Int) + (2 : Int)))) ∧ ((MakotoPkg.m_code.sf_le_value cw8_0 (1 : Int) (2 : Int)) = x0_number)) ∧ (x0_number < (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))) | none => ((cw8_0 = x0_data) ∧ (((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ (((1 : Int) + (2 : Int)) > (Makoto.Seq.len cw8_0))) ∨ (x0_number ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))))) →\n  (h5 : x1_data = cw8_0) →\n  (h6 : x0_count = cr8) →\n  (h7 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw8_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw8_0 w0)) ∧ ((Makoto.Seq.get cw8_0 w0) ≤ (255 : Int))))) →\n  ((((Makoto.Seq.get x1_data (0 : Int)) = (16 : Int)) ∧ ((Makoto.Seq.get x1_data (1 : Int)) = (255 : Int))) ∧ ((Makoto.Seq.get x1_data (2 : Int)) = (255 : Int))) ∧ ((Makoto.Seq.get x1_data (4 : Int)) = (16 : Int))'
+sample_wide='∀ (x0_number : Int) (x0_data : List Int) (cr8 : Option Int) (cw8_0 : List Int) (x1_data : List Int) (x0_count : Option Int),\n  (h1 : x0_number = (9223372036854775808 : Int)) →\n  (h2 : x0_data = (List.replicate (20 : Nat) (16 : Int))) →\n  (h3 : (Makoto.Seq.len cw8_0) = (Makoto.Seq.len x0_data)) →\n  (h4 : match cr8 with | some b0_end => ((((MakotoPkg.m_code.sf_wrote x0_data cw8_0 (1 : Int) b0_end) ∧ (b0_end = ((1 : Int) + (16 : Int)))) ∧ ((MakotoPkg.m_code.sf_le_value cw8_0 (1 : Int) (8 : Int)) = x0_number)) ∧ ((MakotoPkg.m_code.sf_le_value cw8_0 ((1 : Int) + (8 : Int)) (8 : Int)) = (0 : Int))) | none => ((cw8_0 = x0_data) ∧ (((1 : Int) + (16 : Int)) > (Makoto.Seq.len cw8_0)))) →\n  (h5 : x1_data = cw8_0) →\n  (h6 : x0_count = cr8) →\n  (h7 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw8_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw8_0 w0)) ∧ ((Makoto.Seq.get cw8_0 w0) ≤ (255 : Int))))) →\n  ((Makoto.Seq.get x1_data (8 : Int)) = (128 : Int)) ∧ ((Makoto.Seq.get x1_data (9 : Int)) = (0 : Int))'
+sample_parts='["concrete_encodings","concrete_encodings","concrete_encodings"]'
+sample_rows='[[1],[1],[1]]'
+component_slot "$sample_signed" "$sample_parts" "$sample_rows"
+test_archive v48-refuses-signed-observation 1
+mode="archive-replay-v49"
+test_archive signed-observation 0
+for weights in '[[1]]' '[[1],[1],[1],[1]]' '[[1],[0],[1]]' '[[1],[1,0],[1]]'; do
+    component_slot "$sample_signed" "$sample_parts" "$weights"
+    test_archive signed-observation-rows 1
+done
+for parts in '["concrete_encodings","concrete_encodings"]' '["concrete_encodings","bounds","concrete_encodings"]'; do
+    component_slot "$sample_signed" "$parts" "$sample_rows"
+    test_archive signed-observation-parts 1
+done
+for change in 's/(128 : Int)/(127 : Int)/' 's/(some (3 : Int))/(some (4 : Int))/' 's/-32768/-32769/' 's/x0_count = cr8/x0_count = x0_count/' 's/x1_data = cw8_0/x1_data = x0_data/' 's/h7 :/h6 :/'; do
+    bad=$(printf '%s' "$sample_signed" | sed "$change")
+    [ "$bad" != "$sample_signed" ]
+    component_slot "$bad" "$sample_parts" "$sample_rows"
+    test_archive signed-observation-premise 1
+done
+relation "$sample_signed" grounded
+test_archive endpoint-requires-components 1
+for claim in "$sample_plain" "$sample_wide"; do
+    relation "$claim" grounded
+    mode="archive-replay-v48"
+    test_archive v48-refuses-byte-observation 1
+    mode="archive-replay-v49"
+    test_archive byte-observation 0
+    for weights in '[[1,0]]' '[[0]]' '[[1],[1]]'; do
+        relation "$claim" grounded "$weights"
+        test_archive byte-observation-rows 1
+    done
+done
+for change in 's/(16 : Int))$/(17 : Int))/' 's/65535/65536/' 's/(255 : Int))) ∧ ((Makoto.Seq.get x1_data/(254 : Int))) ∧ ((Makoto.Seq.get x1_data/'; do
+    bad=$(printf '%s' "$sample_plain" | sed "$change")
+    [ "$bad" != "$sample_plain" ]
+    relation "$bad" grounded
+    test_archive byte-observation-claim 1
+done
+bad=$(printf '%s' "$sample_wide" | sed 's/(128 : Int)/(129 : Int)/')
+relation "$bad" grounded
+test_archive wide-byte-observation 1
+for change in 's/((256 : Int) \*/((255 : Int) */' 's/then (128 : Int)/then (129 : Int)/' 's/b4_i ≥ x0_next/b4_i > x0_next/'; do
+    definitions=$(printf '%s' "$sample_defs" | sed "$change";printf x)
+    definitions=${definitions%x}
+    [ "$definitions" != "$sample_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    component_slot "$sample_signed" "$sample_parts" "$sample_rows"
+    test_archive signed-observation-schema 1
+done
+echo 'Scalar byte observations, endpoint conjunctions and component refusals passed.'
+
+fold_defs='namespace MakotoPkg
+
+def m_stream.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(3 : Int), (10 : Int), (17 : Int), (24 : Int), (31 : Int), (38 : Int), (45 : Int), (52 : Int), (59 : Int), (66 : Int), (73 : Int), (80 : Int), (87 : Int), (94 : Int), (101 : Int), (108 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_stream.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_stream.sf_nibble (MakotoPkg.m_stream.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_stream.sf_continued (x0_previous : Int) (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int (((((0 : Int) ≤ x0_previous) ∧ (x0_previous ≤ (18446744073709551615 : Int))) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then x0_previous else (MakotoPkg.m_stream.sf_step (MakotoPkg.m_stream.sf_continued x0_previous x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+
+def m_stream.sf_sequence (x0_data : List Int) (x0_n : Int) : List Int :=
+  if x0_n > (0 : Int) then (MakotoPkg.m_stream.sf_sequence x0_data (x0_n - (1 : Int))) else x0_data
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_stream.sf_apply (x0_data : List Int) (x0_seq : List Int) (x0_n : Int) : List Int :=
+  if x0_n > (0 : Int) then (MakotoPkg.m_stream.sf_apply x0_seq x0_data (x0_n - (1 : Int))) else x0_data
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$fold_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+fold_list='∀ (x0_data : List Int) (x0_seq : List Int),\n  (h1 : ((Makoto.Seq.len x0_data) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int)))))) →\n  (h2 : ((Makoto.Seq.len x0_seq) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_seq w0)) ∧ ((Makoto.Seq.get x0_seq w0) ≤ (255 : Int)))))) →\n  ((Makoto.Seq.len ([((Makoto.Seq.get x0_data (0 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (0 : Int))) % (16 : Int), ((Makoto.Seq.get x0_data (1 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (1 : Int))) % (16 : Int)] : List Int)) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get ([((Makoto.Seq.get x0_data (0 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (0 : Int))) % (16 : Int), ((Makoto.Seq.get x0_data (1 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (1 : Int))) % (16 : Int)] : List Int) w0)) ∧ ((Makoto.Seq.get ([((Makoto.Seq.get x0_data (0 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (0 : Int))) % (16 : Int), ((Makoto.Seq.get x0_data (1 : Int)) + (Makoto.Seq.get (MakotoPkg.m_stream.sf_apply x0_data (MakotoPkg.m_stream.sf_sequence x0_seq (2 : Int)) (2 : Int)) (1 : Int))) % (16 : Int)] : List Int) w0) ≤ (15 : Int)))))'
+fold_entry='∀ (x0_previous : Int) (x0_data : List Int) (x0_start : Int) (x0_crc : Int) (x0_i : Int),\n  (h1 : ((0 : Int) ≤ x0_previous) ∧ (x0_previous ≤ (18446744073709551615 : Int))) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  (h3 : (0 : Int) ≤ x0_start) →\n  (h4 : x0_start ≤ (Makoto.Seq.len x0_data)) →\n  (h5 : x0_crc = x0_previous) →\n  (h6 : x0_i = x0_start) →\n  x0_crc = (MakotoPkg.m_stream.sf_continued x0_previous x0_data x0_start x0_i)'
+fold_round='∀ (x0_state : Int) (x0_byte : Int) (x0_final : Int) (x0_bytes : List Int) (x0_i : Int) (x0_at : Int) (x0_n : Int) (x0_seed : Int) (x0_table : List Int) (x0_input : Int) (x0_mask : Int) (x0_top : Int) (x0_entry : Int) (x0_word : Int) (x1_mask : Int) (x1_top : Int) (x1_entry : Int) (x1_word : Int) (x0_result : Int),\n  (h1 : x0_table = ([(3 : Int), (10 : Int), (17 : Int), (24 : Int), (31 : Int), (38 : Int), (45 : Int), (52 : Int), (59 : Int), (66 : Int), (73 : Int), (80 : Int), (87 : Int), (94 : Int), (101 : Int), (108 : Int)] : List Int)) →\n  (h2 : x0_input = (Makoto.bxor (64 : Nat) false x0_state x0_byte)) →\n  (h3 : x0_mask = (Makoto.band (64 : Nat) false x0_input (15 : Int))) →\n  (h4 : x0_top = (x0_input / (16 : Int))) →\n  (h5 : x0_entry = (Makoto.Seq.get x0_table x0_mask)) →\n  (h6 : x0_word = (Makoto.bxor (64 : Nat) false x0_top x0_entry)) →\n  (h7 : x1_mask = (Makoto.band (64 : Nat) false x0_word (15 : Int))) →\n  (h8 : x1_top = (x0_word / (16 : Int))) →\n  (h9 : x1_entry = (Makoto.Seq.get x0_table x1_mask)) →\n  (h10 : x1_word = (Makoto.bxor (64 : Nat) false x1_top x1_entry)) →\n  (h11 : x0_state = ((18446744073709551615 : Int) - x0_seed)) →\n  (h12 : x0_final = ((18446744073709551615 : Int) - x1_word)) →\n  x0_final = (MakotoPkg.m_stream.sf_step x0_seed x0_byte)'
+for claim in "$fold_list" "$fold_entry"; do
+    relation "$claim" recursive '[[1],[1]]'
+    mode="archive-replay-v49"
+    test_archive v49-refuses-recursive-pair 1
+    mode="archive-replay-v50"
+    test_archive recursive-pair 0
+    for weights in '[]' '[[1]]' '[[1],[1],[1]]' '[[0],[1]]' '[[1],[0]]' '[[1,0],[1]]'; do
+        relation "$claim" recursive "$weights"
+        test_archive recursive-pair-rows 1
+    done
+done
+relation "$fold_round" recursive
+mode="archive-replay-v49"
+test_archive v49-refuses-two-rounds 1
+mode="archive-replay-v50"
+test_archive two-rounds 0
+relation "$fold_round" recursive '[[1],[1]]'
+test_archive two-rounds-extra 1
+for change in 's/(15 : Int)/(14 : Int)/' 's/% (16 : Int)/% (0 : Int)/g' 's/(x0_seq : List Int)/(x0_seq : Int)/'; do
+    bad=$(printf '%s' "$fold_list" | sed "$change")
+    [ "$bad" != "$fold_list" ]
+    relation "$bad" recursive '[[1],[1]]'
+    test_archive recursive-list-range 1
+done
+for change in 's/x0_crc = x0_previous/x0_crc = x0_start/' 's/x0_i = x0_start/x0_i = x0_previous/' 's/≤ (255 : Int)/≤ (256 : Int)/'; do
+    bad=$(printf '%s' "$fold_entry" | sed "$change")
+    [ "$bad" != "$fold_entry" ]
+    relation "$bad" recursive '[[1],[1]]'
+    test_archive recursive-entry-domain 1
+done
+for change in 's/16 : Int/15 : Int/' 's/x0_input \/ (16/x0_state \/ (16/' 's/(64 : Nat)/(32 : Nat)/'; do
+    bad=$(printf '%s' "$fold_round" | sed "$change")
+    [ "$bad" != "$fold_round" ]
+    relation "$bad" recursive
+    test_archive folded-lookup 1
+done
+definitions=$(printf '%s' "$fold_defs" | sed 's/then x0_previous/then x0_start/'; printf x)
+definitions=${definitions%x}
+defs=$(printf '%s' "$definitions" | tagged definitions)
+relation "$fold_entry" recursive '[[1],[1]]'
+test_archive wrong-fold-entry 1
+echo 'Recursive list ranges, guarded entry and lookup equations checked.'
+
+joint_defs='namespace MakotoPkg
+
+structure m_writer.T_State where
+  f_pos : Int
+  f_bad : Bool
+deriving DecidableEq
+
+def m_writer.sf_span (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+inductive m_test.T_Kind where
+  | v_Short | v_Long
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_test.T_Kind := ⟨MakotoPkg.m_test.T_Kind.v_Short⟩
+
+structure m_test.T_Meta where
+  f_layout : MakotoPkg.m_test.T_Kind
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+structure m_test.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_test.T_Kind
+deriving DecidableEq
+
+def m_test.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  (Makoto.Seq.len x0_schema) = (16 : Int)
+
+def m_test.sf_declared (x0_data : List Int) : MakotoPkg.m_test.T_Kind :=
+  MakotoPkg.m_test.T_Kind.v_Long
+
+def m_test.sf_offset (x0_layout : MakotoPkg.m_test.T_Kind) (x0_alignment : Int) : Int :=
+  x0_alignment
+
+def m_test.sf_word (x0_data : List Int) (x0_pos : Int) (x0_n : Int) : Int :=
+  Makoto.Seq.get x0_data x0_pos
+
+def m_test.sf_checksum (x0_data : List Int) (x0_a : Int) (x0_b : Int) : Int :=
+  Makoto.Seq.get x0_data (0 : Int)
+
+def m_test.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_test.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_test.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_test.sf_padded x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_test.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_test.sf_checksum x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) x0_used))))
+
+inductive m_codec.T_Tag where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_codec.T_Tag := ⟨MakotoPkg.m_codec.T_Tag.v_Fixed⟩
+
+structure m_codec.T_Header where
+  f_layout : MakotoPkg.m_codec.T_Tag
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+def m_codec.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_codec.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_codec.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_codec.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_codec.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_codec.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_codec.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_codec.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_codec.sf_declared (x0_data : List Int) : MakotoPkg.m_codec.T_Tag :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_codec.T_Tag.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_codec.T_Tag.v_Compact else MakotoPkg.m_codec.T_Tag.v_Fixed)
+
+def m_writer.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_writer.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$joint_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+joint_byte='∀ (x0_a : MakotoPkg.m_writer.T_State) (x0_b : MakotoPkg.m_writer.T_State) (x1_b : MakotoPkg.m_writer.T_State) (x0_s : List Int) (x0_t : List Int) (x1_t : List Int) (x0_ok : Bool) (x0_at : Int) (x0_other : Int) (x0_read : Option Int) (x0_dup : Option Int) (x0_res : Option Int),\n  (h1 : x0_at = x0_a.f_pos) →\n  (h2 : x1_t = x0_t) →\n  (h3 : x1_b = x0_b) →\n  (h4 : x0_dup = x0_read) →\n  (h5 : x0_res = x0_dup) →\n  (h6 : match x0_read with | some b1_n => (((MakotoPkg.m_writer.sf_span x0_s x0_t x0_at b1_n) ∧ (b1_n = (x0_at + (1 : Int)))) ∧ ((Makoto.Seq.get x0_t x0_at) = (if x0_ok = true then (1 : Int) else (0 : Int)))) | none => ((x0_t = x0_s) ∧ (x0_at ≥ (Makoto.Seq.len x0_t)))) →\n  (h7 : match x0_res with | some b2_i => ((x0_b.f_pos = b2_i) ∧ ((x0_b.f_bad = true) ↔ (x0_a.f_bad = true))) | none => ((x0_b.f_bad = true) ∧ (x0_b.f_pos = x0_at))) →\n  (¬(x1_b.f_bad = true)) → ((x1_b.f_pos = (x0_a.f_pos + (1 : Int))) ∧ ((Makoto.Seq.get x1_t x0_a.f_pos) = (if x0_ok = true then (1 : Int) else (0 : Int))))'
+joint_empty='∀ (x0_in : List Int) (x0_key : List Int) (x0_n : Int) (x0_a : Int) (x0_h : MakotoPkg.m_test.T_Meta) (x0_tmp : MakotoPkg.m_test.T_Meta) (x0_head : MakotoPkg.m_test.T_Meta) (x0_call : Option MakotoPkg.m_test.T_Meta) (x0_copy : Option MakotoPkg.m_test.T_Meta) (x0_tag : MakotoPkg.m_test.T_Kind) (x0_pos : Int) (x0_start : Int) (x0_i : Int) (x0_value : Int) (x0_obj : MakotoPkg.m_test.T_View) (x0_ret : Option MakotoPkg.m_test.T_View),\n  (h1 : match x0_call with | some b0_h => (((((((Makoto.Seq.len x0_key) = (16 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_metadata x0_in x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b0_h.f_size = (MakotoPkg.m_test.sf_word x0_in (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_test.sf_word x0_in (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_test.sf_metadata x0_in x0_key))) →\n  (h2 : x0_copy = x0_call) →\n  (h3 : (Option.isSome x0_copy) = false) →\n  (h4 : x0_ret = (none : Option MakotoPkg.m_test.T_View)) →\n  match x0_ret with | some b2_f => (((((((((40 : Int) ≤ b2_f.f_start) ∧ (b2_f.f_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ ((x0_n - b2_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a)) ∧ (b2_f.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b2_f.f_start = (MakotoPkg.m_test.sf_offset b2_f.f_layout x0_a))) | none => (¬(MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a))'
+joint_bad='∀ (x0_in : List Int) (x0_key : List Int) (x0_n : Int) (x0_a : Int) (x0_h : MakotoPkg.m_test.T_Meta) (x0_tmp : MakotoPkg.m_test.T_Meta) (x0_head : MakotoPkg.m_test.T_Meta) (x0_call : Option MakotoPkg.m_test.T_Meta) (x0_copy : Option MakotoPkg.m_test.T_Meta) (x0_tag : MakotoPkg.m_test.T_Kind) (x0_pos : Int) (x0_start : Int) (x0_i : Int) (x0_value : Int) (x0_obj : MakotoPkg.m_test.T_View) (x0_ret : Option MakotoPkg.m_test.T_View),\n  (h1 : match x0_call with | some b0_h => (((((((Makoto.Seq.len x0_key) = (16 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_metadata x0_in x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b0_h.f_size = (MakotoPkg.m_test.sf_word x0_in (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_test.sf_word x0_in (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_test.sf_metadata x0_in x0_key))) →\n  (h2 : x0_copy = x0_call) →\n  (h3 : (Option.isSome x0_copy) = true) →\n  (h4 : ((Option.isSome x0_copy) = true) → (x0_copy = (some x0_h))) →\n  (h5 : ((Option.isSome x0_copy) = true) → (x0_tmp = x0_h)) →\n  (h6 : x0_head = x0_tmp) →\n  (h7 : x0_tag = x0_head.f_layout) →\n  (h8 : x0_pos = (MakotoPkg.m_test.sf_offset x0_tag x0_a)) →\n  (h9 : x0_start = x0_pos) →\n  (h10 : x0_value = (MakotoPkg.m_test.sf_checksum x0_in x0_start x0_n)) →\n  (h11 : x0_value ≠ x0_head.f_checksum) →\n  (h12 : x0_ret = (none : Option MakotoPkg.m_test.T_View)) →\n  match x0_ret with | some b2_f => (((((((((40 : Int) ≤ b2_f.f_start) ∧ (b2_f.f_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ ((x0_n - b2_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a)) ∧ (b2_f.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b2_f.f_start = (MakotoPkg.m_test.sf_offset b2_f.f_layout x0_a))) | none => (¬(MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a))'
+joint_wrapper='∀ (x0_s : List Int) (x0_key : List Int) (x0_max : Int) (x0_n : Int) (x0_i : Int) (x0_j : Int) (x0_p : Int) (x0_q : Int) (x0_result : Option MakotoPkg.m_codec.T_Header) (x0_prev : Option MakotoPkg.m_codec.T_Header),\n  (h1 : match x0_prev with | some b0_h => (((((MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key (67108864 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (b0_h.f_layout = (MakotoPkg.m_codec.sf_declared x0_s))) ∧ (b0_h.f_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key (67108864 : Int)))) →\n  (h2 : x0_result = x0_prev) →\n  match x0_result with | some b0_h => (((((((((((((((Makoto.Seq.len x0_s) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ ((Makoto.Seq.get x0_s (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_s (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_s (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_s (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_s (4 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x0_s (22 : Int)) = (0 : Int))) ∧ (∀ b3_i : Int, (((0 : Int) ≤ b3_i) ∧ (b3_i < (16 : Int))) → ((Makoto.Seq.get x0_s ((6 : Int) + b3_i)) = (Makoto.Seq.get x0_key b3_i)))) ∧ (MakotoPkg.m_codec.sf_metadata x0_s x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_codec.sf_declared x0_s))) ∧ (b0_h.f_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_codec.sf_metadata x0_s x0_key))'
+joint_width='∀ (x0_before : Int) (x0_index : Int) (x1_index : Int),\n  (h1 : ((0 : Int) ≤ x0_before) ∧ (x0_before ≤ (18446744073709551615 : Int))) →\n  (h2 : (1 : Int) ≤ x0_index) →\n  (h3 : (MakotoPkg.m_writer.sf_groups x0_before) ≤ ((11 : Int) - x0_index)) →\n  (h4 : x0_before ≥ (128 : Int)) →\n  (h5 : x1_index = (x0_index + (1 : Int))) →\n  ((1 : Int) ≤ x1_index) ∧ (x1_index ≤ (10 : Int))'
+relation "$joint_byte" relational
+test_archive v50-refuses-joint 1
+mode="archive-replay-v51"
+test_archive writer-joint 0
+for change in 's/x0_res = x0_dup/x0_res = x0_res/' 's/x0_b.f_pos = b2_i/x0_b.f_pos = x0_other/' 's/x1_t x0_a.f_pos/x1_t x1_b.f_pos/' 's/b2_i/x0_other/g' 's/x0_b.f_bad = true/x0_b.f_bad = false/g'; do
+    bad=$(printf '%s' "$joint_byte" | sed "$change")
+    [ "$bad" != "$joint_byte" ]
+    relation "$bad" relational
+    test_archive broken-writer-joint 1
+done
+for claim in "$joint_empty" "$joint_bad" "$joint_wrapper"; do
+    method='["relational"]'
+    other='["frame_return"]'
+    if [ "$claim" = "$joint_bad" ]; then method='["frame_return"]'; other='["relational"]'; fi
+    component_slot "$claim" "$method"
+    mode="archive-replay-v50"
+    test_archive v50-refuses-header-component 1
+    mode="archive-replay-v51"
+    test_archive header-component 0
+    component_slot "$claim" "$other"
+    test_archive wrong-header-selector 1
+    component_slot "$claim" "$method" '[[1],[1]]'
+    test_archive extra-header-row 1
+    component_slot "$claim" '["relational","frame_return"]' '[[1],[1]]'
+    test_archive mixed-header-methods 1
+done
+bad=$(printf '%s' "$joint_empty" | sed 's/(Option.isSome x0_copy) = false/(Option.isSome x0_copy) = true/')
+component_slot "$bad" '["relational"]'
+test_archive false-early-refusal 1
+bad=$(printf '%s' "$joint_bad" | sed 's/x0_value ≠ x0_head.f_checksum/x0_value = x0_head.f_checksum/')
+component_slot "$bad" '["frame_return"]'
+test_archive matching-checksum-refusal 1
+bad=$(printf '%s' "$joint_wrapper" | sed 's/x0_result = x0_prev/x0_result = x0_result/')
+component_slot "$bad" '["relational"]'
+test_archive unrelated-header 1
+ordered_parts='["bounds","bounded_words"]'
+component_slot "$joint_width" "$ordered_parts" '[[1],[1]]'
+mode="archive-replay-v50"
+test_archive v50-refuses-width-components 1
+mode="archive-replay-v51"
+test_archive width-components 0
+component_slot "$joint_width" '["bounded_words","bounds"]' '[[1],[1]]'
+test_archive reversed-width-components 1
+component_slot "$joint_width" "$ordered_parts" '[[1]]'
+test_archive missing-width-component 1
+bad=$(printf '%s' "$joint_width" | sed 's/(10 : Int)/(9 : Int)/')
+component_slot "$bad" "$ordered_parts" '[[1],[1]]'
+test_archive false-width-upper 1
+echo 'Writer cursor, header return and ordered component replay checked.'
+
+frame_defs='namespace MakotoPkg
+
+def m_sample.sf_range (x0_before : List Int) (x0_after : List Int) (x0_low : Int) (x0_high : Int) : Prop :=
+  ((((0 : Int) ≤ x0_low) ∧ ((x0_low ≤ x0_high) ∧ (x0_high ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b7_k : Int, (((0 : Int) ≤ b7_k) ∧ (b7_k < (Makoto.Seq.len x0_before))) → (((b7_k < x0_low) ∨ (b7_k ≥ x0_high)) → ((Makoto.Seq.get x0_after b7_k) = (Makoto.Seq.get x0_before b7_k))))
+
+structure m_sample.T_Book where
+  f_count : Int
+  f_begin : Int
+  f_limit : Int
+  f_ok : Bool
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$frame_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+frame_record='∀ (x0_initial : MakotoPkg.m_sample.T_Book) (x1_result : MakotoPkg.m_sample.T_Book) (x2_result : MakotoPkg.m_sample.T_Book) (x0_flag : Bool),\n  (h1 : (x0_flag = true) → (x1_result = ({ x0_initial with f_ok := false }))) →\n  (h2 : (x0_flag = true) → (x2_result = x1_result)) →\n  (h3 : x0_flag = true) →\n  ((x2_result.f_count = x0_initial.f_count) ∧ (x2_result.f_begin = x0_initial.f_begin)) ∧ (x2_result.f_limit = x0_initial.f_limit)'
+frame_start='∀ (x0_data : List Int) (x0_at : Int) (x0_n : Int),\n  (h1 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (Makoto.Seq.len x0_data))) →\n  (h2 : x0_n = (0 : Int)) →\n  MakotoPkg.m_sample.sf_range x0_data x0_data x0_at (x0_at + x0_n)'
+frame_suffix='∀ (x0_data : List Int) (x1_data : List Int) (x0_n : Int),\n  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (Makoto.Seq.len x0_data))) →\n  (h2 : (Makoto.Seq.len x0_data) = (Makoto.Seq.len x1_data)) →\n  (h3 : ∀ b2_i : Int, ((x0_n ≤ b2_i) ∧ (b2_i < (Makoto.Seq.len x1_data))) → ((Makoto.Seq.get x1_data b2_i) = (Makoto.Seq.get x0_data b2_i))) →\n  MakotoPkg.m_sample.sf_range x0_data x1_data (0 : Int) x0_n'
+fields_rows='[[1],[1],[1]]'
+start_rows='[[1],[1],[1],[1],[1]]'
+suffix_rows='[[1],[1],[1],[1],[1],[1]]'
+for claim in "$frame_record" "$frame_start" "$frame_suffix"; do
+    weights=$fields_rows
+    if [ "$claim" = "$frame_start" ]; then weights=$start_rows; fi
+    if [ "$claim" = "$frame_suffix" ]; then weights=$suffix_rows; fi
+    relation "$claim" frames "$weights"
+    mode="archive-replay-v51"
+    test_archive v51-refuses-frames 1
+    mode="archive-replay-v52"
+    test_archive ordered-frames 0
+    for rows in '[[1]]' '[[1],[1]]' '[[1],[1],[1],[1],[1],[1],[1]]'; do
+        relation "$claim" frames "$rows"
+        test_archive wrong-frame-leaves 1
+    done
+done
+relation "$frame_start" frames "$suffix_rows"
+test_archive duplicate-frame-side 1
+relation "$frame_suffix" frames "$start_rows"
+test_archive missing-frame-side 1
+relation "$frame_suffix" frames '[[1],[1],[1],[1],[1],[0]]'
+test_archive zero-final-frame-row 1
+for change in 's/x0_initial.f_begin/x0_initial.f_count/' 's/f_ok := false/f_begin := (8 : Int)/' 's/h3 : x0_flag = true/h3 : x0_flag = false/'; do
+    bad=$(printf '%s' "$frame_record" | sed "$change")
+    [ "$bad" != "$frame_record" ]
+    relation "$bad" frames "$fields_rows"
+    test_archive changed-record-frame 1
+done
+bad=$(printf '%s' "$frame_start" | sed 's/x0_n = (0/x0_n = (1/')
+relation "$bad" frames "$start_rows"
+test_archive shifted-frame-start 1
+for change in 's/x0_n ≤ b2_i/x0_n < b2_i/' 's/x0_data b2_i/x0_data x0_n/' 's/h2 : (Makoto.Seq.len x0_data)/h2 : (Makoto.Seq.len x1_data)/'; do
+    bad=$(printf '%s' "$frame_suffix" | sed "$change")
+    [ "$bad" != "$frame_suffix" ]
+    relation "$bad" frames "$suffix_rows"
+    test_archive changed-frame-suffix 1
+done
+definitions=$(printf '%s' "$frame_defs" | sed 's/x0_high ≤/x0_high </'; printf x)
+definitions=${definitions%x}
+[ "$definitions" != "$frame_defs" ]
+defs=$(printf '%s' "$definitions" | tagged definitions)
+relation "$frame_start" frames "$start_rows"
+test_archive changed-frame-schema 1
+echo 'Frame field leaves, initial equality and both interval sides checked.'
+
+# Successful Option payloads require every pointwise observation and
+# each constructor field in the original order.
+success_pack() {
+    rows='['
+    separator=''
+    n=$1
+    while [ "$n" -gt 0 ]; do
+        rows="$rows${separator}[1]"
+        separator=','
+        n=$((n-1))
+    done
+    rows="$rows]"
+}
+
+success_check() {
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    success_pack "$1"
+    relation "$claim" frame_return "$rows"
+    mode="archive-replay-v52"
+    test_archive v52-refuses-success 1
+    mode="archive-replay-v53"
+    test_archive successful-payload 0
+    for size in 1 "$(($1-1))" "$(($1+1))"; do
+        success_pack "$size"
+        relation "$claim" frame_return "$rows"
+        test_archive wrong-success-arity 1
+    done
+    success_pack "$1"
+    relation "$claim" frame_return "[[0],${rows#*,}"
+    test_archive missing-first-success 1
+    relation "$claim" frame_return "${rows%,*},[0]]"
+    test_archive missing-final-success 1
+    relation "$claim" frames "$rows"
+    test_archive wrong-success-selector 1
+    shift
+    for change do
+        bad=$(printf '%s' "$claim" | sed "$change")
+        [ "$bad" != "$claim" ]
+        relation "$bad" frame_return "$rows"
+        test_archive changed-success-field 1
+    done
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_codec.T_Tag where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_codec.T_Tag := ⟨MakotoPkg.m_codec.T_Tag.v_Fixed⟩
+
+def m_codec.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_codec.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_codec.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_codec.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_codec.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_codec.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_codec.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_codec.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_codec.sf_declared (x0_data : List Int) : MakotoPkg.m_codec.T_Tag :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_codec.T_Tag.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_codec.T_Tag.v_Compact else MakotoPkg.m_codec.T_Tag.v_Fixed)
+
+def m_codec.sf_offset (x0_layout : MakotoPkg.m_codec.T_Tag) (x0_alignment : Int) : Int :=
+  x0_alignment
+
+def m_codec.sf_step (x0_a : Int) (x0_b : Int) : Int :=
+  x0_a + x0_b
+
+def m_codec.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_codec.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_codec.sf_step (MakotoPkg.m_codec.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_codec.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_codec.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_codec.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_codec.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_codec.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_codec.sf_offset (MakotoPkg.m_codec.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_codec.sf_offset (MakotoPkg.m_codec.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_codec.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_codec.sf_offset (MakotoPkg.m_codec.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_codec.sf_padded x0_data (MakotoPkg.m_codec.sf_offset (MakotoPkg.m_codec.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_codec.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_codec.sf_checksum x0_data (MakotoPkg.m_codec.sf_offset (MakotoPkg.m_codec.sf_declared x0_data) x0_alignment) x0_used))))
+
+end MakotoPkg
+'
+claim='∀ (x0_align : Int) (x0_sum : Int) (x0_end : Int) (x0_size : Int) (x0_progress : Int) (x0_begin : Int) (x0_before : List Int) (x0_stored : List Int) (x0_final : List Int) (x0_header : List Int) (x0_initial : List Int) (x0_bytes : List Int) (x0_key : List Int) (x0_answer : Option Int) (x0_tag : MakotoPkg.m_codec.T_Tag),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_header)) → (((0 : Int) ≤ (Makoto.Seq.get x0_header w0)) ∧ ((Makoto.Seq.get x0_header w0) ≤ (255 : Int))))) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_stored)) → (((0 : Int) ≤ (Makoto.Seq.get x0_stored w0)) ∧ ((Makoto.Seq.get x0_stored w0) ≤ (255 : Int))))) →\n  (h3 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_initial)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial w0)) ∧ ((Makoto.Seq.get x0_initial w0) ≤ (255 : Int))))) →\n  (h4 : x0_begin = (MakotoPkg.m_codec.sf_offset x0_tag x0_align)) →\n  (h5 : (40 : Int) ≤ x0_begin) →\n  (h6 : (Makoto.Seq.len x0_key) = (16 : Int)) →\n  (h7 : MakotoPkg.m_codec.sf_wrote x0_before x0_stored (31 : Int) ((31 : Int) + (8 : Int))) →\n  (h8 : (MakotoPkg.m_codec.sf_word x0_stored (31 : Int) (8 : Int)) = x0_sum) →\n  (h9 : x0_final = x0_stored) →\n  (h10 : x0_answer = (some x0_end)) →\n  (h11 : ∀ b1_idx : Int, (((0 : Int) ≤ b1_idx) ∧ (b1_idx < (8 : Int))) → ((Makoto.Seq.get x0_header ((23 : Int) + b1_idx)) = ((x0_size / (Makoto.pow2 (b1_idx * (8 : Int)))) % (256 : Int)))) →\n  (h12 : ∀ b2_idx : Int, (((0 : Int) ≤ b2_idx) ∧ (b2_idx < (8 : Int))) → ((Makoto.Seq.get x0_stored ((31 : Int) + b2_idx)) = ((x0_sum / (Makoto.pow2 (b2_idx * (8 : Int)))) % (256 : Int)))) →\n  (h13 : x0_begin ≤ x0_end) →\n  (h14 : x0_end ≤ (Makoto.Seq.len x0_initial)) →\n  (h15 : x0_before = x0_header) →\n  (h16 : MakotoPkg.m_codec.sf_wrote x0_initial x0_header (0 : Int) x0_begin) →\n  (h17 : x0_size = (x0_end - x0_begin)) →\n  (h18 : (MakotoPkg.m_codec.sf_metadata x0_header x0_key) ∧ ((MakotoPkg.m_codec.sf_declared x0_header) = x0_tag)) →\n  (h19 : ((MakotoPkg.m_codec.sf_word x0_header (23 : Int) (8 : Int)) = x0_size) ∧ (MakotoPkg.m_codec.sf_padded x0_header x0_begin)) →\n  (h20 : x0_sum = (MakotoPkg.m_codec.sf_checksum x0_initial x0_begin x0_end)) →\n  match x0_answer with | some b0_count => (((((40 : Int) ≤ (MakotoPkg.m_codec.sf_offset x0_tag x0_align)) ∧ (((MakotoPkg.m_codec.sf_offset x0_tag x0_align) ≤ b0_count) ∧ (b0_count ≤ (Makoto.Seq.len x0_final)))) ∧ (∀ b6_idx : Int, (((0 : Int) ≤ b6_idx) ∧ (b6_idx < (8 : Int))) → ((Makoto.Seq.get x0_final ((23 : Int) + b6_idx)) = (((b0_count - (MakotoPkg.m_codec.sf_offset x0_tag x0_align)) / (Makoto.pow2 (b6_idx * (8 : Int)))) % (256 : Int))))) ∧ (∀ b7_idx : Int, (((0 : Int) ≤ b7_idx) ∧ (b7_idx < (8 : Int))) → ((Makoto.Seq.get x0_final ((31 : Int) + b7_idx)) = (((MakotoPkg.m_codec.sf_checksum x0_initial (MakotoPkg.m_codec.sf_offset x0_tag x0_align) b0_count) / (Makoto.pow2 (b7_idx * (8 : Int)))) % (256 : Int))))) | none => True'
+success_check 9 's/(31 : Int) + b/(30 : Int) + b/' 's/none => True/none => False/' 's/x0_answer = (some x0_end)/x0_answer = (some x0_align)/'
+
+definitions='namespace MakotoPkg
+
+inductive m_test.T_Kind where
+  | v_Short | v_Long
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_test.T_Kind := ⟨MakotoPkg.m_test.T_Kind.v_Short⟩
+
+structure m_test.T_Meta where
+  f_layout : MakotoPkg.m_test.T_Kind
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+structure m_test.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_test.T_Kind
+deriving DecidableEq
+
+def m_test.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  (Makoto.Seq.len x0_schema) = (16 : Int)
+
+def m_test.sf_declared (x0_data : List Int) : MakotoPkg.m_test.T_Kind :=
+  MakotoPkg.m_test.T_Kind.v_Long
+
+def m_test.sf_offset (x0_layout : MakotoPkg.m_test.T_Kind) (x0_alignment : Int) : Int :=
+  x0_alignment
+
+def m_test.sf_word (x0_data : List Int) (x0_pos : Int) (x0_n : Int) : Int :=
+  Makoto.Seq.get x0_data x0_pos
+
+def m_test.sf_checksum (x0_data : List Int) (x0_a : Int) (x0_b : Int) : Int :=
+  Makoto.Seq.get x0_data (0 : Int)
+
+def m_test.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_test.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_test.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_test.sf_padded x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_test.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_test.sf_checksum x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) x0_used))))
+
+end MakotoPkg
+'
+claim='∀ (x0_in : List Int) (x0_key : List Int) (x0_n : Int) (x0_a : Int) (x0_h : MakotoPkg.m_test.T_Meta) (x0_tmp : MakotoPkg.m_test.T_Meta) (x0_head : MakotoPkg.m_test.T_Meta) (x0_call : Option MakotoPkg.m_test.T_Meta) (x0_copy : Option MakotoPkg.m_test.T_Meta) (x0_tag : MakotoPkg.m_test.T_Kind) (x0_pos : Int) (x0_start : Int) (x0_i : Int) (x0_value : Int) (x0_obj : MakotoPkg.m_test.T_View) (x0_ret : Option MakotoPkg.m_test.T_View),\n  (h1 : match x0_call with | some b0_h => (((((((Makoto.Seq.len x0_key) = (16 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_metadata x0_in x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b0_h.f_size = (MakotoPkg.m_test.sf_word x0_in (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_test.sf_word x0_in (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_test.sf_metadata x0_in x0_key))) →\n  (h2 : x0_copy = x0_call) →\n  (h3 : (Option.isSome x0_copy) = true) →\n  (h4 : ((Option.isSome x0_copy) = true) → (x0_copy = (some x0_h))) →\n  (h5 : ((Option.isSome x0_copy) = true) → (x0_tmp = x0_h)) →\n  (h6 : x0_head = x0_tmp) →\n  (h7 : x0_tag = x0_head.f_layout) →\n  (h8 : x0_pos = (MakotoPkg.m_test.sf_offset x0_tag x0_a)) →\n  (h9 : x0_start = x0_pos) →\n  (h10 : x0_value = (MakotoPkg.m_test.sf_checksum x0_in x0_start x0_n)) →\n  (h11 : x0_value = x0_head.f_checksum) →\n  (h12 : (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) →\n  (h13 : x0_head.f_size = (x0_n - x0_start)) →\n  (h14 : MakotoPkg.m_test.sf_padded x0_in x0_i) →\n  (h15 : x0_start = x0_i) →\n  (h16 : x0_obj = ({ f_start := x0_start, f_layout := x0_tag } : MakotoPkg.m_test.T_View)) →\n  (h17 : x0_ret = (some x0_obj)) →\n  match x0_ret with | some b2_f => (((((((((40 : Int) ≤ b2_f.f_start) ∧ (b2_f.f_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ ((x0_n - b2_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a)) ∧ (b2_f.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b2_f.f_start = (MakotoPkg.m_test.sf_offset b2_f.f_layout x0_a))) | none => (¬(MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a))'
+success_check 12 's/x0_value = x0_head.f_checksum/x0_value ≠ x0_head.f_checksum/' 's/x0_head.f_size = (x0_n - x0_start)/x0_head.f_size = (x0_n + x0_start)/' 's/x0_ret = (some x0_obj)/x0_ret = x0_ret/'
+
+definitions='namespace MakotoPkg
+
+inductive m_codec.T_Tag where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_codec.T_Tag := ⟨MakotoPkg.m_codec.T_Tag.v_Fixed⟩
+
+structure m_codec.T_Header where
+  f_layout : MakotoPkg.m_codec.T_Tag
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+def m_codec.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_codec.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_codec.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_codec.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_codec.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_codec.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_codec.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_codec.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_codec.sf_declared (x0_data : List Int) : MakotoPkg.m_codec.T_Tag :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_codec.T_Tag.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_codec.T_Tag.v_Compact else MakotoPkg.m_codec.T_Tag.v_Fixed)
+
+end MakotoPkg
+'
+claim='∀ (x0_s : List Int) (x0_key : List Int) (x0_max : Int) (x0_count : Int) (x0_go : Bool) (x0_tag : MakotoPkg.m_codec.T_Tag) (x0_size : Int) (x0_sum : Int) (x0_obj : MakotoPkg.m_codec.T_Header) (x0_result : Option MakotoPkg.m_codec.T_Header) (x1_i0 : Int) (x1_b0 : Int) (x1_i1 : Int) (x1_b1 : Int) (x1_i2 : Int) (x1_b2 : Int) (x1_i3 : Int) (x1_b3 : Int) (x1_i4 : Int) (x1_b4 : Int) (x1_i22 : Int) (x1_b22 : Int) (x1_i5 : Int) (x1_b5 : Int) (x1_i39 : Int) (x1_b39 : Int),\n  (h1 : (Makoto.Seq.len x0_s) ≥ (40 : Int)) →\n  (h2 : (Makoto.Seq.len x0_key) = (16 : Int)) →\n  (h3 : x0_go = false) →\n  (h4 : x1_i0 = (0 : Int)) →\n  (h5 : x1_b0 = (Makoto.Seq.get x0_s x1_i0)) →\n  (h6 : x1_b0 = (78 : Int)) →\n  (h7 : x1_i1 = (1 : Int)) →\n  (h8 : x1_b1 = (Makoto.Seq.get x0_s x1_i1)) →\n  (h9 : x1_b1 = (82 : Int)) →\n  (h10 : (x0_go = false) → (x1_i2 = (2 : Int))) →\n  (h11 : (x0_go = false) → (x1_b2 = (Makoto.Seq.get x0_s x1_i2))) →\n  (h12 : x1_b2 = (84 : Int)) →\n  (h13 : x1_i3 = (3 : Int)) →\n  (h14 : x1_b3 = (Makoto.Seq.get x0_s x1_i3)) →\n  (h15 : x1_b3 = (48 : Int)) →\n  (h16 : x1_i4 = (4 : Int)) →\n  (h17 : x1_b4 = (Makoto.Seq.get x0_s x1_i4)) →\n  (h18 : x1_b4 = (0 : Int)) →\n  (h19 : x1_i22 = (22 : Int)) →\n  (h20 : x1_b22 = (Makoto.Seq.get x0_s x1_i22)) →\n  (h21 : x1_b22 = (0 : Int)) →\n  (h22 : x1_i5 = (5 : Int)) →\n  (h23 : x1_b5 = (Makoto.Seq.get x0_s x1_i5)) →\n  (h24 : x1_b5 = (0 : Int)) →\n  (h25 : x1_i39 = (39 : Int)) →\n  (h26 : x1_b39 = (Makoto.Seq.get x0_s x1_i39)) →\n  (h27 : x1_b39 = (0 : Int)) →\n  (h28 : x0_tag = MakotoPkg.m_codec.T_Tag.v_Fixed) →\n  (h29 : x0_count = (16 : Int)) →\n  (h30 : ∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < x0_count)) → ((Makoto.Seq.get x0_s ((6 : Int) + b4_i)) = (Makoto.Seq.get x0_key b4_i))) →\n  (h31 : x0_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int))) →\n  (h32 : x0_sum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int))) →\n  (h33 : x0_size ≤ x0_max) →\n  (h34 : x0_obj = ({ f_layout := x0_tag, f_size := x0_size, f_checksum := x0_sum } : MakotoPkg.m_codec.T_Header)) →\n  (h35 : x0_result = (some x0_obj)) →\n  match x0_result with | some b0_h => (((((MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max) ∧ (b0_h.f_size ≤ x0_max)) ∧ (b0_h.f_layout = (MakotoPkg.m_codec.sf_declared x0_s))) ∧ (b0_h.f_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max))'
+success_check 33 's/x0_count = (16 : Int)/x0_count = (15 : Int)/' 's/x0_tag = MakotoPkg.m_codec.T_Tag.v_Fixed/x0_tag = MakotoPkg.m_codec.T_Tag.v_Dense/' 's/x0_result = (some x0_obj)/x0_result = x0_result/'
+
+definitions='namespace MakotoPkg
+
+inductive m_test.T_Layout where
+  | v_Wide | v_Short | v_Unit
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_test.T_Layout := ⟨MakotoPkg.m_test.T_Layout.v_Wide⟩
+
+def m_test.sf_word (x0_data : List Int) (x0_pos : Int) (x0_n : Int) : Int :=
+  Makoto.Seq.get x0_data x0_pos
+
+def m_test.sf_mark (x0_data : List Int) (x0_left : Int) (x0_right : Int) : Prop :=
+  ∀ b0_k : Int, ((x0_left ≤ b0_k) ∧ (b0_k < x0_right)) → ((Makoto.Seq.get x0_data b0_k) = (28 : Int))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_data : List Int) (x0_tag : MakotoPkg.m_test.T_Layout) (x0_bound : Int) (x0_idx : Int) (x0_val : Int) (x0_free : Int),\n  (h1 : x0_tag = MakotoPkg.m_test.T_Layout.v_Unit) →\n  (h2 : x0_free < (6 : Int)) →\n  (h3 : x0_idx = (x0_bound + (1 : Int))) →\n  (h4 : (MakotoPkg.m_test.sf_word x0_data (23 : Int) (8 : Int)) = x0_val) →\n  (h5 : MakotoPkg.m_test.sf_mark x0_data (0 : Int) x0_idx) →\n  ((MakotoPkg.m_test.sf_word x0_data (23 : Int) (8 : Int)) = x0_val) ∧ (MakotoPkg.m_test.sf_mark x0_data (0 : Int) (x0_bound + (1 : Int)))'
+relation "$claim" sliced
+mode="archive-replay-v53"
+test_archive prior-enum-slice 1
+mode="archive-replay-v54"
+test_archive enum-slice 0
+for change in 's/v_Unit/v_Unknown/' 's/x0_tag : MakotoPkg.m_test.T_Layout/x0_tag : Int/' 's/x0_idx = (x0_bound + (1/x0_idx = (x0_bound + (2/' 's/x0_val) ∧/x0_idx) ∧/'; do
+    bad=$(printf '%s' "$claim" | sed "$change")
+    [ "$bad" != "$claim" ]
+    relation "$bad" sliced
+    test_archive unequal-enum-slice 1
+done
+relation "$claim" sliced '[[1],[1]]'
+test_archive extra-slice-branch 1
+relation "$claim" sliced '[[0]]'
+test_archive zero-slice-branch 1
+
+definitions='namespace MakotoPkg
+
+inductive m_test.T_Layout where
+  | v_Wide | v_Short | v_Unit
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_test.T_Layout := ⟨MakotoPkg.m_test.T_Layout.v_Wide⟩
+
+def m_test.sf_step (x0_layout : MakotoPkg.m_test.T_Layout) : Int :=
+  match x0_layout with | MakotoPkg.m_test.T_Layout.v_Wide => (6 : Int) | MakotoPkg.m_test.T_Layout.v_Short => (3 : Int) | MakotoPkg.m_test.T_Layout.v_Unit => (1 : Int)
+
+def m_test.sf_scope (x0_src : List Int) (x0_dst : List Int) (x0_lo : Int) (x0_hi : Int) : Prop :=
+  ((((0 : Int) ≤ x0_lo) ∧ ((x0_lo ≤ x0_hi) ∧ (x0_hi ≤ (Makoto.Seq.len x0_dst)))) ∧ ((Makoto.Seq.len x0_src) = (Makoto.Seq.len x0_dst))) ∧ (∀ b7_k : Int, (((0 : Int) ≤ b7_k) ∧ (b7_k < (Makoto.Seq.len x0_src))) → (((b7_k < x0_lo) ∨ (b7_k ≥ x0_hi)) → ((Makoto.Seq.get x0_dst b7_k) = (Makoto.Seq.get x0_src b7_k))))
+
+def m_test.sf_read (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_test.sf_read x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_test.sf_array (x0_data : List Int) (x0_at : Int) (x0_n : Int) (x0_span : Int) : Prop :=
+  (((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ (x0_span ≥ (1 : Int))) ∧ ((x0_at + (x0_n * x0_span)) ≤ (Makoto.Seq.len x0_data))) ∧ ((x0_span = (1 : Int)) ∨ (∀ b2_j : Int, (((0 : Int) ≤ b2_j) ∧ (b2_j < x0_n)) → ((MakotoPkg.m_test.sf_read x0_data (x0_at + (b2_j * x0_span)) (x0_span - (1 : Int))) = (13 : Int))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_data : List Int) (x0_bytes : List Int) (x0_at : Int) (x0_layout : MakotoPkg.m_test.T_Layout) (x0_span : Int) (x0_count : Int) (x0_end : Int) (x0_seen : Int) (x0_reply : Option Int) (x0_old : List Int) (x0_flag : Bool),\n  (h1 : x0_span = (match x0_layout with | MakotoPkg.m_test.T_Layout.v_Wide => (6 : Int) | MakotoPkg.m_test.T_Layout.v_Short => (3 : Int) | MakotoPkg.m_test.T_Layout.v_Unit => (1 : Int))) →\n  (h2 : x0_count = (Makoto.Seq.len x0_bytes)) →\n  (h3 : x0_end = (x0_at + (x0_count * x0_span))) →\n  (h4 : x0_reply = (some x0_end)) →\n  (h5 : MakotoPkg.m_test.sf_scope x0_old x0_data x0_at x0_end) →\n  (h6 : MakotoPkg.m_test.sf_array x0_data x0_at x0_count x0_span) →\n  (h7 : ∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < x0_count)) → ((Makoto.Seq.get x0_data ((x0_at + ((b4_j + (1 : Int)) * x0_span)) - (1 : Int))) = (Makoto.Seq.get x0_bytes b4_j))) →\n  match x0_reply with | some b0_n => ((((MakotoPkg.m_test.sf_scope x0_old x0_data x0_at b0_n) ∧ (b0_n = (x0_at + ((Makoto.Seq.len x0_bytes) * (MakotoPkg.m_test.sf_step x0_layout))))) ∧ (MakotoPkg.m_test.sf_array x0_data x0_at (Makoto.Seq.len x0_bytes) (MakotoPkg.m_test.sf_step x0_layout))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (Makoto.Seq.len x0_bytes))) → ((Makoto.Seq.get x0_data ((x0_at + ((b5_j + (1 : Int)) * (MakotoPkg.m_test.sf_step x0_layout))) - (1 : Int))) = (Makoto.Seq.get x0_bytes b5_j)))) | none => (x0_count = x0_seen)'
+writer_cases='["integer_relations","integer_relations","integer_relations"]'
+component_slot "$claim" "$writer_cases" '[[1],[1],[1]]' 3 cases
+mode="archive-replay-v53"
+test_archive prior-layout-writer 1
+mode="archive-replay-v54"
+test_archive layout-writer 0
+for change in 's/v_Unit =>/v_Wide =>/' 's/x0_bytes b5_j/x0_old b5_j/' 's/x0_reply = (some x0_end)/x0_reply = (some x0_at)/' 's/v_Wide => (6/v_Wide => (5/'; do
+    bad=$(printf '%s' "$claim" | sed "$change")
+    [ "$bad" != "$claim" ]
+    component_slot "$bad" "$writer_cases" '[[1],[1],[1]]' 3 cases
+    test_archive wrong-layout-writer 1
+done
+component_slot "$claim" '["integer_relations","bounds","integer_relations"]' '[[1],[1],[1]]' 3 cases
+test_archive wrong-layout-component 1
+for rows in '[[1],[1]]' '[[1],[1],[1],[1]]' '[[1],[0],[1]]'; do
+    component_slot "$claim" "$writer_cases" "$rows" 3 cases
+    test_archive wrong-layout-leaves 1
+done
+
+definitions='namespace MakotoPkg
+
+def m_sample.sf_factor (x0_base : Int) (x0_count : Int) : Int :=
+  if g0 : (x0_base > (0 : Int)) ∧ (x0_count ≥ (0 : Int)) then (if c1 : x0_count = (0 : Int) then (1 : Int) else (x0_base * (MakotoPkg.m_sample.sf_factor x0_base (x0_count - (1 : Int))))) else (0 : Int)
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_sample.sf_groups (x0_value : Int) : Int :=
+  x0_value
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_q : Int) (x1_q : Int) (x0_v : Int) (x0_n : Int) (x1_n : Int) (x0_case : Bool) (x0_off : Bool) (x0_width : Int) (x0_extra : Bool) (x0_other : Bool),\n  (h1 : x0_width = (if x0_case = true then (MakotoPkg.m_sample.sf_groups x0_v) else (8 : Int))) →\n  (h2 : x0_extra = (!x0_other)) →\n  (h3 : x0_off = (!x0_case)) →\n  (h4 : x0_off = false) →\n  (h5 : (0 : Int) ≤ x0_n) →\n  (h6 : x1_n = (x0_n + (1 : Int))) →\n  (h7 : x0_q = (x0_v / (MakotoPkg.m_sample.sf_factor (3 : Int) x0_n))) →\n  (h8 : x1_q = (x0_q / (3 : Int))) →\n  x1_q = (x0_v / (MakotoPkg.m_sample.sf_factor (3 : Int) x1_n))'
+ratio_components='["affine","bounds"]'
+component_slot "$claim" "$ratio_components" '[[1],[1]]' 3 inverted_cases
+mode="archive-replay-v53"
+test_archive prior-ratio-split 1
+mode="archive-replay-v54"
+test_archive ratio-split 0
+for change in 's/x0_off = false/x0_off = true/' 's/(!x0_case)/(!x0_off)/' 's/if x0_case = true/if x0_case = false/' 's/x0_n + (1/x0_n + (2/' 's/x0_q \/ (3/x0_q \/ (4/'; do
+    bad=$(printf '%s' "$claim" | sed "$change")
+    [ "$bad" != "$claim" ]
+    component_slot "$bad" "$ratio_components" '[[1],[1]]' 3 inverted_cases
+    test_archive wrong-ratio-split 1
+done
+component_slot "$claim" '["bounds","affine"]' '[[1],[1]]' 3 inverted_cases
+test_archive reordered-ratio-components 1
+for rows in '[[1]]' '[[1],[1],[1]]' '[[1],[0]]'; do
+    component_slot "$claim" "$ratio_components" "$rows" 3 inverted_cases
+    test_archive wrong-ratio-leaves 1
+done
+echo 'Typed constructor slices, layout writer and inverted quotient branches checked.'
+
+definitions='namespace MakotoPkg
+
+inductive m_test.T_Kind where
+  | v_Short | v_Long
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_test.T_Kind := ⟨MakotoPkg.m_test.T_Kind.v_Short⟩
+
+structure m_test.T_Meta where
+  f_layout : MakotoPkg.m_test.T_Kind
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+structure m_test.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_test.T_Kind
+deriving DecidableEq
+
+def m_test.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  (Makoto.Seq.len x0_schema) = (16 : Int)
+
+def m_test.sf_declared (x0_data : List Int) : MakotoPkg.m_test.T_Kind :=
+  MakotoPkg.m_test.T_Kind.v_Long
+
+def m_test.sf_offset (x0_layout : MakotoPkg.m_test.T_Kind) (x0_alignment : Int) : Int :=
+  x0_alignment
+
+def m_test.sf_word (x0_data : List Int) (x0_pos : Int) (x0_n : Int) : Int :=
+  Makoto.Seq.get x0_data x0_pos
+
+def m_test.sf_checksum (x0_data : List Int) (x0_a : Int) (x0_b : Int) : Int :=
+  Makoto.Seq.get x0_data (0 : Int)
+
+def m_test.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_test.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_test.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_test.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_test.sf_padded x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_test.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_test.sf_checksum x0_data (MakotoPkg.m_test.sf_offset (MakotoPkg.m_test.sf_declared x0_data) x0_alignment) x0_used))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+
+claim='∀ (x0_in : List Int) (x0_key : List Int) (x0_n : Int) (x0_a : Int) (x0_h : MakotoPkg.m_test.T_Meta) (x0_tmp : MakotoPkg.m_test.T_Meta) (x0_head : MakotoPkg.m_test.T_Meta) (x0_call : Option MakotoPkg.m_test.T_Meta) (x0_copy : Option MakotoPkg.m_test.T_Meta) (x0_tag : MakotoPkg.m_test.T_Kind) (x0_pos : Int) (x0_start : Int) (x0_i : Int) (x0_value : Int) (x0_obj : MakotoPkg.m_test.T_View) (x0_ret : Option MakotoPkg.m_test.T_View),\n  (h1 : match x0_call with | some b0_h => (((((((Makoto.Seq.len x0_key) = (16 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_metadata x0_in x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b0_h.f_size = (MakotoPkg.m_test.sf_word x0_in (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_test.sf_word x0_in (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_test.sf_metadata x0_in x0_key))) →\n  (h2 : x0_copy = x0_call) →\n  (h3 : (Option.isSome x0_copy) = true) →\n  (h4 : ((Option.isSome x0_copy) = true) → (x0_copy = (some x0_h))) →\n  (h5 : ((Option.isSome x0_copy) = true) → (x0_tmp = x0_h)) →\n  (h6 : x0_head = x0_tmp) →\n  (h7 : x0_tag = x0_head.f_layout) →\n  (h8 : x0_pos = (MakotoPkg.m_test.sf_offset x0_tag x0_a)) →\n  (h9 : x0_start = x0_pos) →\n  (h10 : x0_start > x0_n) →\n  (h11 : x0_ret = (none : Option MakotoPkg.m_test.T_View)) →\n  match x0_ret with | some b2_f => (((((((((40 : Int) ≤ b2_f.f_start) ∧ (b2_f.f_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ ((x0_n - b2_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a)) ∧ (b2_f.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b2_f.f_start = (MakotoPkg.m_test.sf_offset b2_f.f_layout x0_a))) | none => (¬(MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a))'
+layout_pair='["integer_relations","integer_relations"]'
+layout_triple='["integer_relations","integer_relations","integer_relations"]'
+component_slot "$claim" "$layout_pair" '[[1],[1]]' 3 case_components
+mode="archive-replay-v54"
+test_archive prior-range-exit 1
+mode="archive-replay-v55"
+test_archive outside-range-exit 0
+component_slot "$claim" "$layout_triple" '[[1],[1],[1]]' 3 case_components
+test_archive extra-range-selector 1
+component_slot "$claim" "$layout_pair" '[[1],[0]]' 3 case_components
+test_archive zero-range-selector 1
+component_slot "$claim" "$layout_pair" '[[1],[1]]' 3 control
+test_archive wrong-range-selector 1
+relation "$claim" rejected_cell '[[1],[1]]'
+test_archive absent-range-cell 1
+for change in 's/x0_start > x0_n/x0_start ≥ x0_n/' 's/x0_tag = x0_head.f_layout/x0_tag = MakotoPkg.m_test.T_Kind.v_Long/'; do
+    bad=$(printf '%s' "$claim" | sed "$change")
+    [ "$bad" != "$claim" ]
+    component_slot "$bad" "$layout_pair" '[[1],[1]]' 3 case_components
+    test_archive false-range-exit 1
+done
+
+rejected_cell_check() {
+    relation "$claim" rejected_cell '[[1],[1]]'
+    mode="archive-replay-v54"
+    test_archive prior-rejected-cell 1
+    mode="archive-replay-v55"
+    test_archive rejected-cell 0
+    for rows in '[[1]]' '[[0],[1]]' '[[1],[0]]' '[[1],[1],[1]]'; do
+        relation "$claim" rejected_cell "$rows"
+        test_archive wrong-cell-guards 1
+    done
+    component_slot "$claim" "$layout_pair" '[[1],[1]]' 3 case_components
+    test_archive mismatched-cell-selector 1
+    for change in 's/x0_bad = true/x0_bad = false/' 's/≠/=/' "$@"; do
+        bad=$(printf '%s' "$claim" | sed "$change")
+        [ "$bad" != "$claim" ]
+        relation "$bad" rejected_cell '[[1],[1]]'
+        test_archive false-rejected-cell 1
+    done
+}
+
+claim='∀ (x0_in : List Int) (x0_key : List Int) (x0_n : Int) (x0_a : Int) (x0_h : MakotoPkg.m_test.T_Meta) (x0_tmp : MakotoPkg.m_test.T_Meta) (x0_head : MakotoPkg.m_test.T_Meta) (x0_call : Option MakotoPkg.m_test.T_Meta) (x0_copy : Option MakotoPkg.m_test.T_Meta) (x0_tag : MakotoPkg.m_test.T_Kind) (x0_pos : Int) (x0_start : Int) (x0_i : Int) (x0_value : Int) (x0_obj : MakotoPkg.m_test.T_View) (x0_ret : Option MakotoPkg.m_test.T_View) (x0_bad : Bool),\n  (h1 : match x0_call with | some b0_h => (((((((Makoto.Seq.len x0_key) = (16 : Int)) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_metadata x0_in x0_key)) ∧ (b0_h.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b0_h.f_size = (MakotoPkg.m_test.sf_word x0_in (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_test.sf_word x0_in (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_test.sf_metadata x0_in x0_key))) →\n  (h2 : x0_copy = x0_call) →\n  (h3 : (Option.isSome x0_copy) = true) →\n  (h4 : ((Option.isSome x0_copy) = true) → (x0_copy = (some x0_h))) →\n  (h5 : ((Option.isSome x0_copy) = true) → (x0_tmp = x0_h)) →\n  (h6 : x0_head = x0_tmp) →\n  (h7 : x0_tag = x0_head.f_layout) →\n  (h8 : x0_pos = (MakotoPkg.m_test.sf_offset x0_tag x0_a)) →\n  (h9 : x0_start = x0_pos) →\n  (h10 : ((40 : Int) ≤ x0_i) ∧ (x0_i < x0_start)) →\n  (h11 : x0_value = (Makoto.Seq.get x0_in x0_i)) →\n  (h12 : x0_bad = (decide (x0_value ≠ (0 : Int)))) →\n  (h13 : x0_bad = true) →\n  (h14 : x0_ret = (none : Option MakotoPkg.m_test.T_View)) →\n  match x0_ret with | some b2_f => (((((((((40 : Int) ≤ b2_f.f_start) ∧ (b2_f.f_start ≤ x0_n)) ∧ (x0_n ≤ (Makoto.Seq.len x0_in))) ∧ ((Makoto.Seq.len x0_key) = (16 : Int))) ∧ ((x0_n - b2_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a)) ∧ (b2_f.f_layout = (MakotoPkg.m_test.sf_declared x0_in))) ∧ (b2_f.f_start = (MakotoPkg.m_test.sf_offset b2_f.f_layout x0_a))) | none => (¬(MakotoPkg.m_test.sf_valid x0_in x0_n x0_key x0_a))'
+rejected_cell_check 's/(40 : Int) ≤ x0_i/(39 : Int) ≤ x0_i/' 's/x0_i < x0_start/x0_i ≤ x0_start/'
+
+definitions='namespace MakotoPkg
+
+inductive m_codec.T_Tag where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_codec.T_Tag := ⟨MakotoPkg.m_codec.T_Tag.v_Fixed⟩
+
+structure m_codec.T_Header where
+  f_layout : MakotoPkg.m_codec.T_Tag
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+def m_codec.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_codec.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_codec.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_codec.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_codec.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_codec.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_codec.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_codec.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_codec.sf_declared (x0_data : List Int) : MakotoPkg.m_codec.T_Tag :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_codec.T_Tag.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_codec.T_Tag.v_Compact else MakotoPkg.m_codec.T_Tag.v_Fixed)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+
+claim='∀ (x0_s : List Int) (x0_key : List Int) (x0_max : Int) (x0_n : Int) (x0_i : Int) (x0_j : Int) (x0_p : Int) (x0_q : Int) (x0_result : Option MakotoPkg.m_codec.T_Header) (x0_prev : Option MakotoPkg.m_codec.T_Header) (x0_bad : Bool),\n  (h1 : x0_result = (none : Option MakotoPkg.m_codec.T_Header)) →\n  (h2 : ((0 : Int) ≤ x0_i) ∧ (x0_i < (16 : Int))) →\n  (h3 : x0_j = ((6 : Int) + x0_i)) →\n  (h4 : x0_p = (Makoto.Seq.get x0_s x0_j)) →\n  (h5 : x0_q = (Makoto.Seq.get x0_key x0_i)) →\n  (h6 : x0_bad = (decide (x0_p ≠ x0_q))) →\n  (h7 : x0_bad = true) →\n  match x0_result with | some b0_h => (((((MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max) ∧ (b0_h.f_size ≤ x0_max)) ∧ (b0_h.f_layout = (MakotoPkg.m_codec.sf_declared x0_s))) ∧ (b0_h.f_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max))'
+rejected_cell_check 's/(6 : Int) + x0_i/(7 : Int) + x0_i/' 's/x0_i < (16/x0_i ≤ (16/'
+
+claim='∀ (x0_s : List Int) (x0_key : List Int) (x0_max : Int) (x0_n : Int) (x0_i : Int) (x0_j : Int) (x0_p : Int) (x0_q : Int) (x0_result : Option MakotoPkg.m_codec.T_Header) (x0_prev : Option MakotoPkg.m_codec.T_Header) (x0_tag : MakotoPkg.m_codec.T_Tag) (x0_bad : Bool),\n  (h1 : x0_result = (none : Option MakotoPkg.m_codec.T_Header)) →\n  (h2 : x0_n = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int))) →\n  (h3 : x0_bad = (decide (x0_n > x0_max))) →\n  (h4 : x0_bad = true) →\n  (h5 : x0_i = (0 : Int)) →\n  (h6 : x0_i < (Makoto.Seq.len x0_s)) →\n  (h7 : x0_p = (Makoto.Seq.get x0_s x0_i)) →\n  match x0_result with | some b0_h => (((((MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max) ∧ (b0_h.f_size ≤ x0_max)) ∧ (b0_h.f_layout = (MakotoPkg.m_codec.sf_declared x0_s))) ∧ (b0_h.f_size = (MakotoPkg.m_codec.sf_word x0_s (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_codec.sf_word x0_s (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_codec.sf_bounded_metadata x0_s x0_key x0_max))'
+component_slot "$claim" "$layout_triple" '[[1],[1],[1]]' 3 control
+mode="archive-replay-v54"
+test_archive prior-control-exit 1
+mode="archive-replay-v55"
+test_archive limit-control-exit 0
+for change in 's/x0_n > x0_max/x0_n ≥ x0_max/' 's/x0_bad = true/x0_bad = false/' 's/x0_n = (MakotoPkg.m_codec.sf_word x0_s (23/x0_n = (MakotoPkg.m_codec.sf_word x0_s (31/'; do
+    bad=$(printf '%s' "$claim" | sed "$change")
+    [ "$bad" != "$claim" ]
+    component_slot "$bad" "$layout_triple" '[[1],[1],[1]]' 3 control
+    test_archive changed-control-exit 1
+done
+component_slot "$claim" "$layout_pair" '[[1],[1]]' 3 control
+test_archive missing-layout-exit 1
+component_slot "$claim" "$layout_triple" '[[1],[1],[1]]' 3 case_components
+test_archive wrong-control-exit 1
+component_slot "$claim" "$layout_triple" '[[1],[0],[1]]' 3 control
+test_archive zero-control-exit 1
+echo 'Frame rejection, both cell guards and typed layout branches checked.'
+
+serialization_check() {
+    relation "$claim" "$1"
+    mode="archive-replay-v55"
+    test_archive prior-serialization 1
+    mode="archive-replay-v56"
+    test_archive serialized-value 0
+    bad=$(printf '%b' "$claim" | sed "$2")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} { printf "%s", $0 }')
+    relation "$bad" "$1"
+    test_archive wrong-serialization 1
+    relation "$claim" "$1" '[[0]]'
+    test_archive zero-serialization 1
+    relation "$claim" "$1" '[[1],[1]]'
+    test_archive extra-serialization 1
+    relation "$claim" "$3"
+    test_archive changed-serialization-selector 1
+}
+
+definitions='namespace MakotoPkg
+
+structure m_code.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+structure m_code.T_Twin where
+  f_low : Int
+  f_high : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_code.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_code.sf_word_width (x0_width : Int) : Prop :=
+  (((x0_width = (1 : Int)) ∨ (x0_width = (2 : Int))) ∨ (x0_width = (4 : Int))) ∨ (x0_width = (8 : Int))
+
+def m_code.sf_capacity (x0_radix : Int) (x0_n : Int) : Int :=
+  if g0 : (x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int)) then (if c1 : x0_n = (0 : Int) then (1 : Int) else (x0_radix * (MakotoPkg.m_code.sf_capacity x0_radix (x0_n - (1 : Int))))) else (0 : Int)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_code.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_code.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_code.sf_signed_word (x0_bits : Int) (x0_width : Int) : Int :=
+  if x0_bits < (if x0_width = (1 : Int) then (128 : Int) else (if x0_width = (2 : Int) then (32768 : Int) else (if x0_width = (4 : Int) then (2147483648 : Int) else (9223372036854775808 : Int)))) then x0_bits else (x0_bits - ((2 : Int) * (if x0_width = (1 : Int) then (128 : Int) else (if x0_width = (2 : Int) then (32768 : Int) else (if x0_width = (4 : Int) then (2147483648 : Int) else (9223372036854775808 : Int))))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_in : List Int) (cw1_0 : List Int) (cw2_0 : List Int) (cr1 : Option Int) (cr2 : Option Int),\n  (h1 : match cr1 with | some b1_n => (((((MakotoPkg.m_code.sf_wrote x0_in cw1_0 (0 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ (b1_n = ((0 : Int) + (2 : Int)))) ∧ ((MakotoPkg.m_code.sf_le_value cw1_0 (0 : Int) (2 : Int)) = (65536 : Int))) ∧ ((65536 : Int) < (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))) | none => ((cw1_0 = x0_in) ∧ (((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ (((0 : Int) + (2 : Int)) > (Makoto.Seq.len cw1_0))) ∨ ((65536 : Int) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))))) →\n  (h2 : match cr2 with | some b1_n => ((((MakotoPkg.m_code.sf_wrote cw1_0 cw2_0 (1 : Int) b1_n) ∧ (b1_n = ((1 : Int) + (16 : Int)))) ∧ ((MakotoPkg.m_code.sf_le_value cw2_0 (1 : Int) (8 : Int)) = (0 : Int))) ∧ ((MakotoPkg.m_code.sf_le_value cw2_0 ((1 : Int) + (8 : Int)) (8 : Int)) = (0 : Int))) | none => ((cw2_0 = cw1_0) ∧ (((1 : Int) + (16 : Int)) > (Makoto.Seq.len cw2_0)))) →\n  (h3 : (Makoto.Seq.len cw2_0) = (16 : Int)) →\n  ((cr1 = (none : Option Int)) ∧ (cr2 = (none : Option Int))) ∧ (x0_in = cw2_0)'
+serialization_check concrete_encodings '/(h1 :/s/65536/65535/g' grounded
+claim='∀ (x0_in : List Int) (cw5_0 : List Int) (cw6_0 : List Int) (cw7_0 : List Int) (cr5 : Option Int) (cr6 : Option Int) (cr7 : Option Int),\n  (h1 : match cr5 with | some b1_n => ((((MakotoPkg.m_code.sf_wrote x0_in cw5_0 (0 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (1 : Int))) ∧ (b1_n = ((0 : Int) + (1 : Int)))) ∧ ((MakotoPkg.m_code.sf_signed_word (MakotoPkg.m_code.sf_le_value cw5_0 (0 : Int) (1 : Int)) (1 : Int)) = (128 : Int))) | none => ((cw5_0 = x0_in) ∧ ((((¬(MakotoPkg.m_code.sf_word_width (1 : Int))) ∨ (((0 : Int) + (1 : Int)) > (Makoto.Seq.len cw5_0))) ∨ (((2 : Int) * (128 : Int)) < ((0 : Int) - (MakotoPkg.m_code.sf_capacity (256 : Int) (1 : Int))))) ∨ (((2 : Int) * (128 : Int)) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (1 : Int)))))) →\n  (h2 : match cr6 with | some b1_n => ((((MakotoPkg.m_code.sf_wrote cw5_0 cw6_0 (1 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ (b1_n = ((1 : Int) + (2 : Int)))) ∧ ((MakotoPkg.m_code.sf_signed_word (MakotoPkg.m_code.sf_le_value cw6_0 (1 : Int) (2 : Int)) (2 : Int)) = (-32769 : Int))) | none => ((cw6_0 = cw5_0) ∧ ((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ (((1 : Int) + (2 : Int)) > (Makoto.Seq.len cw6_0))) ∨ (((2 : Int) * (-32769 : Int)) < ((0 : Int) - (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int))))) ∨ (((2 : Int) * (-32769 : Int)) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))))) →\n  (h3 : match cr7 with | some b1_n => ((((((MakotoPkg.m_code.sf_wrote cw6_0 cw7_0 (0 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ ((2 : Int) > (1 : Int))) ∧ (b1_n = ((0 : Int) + (2 : Int)))) ∧ ((0 : Int) > (0 : Int))) ∧ ((MakotoPkg.m_code.sf_le_value cw7_0 (0 : Int) (2 : Int)) = (0 : Int))) | none => ((cw7_0 = cw6_0) ∧ (((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ ((2 : Int) = (1 : Int))) ∨ ((0 : Int) = (0 : Int))) ∨ ((0 : Int) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))) ∨ (((0 : Int) + (2 : Int)) > (Makoto.Seq.len cw7_0))))) →\n  (h4 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw5_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw5_0 w0)) ∧ ((Makoto.Seq.get cw5_0 w0) ≤ (255 : Int))))) →\n  (h5 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw6_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw6_0 w0)) ∧ ((Makoto.Seq.get cw6_0 w0) ≤ (255 : Int))))) →\n  (((cr5 = (none : Option Int)) ∧ (cr6 = (none : Option Int))) ∧ (cr7 = (none : Option Int))) ∧ (cw7_0 = x0_in)'
+serialization_check concrete_encodings '/(h2 :/s/-32769/-32768/g' grounded
+claim='∀ (x0_in : List Int) (cw8_0 : List Int) (x0_saved : List Int) (x0_read : List Int) (cw10_0 : List Int) (cr8 : Option Int) (cr9 : Option MakotoPkg.m_code.T_Number) (cr10 : Option Int) (cr11 : Option MakotoPkg.m_code.T_Number),\n  (h1 : match cr8 with | some b1_n => ((((MakotoPkg.m_code.sf_wrote x0_in cw8_0 (1 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (8 : Int))) ∧ (b1_n = ((1 : Int) + (8 : Int)))) ∧ ((MakotoPkg.m_code.sf_signed_word (MakotoPkg.m_code.sf_le_value cw8_0 (1 : Int) (8 : Int)) (8 : Int)) = (-9223372036854775808 : Int))) | none => ((cw8_0 = x0_in) ∧ ((((¬(MakotoPkg.m_code.sf_word_width (8 : Int))) ∨ (((1 : Int) + (8 : Int)) > (Makoto.Seq.len cw8_0))) ∨ (((2 : Int) * (-9223372036854775808 : Int)) < ((0 : Int) - (MakotoPkg.m_code.sf_capacity (256 : Int) (8 : Int))))) ∨ (((2 : Int) * (-9223372036854775808 : Int)) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (8 : Int)))))) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len cw8_0)) → (((0 : Int) ≤ (Makoto.Seq.get cw8_0 w0)) ∧ ((Makoto.Seq.get cw8_0 w0) ≤ (255 : Int))))) →\n  (h3 : (Makoto.Seq.len cw8_0) = (9 : Int)) →\n  (h4 : x0_saved = cw8_0) →\n  (h5 : x0_read = x0_saved) →\n  (h6 : match cr9 with | some b2_v => ((((((((1 : Int) ≤ b2_v.f_next) ∧ ((b2_v.f_next ≤ (3 : Int)) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_read)))) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ ((2 : Int) > (1 : Int))) ∧ (b2_v.f_next = ((1 : Int) + (2 : Int)))) ∧ (b2_v.f_value > (0 : Int))) ∧ (b2_v.f_value = (MakotoPkg.m_code.sf_le_value x0_read (1 : Int) (2 : Int)))) | none => (((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ ((2 : Int) = (1 : Int))) ∨ ((3 : Int) > (Makoto.Seq.len x0_read))) ∨ (((1 : Int) + (2 : Int)) > (3 : Int))) ∨ ((MakotoPkg.m_code.sf_le_value x0_read (1 : Int) (2 : Int)) = (0 : Int)))) →\n  (h7 : match cr10 with | some b1_n => ((((((MakotoPkg.m_code.sf_wrote x0_read cw10_0 (1 : Int) b1_n) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ ((2 : Int) > (1 : Int))) ∧ (b1_n = ((1 : Int) + (2 : Int)))) ∧ ((9 : Int) > (0 : Int))) ∧ ((MakotoPkg.m_code.sf_le_value cw10_0 (1 : Int) (2 : Int)) = (9 : Int))) | none => ((cw10_0 = x0_read) ∧ (((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ ((2 : Int) = (1 : Int))) ∨ ((9 : Int) = (0 : Int))) ∨ ((9 : Int) ≥ (MakotoPkg.m_code.sf_capacity (256 : Int) (2 : Int)))) ∨ (((1 : Int) + (2 : Int)) > (Makoto.Seq.len cw10_0))))) →\n  (h8 : (Makoto.Seq.len cw10_0) = (9 : Int)) →\n  (h9 : match cr11 with | some b2_v => ((((((((1 : Int) ≤ b2_v.f_next) ∧ ((b2_v.f_next ≤ (3 : Int)) ∧ ((3 : Int) ≤ (Makoto.Seq.len cw10_0)))) ∧ (MakotoPkg.m_code.sf_word_width (2 : Int))) ∧ ((2 : Int) > (1 : Int))) ∧ (b2_v.f_next = ((1 : Int) + (2 : Int)))) ∧ (b2_v.f_value > (0 : Int))) ∧ (b2_v.f_value = (MakotoPkg.m_code.sf_le_value cw10_0 (1 : Int) (2 : Int)))) | none => (((((¬(MakotoPkg.m_code.sf_word_width (2 : Int))) ∨ ((2 : Int) = (1 : Int))) ∨ ((3 : Int) > (Makoto.Seq.len cw10_0))) ∨ (((1 : Int) + (2 : Int)) > (3 : Int))) ∨ ((MakotoPkg.m_code.sf_le_value cw10_0 (1 : Int) (2 : Int)) = (0 : Int)))) →\n  ((cr9 = (none : Option MakotoPkg.m_code.T_Number)) ∧ (cr10 = (some (3 : Int)))) ∧ (cr11 = (some ({ f_value := (9 : Int), f_next := (3 : Int) } : MakotoPkg.m_code.T_Number)))'
+relation "$claim" concrete_encodings '[[1]]'
+test_archive shortened-record-retry 1
+
+definitions='namespace MakotoPkg
+
+def m_part.sf_step (x0_initial : Int) (x0_count : Int) : Int :=
+  if g0 : (((0 : Int) ≤ x0_initial) ∧ (x0_initial ≤ (65535 : Int))) ∧ ((0 : Int) ≤ x0_count) then (if c1 : x0_count = (0 : Int) then x0_initial else (let b0_previous : Int := MakotoPkg.m_part.sf_step x0_initial (x0_count - (1 : Int)); let b1_shifted : Int := (b0_previous * (2 : Int)) % (65536 : Int); if c2 : (Makoto.band (16 : Nat) false b0_previous (32768 : Int)) ≠ (0 : Int) then (Makoto.bxor (16 : Nat) false b1_shifted (4129 : Int)) else b1_shifted)) else (0 : Int)
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_part.sf_observe (x0_data : List Int) : Int :=
+  Makoto.Seq.len x0_data
+
+def m_part.sf_other (x0_data : List Int) : Int :=
+  (0 : Int)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_data : List Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  ((0 : Int) ≤ (if (Makoto.Seq.len x0_data) = (0 : Int) then (65535 : Int) else (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_observe (Makoto.Seq.subrange x0_data (0 : Int) ((Makoto.Seq.len x0_data) - (1 : Int)))) ((Makoto.Seq.get x0_data ((Makoto.Seq.len x0_data) - (1 : Int))) * (256 : Int))) (8 : Int)))) ∧ ((if (Makoto.Seq.len x0_data) = (0 : Int) then (65535 : Int) else (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_observe (Makoto.Seq.subrange x0_data (0 : Int) ((Makoto.Seq.len x0_data) - (1 : Int)))) ((Makoto.Seq.get x0_data ((Makoto.Seq.len x0_data) - (1 : Int))) * (256 : Int))) (8 : Int))) ≤ (65535 : Int))'
+serialization_check function_bounds 's/then (65535/then (65536/g' recursive
+
+definitions='namespace MakotoPkg
+
+def m_part.sf_step (x0_initial : Int) (x0_count : Int) : Int :=
+  if g0 : (((0 : Int) ≤ x0_initial) ∧ (x0_initial ≤ (65535 : Int))) ∧ ((0 : Int) ≤ x0_count) then (if c1 : x0_count = (0 : Int) then x0_initial else (let b0_previous : Int := MakotoPkg.m_part.sf_step x0_initial (x0_count - (1 : Int)); let b1_shifted : Int := (b0_previous * (2 : Int)) % (65536 : Int); if c2 : (Makoto.band (16 : Nat) false b0_previous (32768 : Int)) ≠ (0 : Int) then (Makoto.bxor (16 : Nat) false b1_shifted (4129 : Int)) else b1_shifted)) else (0 : Int)
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_part.sf_value (x0_data : List Int) : Int :=
+  @dite Int (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) (Classical.propDecidable _) (fun g0 => if c1 : (Makoto.Seq.len x0_data) = (0 : Int) then (65535 : Int) else (let b0_last : Int := (Makoto.Seq.len x0_data) - (1 : Int); MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) b0_last)) ((Makoto.Seq.get x0_data b0_last) * (256 : Int))) (8 : Int))) (fun g0 => (0 : Int))
+termination_by ((Makoto.Seq.len x0_data) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_data : List Int) (x0_end : Int) (x0_i : Int) (x0_steps : Int) (x0_next : Int) (x0_before : Int) (x0_after : Int) (x0_acc : Int) (x0_mask : Int) (x0_test : Bool) (x0_shift : Int) (x0_t : Int) (x0_u : Int) (x0_v : Int) (x0_byte : Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  (h2 : x0_end = (0 : Int)) →\n  (h3 : x0_after = (65535 : Int)) →\n  x0_after = (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_end))'
+serialization_check recursive '/(h3 :/s/65535/65534/' function_bounds
+claim='∀ (x0_data : List Int) (x0_end : Int) (x0_i : Int) (x0_steps : Int) (x0_next : Int) (x0_before : Int) (x0_after : Int) (x0_acc : Int) (x0_mask : Int) (x0_test : Bool) (x0_shift : Int) (x0_t : Int) (x0_u : Int) (x0_v : Int) (x0_byte : Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  (h2 : ((0 : Int) ≤ x0_i) ∧ (x0_i < (Makoto.Seq.len x0_data))) →\n  (h3 : x0_after = (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i)) ((Makoto.Seq.get x0_data x0_i) * (256 : Int))) x0_steps)) →\n  (h4 : x0_steps = (8 : Int)) →\n  (h5 : x0_end = (x0_i + (1 : Int))) →\n  x0_after = (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_end))'
+serialization_check recursive '/(h4 :/s/(8 : Int)/(7 : Int)/' function_bounds
+claim='∀ (x0_data : List Int) (x0_end : Int) (x0_i : Int) (x0_steps : Int) (x0_next : Int) (x0_before : Int) (x0_after : Int) (x0_acc : Int) (x0_mask : Int) (x0_test : Bool) (x0_shift : Int) (x0_t : Int) (x0_u : Int) (x0_v : Int) (x0_byte : Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  (h2 : ((0 : Int) ≤ x0_i) ∧ (x0_i < (Makoto.Seq.len x0_data))) →\n  (h3 : x0_before = (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i))) →\n  (h4 : ((0 : Int) ≤ x0_before) ∧ (x0_before ≤ (65535 : Int))) →\n  (h5 : x0_steps = (0 : Int)) →\n  (h6 : x0_byte = (Makoto.Seq.get x0_data x0_i)) →\n  (h7 : x0_t = (x0_byte * (256 : Int))) →\n  (h8 : x0_after = (Makoto.bxor (16 : Nat) false x0_before x0_t)) →\n  x0_after = (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i)) ((Makoto.Seq.get x0_data x0_i) * (256 : Int))) x0_steps)'
+serialization_check function_bounds '/(h7 :/s/256/255/' recursive
+claim='∀ (x0_data : List Int) (x0_end : Int) (x0_i : Int) (x0_steps : Int) (x0_next : Int) (x0_before : Int) (x0_after : Int) (x0_acc : Int) (x0_mask : Int) (x0_test : Bool) (x0_shift : Int) (x0_t : Int) (x0_u : Int) (x0_v : Int) (x0_byte : Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) →\n  (h2 : ((0 : Int) ≤ x0_i) ∧ (x0_i < (Makoto.Seq.len x0_data))) →\n  (h3 : x0_before = (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i))) →\n  (h4 : ((0 : Int) ≤ x0_before) ∧ (x0_before ≤ (65535 : Int))) →\n  (h5 : x0_acc = (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i)) ((Makoto.Seq.get x0_data x0_i) * (256 : Int))) x0_steps)) →\n  (h6 : (0 : Int) ≤ x0_steps) →\n  (h7 : x0_next = (x0_steps + (1 : Int))) →\n  (h8 : x0_mask = (Makoto.band (16 : Nat) false x0_acc (32768 : Int))) →\n  (h9 : x0_test = (decide (x0_mask ≠ (0 : Int)))) →\n  (h10 : x0_shift = ((x0_acc * (2 : Int)) % (65536 : Int))) →\n  (h11 : (x0_test = true) → (x0_t = x0_shift)) →\n  (h12 : (x0_test = true) → (x0_u = (Makoto.bxor (16 : Nat) false x0_t (4129 : Int)))) →\n  (h13 : (x0_test = true) → (x0_v = x0_u)) →\n  (h14 : (x0_test = true) → (x0_after = x0_v)) →\n  (h15 : (x0_test = false) → (x0_after = x0_shift)) →\n  x0_after = (MakotoPkg.m_part.sf_step (Makoto.bxor (16 : Nat) false (MakotoPkg.m_part.sf_value (Makoto.Seq.subrange x0_data (0 : Int) x0_i)) ((Makoto.Seq.get x0_data x0_i) * (256 : Int))) x0_next)'
+serialization_check function_bounds '/(h5 :/s/x0_i/x0_end/g' recursive
+
+definitions='namespace MakotoPkg
+
+structure m_word.T_Region where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+def m_word.sf_scan (x0_d : List Int) (x0_i : Int) (x0_j : Int) (x0_k : Int) : Prop :=
+  False
+
+def m_word.sf_second_ok (x0_a : Int) (x0_b : Int) : Prop :=
+  False
+
+def m_word.sf_trailing (x0_lead : Int) : Int :=
+  if x0_lead < (224 : Int) then (1 : Int) else (if x0_lead < (240 : Int) then (2 : Int) else (3 : Int))
+
+def m_word.sf_walk (x0_data : List Int) (x0_at : Int) (x0_end : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_at = x0_end then True else (let b4_lead : Int := Makoto.Seq.get x0_data x0_at; if c2 : b4_lead < (128 : Int) then (MakotoPkg.m_word.sf_walk x0_data (x0_at + (1 : Int)) x0_end) else (if c3 : (x0_end - x0_at) ≥ (16 : Int) then (MakotoPkg.m_word.sf_scan x0_data x0_at x0_end (0 : Int)) else (@dite Prop (if c5 : b4_lead < (194 : Int) then True else (b4_lead > (244 : Int))) (Classical.propDecidable _) (fun c4 => False) (fun c4 => if c6 : (MakotoPkg.m_word.sf_trailing (Makoto.Seq.get x0_data x0_at)) ≤ (0 : Int) then False else (let b5_stop : Int := (x0_at + (1 : Int)) + (MakotoPkg.m_word.sf_trailing b4_lead); @dite Prop (@dite Prop (if c9 : b5_stop ≤ x0_end then (MakotoPkg.m_word.sf_second_ok b4_lead (Makoto.Seq.get x0_data (x0_at + (1 : Int)))) else False) (Classical.propDecidable _) (fun c8 => let m0 : Int := x0_at + (1 : Int); let m1 : Int := b5_stop; ∀ b6_i : Int, if c10 : (m0 ≤ b6_i) ∧ (b6_i < m1) then (let b7_chain : Int := (128 : Int); let b8_chain : Int := Makoto.Seq.get x0_data b6_i; let b9_chain : Int := (191 : Int); if c11 : b7_chain ≤ b8_chain then (b8_chain ≤ b9_chain) else False) else True) (fun c8 => False)) (Classical.propDecidable _) (fun c7 => MakotoPkg.m_word.sf_walk x0_data b5_stop x0_end) (fun c7 => False))))))) (fun g0 => False)
+termination_by ((x0_end - x0_at) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_word.sf_accepts (x0_data : List Int) (x0_at : Int) (x0_end : Int) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_word.sf_walk x0_data x0_at x0_end)
+
+def m_word.sf_bits (x0_initial : Int) (x0_count : Int) : Int :=
+  if g0 : (((0 : Int) ≤ x0_initial) ∧ (x0_initial ≤ (65535 : Int))) ∧ ((0 : Int) ≤ x0_count) then (if c1 : x0_count = (0 : Int) then x0_initial else (let b0_previous : Int := MakotoPkg.m_word.sf_bits x0_initial (x0_count - (1 : Int)); let b1_shifted : Int := (b0_previous * (2 : Int)) % (65536 : Int); if c2 : (Makoto.band (16 : Nat) false b0_previous (32768 : Int)) ≠ (0 : Int) then (Makoto.bxor (16 : Nat) false b1_shifted (4129 : Int)) else b1_shifted)) else (0 : Int)
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_word.sf_crc (x0_data : List Int) : Int :=
+  @dite Int (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) (Classical.propDecidable _) (fun g0 => if c1 : (Makoto.Seq.len x0_data) = (0 : Int) then (65535 : Int) else (let b0_last : Int := (Makoto.Seq.len x0_data) - (1 : Int); MakotoPkg.m_word.sf_bits (Makoto.bxor (16 : Nat) false (MakotoPkg.m_word.sf_crc (Makoto.Seq.subrange x0_data (0 : Int) b0_last)) ((Makoto.Seq.get x0_data b0_last) * (256 : Int))) (8 : Int))) (fun g0 => (0 : Int))
+termination_by ((Makoto.Seq.len x0_data) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_word.sf_hex_digit (x0_value : Int) (x0_index : Int) : Int :=
+  if (Makoto.band (16 : Nat) false (x0_value / (Makoto.pow2 (((3 : Int) - x0_index) * (4 : Int)))) (15 : Int)) < (10 : Int) then ((48 : Int) + (Makoto.band (16 : Nat) false (x0_value / (Makoto.pow2 (((3 : Int) - x0_index) * (4 : Int)))) (15 : Int))) else ((55 : Int) + (Makoto.band (16 : Nat) false (x0_value / (Makoto.pow2 (((3 : Int) - x0_index) * (4 : Int)))) (15 : Int)))
+
+def m_word.sf_valid (x0_tag : List Int) (x0_candidate : List Int) : Prop :=
+  (((((((Makoto.Seq.len x0_tag) + (1 : Int)) < ((Makoto.Seq.len x0_candidate) - (5 : Int))) ∧ ((Makoto.Seq.get x0_candidate (Makoto.Seq.len x0_tag)) = (58 : Int))) ∧ ((Makoto.Seq.get x0_candidate ((Makoto.Seq.len x0_candidate) - (5 : Int))) = (35 : Int))) ∧ ((Makoto.Seq.subrange x0_candidate (0 : Int) (Makoto.Seq.len x0_tag)) = x0_tag)) ∧ (MakotoPkg.m_word.sf_accepts x0_candidate (0 : Int) ((Makoto.Seq.len x0_candidate) - (5 : Int)))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (4 : Int))) → ((Makoto.Seq.get x0_candidate ((((Makoto.Seq.len x0_candidate) - (5 : Int)) + (1 : Int)) + b1_i)) = (MakotoPkg.m_word.sf_hex_digit (MakotoPkg.m_word.sf_crc (Makoto.Seq.subrange x0_candidate (0 : Int) ((Makoto.Seq.len x0_candidate) - (5 : Int)))) b1_i)))
+
+def m_word.sf_can_format (x0_cap : Int) (x0_tag : List Int) (x0_body : List Int) : Prop :=
+  (((((Makoto.Seq.len x0_tag) + (Makoto.Seq.len x0_body)) + (6 : Int)) ≤ x0_cap) ∧ (MakotoPkg.m_word.sf_accepts x0_tag (0 : Int) (Makoto.Seq.len x0_tag))) ∧ (MakotoPkg.m_word.sf_accepts x0_body (0 : Int) (Makoto.Seq.len x0_body))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_tag : List Int) (x0_body : List Int) (x0_old : List Int) (x0_new : List Int) (x0_copy : List Int) (x0_out : Option Int) (x0_saved : Option Int),\n  (h1 : x0_tag = ([(90 : Int)] : List Int)) →\n  (h2 : x0_body = ([(55 : Int)] : List Int)) →\n  (h3 : x0_old = (List.replicate (9 : Nat) (99 : Int))) →\n  (h4 : (Makoto.Seq.len x0_new) = (Makoto.Seq.len x0_old)) →\n  (h5 : match x0_out with | some b0_n => (((((((((MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body) ∧ (b0_n = (((Makoto.Seq.len x0_tag) + (Makoto.Seq.len x0_body)) + (6 : Int)))) ∧ (b0_n ≤ (Makoto.Seq.len x0_new))) ∧ ((Makoto.Seq.subrange x0_new (0 : Int) (Makoto.Seq.len x0_tag)) = x0_tag)) ∧ ((Makoto.Seq.get x0_new (Makoto.Seq.len x0_tag)) = (58 : Int))) ∧ ((Makoto.Seq.subrange x0_new ((Makoto.Seq.len x0_tag) + (1 : Int)) (b0_n - (5 : Int))) = x0_body)) ∧ ((Makoto.Seq.get x0_new (b0_n - (5 : Int))) = (35 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (4 : Int))) → ((Makoto.Seq.get x0_new ((b0_n - (4 : Int)) + b1_i)) = (MakotoPkg.m_word.sf_hex_digit (MakotoPkg.m_word.sf_crc (Makoto.Seq.subrange x0_new (0 : Int) (b0_n - (5 : Int)))) b1_i)))) ∧ ((Makoto.Seq.subrange x0_new b0_n (Makoto.Seq.len x0_new)) = (Makoto.Seq.subrange x0_old b0_n (Makoto.Seq.len x0_new)))) | none => ((x0_new = x0_old) ∧ (¬(MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body)))) →\n  (h6 : x0_saved = x0_out) →\n  (h7 : x0_copy = x0_new) →\n  (x0_saved = (some (8 : Int))) ∧ (x0_copy = ([(90 : Int), (58 : Int), (55 : Int), (35 : Int), (70 : Int), (57 : Int), (55 : Int), (57 : Int), (99 : Int)] : List Int))'
+serialization_check concrete_encodings '/∧ (x0_copy /s/70 :/71 :/' grounded
+claim='∀ (x0_tag : List Int) (x0_body : List Int) (x0_old : List Int) (x0_new : List Int) (x0_copy : List Int) (x0_out : Option Int) (x0_saved : Option Int),\n  (h1 : x0_tag = ([(90 : Int)] : List Int)) →\n  (h2 : x0_body = ([(55 : Int)] : List Int)) →\n  (h3 : x0_old = (List.replicate (7 : Nat) (99 : Int))) →\n  (h4 : (Makoto.Seq.len x0_new) = (Makoto.Seq.len x0_old)) →\n  (h5 : match x0_out with | some b0_n => (((((((((MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body) ∧ (b0_n = (((Makoto.Seq.len x0_tag) + (Makoto.Seq.len x0_body)) + (6 : Int)))) ∧ (b0_n ≤ (Makoto.Seq.len x0_new))) ∧ ((Makoto.Seq.subrange x0_new (0 : Int) (Makoto.Seq.len x0_tag)) = x0_tag)) ∧ ((Makoto.Seq.get x0_new (Makoto.Seq.len x0_tag)) = (58 : Int))) ∧ ((Makoto.Seq.subrange x0_new ((Makoto.Seq.len x0_tag) + (1 : Int)) (b0_n - (5 : Int))) = x0_body)) ∧ ((Makoto.Seq.get x0_new (b0_n - (5 : Int))) = (35 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (4 : Int))) → ((Makoto.Seq.get x0_new ((b0_n - (4 : Int)) + b1_i)) = (MakotoPkg.m_word.sf_hex_digit (MakotoPkg.m_word.sf_crc (Makoto.Seq.subrange x0_new (0 : Int) (b0_n - (5 : Int)))) b1_i)))) ∧ ((Makoto.Seq.subrange x0_new b0_n (Makoto.Seq.len x0_new)) = (Makoto.Seq.subrange x0_old b0_n (Makoto.Seq.len x0_new)))) | none => ((x0_new = x0_old) ∧ (¬(MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body)))) →\n  (h6 : x0_saved = x0_out) →\n  (h7 : x0_copy = x0_new) →\n  (x0_saved = (none : Option Int)) ∧ (x0_copy = (List.replicate (7 : Nat) (99 : Int)))'
+serialization_check concrete_encodings '/(h3 /s/(7 :/(9 :/' grounded
+claim='∀ (x0_tag : List Int) (x0_body : List Int) (x0_old : List Int) (x0_new : List Int) (x0_copy : List Int) (x0_out : Option Int) (x0_saved : Option Int),\n  (h1 : x0_tag = ([(90 : Int)] : List Int)) →\n  (h2 : x0_body = ([(255 : Int)] : List Int)) →\n  (h3 : x0_old = (List.replicate (9 : Nat) (99 : Int))) →\n  (h4 : (Makoto.Seq.len x0_new) = (Makoto.Seq.len x0_old)) →\n  (h5 : match x0_out with | some b0_n => (((((((((MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body) ∧ (b0_n = (((Makoto.Seq.len x0_tag) + (Makoto.Seq.len x0_body)) + (6 : Int)))) ∧ (b0_n ≤ (Makoto.Seq.len x0_new))) ∧ ((Makoto.Seq.subrange x0_new (0 : Int) (Makoto.Seq.len x0_tag)) = x0_tag)) ∧ ((Makoto.Seq.get x0_new (Makoto.Seq.len x0_tag)) = (58 : Int))) ∧ ((Makoto.Seq.subrange x0_new ((Makoto.Seq.len x0_tag) + (1 : Int)) (b0_n - (5 : Int))) = x0_body)) ∧ ((Makoto.Seq.get x0_new (b0_n - (5 : Int))) = (35 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (4 : Int))) → ((Makoto.Seq.get x0_new ((b0_n - (4 : Int)) + b1_i)) = (MakotoPkg.m_word.sf_hex_digit (MakotoPkg.m_word.sf_crc (Makoto.Seq.subrange x0_new (0 : Int) (b0_n - (5 : Int)))) b1_i)))) ∧ ((Makoto.Seq.subrange x0_new b0_n (Makoto.Seq.len x0_new)) = (Makoto.Seq.subrange x0_old b0_n (Makoto.Seq.len x0_new)))) | none => ((x0_new = x0_old) ∧ (¬(MakotoPkg.m_word.sf_can_format (Makoto.Seq.len x0_new) x0_tag x0_body)))) →\n  (h6 : x0_saved = x0_out) →\n  (h7 : x0_copy = x0_new) →\n  (x0_saved = (none : Option Int)) ∧ (x0_copy = (List.replicate (9 : Nat) (99 : Int)))'
+serialization_check concrete_encodings '/(h2 /s/255 :/32 :/' grounded
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_before : List Int) (x0_after : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int),\n  (h1 : (Makoto.Seq.len x0_after) = (9 : Int)) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : match x0_written with | some b0_k => ((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_k) ∧ (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_k (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (300 : Int))) | none => ((x0_after = x0_before) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense then (MakotoPkg.m_coder.sf_groups (300 : Int)) else (8 : Int))) > (Makoto.Seq.len x0_after)))) →\n  (((Makoto.Seq.get x0_after (1 : Int)) = (44 : Int)) ∧ ((Makoto.Seq.get x0_after (2 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x0_after (8 : Int)) = (0 : Int))'
+serialization_check grounded 's/(44 :/(45 :/' concrete_encodings
+claim='∀ (x0_before : List Int) (x0_after : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int),\n  (h1 : (Makoto.Seq.len x0_after) = (9 : Int)) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h4 : match x0_written with | some b0_k => ((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_k) ∧ (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_k (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (300 : Int))) | none => ((x0_after = x0_before) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense then (MakotoPkg.m_coder.sf_groups (300 : Int)) else (8 : Int))) > (Makoto.Seq.len x0_after)))) →\n  ((x0_written = (some (3 : Int))) ∧ ((Makoto.Seq.get x0_after (1 : Int)) = (172 : Int))) ∧ ((Makoto.Seq.get x0_after (2 : Int)) = (2 : Int))'
+serialization_check concrete_encodings 's/(172 :/(44 :/' grounded
+claim='∀ (x0_before : List Int) (x0_after : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int),\n  (h1 : (Makoto.Seq.len x0_after) = (9 : Int)) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h4 : match x0_written with | some b0_k => ((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_k) ∧ (((x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) → (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_k true (300 : Int))) ∧ ((¬(x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((b0_k = ((1 : Int) + (4 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_after (1 : Int) (4 : Int)) = (300 : Int)))))) | none => ((x0_after = x0_before) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense then (MakotoPkg.m_coder.sf_groups (300 : Int)) else (4 : Int))) > (Makoto.Seq.len x0_after)))) →\n  ((x0_written = (some (3 : Int))) ∧ ((Makoto.Seq.get x0_after (1 : Int)) = (172 : Int))) ∧ ((Makoto.Seq.get x0_after (2 : Int)) = (2 : Int))'
+serialization_check concrete_encodings 's/x0_after (1 : Int)) =/x0_after (0 : Int)) =/' grounded
+echo 'Recursive prefixes, step bounds, rejected writes and serialized observations checked.'
+
+payload_slot() {
+    if [ "$2" = cases ];then
+        component_slot "$1" '["concrete_encodings"]' "$3" 3 cases
+    else
+        relation "$1" "$2" "$3"
+    fi
+}
+payload_check() {
+    payload_slot "$claim" "$1" '[[1]]'
+    mode="archive-replay-v56"
+    test_archive prior-payload 1
+    mode="archive-replay-v57"
+    test_archive checked-payload 0
+    bad=$(printf '%b' "$claim" | sed "$2")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} { printf "%s", $0 }')
+    payload_slot "$bad" "$1" '[[1]]'
+    test_archive corrupt-payload 1
+    payload_slot "$claim" "$1" '[[0]]'
+    test_archive zero-payload 1
+    payload_slot "$claim" "$1" '[[1],[1]]'
+    test_archive extra-payload 1
+    if [ "$1" = cases ]; then
+        component_slot "$claim" '["grounded"]' '[[1]]' 3 cases
+        test_archive changed-payload-component 1
+        component_slot "$claim" '["concrete_encodings","concrete_encodings"]' '[[1],[1]]' 3 cases
+        test_archive extra-payload-component 1
+        relation "$claim" concrete_encodings
+    elif [ "$1" = grounded ]; then
+        relation "$claim" concrete_encodings
+    else
+        relation "$claim" grounded
+    fi
+    test_archive changed-payload-selector 1
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_bytes : List Int) (x0_old : List Int) (x0_index : Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : ∀ w0 : MakotoPkg.m_coder.T_Number, (x0_read = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h3 : x0_bytes = ([(99 : Int), (172 : Int), (2 : Int)] : List Int)) →\n  (h4 : match x0_read with | some b0_w => (((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_bytes))) ∧ (MakotoPkg.m_coder.sf_prefix x0_bytes (1 : Int) b0_w.f_next (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) b0_w.f_value)) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_bytes (1 : Int) (3 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) false))) →\n  x0_read = (some ({ f_value := (300 : Int), f_next := (3 : Int) } : MakotoPkg.m_coder.T_Number))'
+payload_check concrete_encodings 's/f_next := (3/f_next := (2/'
+claim='∀ (x0_bytes : List Int) (x0_old : List Int) (x0_index : Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : ∀ w0 : MakotoPkg.m_coder.T_Number, (x0_read = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h3 : x0_bytes = ([(99 : Int), (172 : Int), (2 : Int)] : List Int)) →\n  (h4 : match x0_read with | some b0_w => ((((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_bytes))) ∧ (b0_w.f_value ≤ (4294967295 : Int))) ∧ (((x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) → (MakotoPkg.m_coder.sf_prefix x0_bytes (1 : Int) b0_w.f_next true b0_w.f_value)) ∧ ((¬(x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((b0_w.f_next = ((1 : Int) + (4 : Int))) ∧ (b0_w.f_value = (MakotoPkg.m_coder.sf_le_value x0_bytes (1 : Int) (4 : Int))))))) | none => (((x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) → (¬(MakotoPkg.m_coder.sf_has_prefix x0_bytes (1 : Int) (3 : Int) true (4294967295 : Int) false))) ∧ ((¬(x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) → (((3 : Int) > (Makoto.Seq.len x0_bytes)) ∨ (((1 : Int) + (4 : Int)) > (3 : Int)))))) →\n  x0_read = (some ({ f_value := (300 : Int), f_next := (3 : Int) } : MakotoPkg.m_coder.T_Number))'
+payload_check concrete_encodings '/(h3 /s/172 :/171 :/'
+claim='∀ (x0_bytes : List Int) (x0_old : List Int) (x0_index : Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : ∀ w0 : MakotoPkg.m_coder.T_Number, (x0_read = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h3 : x0_bytes = ([(99 : Int), (172 : Int), (0 : Int)] : List Int)) →\n  (h4 : match x0_read with | some b0_w => (((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_bytes))) ∧ (MakotoPkg.m_coder.sf_prefix x0_bytes (1 : Int) b0_w.f_next (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) b0_w.f_value)) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_bytes (1 : Int) (3 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) false))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_Number)'
+payload_check concrete_encodings '/(h3 /s/(0 :/(2 :/'
+claim='∀ (x0_bytes : List Int) (x0_old : List Int) (x0_index : Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : ∀ w0 : MakotoPkg.m_coder.T_Number, (x0_read = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h3 : x0_old = ([(99 : Int), (172 : Int), (2 : Int)] : List Int)) →\n  (h4 : x0_index = (2 : Int)) →\n  (h5 : x0_bytes = (Makoto.Seq.update x0_old x0_index (128 : Int))) →\n  (h6 : match x0_read with | some b0_w => (((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_bytes))) ∧ (MakotoPkg.m_coder.sf_prefix x0_bytes (1 : Int) b0_w.f_next (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) b0_w.f_value)) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_bytes (1 : Int) (3 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) false))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_Number)'
+payload_check concrete_encodings '/(h4 /s/(2 :/(3 :/'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_initial : List Int) (x0_prior : List Int) (x0_after : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number) (x0_refused : Option Int) (x0_written : Option Int),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : x0_initial = (List.replicate (4 : Nat) (66 : Int))) →\n  (h3 : (Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_initial)) →\n  (h4 : match x0_read with | some b0_w => (((((7 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_initial))) ∧ (MakotoPkg.m_coder.sf_prefix x0_initial (7 : Int) b0_w.f_next (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) b0_w.f_value)) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_initial (7 : Int) (3 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) false))) →\n  (h5 : match x0_refused with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_initial x0_prior (6 : Int) b0_n) ∧ (b0_n = ((6 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (1 : Int)))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_prior (6 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (1 : Int))) | none => ((x0_prior = x0_initial) ∧ (((6 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (1 : Int)))) > (Makoto.Seq.len x0_prior)))) →\n  (x0_read = (none : Option MakotoPkg.m_coder.T_Number)) ∧ (x0_refused = (none : Option Int))'
+payload_check concrete_encodings '/(h5 /s/(6 :/(1 :/g'
+claim='∀ (x0_initial : List Int) (x0_prior : List Int) (x0_after : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_read : Option MakotoPkg.m_coder.T_Number) (x0_refused : Option Int) (x0_written : Option Int),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : x0_initial = (List.replicate (4 : Nat) (66 : Int))) →\n  (h3 : (Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_initial)) →\n  (h4 : match x0_refused with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_initial x0_prior (6 : Int) b0_n) ∧ (b0_n = ((6 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (1 : Int)))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_prior (6 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (1 : Int))) | none => ((x0_prior = x0_initial) ∧ (((6 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (1 : Int)))) > (Makoto.Seq.len x0_prior)))) →\n  (h5 : (Makoto.Seq.len x0_after) = (Makoto.Seq.len x0_prior)) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h7 : match x0_written with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_prior x0_after (1 : Int) b0_n) ∧ (b0_n = ((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (300 : Int)))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (300 : Int))) | none => ((x0_after = x0_prior) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups (300 : Int)))) > (Makoto.Seq.len x0_after)))) →\n  x0_after = ([(66 : Int), (172 : Int), (2 : Int), (66 : Int)] : List Int)'
+payload_check grounded '/x0_after = (/s/172 :/44 :/'
+claim='∀ (x0_before : List Int) (x0_after : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : (Makoto.Seq.len x0_after) = (9 : Int)) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : match x0_written with | some b0_k => ((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_k) ∧ (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_k (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (300 : Int))) | none => ((x0_after = x0_before) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense then (MakotoPkg.m_coder.sf_groups (300 : Int)) else (8 : Int))) > (Makoto.Seq.len x0_after)))) →\n  (h5 : x0_data = x0_after) →\n  (h6 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h7 : match x0_read with | some b0_w => (((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (9 : Int))) ∧ ((9 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data (1 : Int) b0_w.f_next (Makoto.toBool (x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) b0_w.f_value)) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_data (1 : Int) (9 : Int) (Makoto.toBool (x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) (18446744073709551615 : Int) false))) →\n  (x0_written = (some (9 : Int))) ∧ (x0_read = (some ({ f_value := (300 : Int), f_next := (9 : Int) } : MakotoPkg.m_coder.T_Number)))'
+payload_check cases '/f_value :=/s/(300 :/(301 :/'
+claim='∀ (x0_before : List Int) (x0_after : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Number),\n  (h1 : (Makoto.Seq.len x0_after) = (9 : Int)) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_after)) → (((0 : Int) ≤ (Makoto.Seq.get x0_after w0)) ∧ ((Makoto.Seq.get x0_after w0) ≤ (255 : Int))))) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h4 : match x0_written with | some b0_k => ((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_k) ∧ (((x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) → (MakotoPkg.m_coder.sf_prefix x0_after (1 : Int) b0_k true (300 : Int))) ∧ ((¬(x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((b0_k = ((1 : Int) + (4 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_after (1 : Int) (4 : Int)) = (300 : Int)))))) | none => ((x0_after = x0_before) ∧ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense then (MakotoPkg.m_coder.sf_groups (300 : Int)) else (4 : Int))) > (Makoto.Seq.len x0_after)))) →\n  (h5 : x0_data = x0_after) →\n  (h6 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h7 : match x0_read with | some b0_w => ((((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (3 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_w.f_value ≤ (4294967295 : Int))) ∧ (((x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense) → (MakotoPkg.m_coder.sf_prefix x0_data (1 : Int) b0_w.f_next true b0_w.f_value)) ∧ ((¬(x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((b0_w.f_next = ((1 : Int) + (4 : Int))) ∧ (b0_w.f_value = (MakotoPkg.m_coder.sf_le_value x0_data (1 : Int) (4 : Int))))))) | none => (((x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense) → (¬(MakotoPkg.m_coder.sf_has_prefix x0_data (1 : Int) (3 : Int) true (4294967295 : Int) false))) ∧ ((¬(x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) → (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (((1 : Int) + (4 : Int)) > (3 : Int)))))) →\n  x0_read = (some ({ f_value := (300 : Int), f_next := (3 : Int) } : MakotoPkg.m_coder.T_Number))'
+payload_check concrete_encodings '/f_value :=/s/(300 :/(301 :/'
+
+definitions='namespace MakotoPkg
+
+structure m_scalar.T_Symbol where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_scalar.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_scalar.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_scalar.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_source : List Int) (x0_flagged : List Int) (x0_output : List Int) (x0_a : List Int) (x0_b : List Int) (x0_flag : Option Int) (x0_char : Option Int) (x0_readflag : Option MakotoPkg.m_scalar.T_Symbol) (x0_readchar : Option MakotoPkg.m_scalar.T_Symbol) (x0_bad : List Int) (x0_invalid : List Int),\n  (h1 : x0_source = (List.replicate (8 : Nat) (0 : Int))) →\n  (h2 : (Makoto.Seq.len x0_flagged) = (Makoto.Seq.len x0_source)) →\n  (h3 : match x0_flag with | some b0_n => (((MakotoPkg.m_scalar.sf_wrote x0_source x0_flagged (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + (1 : Int)))) ∧ ((Makoto.Seq.get x0_flagged (0 : Int)) = (if true = true then (1 : Int) else (0 : Int)))) | none => ((x0_flagged = x0_source) ∧ ((0 : Int) ≥ (Makoto.Seq.len x0_flagged)))) →\n  (h4 : x0_a = x0_flagged) →\n  (h5 : (Makoto.Seq.len x0_output) = (Makoto.Seq.len x0_a)) →\n  (h6 : match x0_char with | some b0_n => (((((MakotoPkg.m_scalar.sf_wrote x0_a x0_output (1 : Int) b0_n) ∧ (b0_n = ((1 : Int) + (4 : Int)))) ∧ ((65 : Int) ≤ (1114111 : Int))) ∧ (((65 : Int) < (55296 : Int)) ∨ ((65 : Int) > (57343 : Int)))) ∧ ((MakotoPkg.m_scalar.sf_le_value x0_output (1 : Int) (4 : Int)) = (65 : Int))) | none => ((x0_output = x0_a) ∧ (((((1 : Int) + (4 : Int)) > (Makoto.Seq.len x0_output)) ∨ ((65 : Int) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (65 : Int)) ∧ ((65 : Int) ≤ (57343 : Int)))))) →\n  (h7 : x0_b = x0_output) →\n  (h8 : match x0_readflag with | some b0_w => (((((((0 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (1 : Int))) ∧ ((1 : Int) ≤ (Makoto.Seq.len x0_b))) ∧ (b0_w.f_next = ((0 : Int) + (1 : Int)))) ∧ (b0_w.f_value = (Makoto.Seq.get x0_b (0 : Int)))) ∧ (b0_w.f_value ≤ (1 : Int))) | none => ((((1 : Int) > (Makoto.Seq.len x0_b)) ∨ ((0 : Int) ≥ (1 : Int))) ∨ ((Makoto.Seq.get x0_b (0 : Int)) > (1 : Int)))) →\n  x0_readflag = (some ({ f_value := (1 : Int), f_next := (1 : Int) } : MakotoPkg.m_scalar.T_Symbol))'
+relation "$claim" concrete_encodings
+test_archive shortened-grounded-read 1
+claim='∀ (x0_source : List Int) (x0_flagged : List Int) (x0_output : List Int) (x0_a : List Int) (x0_b : List Int) (x0_flag : Option Int) (x0_char : Option Int) (x0_readflag : Option MakotoPkg.m_scalar.T_Symbol) (x0_readchar : Option MakotoPkg.m_scalar.T_Symbol) (x0_bad : List Int) (x0_invalid : List Int),\n  (h1 : x0_source = (List.replicate (8 : Nat) (0 : Int))) →\n  (h2 : (Makoto.Seq.len x0_flagged) = (Makoto.Seq.len x0_source)) →\n  (h3 : match x0_flag with | some b0_n => (((MakotoPkg.m_scalar.sf_wrote x0_source x0_flagged (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + (1 : Int)))) ∧ ((Makoto.Seq.get x0_flagged (0 : Int)) = (if true = true then (1 : Int) else (0 : Int)))) | none => ((x0_flagged = x0_source) ∧ ((0 : Int) ≥ (Makoto.Seq.len x0_flagged)))) →\n  (h4 : x0_a = x0_flagged) →\n  (h5 : (Makoto.Seq.len x0_output) = (Makoto.Seq.len x0_a)) →\n  (h6 : match x0_char with | some b0_n => (((((MakotoPkg.m_scalar.sf_wrote x0_a x0_output (1 : Int) b0_n) ∧ (b0_n = ((1 : Int) + (4 : Int)))) ∧ ((65 : Int) ≤ (1114111 : Int))) ∧ (((65 : Int) < (55296 : Int)) ∨ ((65 : Int) > (57343 : Int)))) ∧ ((MakotoPkg.m_scalar.sf_le_value x0_output (1 : Int) (4 : Int)) = (65 : Int))) | none => ((x0_output = x0_a) ∧ (((((1 : Int) + (4 : Int)) > (Makoto.Seq.len x0_output)) ∨ ((65 : Int) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (65 : Int)) ∧ ((65 : Int) ≤ (57343 : Int)))))) →\n  (h7 : x0_b = x0_output) →\n  (h8 : match x0_readchar with | some b0_w => ((((((((1 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (5 : Int))) ∧ ((5 : Int) ≤ (Makoto.Seq.len x0_b))) ∧ (b0_w.f_next = ((1 : Int) + (4 : Int)))) ∧ (b0_w.f_value = (MakotoPkg.m_scalar.sf_le_value x0_b (1 : Int) (4 : Int)))) ∧ (b0_w.f_value ≤ (1114111 : Int))) ∧ ((b0_w.f_value < (55296 : Int)) ∨ (b0_w.f_value > (57343 : Int)))) | none => (((((5 : Int) > (Makoto.Seq.len x0_b)) ∨ (((1 : Int) + (4 : Int)) > (5 : Int))) ∨ ((MakotoPkg.m_scalar.sf_le_value x0_b (1 : Int) (4 : Int)) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (MakotoPkg.m_scalar.sf_le_value x0_b (1 : Int) (4 : Int))) ∧ ((MakotoPkg.m_scalar.sf_le_value x0_b (1 : Int) (4 : Int)) ≤ (57343 : Int))))) →\n  x0_readchar = (some ({ f_value := (65 : Int), f_next := (5 : Int) } : MakotoPkg.m_scalar.T_Symbol))'
+relation "$claim" concrete_encodings
+test_archive shortened-grounded-read 1
+claim='∀ (x0_source : List Int) (x0_flagged : List Int) (x0_output : List Int) (x0_a : List Int) (x0_b : List Int) (x0_flag : Option Int) (x0_char : Option Int) (x0_readflag : Option MakotoPkg.m_scalar.T_Symbol) (x0_readchar : Option MakotoPkg.m_scalar.T_Symbol) (x0_bad : List Int) (x0_invalid : List Int),\n  (h1 : x0_bad = ([(2 : Int)] : List Int)) →\n  (h2 : x0_invalid = ([(0 : Int), (216 : Int), (0 : Int), (0 : Int)] : List Int)) →\n  (h3 : match x0_readflag with | some b0_w => (((((((0 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (1 : Int))) ∧ ((1 : Int) ≤ (Makoto.Seq.len x0_bad))) ∧ (b0_w.f_next = ((0 : Int) + (1 : Int)))) ∧ (b0_w.f_value = (Makoto.Seq.get x0_bad (0 : Int)))) ∧ (b0_w.f_value ≤ (1 : Int))) | none => ((((1 : Int) > (Makoto.Seq.len x0_bad)) ∨ ((0 : Int) ≥ (1 : Int))) ∨ ((Makoto.Seq.get x0_bad (0 : Int)) > (1 : Int)))) →\n  (h4 : match x0_readchar with | some b0_w => ((((((((0 : Int) ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ (4 : Int))) ∧ ((4 : Int) ≤ (Makoto.Seq.len x0_invalid))) ∧ (b0_w.f_next = ((0 : Int) + (4 : Int)))) ∧ (b0_w.f_value = (MakotoPkg.m_scalar.sf_le_value x0_invalid (0 : Int) (4 : Int)))) ∧ (b0_w.f_value ≤ (1114111 : Int))) ∧ ((b0_w.f_value < (55296 : Int)) ∨ (b0_w.f_value > (57343 : Int)))) | none => (((((4 : Int) > (Makoto.Seq.len x0_invalid)) ∨ (((0 : Int) + (4 : Int)) > (4 : Int))) ∨ ((MakotoPkg.m_scalar.sf_le_value x0_invalid (0 : Int) (4 : Int)) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (MakotoPkg.m_scalar.sf_le_value x0_invalid (0 : Int) (4 : Int))) ∧ ((MakotoPkg.m_scalar.sf_le_value x0_invalid (0 : Int) (4 : Int)) ≤ (57343 : Int))))) →\n  (h5 : match x0_char with | some b0_n => (((((MakotoPkg.m_scalar.sf_wrote x0_b x0_output (0 : Int) b0_n) ∧ (b0_n = ((0 : Int) + (4 : Int)))) ∧ ((1114112 : Int) ≤ (1114111 : Int))) ∧ (((1114112 : Int) < (55296 : Int)) ∨ ((1114112 : Int) > (57343 : Int)))) ∧ ((MakotoPkg.m_scalar.sf_le_value x0_output (0 : Int) (4 : Int)) = (1114112 : Int))) | none => ((x0_output = x0_b) ∧ (((((0 : Int) + (4 : Int)) > (Makoto.Seq.len x0_output)) ∨ ((1114112 : Int) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (1114112 : Int)) ∧ ((1114112 : Int) ≤ (57343 : Int)))))) →\n  ((x0_readflag = (none : Option MakotoPkg.m_scalar.T_Symbol)) ∧ (x0_readchar = (none : Option MakotoPkg.m_scalar.T_Symbol))) ∧ (x0_char = (none : Option Int))'
+payload_check concrete_encodings '/(h1 /s/(2 :/(1 :/'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+structure m_coder.T_Region where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+def m_coder.sf_scan (x0_d : List Int) (x0_i : Int) (x0_j : Int) (x0_k : Int) : Prop :=
+  False
+
+def m_coder.sf_second_ok (x0_lead : Int) (x0_second : Int) : Prop :=
+  (((¬((x0_lead = (224 : Int)) ∧ (x0_second < (160 : Int)))) ∧ (¬((x0_lead = (237 : Int)) ∧ (x0_second ≥ (160 : Int))))) ∧ (¬((x0_lead = (240 : Int)) ∧ (x0_second < (144 : Int))))) ∧ (¬((x0_lead = (244 : Int)) ∧ (x0_second ≥ (144 : Int))))
+
+def m_coder.sf_trailing (x0_lead : Int) : Int :=
+  if x0_lead < (224 : Int) then (1 : Int) else (if x0_lead < (240 : Int) then (2 : Int) else (3 : Int))
+
+def m_coder.sf_walk (x0_data : List Int) (x0_at : Int) (x0_end : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_at = x0_end then True else (let b4_lead : Int := Makoto.Seq.get x0_data x0_at; if c2 : b4_lead < (128 : Int) then (MakotoPkg.m_coder.sf_walk x0_data (x0_at + (1 : Int)) x0_end) else (if c3 : (x0_end - x0_at) ≥ (16 : Int) then (MakotoPkg.m_coder.sf_scan x0_data x0_at x0_end (0 : Int)) else (@dite Prop (if c5 : b4_lead < (194 : Int) then True else (b4_lead > (244 : Int))) (Classical.propDecidable _) (fun c4 => False) (fun c4 => if c6 : (MakotoPkg.m_coder.sf_trailing (Makoto.Seq.get x0_data x0_at)) ≤ (0 : Int) then False else (let b5_stop : Int := (x0_at + (1 : Int)) + (MakotoPkg.m_coder.sf_trailing b4_lead); @dite Prop (@dite Prop (if c9 : b5_stop ≤ x0_end then (MakotoPkg.m_coder.sf_second_ok b4_lead (Makoto.Seq.get x0_data (x0_at + (1 : Int)))) else False) (Classical.propDecidable _) (fun c8 => let m0 : Int := x0_at + (1 : Int); let m1 : Int := b5_stop; ∀ b6_i : Int, if c10 : (m0 ≤ b6_i) ∧ (b6_i < m1) then (let b7_chain : Int := (128 : Int); let b8_chain : Int := Makoto.Seq.get x0_data b6_i; let b9_chain : Int := (191 : Int); if c11 : b7_chain ≤ b8_chain then (b8_chain ≤ b9_chain) else False) else True) (fun c8 => False)) (Classical.propDecidable _) (fun c7 => MakotoPkg.m_coder.sf_walk x0_data b5_stop x0_end) (fun c7 => False))))))) (fun g0 => False)
+termination_by ((x0_end - x0_at) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts (x0_data : List Int) (x0_at : Int) (x0_end : Int) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_coder.sf_walk x0_data x0_at x0_end)
+
+def m_coder.sf_text_at (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) : Prop :=
+  (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end x0_n x0_compact (18446744073709551615 : Int) true) ∧ (MakotoPkg.m_coder.sf_accepts x0_data (x0_at + x0_n) ((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))))
+
+def m_coder.sf_field_size (x0_compact : Bool) (x0_size : Int) : Int :=
+  x0_size + (if x0_compact = true then (MakotoPkg.m_coder.sf_groups x0_size) else (8 : Int))
+
+def m_coder.sf_bytes_after_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_bytes : List Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ (x0_end - (Makoto.Seq.len x0_bytes))) ∧ (((x0_end - (Makoto.Seq.len x0_bytes)) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_end - (Makoto.Seq.len x0_bytes)) x0_compact (Makoto.Seq.len x0_bytes))) ∧ ((Makoto.Seq.subrange x0_data (x0_end - (Makoto.Seq.len x0_bytes)) x0_end) = x0_bytes)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_bad : List Int) (x0_before : List Int) (x0_after : List Int) (x0_prior : List Int) (x0_packet : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_out : Option Int) (x0_raw : Option MakotoPkg.m_coder.T_Region) (x0_text : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bad = ([(244 : Int), (144 : Int), (128 : Int), (128 : Int)] : List Int)) →\n  (h2 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_prior = x0_before) →\n  (h4 : match x0_out with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_before x0_after (1 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_accepts x0_bad (0 : Int) (Makoto.Seq.len x0_bad))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_after (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bad)) | none => ((x0_after = x0_before) ∧ ((¬(MakotoPkg.m_coder.sf_accepts x0_bad (0 : Int) (Makoto.Seq.len x0_bad))) ∨ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bad))) > (Makoto.Seq.len x0_after))))) →\n  (x0_out = (none : Option Int)) ∧ (x0_prior = x0_after)'
+payload_check concrete_encodings '/(h1 /s/144 :/143 :/'
+claim='∀ (x0_bad : List Int) (x0_before : List Int) (x0_after : List Int) (x0_prior : List Int) (x0_packet : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_out : Option Int) (x0_raw : Option MakotoPkg.m_coder.T_Region) (x0_text : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_packet = ([(2 : Int), (194 : Int), (255 : Int)] : List Int)) →\n  (h2 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h3 : match x0_text with | some b0_s => ((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (3 : Int)))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_packet))) ∧ (MakotoPkg.m_coder.sf_accepts x0_packet b0_s.f_start b0_s.f_end)) ∧ (MakotoPkg.m_coder.sf_prefix x0_packet (0 : Int) b0_s.f_start (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (((3 : Int) > (Makoto.Seq.len x0_packet)) ∨ (¬(∃ b5_n : Int, (((1 : Int) ≤ b5_n) ∧ (b5_n < (11 : Int))) ∧ ((((0 : Int) + b5_n) ≤ (3 : Int)) ∧ (MakotoPkg.m_coder.sf_text_at x0_packet (0 : Int) (3 : Int) b5_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)))))))) →\n  (h4 : match x0_raw with | some b0_s => (((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (3 : Int)))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_packet))) ∧ (MakotoPkg.m_coder.sf_prefix x0_packet (0 : Int) b0_s.f_start (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_packet (0 : Int) (3 : Int) (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (18446744073709551615 : Int) true))) →\n  (x0_text = (none : Option MakotoPkg.m_coder.T_Region)) ∧ (x0_raw = (some ({ f_start := (1 : Int), f_end := (3 : Int) } : MakotoPkg.m_coder.T_Region)))'
+payload_check concrete_encodings '/f_end :=/s/(3 :/(2 :/'
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(240 : Int), (159 : Int), (152 : Int), (128 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => ((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (1 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (1 : Int) b0_n (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post)))) →\n  (h8 : match x0_read with | some b0_s => (((((1 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (14 : Int)))) ∧ ((14 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data (1 : Int) b0_s.f_start (Makoto.toBool (x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_data (1 : Int) (14 : Int) (Makoto.toBool (x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense)) (18446744073709551615 : Int) true))) →\n  (x0_write = (some (14 : Int))) ∧ (x0_read = (some ({ f_start := (9 : Int), f_end := (14 : Int) } : MakotoPkg.m_coder.T_Region)))'
+payload_check cases '/f_start :=/s/(9 :/(8 :/'
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(240 : Int), (159 : Int), (152 : Int), (128 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_accepts x0_bytes (0 : Int) (Makoto.Seq.len x0_bytes))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (0 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ ((¬(MakotoPkg.m_coder.sf_accepts x0_bytes (0 : Int) (Makoto.Seq.len x0_bytes))) ∨ (((0 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post))))) →\n  (h8 : match x0_read with | some b0_s => ((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (6 : Int)))) ∧ ((6 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_coder.sf_accepts x0_data b0_s.f_start b0_s.f_end)) ∧ (MakotoPkg.m_coder.sf_prefix x0_data (0 : Int) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (((6 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(∃ b5_n : Int, (((1 : Int) ≤ b5_n) ∧ (b5_n < (11 : Int))) ∧ ((((0 : Int) + b5_n) ≤ (6 : Int)) ∧ (MakotoPkg.m_coder.sf_text_at x0_data (0 : Int) (6 : Int) b5_n (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)))))))) →\n  (x0_write = (some (6 : Int))) ∧ (x0_read = (some ({ f_start := (1 : Int), f_end := (6 : Int) } : MakotoPkg.m_coder.T_Region)))'
+payload_check concrete_encodings '/(h4 /s/v_Compact/v_Fixed/'
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(240 : Int), (159 : Int), (152 : Int), (128 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_accepts x0_bytes (0 : Int) (Makoto.Seq.len x0_bytes))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (0 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ ((¬(MakotoPkg.m_coder.sf_accepts x0_bytes (0 : Int) (Makoto.Seq.len x0_bytes))) ∨ (((0 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post))))) →\n  (h8 : match x0_read with | some b0_s => ((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (5 : Int)))) ∧ ((5 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_coder.sf_accepts x0_data b0_s.f_start b0_s.f_end)) ∧ (MakotoPkg.m_coder.sf_prefix x0_data (0 : Int) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (((5 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(∃ b5_n : Int, (((1 : Int) ≤ b5_n) ∧ (b5_n < (11 : Int))) ∧ ((((0 : Int) + b5_n) ≤ (5 : Int)) ∧ (MakotoPkg.m_coder.sf_text_at x0_data (0 : Int) (5 : Int) b5_n (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)))))))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_Region)'
+payload_check concrete_encodings '/(h8 /s/(5 :/(6 :/g'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+structure m_coder.T_Region where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+def m_coder.sf_field_size (x0_compact : Bool) (x0_size : Int) : Int :=
+  x0_size + (if x0_compact = true then (MakotoPkg.m_coder.sf_groups x0_size) else (8 : Int))
+
+def m_coder.sf_bytes_after_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_bytes : List Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ (x0_end - (Makoto.Seq.len x0_bytes))) ∧ (((x0_end - (Makoto.Seq.len x0_bytes)) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_end - (Makoto.Seq.len x0_bytes)) x0_compact (Makoto.Seq.len x0_bytes))) ∧ ((Makoto.Seq.subrange x0_data (x0_end - (Makoto.Seq.len x0_bytes)) x0_end) = x0_bytes)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(8 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => ((((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ ((0 : Int) < b0_n)) ∧ ((Makoto.Seq.get x0_post (0 : Int)) = (if true = true then (1 : Int) else (0 : Int)))) ∧ (((true = true) → (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post ((0 : Int) + (1 : Int)) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) ∧ ((¬(true = true)) → (((Makoto.Seq.len x0_bytes) = (0 : Int)) ∧ (b0_n = ((0 : Int) + (1 : Int))))))) | none => ((x0_post = x0_prior) ∧ (((true = true) → ((((0 : Int) + (1 : Int)) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post))) ∧ ((¬(true = true)) → (((Makoto.Seq.len x0_bytes) ≠ (0 : Int)) ∨ ((0 : Int) ≥ (Makoto.Seq.len x0_post))))))) →\n  (h8 : match x0_read with | some b0_s => (((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (4 : Int)))) ∧ ((4 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_s.f_tag ≤ (1 : Int))) ∧ (b0_s.f_tag = (Makoto.Seq.get x0_data (0 : Int)))) ∧ (((b0_s.f_tag = (0 : Int)) → ((b0_s.f_start = ((0 : Int) + (1 : Int))) ∧ (b0_s.f_end = b0_s.f_start))) ∧ ((¬(b0_s.f_tag = (0 : Int))) → (MakotoPkg.m_coder.sf_prefix x0_data ((0 : Int) + (1 : Int)) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))))) | none => (((((4 : Int) > (Makoto.Seq.len x0_data)) ∨ ((0 : Int) ≥ (4 : Int))) ∨ ((Makoto.Seq.get x0_data (0 : Int)) > (1 : Int))) ∨ (((Makoto.Seq.get x0_data (0 : Int)) ≠ (0 : Int)) ∧ (¬(MakotoPkg.m_coder.sf_has_prefix x0_data ((0 : Int) + (1 : Int)) (4 : Int) (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))))) →\n  x0_read = (some ({ f_tag := (1 : Int), f_start := (2 : Int), f_end := (4 : Int) } : MakotoPkg.m_coder.T_Region))'
+relation "$claim" concrete_encodings
+test_archive shortened-grounded-read 1
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(8 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => ((((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ ((0 : Int) < b0_n)) ∧ ((Makoto.Seq.get x0_post (0 : Int)) = (if false = true then (1 : Int) else (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post ((0 : Int) + (1 : Int)) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ ((((0 : Int) + (1 : Int)) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post)))) →\n  (h8 : match x0_read with | some b0_s => (((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (4 : Int)))) ∧ ((4 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_s.f_tag ≤ (1 : Int))) ∧ (b0_s.f_tag = (Makoto.Seq.get x0_data (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data ((0 : Int) + (1 : Int)) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (((((4 : Int) > (Makoto.Seq.len x0_data)) ∨ ((0 : Int) ≥ (4 : Int))) ∨ ((Makoto.Seq.get x0_data (0 : Int)) > (1 : Int))) ∨ (¬(MakotoPkg.m_coder.sf_has_prefix x0_data ((0 : Int) + (1 : Int)) (4 : Int) (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true)))) →\n  (x0_write = (some (4 : Int))) ∧ (x0_read = (some ({ f_tag := (0 : Int), f_start := (2 : Int), f_end := (4 : Int) } : MakotoPkg.m_coder.T_Region)))'
+payload_check concrete_encodings '/f_tag :=/s/f_start := (2/f_start := (1/'
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_bytes = ([(8 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (14 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : match x0_write with | some b0_n => ((((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ ((0 : Int) < b0_n)) ∧ ((Makoto.Seq.get x0_post (0 : Int)) = (if true = true then (1 : Int) else (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post ((0 : Int) + (1 : Int)) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ ((((0 : Int) + (1 : Int)) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post)))) →\n  (((x0_write = (some (4 : Int))) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (2 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (8 : Int))'
+payload_check concrete_encodings '/x0_write =/s/(8 :/(9 :/'
+echo 'Literal payload, capacity, constructor pair and record controls passed.'
+
+# Include the two impossible tails followed by every exact exponent.
+# These multiples are 0, 3 and 6.
+stride='∀ (x0_pos : Int) (x0_at : Int) (x0_n : Int) (x0_shift : Int),\n  (h1 : ((0 : Int) ≤ x0_shift) ∧ (x0_shift ≤ (4294967295 : Int))) →\n  (h2 : x0_shift = ((x0_pos - x0_at) * (3 : Int))) →\n  (h3 : x0_shift ≤ (6 : Int)) →\n  (h4 : x0_n = (127 : Int)) →\n  ((0 : Int) ≤ (x0_n * (Makoto.pow2 x0_shift))) ∧ ((x0_n * (Makoto.pow2 x0_shift)) ≤ (18446744073709551615 : Int))'
+stride_steps='["bounds","integer_relations","bounds","bounds","bounds"]'
+stride_rows='[[1],[1],[1],[1],[1]]'
+component_slot "$stride" "$stride_steps" "$stride_rows" 3 finite_range
+mode="archive-replay-v57"
+test_archive prior-stride 1
+mode="archive-replay-v58"
+test_archive exact-stride 0
+for change in 's/127 :/18446744073709551615 :/' 's/(3 :/(2 :/' 's/(6 :/(5 :/' 's/(6 :/(64 :/' 's/≤ x0_shift/≤ x0_pos/' 's/(x0_pos - x0_at)/(x0_pos * x0_at)/' 's/pow2 x0_shift/pow2 x0_pos/g';do
+    bad=$(printf '%s\n' "$stride" | sed "$change")
+    [ "$bad" != "$stride" ]
+    component_slot "$bad" "$stride_steps" "$stride_rows" 3 finite_range
+    test_archive changed-stride 1
+done
+component_slot "$stride" '["integer_relations","bounds","bounds","bounds","bounds"]' "$stride_rows" 3 finite_range
+test_archive exchanged-stride-tails 1
+component_slot "$stride" '["bounds","integer_relations","bounds","bounds"]' '[[1],[1],[1],[1]]' 3 finite_range
+test_archive absent-stride 1
+component_slot "$stride" "$stride_steps" '[[1],[1],[1],[1],[0]]' 3 finite_range
+test_archive zero-stride 1
+component_slot "$stride" "$stride_steps" "$stride_rows" 3 cases
+test_archive changed-stride-selector 1
+
+nested_slot() {
+    if [ "$2" = cases ];then
+        component_slot "$1" '["concrete_encodings"]' "$3" 3 cases
+    else
+        relation "$1" "$2" "$3"
+    fi
+}
+nested_check() {
+    nested_slot "$claim" "$1" '[[1]]'
+    mode="archive-replay-v57"
+    test_archive prior-nested 1
+    mode="archive-replay-v58"
+    test_archive checked-nested 0
+    bad=$(printf '%b' "$claim" | sed "$2")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} { printf "%s", $0 }')
+    nested_slot "$bad" "$1" '[[1]]'
+    test_archive corrupt-nested 1
+    nested_slot "$claim" "$1" '[[0]]'
+    test_archive zero-nested 1
+    nested_slot "$claim" "$1" '[[1],[1]]'
+    test_archive extra-nested 1
+    if [ "$1" = cases ]; then
+        component_slot "$claim" '["grounded"]' '[[1]]' 3 cases
+        test_archive changed-nested-component 1
+        component_slot "$claim" '["concrete_encodings","concrete_encodings"]' '[[1],[1]]' 3 cases
+        test_archive extra-nested-component 1
+        relation "$claim" concrete_encodings
+    elif [ "$1" = grounded ]; then
+        relation "$claim" concrete_encodings
+    else
+        relation "$claim" grounded
+    fi
+    test_archive changed-nested-selector 1
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+structure m_coder.T_Region where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+def m_coder.sf_field_size (x0_compact : Bool) (x0_size : Int) : Int :=
+  x0_size + (if x0_compact = true then (MakotoPkg.m_coder.sf_groups x0_size) else (8 : Int))
+
+def m_coder.sf_bytes_after_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_bytes : List Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ (x0_end - (Makoto.Seq.len x0_bytes))) ∧ (((x0_end - (Makoto.Seq.len x0_bytes)) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_end - (Makoto.Seq.len x0_bytes)) x0_compact (Makoto.Seq.len x0_bytes))) ∧ ((Makoto.Seq.subrange x0_data (x0_end - (Makoto.Seq.len x0_bytes)) x0_end) = x0_bytes)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_bytes : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_read : Option MakotoPkg.m_coder.T_Region) (x0_bad : List Int) (x0_small : List Int) (x0_short : Option MakotoPkg.m_coder.T_Region) (x0_failure : Option Int),\n  (h1 : x0_bytes = ([(8 : Int), (0 : Int)] : List Int)) →\n  (h2 : (Makoto.Seq.len x0_post) = (12 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h5 : x0_data = x0_post) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : x0_bad = ([(255 : Int), (0 : Int)] : List Int)) →\n  (h8 : (Makoto.Seq.len x0_small) = (Makoto.Seq.len x0_data)) →\n  (h9 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_small)) → (((0 : Int) ≤ (Makoto.Seq.get x0_small w0)) ∧ ((Makoto.Seq.get x0_small w0) ≤ (255 : Int))))) →\n  (h10 : match x0_write with | some b0_n => ((((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ ((0 : Int) < b0_n)) ∧ ((Makoto.Seq.get x0_post (0 : Int)) = (if true = true then (1 : Int) else (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post ((0 : Int) + (1 : Int)) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_post = x0_prior) ∧ ((((0 : Int) + (1 : Int)) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_post)))) →\n  (h11 : match x0_read with | some b0_s => (((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (2 : Int)))) ∧ ((2 : Int) ≤ (Makoto.Seq.len x0_bad))) ∧ (b0_s.f_tag ≤ (1 : Int))) ∧ (b0_s.f_tag = (Makoto.Seq.get x0_bad (0 : Int)))) ∧ (((b0_s.f_tag = (0 : Int)) → ((b0_s.f_start = ((0 : Int) + (1 : Int))) ∧ (b0_s.f_end = b0_s.f_start))) ∧ ((¬(b0_s.f_tag = (0 : Int))) → (MakotoPkg.m_coder.sf_prefix x0_bad ((0 : Int) + (1 : Int)) b0_s.f_start (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))))) | none => (((((2 : Int) > (Makoto.Seq.len x0_bad)) ∨ ((0 : Int) ≥ (2 : Int))) ∨ ((Makoto.Seq.get x0_bad (0 : Int)) > (1 : Int))) ∨ (((Makoto.Seq.get x0_bad (0 : Int)) ≠ (0 : Int)) ∧ (¬(MakotoPkg.m_coder.sf_has_prefix x0_bad ((0 : Int) + (1 : Int)) (2 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))))) →\n  (h12 : match x0_short with | some b0_s => (((((((0 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (3 : Int)))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ (b0_s.f_tag ≤ (1 : Int))) ∧ (b0_s.f_tag = (Makoto.Seq.get x0_data (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data ((0 : Int) + (1 : Int)) b0_s.f_start (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (((((3 : Int) > (Makoto.Seq.len x0_data)) ∨ ((0 : Int) ≥ (3 : Int))) ∨ ((Makoto.Seq.get x0_data (0 : Int)) > (1 : Int))) ∨ (¬(MakotoPkg.m_coder.sf_has_prefix x0_data ((0 : Int) + (1 : Int)) (3 : Int) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true)))) →\n  (h13 : match x0_failure with | some b0_n => ((((MakotoPkg.m_coder.sf_wrote x0_data x0_small (6 : Int) b0_n) ∧ ((6 : Int) < b0_n)) ∧ ((Makoto.Seq.get x0_small (6 : Int)) = (if false = true then (1 : Int) else (0 : Int)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_small ((6 : Int) + (1 : Int)) b0_n (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_bytes)) | none => ((x0_small = x0_data) ∧ ((((6 : Int) + (1 : Int)) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_bytes))) > (Makoto.Seq.len x0_small)))) →\n  (((x0_read = (none : Option MakotoPkg.m_coder.T_Region)) ∧ (x0_short = (none : Option MakotoPkg.m_coder.T_Region))) ∧ (x0_failure = (none : Option Int))) ∧ (x0_small = x0_data)'
+nested_check concrete_encodings '/(h7 /s/(255 :/(0 :/'
+claim='∀ (x0_raw : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int),\n  (h1 : x0_raw = (List.replicate (16384 : Nat) (97 : Int))) →\n  (h2 : (Makoto.Seq.len x0_post) = (16386 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : (Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_post)) →\n  (h5 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h6 : match x0_write with | some b0_n => ((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (1 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_raw)) | none => ((x0_post = x0_prior) ∧ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_raw))) > (Makoto.Seq.len x0_post)))) →\n  (x0_write = (none : Option Int)) ∧ (x0_post = x0_prior)'
+nested_check concrete_encodings '/(h2 /s/16386 :/16388 :/'
+claim='∀ (x0_raw : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int),\n  (h1 : x0_raw = (List.replicate (16384 : Nat) (97 : Int))) →\n  (h2 : (Makoto.Seq.len x0_post) = (16386 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : (Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_post)) →\n  (h5 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h6 : match x0_write with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n) ∧ ((((0 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) ≤ (16384 : Int)) ∧ ((16384 : Int) ≤ (Makoto.Seq.len x0_prior)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (0 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.subrange x0_prior ((0 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) (16384 : Int)))) | none => ((x0_post = x0_prior) ∧ ((((16384 : Int) > (Makoto.Seq.len x0_post)) ∨ (((0 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) > (16384 : Int))) ∨ (((0 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (((16384 : Int) - (0 : Int)) - (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))))) > (Makoto.Seq.len x0_post))))) →\n  x0_write = (some (16385 : Int))'
+nested_check concrete_encodings '/(h3 /s/v_Compact/v_Fixed/'
+claim='∀ (x0_raw : List Int) (x0_prior : List Int) (x0_post : List Int) (x0_data : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int),\n  (h1 : x0_raw = (List.replicate (16384 : Nat) (97 : Int))) →\n  (h2 : (Makoto.Seq.len x0_post) = (16388 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : (Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_post)) →\n  (h5 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h6 : match x0_write with | some b0_n => ((MakotoPkg.m_coder.sf_wrote x0_prior x0_post (1 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_raw)) | none => ((x0_post = x0_prior) ∧ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_raw))) > (Makoto.Seq.len x0_post)))) →\n  x0_write = (some (16388 : Int))'
+nested_check concrete_encodings '/x0_write =/s/16388 :/16387 :/'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+structure m_coder.T_Region where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+def m_coder.sf_field_size (x0_compact : Bool) (x0_size : Int) : Int :=
+  x0_size + (if x0_compact = true then (MakotoPkg.m_coder.sf_groups x0_size) else (8 : Int))
+
+def m_coder.sf_bytes_after_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_bytes : List Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ (x0_end - (Makoto.Seq.len x0_bytes))) ∧ (((x0_end - (Makoto.Seq.len x0_bytes)) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_end - (Makoto.Seq.len x0_bytes)) x0_compact (Makoto.Seq.len x0_bytes))) ∧ ((Makoto.Seq.subrange x0_data (x0_end - (Makoto.Seq.len x0_bytes)) x0_end) = x0_bytes)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_raw : List Int) (x0_prior : List Int) (x0_middle : List Int) (x0_child : List Int) (x0_post : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_patch : Option Int) (x0_a : Option MakotoPkg.m_coder.T_Region) (x0_b : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_raw = (List.replicate (128 : Nat) (200 : Int))) →\n  (h2 : (Makoto.Seq.len x0_post) = (133 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h5 : (Makoto.Seq.len x0_middle) = (Makoto.Seq.len x0_post)) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_middle)) → (((0 : Int) ≤ (Makoto.Seq.get x0_middle w0)) ∧ ((Makoto.Seq.get x0_middle w0) ≤ (255 : Int))))) →\n  (h8 : x0_child = x0_middle) →\n  (h9 : match x0_write with | some b0_n => ((MakotoPkg.m_coder.sf_wrote x0_prior x0_middle (2 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_middle (2 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_raw)) | none => ((x0_middle = x0_prior) ∧ (((2 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_raw))) > (Makoto.Seq.len x0_middle)))) →\n  (h10 : match x0_patch with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_child x0_post (1 : Int) b0_n) ∧ ((((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) ≤ (132 : Int)) ∧ ((132 : Int) ≤ (Makoto.Seq.len x0_child)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.subrange x0_child ((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) (132 : Int)))) | none => ((x0_post = x0_child) ∧ ((((132 : Int) > (Makoto.Seq.len x0_post)) ∨ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) > (132 : Int))) ∨ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (((132 : Int) - (1 : Int)) - (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))))) > (Makoto.Seq.len x0_post))))) →\n  (((((Makoto.Seq.get x0_post (1 : Int)) = (130 : Int)) ∧ ((Makoto.Seq.get x0_post (2 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x0_post (3 : Int)) = (128 : Int))) ∧ ((Makoto.Seq.get x0_post (4 : Int)) = (1 : Int))) ∧ ((Makoto.Seq.get x0_post (132 : Int)) = (200 : Int))'
+nested_check concrete_encodings 's/= (130 :/= (128 :/'
+claim='∀ (x0_raw : List Int) (x0_prior : List Int) (x0_middle : List Int) (x0_child : List Int) (x0_post : List Int) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_selector : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_patch : Option Int) (x0_a : Option MakotoPkg.m_coder.T_Region) (x0_b : Option MakotoPkg.m_coder.T_Region),\n  (h1 : x0_raw = (List.replicate (128 : Nat) (200 : Int))) →\n  (h2 : (Makoto.Seq.len x0_post) = (133 : Int)) →\n  (h3 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : x0_selector = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h5 : (Makoto.Seq.len x0_middle) = (Makoto.Seq.len x0_post)) →\n  (h6 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h7 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_middle)) → (((0 : Int) ≤ (Makoto.Seq.get x0_middle w0)) ∧ ((Makoto.Seq.get x0_middle w0) ≤ (255 : Int))))) →\n  (h8 : x0_child = x0_middle) →\n  (h9 : match x0_write with | some b0_n => ((MakotoPkg.m_coder.sf_wrote x0_prior x0_middle (2 : Int) b0_n) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_middle (2 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_raw)) | none => ((x0_middle = x0_prior) ∧ (((2 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.len x0_raw))) > (Makoto.Seq.len x0_middle)))) →\n  (h10 : match x0_patch with | some b0_n => (((MakotoPkg.m_coder.sf_wrote x0_child x0_post (1 : Int) b0_n) ∧ ((((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) ≤ (132 : Int)) ∧ ((132 : Int) ≤ (Makoto.Seq.len x0_child)))) ∧ (MakotoPkg.m_coder.sf_bytes_after_prefix x0_post (1 : Int) b0_n (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (Makoto.Seq.subrange x0_child ((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) (132 : Int)))) | none => ((x0_post = x0_child) ∧ ((((132 : Int) > (Makoto.Seq.len x0_post)) ∨ (((1 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) > (132 : Int))) ∨ (((1 : Int) + (MakotoPkg.m_coder.sf_field_size (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (((132 : Int) - (1 : Int)) - (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (1 : Int))))) > (Makoto.Seq.len x0_post))))) →\n  (h11 : match x0_a with | some b0_s => (((((1 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (133 : Int)))) ∧ ((133 : Int) ≤ (Makoto.Seq.len x0_post))) ∧ (MakotoPkg.m_coder.sf_prefix x0_post (1 : Int) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_post (1 : Int) (133 : Int) (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h12 : match x0_b with | some b0_s => (((((3 : Int) < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ (133 : Int)))) ∧ ((133 : Int) ≤ (Makoto.Seq.len x0_post))) ∧ (MakotoPkg.m_coder.sf_prefix x0_post (3 : Int) b0_s.f_start (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_coder.sf_has_prefix x0_post (3 : Int) (133 : Int) (Makoto.toBool (x0_selector ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (x0_a = (some ({ f_start := (3 : Int), f_end := (133 : Int) } : MakotoPkg.m_coder.T_Region))) ∧ (x0_b = (some ({ f_start := (5 : Int), f_end := (133 : Int) } : MakotoPkg.m_coder.T_Region)))'
+nested_check cases 's/f_start := (5/f_start := (4/'
+echo 'Finite stride, tagged failure and nested payload controls passed.'
+
+view_slot() {
+    case "$2" in
+        present) component_slot "$1" '["relational","bounds"]' "$3" 3 case_components ;;
+        missing) component_slot "$1" '["integer_relations","bounds"]' "$3" 3 case_components ;;
+        inverted) component_slot "$1" '["concrete_encodings"]' "$3" 3 inverted_cases ;;
+        *) relation "$1" "$2" "$3" ;;
+    esac
+}
+view_check() {
+    case "$1" in
+        present|missing) view_rows='[[1],[1]]'; view_zero='[[1],[0]]' ;;
+        *) view_rows='[[1]]'; view_zero='[[0]]' ;;
+    esac
+    view_slot "$claim" "$1" "$view_rows"
+    mode="archive-replay-v58"
+    test_archive prior-view 1
+    mode="archive-replay-v59"
+    test_archive exact-view 0
+    bad=$(printf '%b' "$claim" | sed "$2")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} { printf "%s", $0 }')
+    view_slot "$bad" "$1" "$view_rows"
+    test_archive changed-view 1
+    view_slot "$claim" "$1" "$view_zero"
+    test_archive zero-view 1
+    view_slot "$claim" "$1" '[[1],[1],[1]]'
+    test_archive extra-view 1
+    case "$1" in
+        present) view_slot "$claim" missing "$view_rows" ;;
+        missing) view_slot "$claim" present "$view_rows" ;;
+        inverted) component_slot "$claim" '["concrete_encodings"]' "$view_rows" 3 cases ;;
+        grounded) view_slot "$claim" inverted "$view_rows" ;;
+        *) view_slot "$claim" grounded "$view_rows" ;;
+    esac
+    test_archive changed-view-selector 1
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_coder.T_Layout
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h6 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (16 : Int)))) →\n  x0_read = (some ({ f_start := (48 : Int), f_layout := MakotoPkg.m_coder.T_Layout.v_Compact } : MakotoPkg.m_coder.T_View))'
+view_check concrete_encodings 's/f_start := (48/f_start := (40/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h6 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (16 : Int)))) →\n  x0_read = (some ({ f_start := (48 : Int), f_layout := MakotoPkg.m_coder.T_Layout.v_Fixed } : MakotoPkg.m_coder.T_View))'
+view_check present 's/f_start := (48/f_start := (40/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (43 : Int))) →\n  (h5 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h6 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (43 : Int))) ∧ ((43 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((43 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (43 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (43 : Int) x0_schema (16 : Int)))) →\n  match x0_read with | some b0_f => ((b0_f.f_start = (40 : Int)) ∧ (b0_f.f_layout = MakotoPkg.m_coder.T_Layout.v_Dense)) | none => False'
+view_check concrete_encodings 's/none => False/none => True/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (8 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_schema (8 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check missing '/(h8 /s/(8 :/(16 :/g'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_other) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_other (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (51 : Int) x0_other (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h6 /s/8 :/5 :/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (50 : Int))) ∧ ((50 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((50 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (50 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (50 : Int) x0_schema (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h8 /s/50 :/51 :/g'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (52 : Int))) ∧ ((52 : Int) ≤ (Makoto.Seq.len x0_alias))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((52 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_alias (52 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_alias))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_alias (52 : Int) x0_schema (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h8 /s/52 :/51 :/g'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : x0_data = ([(99 : Int), (45 : Int), (21 : Int)] : List Int)) →\n  (h9 : x0_prior = (List.replicate (52 : Nat) (71 : Int))) →\n  ((((Makoto.Seq.get x0_alias (40 : Int)) = (0 : Int)) ∧ ((Makoto.Seq.get x0_alias (47 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x0_alias (48 : Int)) = (99 : Int))) ∧ ((Makoto.Seq.get x0_alias (50 : Int)) = (21 : Int))'
+view_check inverted 's/get x0_alias (48 : Int)) = (99/get x0_alias (48 : Int)) = (98/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : x0_data = ([(99 : Int), (45 : Int), (21 : Int)] : List Int)) →\n  (h9 : x0_prior = (List.replicate (52 : Nat) (71 : Int))) →\n  (Makoto.Seq.get x0_alias (51 : Int)) = (71 : Int)'
+view_check grounded '/(h9 /s/71 :/74 :/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Fixed) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : x0_data = ([(99 : Int), (45 : Int), (21 : Int)] : List Int)) →\n  (h9 : x0_prior = (List.replicate (52 : Nat) (71 : Int))) →\n  ((Makoto.Seq.get x0_alias (5 : Int)) = (0 : Int)) ∧ ((Makoto.Seq.get x0_alias (39 : Int)) = (2 : Int))'
+view_slot "$claim" inverted '[[1]]'
+test_archive shortened-flag-pair 1
+view_slot "$claim" grounded '[[1]]'
+test_archive grounded-flag-pair 1
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_edit : List Int) (x0_final : List Int) (x0_pos : Int) (x0_second : Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h9 : x0_pos = (40 : Int)) →\n  (h10 : x0_edit = (Makoto.Seq.update x0_alias x0_pos (1 : Int))) →\n  (h11 : x0_second = (47 : Int)) →\n  (h12 : x0_final = (Makoto.Seq.update x0_edit x0_second (0 : Int))) →\n  (h13 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_final))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_final))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h10 /s/(1 :/(0 :/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_edit : List Int) (x0_final : List Int) (x0_pos : Int) (x0_second : Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h9 : x0_pos = (5 : Int)) →\n  (h10 : x0_edit = (Makoto.Seq.update x0_alias x0_pos (1 : Int))) →\n  (h11 : x0_second = (40 : Int)) →\n  (h12 : x0_final = (Makoto.Seq.update x0_edit x0_second (0 : Int))) →\n  (h13 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_final))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_final))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h11 /s/(40 :/(5 :/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_edit : List Int) (x0_final : List Int) (x0_pos : Int) (x0_second : Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h9 : x0_pos = (40 : Int)) →\n  (h10 : x0_edit = (Makoto.Seq.update x0_alias x0_pos (0 : Int))) →\n  (h11 : x0_second = (30 : Int)) →\n  (h12 : x0_final = (Makoto.Seq.update x0_edit x0_second (255 : Int))) →\n  (h13 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_final))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_final))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int)))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+view_check concrete_encodings '/(h12 /s/(255 :/(0 :/'
+echo 'Frame constructor, byte observation, changed length and padding controls passed.'
+
+# Require every retained premise and column, including zero entries.
+definitions='demo
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_head : List Int) (x0_tail : List Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_head)) → (((0 : Int) ≤ (Makoto.Seq.get x0_head w0)) ∧ ((Makoto.Seq.get x0_head w0) ≤ (255 : Int))))) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_tail)) → (((0 : Int) ≤ (Makoto.Seq.get x0_tail w0)) ∧ ((Makoto.Seq.get x0_tail w0) ≤ (255 : Int))))) →\n  (h3 : (((Makoto.Seq.len x0_head) + (1 : Int)) < ((Makoto.Seq.len x0_tail) - (5 : Int))) ∧ ((Makoto.Seq.get x0_tail (Makoto.Seq.len x0_head)) = (58 : Int))) →\n  ((0 : Int) ≤ ((Makoto.Seq.len x0_tail) - (5 : Int))) ∧ (((Makoto.Seq.len x0_tail) - (5 : Int)) < (Makoto.Seq.len x0_tail))'
+relation "$claim" contextual '[[1,1,0,1,0,0]]'
+test_archive v59-refuses-reading 1
+mode="archive-replay-v60"
+test_archive reading-offset 0
+relation "$claim" contextual '[[1,1,0,1,0]]'
+test_archive reading-offset-short 1
+relation "$claim" contextual '[[1,1,0,1,0,0,0]]'
+test_archive reading-offset-extra 1
+relation "$claim" contextual '[[1,0,1,0,0,1]]'
+test_archive reading-offset-reordered 1
+relation "$claim" contextual '[[0,0,0,0,0,0]]'
+test_archive reading-offset-zero 1
+relation "$claim" contextual '[[1]]'
+test_archive reading-offset-singleton 1
+relation "$claim" focused '[[1,1,0,1,0,0]]'
+test_archive reading-offset-selector 1
+relation "$(printf '%s' "$claim" | sed 's/5 : Int)) < (Makoto.Se/5 : Int)) > (Makoto.Se/')" contextual '[[1,1,0,1,0,0]]'
+test_archive reading-offset-false 1
+relation "$(printf '%s' "$claim" | sed 's/ w0) ≤ (255 : Int)))))/ w0) ≤ (256 : Int)))))/')" contextual '[[1,1,0,1,0,0]]'
+test_archive reading-offset-element 1
+relation "$(printf '%s' "$claim" | sed 's/  (h2 : ∀ w0 : I/  (h1 : ∀ w0 : I/')" contextual '[[1,1,0,1,0,0]]'
+test_archive reading-offset-number 1
+claim='∀ (x0_head : List Int) (x0_tail : List Int),\n  (h1 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_head)) → (((0 : Int) ≤ (Makoto.Seq.get x0_head w0)) ∧ ((Makoto.Seq.get x0_head w0) ≤ (255 : Int))))) →\n  (h2 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_tail)) → (((0 : Int) ≤ (Makoto.Seq.get x0_tail w0)) ∧ ((Makoto.Seq.get x0_tail w0) ≤ (255 : Int))))) →\n  (h3 : ((((Makoto.Seq.len x0_head) + (1 : Int)) < ((Makoto.Seq.len x0_tail) - (5 : Int))) ∧ ((Makoto.Seq.get x0_tail (Makoto.Seq.len x0_head)) = (58 : Int))) ∧ ((Makoto.Seq.get x0_tail ((Makoto.Seq.len x0_tail) - (5 : Int))) = (35 : Int))) →\n  ((0 : Int) ≤ (0 : Int)) ∧ (((0 : Int) ≤ (Makoto.Seq.len x0_head)) ∧ ((Makoto.Seq.len x0_head) ≤ (Makoto.Seq.len x0_tail)))'
+relation "$claim" contextual '[[1,0,0,1]]'
+test_archive reading-length 0
+relation "$claim" contextual '[[1,0,0]]'
+test_archive reading-length-short 1
+relation "$claim" contextual '[[1,0,0,1,0]]'
+test_archive reading-length-extra 1
+relation "$claim" contextual '[[0,0,1,1]]'
+test_archive reading-length-reordered 1
+relation "$claim" contextual '[[0,0,0,0]]'
+test_archive reading-length-zero 1
+relation "$claim" contextual '[[1]]'
+test_archive reading-length-singleton 1
+relation "$claim" focused '[[1,0,0,1]]'
+test_archive reading-length-selector 1
+relation "$(printf '%s' "$claim" | sed 's/ x0_head) ≤ (Makoto.Se/ x0_head) > (Makoto.Se/')" contextual '[[1,0,0,1]]'
+test_archive reading-length-false 1
+relation "$(printf '%s' "$claim" | sed 's/ w0) ≤ (255 : Int)))))/ w0) ≤ (256 : Int)))))/')" contextual '[[1,0,0,1]]'
+test_archive reading-length-element 1
+relation "$(printf '%s' "$claim" | sed 's/  (h2 : ∀ w0 : I/  (h1 : ∀ w0 : I/')" contextual '[[1,0,0,1]]'
+test_archive reading-length-number 1
+claim='∀ (x0_buffer : List Int) (x0_at : Int) (x0_end : Int) (t0_0 : Int) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Bool) (t2_1 : Bool) (t2_2 : Bool),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_buffer)) ∧ (((Makoto.Seq.len x0_buffer) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_buffer)) → (((0 : Int) ≤ (Makoto.Seq.get x0_buffer w0)) ∧ ((Makoto.Seq.get x0_buffer w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_at) ∧ (x0_at ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_end) ∧ (x0_end ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (Makoto.Seq.len x0_buffer)) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_end > t0_0))) →\n  (h7 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h8 : (t1_0 = true) → (t2_0 = true)) →\n  (h9 : (t1_0 = false) → (t3_0 = (decide (x0_at > x0_end)))) →\n  (h10 : (t1_0 = false) → (t2_1 = t3_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = true) →\n  (((x0_at < x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_buffer))) ∧ (x0_end = (x0_at + (1 : Int)))) → ((false = true) ↔ ((Makoto.Seq.get x0_buffer x0_at) < (128 : Int)))'
+relation "$claim" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1]]'
+test_archive reading-guard 0
+relation "$claim" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0]]'
+test_archive reading-guard-short 1
+relation "$claim" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0]]'
+test_archive reading-guard-extra 1
+relation "$claim" contextual '[[0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0]]'
+test_archive reading-guard-reordered 1
+relation "$claim" contextual '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]'
+test_archive reading-guard-zero 1
+relation "$claim" contextual '[[1]]'
+test_archive reading-guard-singleton 1
+relation "$claim" focused '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1]]'
+test_archive reading-guard-selector 1
+relation "$(printf '%s' "$claim" | sed 's/ : t2_2 = true) →/ : t2_2 = false) →/')" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1]]'
+test_archive reading-guard-false 1
+relation "$(printf '%s' "$claim" | sed 's/ w0) ≤ (255 : Int)))))/ w0) ≤ (256 : Int)))))/')" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1]]'
+test_archive reading-guard-element 1
+relation "$(printf '%s' "$claim" | sed 's/  (h2 : ((0 : In/  (h1 : ((0 : In/')" contextual '[[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1]]'
+test_archive reading-guard-number 1
+echo 'Contextual byte range, false read, moved weight and padded column controls passed.'
+
+frame_delta() {
+    relation "$claim" concrete_encodings '[[1]]'
+    mode="archive-replay-v60"
+    test_archive prior-frame-delta 1
+    mode="archive-replay-v61"
+    test_archive exact-frame-delta 0
+    bad=$(printf '%b' "$claim" | sed "$1")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} {printf "%s", $0}')
+    relation "$bad" concrete_encodings '[[1]]'
+    test_archive changed-byte-or-limit 1
+    relation "$claim" concrete_encodings '[[0]]'
+    test_archive null-frame-delta 1
+    relation "$claim" concrete_encodings '[[1],[1]]'
+    test_archive duplicate-frame-delta 1
+    relation "$claim" grounded '[[1]]'
+    test_archive wrong-frame-delta 1
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_coder.T_Layout
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_edit : List Int) (x0_final : List Int) (x0_pos : Int) (x0_second : Int) (x0_old : Int) (x0_new : Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h9 : x0_data = ([(8 : Int), (10 : Int), (11 : Int)] : List Int)) →\n  (h10 : x0_pos = (49 : Int)) →\n  (h11 : x0_edit = (Makoto.Seq.update x0_alias x0_pos (10 : Int))) →\n  (h12 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_final))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_final))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int)))) →\n  (h13 : x0_second = (50 : Int)) →\n  (h14 : x0_final = (Makoto.Seq.update x0_edit x0_second (10 : Int))) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+frame_delta '/(h14 /s/(10 :/(11 :/'
+claim='∀ (x0_prior : List Int) (x0_post : List Int) (x0_alias : List Int) (x0_data : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_edit : List Int) (x0_final : List Int) (x0_pos : Int) (x0_second : Int) (x0_old : Int) (x0_new : Int) (x0_other : List Int) (x0_write : Option Int) (x0_finish : Option Int) (x0_read : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_alias = x0_post) →\n  (h2 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h3 : x0_finish = x0_write) →\n  (h4 : x0_finish = (some (51 : Int))) →\n  (h5 : x0_schema = (List.replicate (16 : Nat) (5 : Int))) →\n  (h6 : x0_other = (List.replicate (16 : Nat) (8 : Int))) →\n  (h7 : match x0_write with | some b0_n => ((((((((((((((40 : Int) + (3 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ ((3 : Int) ≤ (Makoto.Seq.len x0_data))) ∧ ((3 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_schema (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (3 : Int))) → ((Makoto.Seq.get x0_post ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_data b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((23 : Int) + b5_j)) = (((3 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_post ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_data (0 : Int) (3 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_post = x0_prior) ∧ (((3 : Int) > (Makoto.Seq.len x0_data)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_mode (16 : Int)) + (3 : Int))))))) →\n  (h8 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))) →\n  (h9 : x0_data = ([(8 : Int), (10 : Int), (11 : Int)] : List Int)) →\n  (h10 : x0_pos = (49 : Int)) →\n  (h11 : x0_edit = (Makoto.Seq.update x0_alias x0_pos (10 : Int))) →\n  (h12 : match x0_read with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (51 : Int))) ∧ ((51 : Int) ≤ (Makoto.Seq.len x0_final))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((51 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_final))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (16 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_final (51 : Int) x0_schema (16 : Int)))) →\n  (h13 : x0_second = (38 : Int)) →\n  (h14 : x0_old = (Makoto.Seq.get x0_edit x0_second)) →\n  (h15 : x0_new = (Makoto.bxor (8 : Nat) false x0_old (8 : Int))) →\n  (h16 : x0_final = (Makoto.Seq.update x0_edit x0_second x0_new)) →\n  x0_read = (none : Option MakotoPkg.m_coder.T_View)'
+frame_delta '/(h15 /s/(8 : Int)/(0 : Int)/'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_layout : MakotoPkg.m_coder.T_Layout
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_type : List Int) (x0_prior : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_post : List Int) (x0_sealed_bytes : List Int) (t1_0 : Option Int) (x0_sealed : Option Int) (x0_buffer : List Int) (x0_edited : List Int) (x0_read : Option MakotoPkg.m_coder.T_View) (x0_handle : Option MakotoPkg.m_coder.T_View) (x0_v : MakotoPkg.m_coder.T_View) (t3_0 : MakotoPkg.m_coder.T_View) (x0_parsed : MakotoPkg.m_coder.T_View) (x0_lower : Option MakotoPkg.m_coder.T_View) (t4_0 : Option MakotoPkg.m_coder.T_View) (x0_too_large : Option MakotoPkg.m_coder.T_View) (x0_common : Option MakotoPkg.m_coder.T_View) (t5_0 : Option MakotoPkg.m_coder.T_View) (x0_default_bound : Option MakotoPkg.m_coder.T_View) (t6_0 : Int) (x0_flags : List Int) (x0_changed : Option MakotoPkg.m_coder.T_View) (t7_0 : Option MakotoPkg.m_coder.T_View) (x0_bad_flags : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : match x0_write with | some b0_n => ((((((b0_n = (40 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_type (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_post = x0_prior) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (40 : Int))))) →\n  (h3 : x0_sealed_bytes = x0_post) →\n  (h4 : t1_0 = x0_write) →\n  (h5 : x0_sealed = t1_0) →\n  (h6 : x0_sealed = (some (40 : Int))) →\n  (h7 : MakotoPkg.m_coder.sf_wrote x0_sealed_bytes x0_buffer (23 : Int) ((23 : Int) + (8 : Int))) →\n  (h8 : (MakotoPkg.m_coder.sf_word x0_buffer (23 : Int) (8 : Int)) = (67109001 : Int)) →\n  (h9 : x0_edited = x0_buffer) →\n  (h10 : match x0_read with | some b0_h => (((((MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109001 : Int)) ∧ (b0_h.f_size ≤ (67109001 : Int))) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_edited))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_edited (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_edited (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109001 : Int)))) →\n  (h11 : x0_handle = x0_read) →\n  (h12 : (Option.isSome x0_handle) = false) →\n  False'
+frame_delta '/(h12 /s/= false/= true/'
+claim='∀ (x0_type : List Int) (x0_prior : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_write : Option Int) (x0_post : List Int) (x0_sealed_bytes : List Int) (t1_0 : Option Int) (x0_sealed : Option Int) (x0_buffer : List Int) (x0_edited : List Int) (x0_read : Option MakotoPkg.m_coder.T_View) (x0_handle : Option MakotoPkg.m_coder.T_View) (x0_v : MakotoPkg.m_coder.T_View) (t3_0 : MakotoPkg.m_coder.T_View) (x0_parsed : MakotoPkg.m_coder.T_View) (x0_lower : Option MakotoPkg.m_coder.T_View) (t4_0 : Option MakotoPkg.m_coder.T_View) (x0_too_large : Option MakotoPkg.m_coder.T_View) (x0_common : Option MakotoPkg.m_coder.T_View) (t5_0 : Option MakotoPkg.m_coder.T_View) (x0_default_bound : Option MakotoPkg.m_coder.T_View) (t6_0 : Int) (x0_flags : List Int) (x0_changed : Option MakotoPkg.m_coder.T_View) (t7_0 : Option MakotoPkg.m_coder.T_View) (x0_bad_flags : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : match x0_write with | some b0_n => ((((((b0_n = (40 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_type (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_post (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_post = x0_prior) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (40 : Int))))) →\n  (h3 : x0_sealed_bytes = x0_post) →\n  (h4 : t1_0 = x0_write) →\n  (h5 : x0_sealed = t1_0) →\n  (h6 : x0_sealed = (some (40 : Int))) →\n  (h7 : MakotoPkg.m_coder.sf_wrote x0_sealed_bytes x0_buffer (23 : Int) ((23 : Int) + (8 : Int))) →\n  (h8 : (MakotoPkg.m_coder.sf_word x0_buffer (23 : Int) (8 : Int)) = (67109001 : Int)) →\n  (h9 : x0_edited = x0_buffer) →\n  (h10 : match x0_read with | some b0_h => (((((MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109001 : Int)) ∧ (b0_h.f_size ≤ (67109001 : Int))) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_edited))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_edited (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_edited (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109001 : Int)))) →\n  (h11 : x0_handle = x0_read) →\n  (h12 : (Option.isSome x0_handle) = true) →\n  (h13 : ((Option.isSome x0_handle) = true) → (x0_handle = (some x0_v))) →\n  (h14 : ((Option.isSome x0_handle) = true) → (t3_0 = x0_v)) →\n  (h15 : x0_parsed = t3_0) →\n  (h16 : match x0_lower with | some b0_h => (((((MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109000 : Int)) ∧ (b0_h.f_size ≤ (67109000 : Int))) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_edited))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_edited (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_edited (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_bounded_metadata x0_edited x0_type (67109000 : Int)))) →\n  (h17 : t4_0 = x0_lower) →\n  (h18 : x0_too_large = t4_0) →\n  (h19 : match x0_common with | some b0_h => (((((((((((((((Makoto.Seq.len x0_edited) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ ((Makoto.Seq.get x0_edited (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_edited (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_edited (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_edited (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_edited (4 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x0_edited (22 : Int)) = (0 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (16 : Int))) → ((Makoto.Seq.get x0_edited ((6 : Int) + b1_i)) = (Makoto.Seq.get x0_type b1_i)))) ∧ (MakotoPkg.m_coder.sf_metadata x0_edited x0_type)) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_edited))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_edited (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_edited (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_metadata x0_edited x0_type))) →\n  (h20 : t5_0 = x0_common) →\n  (h21 : x0_default_bound = t5_0) →\n  (h22 : t6_0 = (39 : Int)) →\n  (h23 : x0_flags = (Makoto.Seq.update x0_edited t6_0 (255 : Int))) →\n  (h24 : match x0_changed with | some b0_h => (((((MakotoPkg.m_coder.sf_bounded_metadata x0_flags x0_type (67109001 : Int)) ∧ (b0_h.f_size ≤ (67109001 : Int))) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_flags))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_flags (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_flags (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_bounded_metadata x0_flags x0_type (67109001 : Int)))) →\n  (h25 : t7_0 = x0_changed) →\n  (h26 : x0_bad_flags = t7_0) →\n  (((x0_parsed.f_size = (67109001 : Int)) ∧ (x0_too_large = (none : Option MakotoPkg.m_coder.T_View))) ∧ (x0_default_bound = (none : Option MakotoPkg.m_coder.T_View))) ∧ (x0_bad_flags = (none : Option MakotoPkg.m_coder.T_View))'
+frame_delta '/x0_parsed.f_size/s/67109001 :/67109000 :/'
+echo 'Checksum comparison and streamed payload limit controls passed.'
+
+frame_seal() {
+    relation "$claim" "$1" '[[1]]'
+    mode="archive-replay-v61"
+    test_archive prior-frame-seal 1
+    mode="archive-replay-v62"
+    test_archive exact-frame-seal 0
+    bad=$(printf '%b' "$claim" | sed "$2")
+    [ "$bad" != "$(printf '%b' "$claim")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} {printf "%s", $0}')
+    relation "$bad" "$1" '[[1]]'
+    test_archive changed-frame-bytes 1
+    relation "$claim" "$1" '[[0]]'
+    test_archive null-frame-seal 1
+    relation "$claim" "$1" '[[1],[1]]'
+    test_archive duplicate-frame-seal 1
+    case "$1" in
+        relational) relation "$claim" concrete_encodings '[[1]]' ;;
+        *) relation "$claim" relational '[[1]]' ;;
+    esac
+    test_archive wrong-frame-seal 1
+}
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_layout : MakotoPkg.m_coder.T_Layout
+  f_size : Int
+  f_checksum : Int
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_type : List Int) (x0_input : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (cr3 : Option Int) (x0_post : List Int) (x0_archive : List Int) (t1_0 : Option Int) (x0_sealed : Option Int) (cr5 : Int) (t2_0 : Int) (x0_first : Int) (cr7 : Int) (t3_0 : Int) (x0_second : Int) (cr9 : Int) (t4_0 : Int) (x0_crc : Int) (cr11 : Option MakotoPkg.m_coder.T_View) (t5_0 : Option MakotoPkg.m_coder.T_View) (x0_header : Option MakotoPkg.m_coder.T_View) (t6_0 : Int) (x0_edited : List Int) (cr17 : Option MakotoPkg.m_coder.T_View) (t7_0 : Option MakotoPkg.m_coder.T_View) (x0_huge : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_type = (List.replicate (16 : Nat) (7 : Int))) →\n  (h2 : x0_input = (List.replicate (42 : Nat) (29 : Int))) →\n  (h3 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : ((0 : Int) ≤ (Makoto.Seq.len x0_post)) ∧ (((Makoto.Seq.len x0_post) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))))) →\n  (h5 : (Makoto.Seq.len x0_post) = (Makoto.Seq.len x0_input)) →\n  (h6 : match cr3 with | some b0_n => ((((((b0_n = (42 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_type (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_input x0_post (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_post = x0_input) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (42 : Int))))) →\n  (h7 : x0_archive = x0_post) →\n  (h8 : t1_0 = cr3) →\n  (h9 : x0_sealed = t1_0) →\n  (h10 : cr5 = (MakotoPkg.m_coder.sf_step (0 : Int) (29 : Int))) →\n  (h11 : t2_0 = cr5) →\n  (h12 : x0_first = t2_0) →\n  (h13 : cr7 = (MakotoPkg.m_coder.sf_step x0_first (29 : Int))) →\n  (h14 : t3_0 = cr7) →\n  (h15 : x0_second = t3_0) →\n  (h16 : match cr11 with | some b0_h => (((((((((((((((Makoto.Seq.len x0_archive) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ ((Makoto.Seq.get x0_archive (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_archive (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_archive (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_archive (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_archive (4 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x0_archive (22 : Int)) = (0 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (16 : Int))) → ((Makoto.Seq.get x0_archive ((6 : Int) + b1_i)) = (Makoto.Seq.get x0_type b1_i)))) ∧ (MakotoPkg.m_coder.sf_metadata x0_archive x0_type)) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_archive))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_archive (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_archive (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_metadata x0_archive x0_type))) →\n  (h17 : t5_0 = cr11) →\n  (h18 : x0_header = t5_0) →\n  (h19 : x0_sealed = (some (42 : Int))) →\n  x0_header = (some ({ f_layout := MakotoPkg.m_coder.T_Layout.v_Compact, f_size := (2 : Int), f_checksum := x0_second } : MakotoPkg.m_coder.T_View))'
+frame_seal concrete_encodings '/(h13 /s/29 :/28 :/'
+claim='∀ (x0_type : List Int) (x0_input : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (cr3 : Option Int) (x0_post : List Int) (x0_archive : List Int) (t1_0 : Option Int) (x0_sealed : Option Int) (cr5 : Int) (t2_0 : Int) (x0_first : Int) (cr7 : Int) (t3_0 : Int) (x0_second : Int) (cr9 : Int) (t4_0 : Int) (x0_crc : Int) (cr11 : Option MakotoPkg.m_coder.T_View) (t5_0 : Option MakotoPkg.m_coder.T_View) (x0_header : Option MakotoPkg.m_coder.T_View) (t6_0 : Int) (x0_edited : List Int) (cr17 : Option MakotoPkg.m_coder.T_View) (t7_0 : Option MakotoPkg.m_coder.T_View) (x0_huge : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_type = (List.replicate (16 : Nat) (7 : Int))) →\n  (h2 : x0_input = (List.replicate (42 : Nat) (29 : Int))) →\n  (h3 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h4 : ((0 : Int) ≤ (Makoto.Seq.len x0_post)) ∧ (((Makoto.Seq.len x0_post) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_post)) → (((0 : Int) ≤ (Makoto.Seq.get x0_post w0)) ∧ ((Makoto.Seq.get x0_post w0) ≤ (255 : Int))))))) →\n  (h5 : (Makoto.Seq.len x0_post) = (Makoto.Seq.len x0_input)) →\n  (h6 : match cr3 with | some b0_n => ((((((b0_n = (42 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_post)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_post b0_n x0_type (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_post) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_input x0_post (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_post = x0_input) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_post) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (42 : Int))))) →\n  (h7 : x0_archive = x0_post) →\n  (h8 : t1_0 = cr3) →\n  (h9 : x0_sealed = t1_0) →\n  (h10 : t6_0 = (30 : Int)) →\n  (h11 : x0_edited = (Makoto.Seq.update x0_archive t6_0 (1 : Int))) →\n  (h12 : match cr17 with | some b0_h => (((((((((((((((Makoto.Seq.len x0_edited) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (b0_h.f_size ≤ (67108864 : Int))) ∧ ((Makoto.Seq.get x0_edited (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_edited (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_edited (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_edited (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_edited (4 : Int)) = (0 : Int))) ∧ ((Makoto.Seq.get x0_edited (22 : Int)) = (0 : Int))) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (16 : Int))) → ((Makoto.Seq.get x0_edited ((6 : Int) + b1_i)) = (Makoto.Seq.get x0_type b1_i)))) ∧ (MakotoPkg.m_coder.sf_metadata x0_edited x0_type)) ∧ (b0_h.f_layout = (MakotoPkg.m_coder.sf_declared x0_edited))) ∧ (b0_h.f_size = (MakotoPkg.m_coder.sf_word x0_edited (23 : Int) (8 : Int)))) ∧ (b0_h.f_checksum = (MakotoPkg.m_coder.sf_word x0_edited (31 : Int) (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_metadata x0_edited x0_type))) →\n  (h13 : t7_0 = cr17) →\n  (h14 : x0_huge = t7_0) →\n  x0_huge = (none : Option MakotoPkg.m_coder.T_View)'
+frame_seal concrete_encodings '/(h11 /s/(1 :/(0 :/'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_coder.T_Layout
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_prior : List Int) (x0_a : List Int) (x0_b : List Int) (x0_c : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_absent : List Int) (x0_first : Option Int) (x0_second : Option Int) (x0_third : Option Int) (x0_reader : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : x0_schema = (List.replicate (16 : Nat) (2 : Int))) →\n  (h3 : x0_absent = ([] : List Int)) →\n  (h4 : (Makoto.Seq.len x0_prior) = (48 : Int)) →\n  (h5 : (Makoto.Seq.len x0_a) = (Makoto.Seq.len x0_prior)) →\n  (h6 : (Makoto.Seq.len x0_b) = (Makoto.Seq.len x0_a)) →\n  (h7 : (Makoto.Seq.len x0_c) = (Makoto.Seq.len x0_b)) →\n  (h8 : match x0_first with | some b0_n => ((((((b0_n = (39 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_a)))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_a b0_n x0_schema (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_a) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_a (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_a = x0_prior) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_a) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (39 : Int))))) →\n  (h9 : match x0_second with | some b0_n => ((((((b0_n = (49 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_b)))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_b b0_n x0_schema (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_b) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_a x0_b (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_b = x0_a) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_b) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (49 : Int))))) →\n  (h10 : match x0_third with | some b0_n => ((((((b0_n = (40 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_c)))) ∧ ((Makoto.Seq.len x0_absent) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_c b0_n x0_absent (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_c) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_b x0_c (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_c = x0_b) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_c) (Makoto.Seq.len x0_absent) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (40 : Int))))) →\n  (((x0_first = (none : Option Int)) ∧ (x0_second = (none : Option Int))) ∧ (x0_third = (none : Option Int))) ∧ (x0_c = x0_prior)'
+frame_seal relational '/(h8 /s/39 :/40 :/g'
+claim='∀ (x0_type : List Int) (x0_buffer : List Int) (x0_start : List Int) (x0_source : List Int) (x0_one : List Int) (x0_edited : List Int) (x0_direct : List Int) (x0_built : List Int) (x0_left : MakotoPkg.m_coder.T_Layout) (x0_right : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int) (x0_sealed : Option Int) (x0_pos : Int) (x0_next : Int),\n  (h1 : x0_type = (List.replicate (16 : Nat) (9 : Int))) →\n  (h2 : x0_buffer = (List.replicate (52 : Nat) (99 : Int))) →\n  (h3 : x0_start = (List.replicate (52 : Nat) (99 : Int))) →\n  (h4 : x0_source = ([(3 : Int), (4 : Int)] : List Int)) →\n  (h5 : x0_pos = (48 : Int)) →\n  (h6 : x0_next = (49 : Int)) →\n  (h7 : x0_one = (Makoto.Seq.update x0_start x0_pos (3 : Int))) →\n  (h8 : x0_edited = (Makoto.Seq.update x0_one x0_next (4 : Int))) →\n  (h9 : x0_left = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h10 : x0_right = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h11 : ((0 : Int) ≤ (Makoto.Seq.len x0_direct)) ∧ (((Makoto.Seq.len x0_direct) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_direct)) → (((0 : Int) ≤ (Makoto.Seq.get x0_direct w0)) ∧ ((Makoto.Seq.get x0_direct w0) ≤ (255 : Int))))))) →\n  (h12 : (Makoto.Seq.len x0_direct) = (Makoto.Seq.len x0_buffer)) →\n  (h13 : match x0_written with | some b0_n => ((((((((((((((40 : Int) + (2 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_direct))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ ((2 : Int) ≤ (Makoto.Seq.len x0_source))) ∧ ((2 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + (2 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_direct b0_n x0_type (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_direct) = x0_left)) ∧ (MakotoPkg.m_coder.sf_wrote x0_buffer x0_direct (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (2 : Int))) → ((Makoto.Seq.get x0_direct ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_source b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_direct ((23 : Int) + b5_j)) = (((2 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_direct ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_source (0 : Int) (2 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_direct = x0_buffer) ∧ (((2 : Int) > (Makoto.Seq.len x0_source)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_direct) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + (2 : Int))))))) →\n  (h14 : ((0 : Int) ≤ (Makoto.Seq.len x0_built)) ∧ (((Makoto.Seq.len x0_built) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_built)) → (((0 : Int) ≤ (Makoto.Seq.get x0_built w0)) ∧ ((Makoto.Seq.get x0_built w0) ≤ (255 : Int))))))) →\n  (h15 : (Makoto.Seq.len x0_built) = (Makoto.Seq.len x0_edited)) →\n  (h16 : match x0_sealed with | some b0_n => ((((((b0_n = (50 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_built)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_built b0_n x0_type (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_built) = x0_right)) ∧ (MakotoPkg.m_coder.sf_wrote x0_edited x0_built (0 : Int) (MakotoPkg.m_coder.sf_offset x0_right (16 : Int)))) | none => ((x0_built = x0_edited) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_built) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_right (16 : Int)) (50 : Int))))) →\n  ((x0_written = (some (50 : Int))) ∧ (x0_sealed = x0_written)) ∧ (x0_built = x0_direct)'
+frame_seal concrete_encodings '/(h4 /s/(4 :/(9 :/'
+claim='∀ (x0_type : List Int) (x0_buffer : List Int) (x0_start : List Int) (x0_source : List Int) (x0_one : List Int) (x0_edited : List Int) (x0_direct : List Int) (x0_built : List Int) (x0_left : MakotoPkg.m_coder.T_Layout) (x0_right : MakotoPkg.m_coder.T_Layout) (x0_written : Option Int) (x0_sealed : Option Int) (x0_pos : Int) (x0_next : Int),\n  (h1 : x0_type = (List.replicate (16 : Nat) (9 : Int))) →\n  (h2 : x0_buffer = (List.replicate (52 : Nat) (99 : Int))) →\n  (h3 : x0_start = (List.replicate (52 : Nat) (99 : Int))) →\n  (h4 : x0_source = ([(3 : Int), (4 : Int)] : List Int)) →\n  (h5 : x0_pos = (40 : Int)) →\n  (h6 : x0_next = (41 : Int)) →\n  (h7 : x0_one = (Makoto.Seq.update x0_start x0_pos (3 : Int))) →\n  (h8 : x0_edited = (Makoto.Seq.update x0_one x0_next (4 : Int))) →\n  (h9 : x0_left = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h10 : x0_right = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h11 : ((0 : Int) ≤ (Makoto.Seq.len x0_direct)) ∧ (((Makoto.Seq.len x0_direct) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_direct)) → (((0 : Int) ≤ (Makoto.Seq.get x0_direct w0)) ∧ ((Makoto.Seq.get x0_direct w0) ≤ (255 : Int))))))) →\n  (h12 : (Makoto.Seq.len x0_direct) = (Makoto.Seq.len x0_buffer)) →\n  (h13 : match x0_written with | some b0_n => ((((((((((((((40 : Int) + (2 : Int)) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_direct))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ ((2 : Int) ≤ (Makoto.Seq.len x0_source))) ∧ ((2 : Int) ≤ (67108864 : Int))) ∧ (b0_n = ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + (2 : Int)))) ∧ (MakotoPkg.m_coder.sf_valid x0_direct b0_n x0_type (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_direct) = x0_left)) ∧ (MakotoPkg.m_coder.sf_wrote x0_buffer x0_direct (0 : Int) b0_n)) ∧ (∀ b4_j : Int, (((0 : Int) ≤ b4_j) ∧ (b4_j < (2 : Int))) → ((Makoto.Seq.get x0_direct ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + b4_j)) = (Makoto.Seq.get x0_source b4_j)))) ∧ (∀ b5_j : Int, (((0 : Int) ≤ b5_j) ∧ (b5_j < (8 : Int))) → ((Makoto.Seq.get x0_direct ((23 : Int) + b5_j)) = (((2 : Int) / (Makoto.pow2 (b5_j * (8 : Int)))) % (256 : Int))))) ∧ (∀ b6_j : Int, (((0 : Int) ≤ b6_j) ∧ (b6_j < (8 : Int))) → ((Makoto.Seq.get x0_direct ((31 : Int) + b6_j)) = (((MakotoPkg.m_coder.sf_checksum x0_source (0 : Int) (2 : Int)) / (Makoto.pow2 (b6_j * (8 : Int)))) % (256 : Int))))) | none => ((x0_direct = x0_buffer) ∧ (((2 : Int) > (Makoto.Seq.len x0_source)) ∨ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_direct) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) ((MakotoPkg.m_coder.sf_offset x0_left (16 : Int)) + (2 : Int))))))) →\n  (h14 : ((0 : Int) ≤ (Makoto.Seq.len x0_built)) ∧ (((Makoto.Seq.len x0_built) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_built)) → (((0 : Int) ≤ (Makoto.Seq.get x0_built w0)) ∧ ((Makoto.Seq.get x0_built w0) ≤ (255 : Int))))))) →\n  (h15 : (Makoto.Seq.len x0_built) = (Makoto.Seq.len x0_edited)) →\n  (h16 : match x0_sealed with | some b0_n => ((((((b0_n = (42 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_built)))) ∧ ((Makoto.Seq.len x0_type) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_built b0_n x0_type (16 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_built) = x0_right)) ∧ (MakotoPkg.m_coder.sf_wrote x0_edited x0_built (0 : Int) (MakotoPkg.m_coder.sf_offset x0_right (16 : Int)))) | none => ((x0_built = x0_edited) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_built) (Makoto.Seq.len x0_type) (MakotoPkg.m_coder.sf_offset x0_right (16 : Int)) (42 : Int))))) →\n  ((x0_written = (some (42 : Int))) ∧ (x0_sealed = x0_written)) ∧ (x0_built = x0_direct)'
+frame_seal concrete_encodings '/(h2 /s/99 :/98 :/'
+echo 'Checksum, streamed header, unchanged buffer and paired write controls passed.'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_View where
+  f_start : Int
+  f_layout : MakotoPkg.m_coder.T_Layout
+deriving DecidableEq
+
+def m_coder.sf_nibble (x0_word : Int) : Int :=
+  Makoto.bxor (64 : Nat) false (x0_word / (16 : Int)) (Makoto.Seq.get ([(0 : Int), (9051005139383707209 : Int), (18102010278767414418 : Int), (9704381199536204507 : Int), (7257036000092981153 : Int), (1814259000023245288 : Int), (11493583972846619443 : Int), (16292555063049989498 : Int), (14514072000185962306 : Int), (13040162471224305931 : Int), (3628518000046490576 : Int), (5746791986423309721 : Int), (12527462061959317731 : Int), (15006518869663149738 : Int), (6263731030979658865 : Int), (3131865515489829432 : Int)] : List Int) (Makoto.band (64 : Nat) false x0_word (15 : Int)))
+
+def m_coder.sf_step (x0_previous : Int) (x0_byte : Int) : Int :=
+  (18446744073709551615 : Int) - (MakotoPkg.m_coder.sf_nibble (MakotoPkg.m_coder.sf_nibble (Makoto.bxor (64 : Nat) false ((18446744073709551615 : Int) - x0_previous) x0_byte)))
+
+def m_coder.sf_checksum (x0_data : List Int) (x0_start : Int) (x0_end : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_end = x0_start then (0 : Int) else (MakotoPkg.m_coder.sf_step (MakotoPkg.m_coder.sf_checksum x0_data x0_start (x0_end - (1 : Int))) (Makoto.Seq.get x0_data (x0_end - (1 : Int))))) (fun g0 => (0 : Int))
+termination_by ((x0_end - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_word (x0_data : List Int) (x0_at : Int) (x0_count : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (8 : Int)))) ∧ ((x0_at + x0_count) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (0 : Int) else (let b3_last : Int := x0_count - (1 : Int); Makoto.bor (64 : Nat) false (MakotoPkg.m_coder.sf_word x0_data x0_at b3_last) (((Makoto.Seq.get x0_data (x0_at + b3_last)) * (Makoto.pow2 (b3_last * (8 : Int)))) % (18446744073709551616 : Int)))) (fun g0 => (0 : Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_magic (x0_data : List Int) : Prop :=
+  ((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.get x0_data (0 : Int)) = (78 : Int))) ∧ ((Makoto.Seq.get x0_data (1 : Int)) = (82 : Int))) ∧ ((Makoto.Seq.get x0_data (2 : Int)) = (84 : Int))) ∧ ((Makoto.Seq.get x0_data (3 : Int)) = (48 : Int))) ∧ ((Makoto.Seq.get x0_data (4 : Int)) = (0 : Int))
+
+def m_coder.sf_declared (x0_data : List Int) : MakotoPkg.m_coder.T_Layout :=
+  if (Makoto.Seq.get x0_data (5 : Int)) = (1 : Int) then MakotoPkg.m_coder.T_Layout.v_Dense else (if (Makoto.Seq.get x0_data (39 : Int)) = (2 : Int) then MakotoPkg.m_coder.T_Layout.v_Compact else MakotoPkg.m_coder.T_Layout.v_Fixed)
+
+def m_coder.sf_bounded_metadata (x0_data : List Int) (x0_schema : List Int) (x0_maximum : Int) : Prop :=
+  (((((((Makoto.Seq.len x0_data) ≥ (40 : Int)) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_magic x0_data)) ∧ ((Makoto.Seq.get x0_data (22 : Int)) = (0 : Int))) ∧ ((((Makoto.Seq.get x0_data (5 : Int)) = (0 : Int)) ∧ (((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int)) ∨ ((Makoto.Seq.get x0_data (39 : Int)) = (2 : Int)))) ∨ (((Makoto.Seq.get x0_data (5 : Int)) = (1 : Int)) ∧ ((Makoto.Seq.get x0_data (39 : Int)) = (0 : Int))))) ∧ (∀ b0_i : Int, (((0 : Int) ≤ b0_i) ∧ (b0_i < (16 : Int))) → ((Makoto.Seq.get x0_data ((6 : Int) + b0_i)) = (Makoto.Seq.get x0_schema b0_i)))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) ≤ x0_maximum)
+
+def m_coder.sf_metadata (x0_data : List Int) (x0_schema : List Int) : Prop :=
+  MakotoPkg.m_coder.sf_bounded_metadata x0_data x0_schema (67108864 : Int)
+
+def m_coder.sf_fits (x0_cap : Int) (x0_schema_len : Int) (x0_start : Int) (x0_used : Int) : Prop :=
+  ((x0_schema_len = (16 : Int)) ∧ (((40 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_used) ∧ (x0_used ≤ x0_cap)))) ∧ ((x0_used - x0_start) ≤ (67108864 : Int))
+
+def m_coder.sf_padded (x0_data : List Int) (x0_start : Int) : Prop :=
+  (((40 : Int) ≤ x0_start) ∧ (x0_start ≤ (Makoto.Seq.len x0_data))) ∧ (∀ b3_i : Int, (((40 : Int) ≤ b3_i) ∧ (b3_i < x0_start)) → ((Makoto.Seq.get x0_data b3_i) = (0 : Int)))
+
+def m_coder.sf_valid (x0_data : List Int) (x0_used : Int) (x0_schema : List Int) (x0_alignment : Int) : Prop :=
+  ((((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema))) → False) ∧ ((¬(((x0_used < (40 : Int)) ∨ (x0_used > (Makoto.Seq.len x0_data))) ∨ (¬(MakotoPkg.m_coder.sf_metadata x0_data x0_schema)))) → ((((((40 : Int) ≤ (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)) ∧ ((MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) ≤ x0_used)) ∧ ((MakotoPkg.m_coder.sf_word x0_data (23 : Int) (8 : Int)) = (x0_used - (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment)))) ∧ (MakotoPkg.m_coder.sf_padded x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment))) ∧ ((MakotoPkg.m_coder.sf_word x0_data (31 : Int) (8 : Int)) = (MakotoPkg.m_coder.sf_checksum x0_data (MakotoPkg.m_coder.sf_offset (MakotoPkg.m_coder.sf_declared x0_data) x0_alignment) x0_used))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (cr7 : Int) (x0_prior : List Int) (x0_a : List Int) (x0_b : List Int) (x0_c : List Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_schema : List Int) (x0_absent : List Int) (x0_first : Option Int) (x0_second : Option Int) (x0_third : Option Int) (x0_reader : Option MakotoPkg.m_coder.T_View),\n  (h1 : x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h2 : x0_schema = (List.replicate (16 : Nat) (2 : Int))) →\n  (h3 : x0_absent = ([] : List Int)) →\n  (h4 : (Makoto.Seq.len x0_prior) = (48 : Int)) →\n  (h5 : (Makoto.Seq.len x0_a) = (Makoto.Seq.len x0_prior)) →\n  (h6 : (Makoto.Seq.len x0_b) = (Makoto.Seq.len x0_a)) →\n  (h7 : (Makoto.Seq.len x0_c) = (Makoto.Seq.len x0_b)) →\n  (h8 : cr7 = (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int))) →\n  (h9 : match x0_first with | some b0_n => ((((((b0_n = (47 : Int)) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_a)))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_a b0_n x0_schema (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_declared x0_a) = x0_mode)) ∧ (MakotoPkg.m_coder.sf_wrote x0_prior x0_a (0 : Int) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)))) | none => ((x0_a = x0_prior) ∧ (¬(MakotoPkg.m_coder.sf_fits (Makoto.Seq.len x0_a) (Makoto.Seq.len x0_schema) (MakotoPkg.m_coder.sf_offset x0_mode (8 : Int)) (47 : Int))))) →\n  (h10 : match x0_reader with | some b0_f => (((((((((40 : Int) ≤ b0_f.f_start) ∧ (b0_f.f_start ≤ (47 : Int))) ∧ ((47 : Int) ≤ (Makoto.Seq.len x0_a))) ∧ ((Makoto.Seq.len x0_schema) = (16 : Int))) ∧ (((47 : Int) - b0_f.f_start) ≤ (67108864 : Int))) ∧ (MakotoPkg.m_coder.sf_valid x0_a (47 : Int) x0_schema (8 : Int))) ∧ (b0_f.f_layout = (MakotoPkg.m_coder.sf_declared x0_a))) ∧ (b0_f.f_start = (MakotoPkg.m_coder.sf_offset b0_f.f_layout (8 : Int)))) | none => (¬(MakotoPkg.m_coder.sf_valid x0_a (47 : Int) x0_schema (8 : Int)))) →\n  (x0_first = (some (47 : Int))) ∧ (x0_reader = (some ({ f_start := (40 : Int), f_layout := MakotoPkg.m_coder.T_Layout.v_Dense } : MakotoPkg.m_coder.T_View)))'
+alignment_receipt() {
+    component_slot "$1" '["relational"]' '[[1]]' 3 word_cases
+}
+alignment_receipt "$claim"
+test_archive v62-refuses-alignment 1
+mode="archive-replay-v63"
+test_archive guarded-remainder 0
+grep -q ' word_cases 1 omitted 0$' "$d/out"
+for n in 8 32; do
+    alignment_receipt "$(printf '%s' "$claim" | sed "s/sf_offset x0_mode (16 :/sf_offset x0_mode ($n :/")"
+    test_archive changed-in-range-alignment 0
+done
+for n in 0 17 016 18446744073709551616; do
+    alignment_receipt "$(printf '%s' "$claim" | sed "s/sf_offset x0_mode (16 :/sf_offset x0_mode ($n :/")"
+    test_archive unsupported-alignment 1
+done
+alignment_receipt "$(printf '%s' "$claim" | sed 's/cr7 = (MakotoPkg.m_coder.sf_offset x0_mode (16 : Int))/cr7 = (0 : Int)/')"
+test_archive missing-remainder 1
+alignment_receipt "$(printf '%s' "$claim" | sed 's/(48 : Int)/(46 : Int)/g')"
+test_archive false-alignment-conclusion 1
+alignment_receipt "$(printf '%s' "$claim" | sed 's/sf_offset x0_mode (16 :/sf_offset x0_type (16 :/')"
+test_archive undeclared-alignment-operand 1
+component_slot "$claim" '["bounds"]' '[[1]]' 3 word_cases
+test_archive wrong-word-leaf 1
+component_slot "$claim" '["relational","relational"]' '[[1],[1]]' 3 word_cases
+test_archive extra-word-case 1
+component_slot "$claim" '["relational"]' '[[0]]' 3 word_cases
+test_archive zero-word-weight 1
+component_slot "$claim" '["relational"]' '[[1,0]]' 3 word_cases
+test_archive padded-word-weight 1
+component_slot "$claim" '["relational"]' '[[1]]' 3 case_components
+test_archive changed-word-selector 1
+relation "$claim" relational '[[1]]'
+test_archive missing-word-selector 1
+changed=$(printf '%s.' "$definitions" | sed 's/x0_alignment - (1 : Int)/x0_alignment - (2 : Int)/')
+[ "$changed" != "$definitions." ]
+definitions=${changed%.}
+defs=$(printf '%s' "$definitions" | tagged definitions)
+alignment_receipt "$claim"
+test_archive changed-remainder-body 1
+echo 'Guarded remainder, alignment declaration and relational leaf controls passed.'
+
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Node where
+  f_at : Int
+  f_parent : Int
+deriving DecidableEq
+
+structure m_coder.T_Output where
+  f_layout : MakotoPkg.m_coder.T_Layout
+  f_alignment : Int
+  f_pos : Int
+  f_failed : Bool
+  f_compact_length : Bool
+  f_open : Int
+deriving DecidableEq
+
+def m_coder.sf_offset (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_alignment : Int) : Int :=
+  if (x0_alignment = (0 : Int)) ∨ ((Makoto.band (64 : Nat) false x0_alignment ((x0_alignment - (1 : Int)) % (18446744073709551616 : Int))) ≠ (0 : Int)) then (0 : Int) else (if (x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) ∨ (x0_alignment ≤ (8 : Int)) then (40 : Int) else (if x0_alignment = (16 : Int) then (48 : Int) else (if x0_alignment = (32 : Int) then (64 : Int) else x0_alignment)))
+
+def m_coder.sf_effect (x0_prior : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_prior) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_prior))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_prior b4_i))))
+
+def m_coder.sf_apply (x0_prior : MakotoPkg.m_coder.T_Output) (x0_after : MakotoPkg.m_coder.T_Output) (x0_input : List Int) (x0_out : List Int) (x0_length : Bool) : Prop :=
+  (((x0_after.f_layout = x0_prior.f_layout) ∧ (x0_after.f_alignment = x0_prior.f_alignment)) ∧ (x0_after.f_open = x0_prior.f_open)) ∧ (((x0_after.f_failed = true) → (((x0_after.f_pos = x0_prior.f_pos) ∧ ((x0_after.f_compact_length = true) ↔ (x0_prior.f_compact_length = true))) ∧ (x0_out = x0_input))) ∧ ((¬(x0_after.f_failed = true)) → (((¬(x0_prior.f_failed = true)) ∧ (MakotoPkg.m_coder.sf_effect x0_input x0_out x0_prior.f_pos x0_after.f_pos)) ∧ ((x0_after.f_compact_length = true) ↔ ((x0_prior.f_compact_length = true) ∨ ((x0_prior.f_layout = MakotoPkg.m_coder.T_Layout.v_Compact) ∧ (x0_length = true)))))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_initial : MakotoPkg.m_coder.T_Output) (x0_middle : MakotoPkg.m_coder.T_Output) (x0_end : MakotoPkg.m_coder.T_Output) (x0_input : List Int) (x0_after : List Int) (x0_saved : List Int) (x0_out : List Int) (x0_previous : Option Int) (x0_result : Option Int),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : (x0_initial.f_failed = true) ↔ (x0_initial.f_pos = (0 : Int))) →\n  (h3 : ((x0_end.f_failed = true) ∨ (x0_end.f_open ≠ (18446744073709551615 : Int))) → (x0_result = (none : Option Int))) →\n  (h4 : match x0_result with | some b0_n => ((b0_n = x0_end.f_pos) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_after)))) | none => (x0_after = x0_out)) →\n  (h5 : x0_initial.f_pos = (MakotoPkg.m_coder.sf_offset x0_layout (5 : Int))) →\n  (h6 : (x0_end.f_failed = true) ↔ ((x0_initial.f_failed = true) ∨ (x0_initial.f_pos ≥ (Makoto.Seq.len x0_out)))) →\n  (h7 : MakotoPkg.m_coder.sf_apply x0_initial x0_end x0_input x0_out false) →\n  (h8 : (x0_previous = (none : Option Int)) ∧ (x0_input = x0_saved)) →\n  (x0_result = (none : Option Int)) ∧ (x0_after = x0_saved)'
+relation "$claim" concrete_encodings '[[1]]'
+test_archive v63-refuses-stalled 1
+mode="archive-replay-v64"
+test_archive stalled-alignment 0
+for n in 3 7 13; do
+    relation "$(printf '%s' "$claim" | sed "s/x0_layout (5 : Int)/x0_layout ($n : Int)/")" concrete_encodings '[[1]]'
+    test_archive non-power-alignment 0
+done
+for n in 1 2 4 8 67108865; do
+    relation "$(printf '%s' "$claim" | sed "s/x0_layout (5 : Int)/x0_layout ($n : Int)/")" concrete_encodings '[[1]]'
+    test_archive unproven-alignment 1
+done
+relation "$(printf '%s' "$claim" | sed 's/x0_input = x0_saved/x0_input = x0_after/')" concrete_encodings '[[1]]'
+test_archive lost-input-snapshot 1
+relation "$(printf '%s' "$claim" | sed 's/sf_apply x0_initial x0_end/sf_apply x0_initial x0_middle/')" concrete_encodings '[[1]]'
+test_archive other-writer-state 1
+relation "$claim" computed '[[1]]'
+test_archive changed-failed-selector 1
+relation "$claim" concrete_encodings '[[0]]'
+test_archive zero-failure-weight 1
+relation "$claim" concrete_encodings '[[1],[1]]'
+test_archive extra-failure-branch 1
+# Capacity exhaustion has the same conclusion with a different trace.
+# Its arithmetic matrix cannot be replaced by this single signed cell.
+claim='∀ (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_initial : MakotoPkg.m_coder.T_Output) (x0_middle : MakotoPkg.m_coder.T_Output) (x0_end : MakotoPkg.m_coder.T_Output) (x0_input : List Int) (x0_after : List Int) (x0_saved : List Int) (x0_out : List Int) (x0_previous : Option Int) (x0_result : Option Int),\n  (h1 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Compact) →\n  (h2 : (x0_initial.f_failed = true) ↔ (x0_initial.f_pos = (0 : Int))) →\n  (h3 : ((x0_end.f_failed = true) ∨ (x0_end.f_open ≠ (18446744073709551615 : Int))) → (x0_result = (none : Option Int))) →\n  (h4 : match x0_result with | some b0_n => ((b0_n = x0_end.f_pos) ∧ (((40 : Int) ≤ b0_n) ∧ (b0_n ≤ (Makoto.Seq.len x0_after)))) | none => (x0_after = x0_out)) →\n  (h5 : x0_initial.f_pos = (MakotoPkg.m_coder.sf_offset x0_layout (8 : Int))) →\n  (h6 : (¬(x0_middle.f_failed = true)) → (x0_middle.f_pos = (x0_initial.f_pos + (6 : Int)))) →\n  (h7 : (x0_end.f_failed = true) ↔ ((x0_middle.f_failed = true) ∨ (x0_middle.f_pos ≥ (Makoto.Seq.len x0_out)))) →\n  (h8 : x0_saved = x0_out) →\n  (h9 : (Makoto.Seq.len x0_out) = (46 : Int)) →\n  (x0_result = (none : Option Int)) ∧ (x0_after = x0_saved)'
+relation "$claim" concrete_encodings '[[1]]'
+test_archive capacity-is-not-invalid-alignment 1
+echo 'Failed writer, invalid alignment and distinct capacity controls passed.'
+
+# One observed record call, equal prefixes through the loop index
+# and the three facts needed to copy a whole result list.
+tree_slot() {
+    statement "$1" '(1 : Int) < (2 : Int)'
+    printf '{"base":"sha256:%s","goal":"sha256:%s","id":"%s","profile":"makoto-linear/3","steps":%s,"translation":"tree","weights":%s}\000' \
+        "$base" "$a" "$one" "$2" "$3" > "$d/slots"
+    slot "$b" "$two" bounds '[[1]]' >> "$d/slots"
+}
+definitions='namespace MakotoPkg
+
+structure m_pipe.T_Buffer where
+  f_data : List Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_pipe.T_Buffer :=
+  ⟨({ f_data := ([] : List Int) } : MakotoPkg.m_pipe.T_Buffer)⟩
+
+def m_pipe.sf_collect (x0_list : List Int) : MakotoPkg.m_pipe.T_Buffer :=
+  ({ f_data := x0_list } : MakotoPkg.m_pipe.T_Buffer)
+
+def m_pipe.sf_elements (x0_state : MakotoPkg.m_pipe.T_Buffer) : List Int :=
+  x0_state.f_data
+
+def m_pipe.sf_take (x0_raw : List Int) (x0_limit : Int) : List Int :=
+  Makoto.Seq.subrange x0_raw (0 : Int) x0_limit
+
+def m_pipe.sf_emit (x0_store : MakotoPkg.m_pipe.T_Buffer) : List Int :=
+  MakotoPkg.m_pipe.sf_take (MakotoPkg.m_pipe.sf_elements x0_store) (8 : Int)
+
+end MakotoPkg
+'
+claim='∀ (x0_list : List Int) (x0_other : List Int) (x0_state : MakotoPkg.m_pipe.T_Buffer) (x0_bytes : List Int) (x0_copy : List Int) (x0_i : Int),\n  (h1 : x0_state = (MakotoPkg.m_pipe.sf_collect x0_list)) →\n  (h2 : x0_bytes = (MakotoPkg.m_pipe.sf_emit x0_state)) →\n  (h3 : (Makoto.Seq.len x0_copy) = (2 : Int)) →\n  (h4 : x0_i = (2 : Int)) →\n  (h5 : (Makoto.Seq.subrange x0_copy (0 : Int) x0_i) = (Makoto.Seq.subrange x0_bytes (0 : Int) x0_i)) →\n  x0_copy = (Makoto.Seq.subrange (MakotoPkg.m_pipe.sf_emit (MakotoPkg.m_pipe.sf_collect x0_list)) (0 : Int) (2 : Int))'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+steps='[{"call":0},"records",{"by":"recursive"}]'
+leaves='[[1],[1],[1]]'
+tree_slot "$claim" "$steps" "$leaves"
+test_archive v64-refuses-prefix-tree 1
+mode="archive-replay-v65"
+test_archive prefix-tree 0
+grep -q ' tree 1 omitted 0$' "$d/out"
+for other in '[{"call":1},"records",{"by":"recursive"}]' \
+    '["records",{"call":0},{"by":"recursive"}]' \
+    '[{"call":0},"records",{"by":"bounds"}]' \
+    '[{"call":0},{"by":"recursive"}]' \
+    '[{"call":00},"records",{"by":"recursive"}]'; do
+    tree_slot "$claim" "$other" "$leaves"
+    test_archive wrong-prefix-tree-steps 1
+done
+for other in '[[1],[1]]' '[[1],[1],[1],[1]]' '[[1,0],[1],[1]]' '[[0],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]'; do
+    tree_slot "$claim" "$steps" "$other"
+    test_archive wrong-prefix-tree-weights 1
+done
+for change in 's/sf_collect x0_list/sf_collect x0_other/' 's/x0_i = (2/x0_i = (1/' 's/len x0_copy) = (2/len x0_copy) = (3/' 's/subrange x0_bytes/subrange x0_other/'; do
+    tree_slot "$(printf '%s' "$claim" | sed "$change")" "$steps" "$leaves"
+    test_archive wrong-prefix-tree-claim 1
+done
+original=$definitions
+for change in 's/sf_elements x0_store/sf_elements x0_missing/' 's/sf_take (x0_raw : List Int)/sf_take (x0_raw : Bool)/' 's/structure m_pipe.T_Buffer/structure m_pipe.T_Other/'; do
+    changed=$(printf '%s.' "$original" | sed "$change")
+    [ "$changed" != "$original." ]
+    definitions=${changed%.}
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    tree_slot "$claim" "$steps" "$leaves"
+    test_archive wrong-prefix-tree-declaration 1
+done
+echo 'Observed call, prefix equality and recursive tree controls passed.'
+
+# Slice away an unused bound without dropping a byte assignment.
+# For a subsequent write check the full byte sequence and capacity.
+owned_delta() {
+    selector=$1
+    relation "$claim" "$1" '[[1]]'
+    mode="archive-replay-v65"
+    test_archive prior-owned 1
+    mode="archive-replay-v66"
+    test_archive exact-owned 0
+    shift
+    for edit do
+        bad=$(printf '%b' "$claim" | sed "$edit")
+        [ "$bad" != "$(printf '%b' "$claim")" ]
+        bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} {printf "%s", $0}')
+        relation "$bad" "$selector" '[[1]]'
+        test_archive wrong-owned-claim 1
+    done
+    relation "$claim" "$selector" '[[0]]'
+    test_archive zero-owned 1
+    relation "$claim" "$selector" '[[1,0]]'
+    test_archive wider-owned 1
+    relation "$claim" "$selector" '[[1],[1]]'
+    test_archive duplicate-owned 1
+    relation "$claim" grounded '[[1]]'
+    test_archive wrong-owned-selector 1
+}
+
+definitions='namespace MakotoPkg
+
+structure m_string.T_Store where
+  f_bytes : List Int
+  f_used : Int
+deriving DecidableEq
+
+def m_string.sf_clear : MakotoPkg.m_string.T_Store :=
+  ({ f_bytes := List.replicate (65535 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_string.T_Store)
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_initial : MakotoPkg.m_string.T_Store) (x0_first : MakotoPkg.m_string.T_Store) (x0_final : MakotoPkg.m_string.T_Store) (x0_old : Int) (x0_new : Int) (x0_good : List Int) (x0_bad : List Int) (x0_yes : Bool) (x0_no : Bool) (x0_spare : Int),\n  (h1 : x0_initial = MakotoPkg.m_string.sf_clear) →\n  (h2 : x0_old = x0_initial.f_used) →\n  (h3 : x0_new = x0_final.f_used) →\n  (h4 : x0_bad = ([(192 : Int), (130 : Int)] : List Int)) →\n  (h5 : ((Makoto.Seq.len x0_good) = (2 : Int)) → ((x0_yes = true) ↔ ((((Makoto.Seq.get x0_good (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_good (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_good (0 : Int))) ∧ ((Makoto.Seq.get x0_good (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_good (1 : Int))) ∧ ((Makoto.Seq.get x0_good (1 : Int)) ≤ (191 : Int))))))) →\n  (h6 : ((x0_yes = true) → (((x0_first.f_used = (Makoto.Seq.len x0_good)) ∧ (x0_first.f_used ≤ (Makoto.Seq.len x0_first.f_bytes))) ∧ ((Makoto.Seq.subrange x0_first.f_bytes (0 : Int) x0_first.f_used) = x0_good))) ∧ ((¬(x0_yes = true)) → (x0_first = x0_initial))) →\n  (h7 : ((Makoto.Seq.len x0_bad) = (2 : Int)) → ((x0_no = true) ↔ ((((Makoto.Seq.get x0_bad (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_bad (0 : Int))) ∧ ((Makoto.Seq.get x0_bad (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_bad (1 : Int))) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) ≤ (191 : Int))))))) →\n  (h8 : ((x0_no = true) → (((x0_final.f_used = (Makoto.Seq.len x0_bad)) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ ((Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used) = x0_bad))) ∧ ((¬(x0_no = true)) → (x0_final = x0_first))) →\n  (h9 : x0_good = ([(223 : Int), (191 : Int)] : List Int)) →\n  (h10 : x0_spare < (128 : Int)) →\n  (((x0_old = (0 : Int)) ∧ (x0_yes = true)) ∧ (¬(x0_no = true))) ∧ (x0_new = (2 : Int))'
+owned_delta sliced '/(h9 /s/223 :/224 :/' '/(h8 /s/x0_final = x0_first/x0_final = x0_initial/' '/x0_spare </d'
+claim='∀ (x0_initial : MakotoPkg.m_string.T_Store) (x0_first : MakotoPkg.m_string.T_Store) (x0_final : MakotoPkg.m_string.T_Store) (x0_old : Int) (x0_new : Int) (x0_good : List Int) (x0_bad : List Int) (x0_yes : Bool) (x0_no : Bool) (x0_spare : Int),\n  (h1 : x0_initial = MakotoPkg.m_string.sf_clear) →\n  (h2 : x0_old = x0_initial.f_used) →\n  (h3 : x0_new = x0_final.f_used) →\n  (h4 : x0_bad = ([(192 : Int), (130 : Int)] : List Int)) →\n  (h5 : ((Makoto.Seq.len x0_good) = (2 : Int)) → ((x0_yes = true) ↔ ((((Makoto.Seq.get x0_good (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_good (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_good (0 : Int))) ∧ ((Makoto.Seq.get x0_good (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_good (1 : Int))) ∧ ((Makoto.Seq.get x0_good (1 : Int)) ≤ (191 : Int))))))) →\n  (h6 : ((x0_yes = true) → (((x0_first.f_used = (Makoto.Seq.len x0_good)) ∧ (x0_first.f_used ≤ (Makoto.Seq.len x0_first.f_bytes))) ∧ ((Makoto.Seq.subrange x0_first.f_bytes (0 : Int) x0_first.f_used) = x0_good))) ∧ ((¬(x0_yes = true)) → (x0_first = x0_initial))) →\n  (h7 : ((Makoto.Seq.len x0_bad) = (2 : Int)) → ((x0_no = true) ↔ ((((Makoto.Seq.get x0_bad (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_bad (0 : Int))) ∧ ((Makoto.Seq.get x0_bad (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_bad (1 : Int))) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) ≤ (191 : Int))))))) →\n  (h8 : ((x0_no = true) → (((x0_final.f_used = (Makoto.Seq.len x0_bad)) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ ((Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used) = x0_bad))) ∧ ((¬(x0_no = true)) → (x0_final = x0_first))) →\n  (h9 : x0_good = ([(65 : Int), (127 : Int)] : List Int)) →\n  (h10 : x0_spare < (128 : Int)) →\n  (((x0_old = (0 : Int)) ∧ (x0_yes = true)) ∧ (¬(x0_no = true))) ∧ (x0_new = (2 : Int))'
+owned_delta sliced '/(h9 /s/127 :/128 :/' '/(h1 /s/sf_clear/sf_missing/'
+
+definitions='namespace MakotoPkg
+
+structure m_string.T_Store where
+  f_bytes : List Int
+  f_used : Int
+deriving DecidableEq
+
+def m_string.sf_clear : MakotoPkg.m_string.T_Store :=
+  ({ f_bytes := List.replicate (65535 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_string.T_Store)
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+claim='∀ (x0_initial : MakotoPkg.m_string.T_Store) (x0_first : MakotoPkg.m_string.T_Store) (x0_final : MakotoPkg.m_string.T_Store) (x0_old : Int) (x0_new : Int) (x0_good : List Int) (x0_bad : List Int) (x0_yes : Bool) (x0_no : Bool) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_in : List Int) (x0_dest : List Int) (x0_n : Option Int),\n  (h1 : x0_initial = MakotoPkg.m_string.sf_clear) →\n  (h2 : x0_old = x0_initial.f_used) →\n  (h3 : x0_new = x0_final.f_used) →\n  (h4 : x0_bad = ([(192 : Int), (130 : Int)] : List Int)) →\n  (h5 : ((Makoto.Seq.len x0_good) = (2 : Int)) → ((x0_yes = true) ↔ ((((Makoto.Seq.get x0_good (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_good (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_good (0 : Int))) ∧ ((Makoto.Seq.get x0_good (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_good (1 : Int))) ∧ ((Makoto.Seq.get x0_good (1 : Int)) ≤ (191 : Int))))))) →\n  (h6 : ((x0_yes = true) → (((x0_first.f_used = (Makoto.Seq.len x0_good)) ∧ (x0_first.f_used ≤ (Makoto.Seq.len x0_first.f_bytes))) ∧ ((Makoto.Seq.subrange x0_first.f_bytes (0 : Int) x0_first.f_used) = x0_good))) ∧ ((¬(x0_yes = true)) → (x0_first = x0_initial))) →\n  (h7 : ((Makoto.Seq.len x0_bad) = (2 : Int)) → ((x0_no = true) ↔ ((((Makoto.Seq.get x0_bad (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_bad (0 : Int))) ∧ ((Makoto.Seq.get x0_bad (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_bad (1 : Int))) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) ≤ (191 : Int))))))) →\n  (h8 : ((x0_no = true) → (((x0_final.f_used = (Makoto.Seq.len x0_bad)) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ ((Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used) = x0_bad))) ∧ ((¬(x0_no = true)) → (x0_final = x0_first))) →\n  (h9 : x0_good = ([(206 : Int), (169 : Int)] : List Int)) →\n  (h10 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h11 : x0_in = (List.replicate (6 : Nat) (11 : Int))) →\n  (h12 : (Makoto.Seq.len x0_dest) = (Makoto.Seq.len x0_in)) →\n  (h13 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dest w0)) ∧ ((Makoto.Seq.get x0_dest w0) ≤ (255 : Int))))) →\n  (h14 : match x0_n with | some b0_end => ((((((((2 : Int) < b0_end) ∧ (b0_end ≤ (Makoto.Seq.len x0_dest))) ∧ (x0_final.f_used < (b0_end - (2 : Int)))) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ (MakotoPkg.m_coder.sf_wrote x0_in x0_dest (2 : Int) b0_end)) ∧ (MakotoPkg.m_coder.sf_prefix x0_dest (2 : Int) (b0_end - x0_final.f_used) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_final.f_used)) ∧ ((Makoto.Seq.subrange x0_dest (b0_end - x0_final.f_used) b0_end) = (Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used))) | none => ((x0_dest = x0_in) ∧ ((x0_final.f_used > (Makoto.Seq.len x0_final.f_bytes)) ∨ ((((2 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups x0_final.f_used))) + x0_final.f_used) > (Makoto.Seq.len x0_dest))))) →\n  (x0_n = (some (5 : Int))) ∧ (x0_dest = ([(11 : Int), (11 : Int), (2 : Int), (206 : Int), (169 : Int), (11 : Int)] : List Int))'
+owned_delta concrete_encodings '/^  (x0_n /s/206 : Int/205 : Int/' '/(h14 /s/x0_final.f_bytes/x0_initial.f_bytes/g'
+claim='∀ (x0_initial : MakotoPkg.m_string.T_Store) (x0_first : MakotoPkg.m_string.T_Store) (x0_final : MakotoPkg.m_string.T_Store) (x0_old : Int) (x0_new : Int) (x0_good : List Int) (x0_bad : List Int) (x0_yes : Bool) (x0_no : Bool) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_in : List Int) (x0_dest : List Int) (x0_n : Option Int),\n  (h1 : x0_initial = MakotoPkg.m_string.sf_clear) →\n  (h2 : x0_old = x0_initial.f_used) →\n  (h3 : x0_new = x0_final.f_used) →\n  (h4 : x0_bad = ([(192 : Int), (130 : Int)] : List Int)) →\n  (h5 : ((Makoto.Seq.len x0_good) = (2 : Int)) → ((x0_yes = true) ↔ ((((Makoto.Seq.get x0_good (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_good (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_good (0 : Int))) ∧ ((Makoto.Seq.get x0_good (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_good (1 : Int))) ∧ ((Makoto.Seq.get x0_good (1 : Int)) ≤ (191 : Int))))))) →\n  (h6 : ((x0_yes = true) → (((x0_first.f_used = (Makoto.Seq.len x0_good)) ∧ (x0_first.f_used ≤ (Makoto.Seq.len x0_first.f_bytes))) ∧ ((Makoto.Seq.subrange x0_first.f_bytes (0 : Int) x0_first.f_used) = x0_good))) ∧ ((¬(x0_yes = true)) → (x0_first = x0_initial))) →\n  (h7 : ((Makoto.Seq.len x0_bad) = (2 : Int)) → ((x0_no = true) ↔ ((((Makoto.Seq.get x0_bad (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get x0_bad (0 : Int))) ∧ ((Makoto.Seq.get x0_bad (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get x0_bad (1 : Int))) ∧ ((Makoto.Seq.get x0_bad (1 : Int)) ≤ (191 : Int))))))) →\n  (h8 : ((x0_no = true) → (((x0_final.f_used = (Makoto.Seq.len x0_bad)) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ ((Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used) = x0_bad))) ∧ ((¬(x0_no = true)) → (x0_final = x0_first))) →\n  (h9 : x0_good = ([(206 : Int), (169 : Int)] : List Int)) →\n  (h10 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h11 : x0_in = (List.replicate (6 : Nat) (11 : Int))) →\n  (h12 : (Makoto.Seq.len x0_dest) = (Makoto.Seq.len x0_in)) →\n  (h13 : ∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x0_dest w0)) ∧ ((Makoto.Seq.get x0_dest w0) ≤ (255 : Int))))) →\n  (h14 : match x0_n with | some b0_end => ((((((((4 : Int) < b0_end) ∧ (b0_end ≤ (Makoto.Seq.len x0_dest))) ∧ (x0_final.f_used < (b0_end - (4 : Int)))) ∧ (x0_final.f_used ≤ (Makoto.Seq.len x0_final.f_bytes))) ∧ (MakotoPkg.m_coder.sf_wrote x0_in x0_dest (4 : Int) b0_end)) ∧ (MakotoPkg.m_coder.sf_prefix x0_dest (4 : Int) (b0_end - x0_final.f_used) (Makoto.toBool (x0_layout ≠ MakotoPkg.m_coder.T_Layout.v_Fixed)) x0_final.f_used)) ∧ ((Makoto.Seq.subrange x0_dest (b0_end - x0_final.f_used) b0_end) = (Makoto.Seq.subrange x0_final.f_bytes (0 : Int) x0_final.f_used))) | none => ((x0_dest = x0_in) ∧ ((x0_final.f_used > (Makoto.Seq.len x0_final.f_bytes)) ∨ ((((4 : Int) + (if x0_layout = MakotoPkg.m_coder.T_Layout.v_Fixed then (8 : Int) else (MakotoPkg.m_coder.sf_groups x0_final.f_used))) + x0_final.f_used) > (Makoto.Seq.len x0_dest))))) →\n  (x0_n = (none : Option Int)) ∧ (x0_dest = (List.replicate (6 : Nat) (11 : Int)))'
+owned_delta concrete_encodings '/(h14 /s/4 : Int/3 : Int/g' '/^  (x0_n /s/6 : Nat/5 : Nat/'
+echo 'Owned text, sliced validation and checked writes controls passed.'
+
+# Distinct binder names, a fresh range index and the same byte
+# guard appear in both a rejected and an admitted span.
+span_check() {
+    mode="archive-replay-v66"
+    relation "$claim" contextual '[[1]]'
+    test_archive prior-span 1
+    mode="archive-replay-v67"
+    test_archive exact-span 0
+    for edit do
+        bad=$(printf '%b' "$claim" | sed "$edit")
+        [ "$bad" != "$(printf '%b' "$claim")" ]
+        bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} {printf "%s", $0}')
+        relation "$bad" contextual '[[1]]'
+        test_archive wrong-span 1
+    done
+    for weight in '[[0]]' '[[1,0]]' '[[1],[1]]'; do
+        relation "$claim" contextual "$weight"
+        test_archive bad-span-weight 1
+    done
+    relation "$claim" focused '[[1]]'
+    test_archive wrong-span-selector 1
+}
+claim='∀ (x0_source : List Int) (x0_start : Int) (x0_limit : Int) (t9_0 : Int) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Bool) (t2_1 : Bool) (t2_2 : Bool),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : t9_0 = (Makoto.Seq.len x0_source)) →\n  (h5 : ((0 : Int) ≤ t9_0) ∧ (t9_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_limit > t9_0))) →\n  (h7 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h8 : (t1_0 = true) → (t2_0 = true)) →\n  (h9 : (t1_0 = false) → (t3_0 = (decide (x0_start > x0_limit)))) →\n  (h10 : (t1_0 = false) → (t2_1 = t3_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = true) →\n  (((x0_start ≤ x0_limit) ∧ (x0_limit ≤ (Makoto.Seq.len x0_source))) ∧ (∀ b4_k : Int, ((x0_start ≤ b4_k) ∧ (b4_k < x0_limit)) → ((Makoto.Seq.get x0_source b4_k) < (128 : Int)))) → (false = true)'
+span_check '/(h6 /s/>/</' '/(h8 /s/t2_0 = true/t2_0 = false/' '/(h13 /s/true/false/' 's/b4_k < x0_limit/b4_k < x0_start/' 's/b4_k/x0_limit/g'
+claim='∀ (x0_source : List Int) (x0_start : Int) (x0_limit : Int) (t9_0 : Int) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Bool) (t2_1 : Bool) (t2_2 : Bool) (x0_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : t9_0 = (Makoto.Seq.len x0_source)) →\n  (h5 : ((0 : Int) ≤ t9_0) ∧ (t9_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_limit > t9_0))) →\n  (h7 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h8 : (t1_0 = true) → (t2_0 = true)) →\n  (h9 : (t1_0 = false) → (t3_0 = (decide (x0_start > x0_limit)))) →\n  (h10 : (t1_0 = false) → (t2_1 = t3_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = false) →\n  (h14 : x0_cursor = x0_start) →\n  (h15 : ((0 : Int) ≤ x0_cursor) ∧ (x0_cursor ≤ (18446744073709551615 : Int))) →\n  (h16 : (x0_start ≤ x0_cursor) ∧ ((x0_cursor ≤ x0_limit) ∧ (x0_limit ≤ (Makoto.Seq.len x0_source)))) →\n  (h17 : (x0_cursor > x0_start) → (((Makoto.Seq.get x0_source x0_start) < (128 : Int)) ∨ (x0_limit < (x0_start + (16 : Int))))) →\n  (h18 : (x0_cursor > x0_start) → (((Makoto.Seq.get x0_source x0_start) < (128 : Int)) ∨ (((194 : Int) ≤ (Makoto.Seq.get x0_source x0_start)) ∧ ((Makoto.Seq.get x0_source x0_start) ≤ (244 : Int))))) →\n  (x0_cursor = (x0_start + (3 : Int))) → ((Makoto.Seq.get x0_source x0_start) < (128 : Int))'
+span_check '/(h6 /s/>/</' '/(h8 /s/t2_0 = true/t2_0 = false/' '/(h14 /s/= x0_start/= x0_limit/' 's/x0_start + (3 :/x0_start + (0 :/' '/(h17 /s/x0_source x0_start/x0_source x0_cursor/'
+echo 'Range introduction and ordered byte read controls passed.'
+
+# A closed record refinement yields length, index domain and
+# used-count checks. The indexed row keeps its own scalar column.
+definitions='namespace MakotoPkg
+
+structure m_test.T_Block where
+  f_bytes : List Int
+  f_used : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+filled='(((Makoto.Seq.len (({ f_bytes := List.replicate (8 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_test.T_Block).f_bytes)) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get (({ f_bytes := List.replicate (8 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_test.T_Block).f_bytes) w0)) ∧ ((Makoto.Seq.get (({ f_bytes := List.replicate (8 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_test.T_Block).f_bytes) w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ (({ f_bytes := List.replicate (8 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_test.T_Block).f_used)) ∧ ((({ f_bytes := List.replicate (8 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_test.T_Block).f_used) ≤ (18446744073709551615 : Int)))'
+relation "$filled" frames '[[1],[1],[1]]'
+mode="archive-replay-v67"
+test_archive prior-zero-block 1
+mode="archive-replay-v68"
+test_archive zero-block 0
+for edit in 's/f_used := (0/f_used := (1/g' 's/(8 :/(31 :/g'; do
+    claim=$(printf '%s' "$filled" | sed "$edit")
+    relation "$claim" frames '[[1],[1],[1]]'
+    test_archive changed-zero-block 0
+done
+for edit in 's/(8 : Int)/(7 : Int)/' 's/replicate (8 : Nat) (0/replicate (8 : Nat) (256/g' \
+    's/f_used := (0/f_used := (18446744073709551616/g' \
+    's/f_used := (0/f_used := (2/' 's/w0 < (8/w0 < (9/' 's/m_test.T_Block/m_test.T_Missing/g'; do
+    bad=$(printf '%s' "$filled" | sed "$edit")
+    [ "$bad" != "$filled" ]
+    relation "$bad" frames '[[1],[1],[1]]'
+    test_archive invalid-zero-block 1
+done
+for weight in '[[1],[1]]' '[[1],[1,0],[1]]' '[[1],[1],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]'; do
+    relation "$filled" frames "$weight"
+    test_archive wrong-zero-block-weight 1
+done
+relation "$filled" frame_return '[[1],[1],[1]]'
+test_archive wrong-zero-block-translation 1
+definitions=$(printf '%s' "$definitions" | sed 's/f_bytes : List Int/f_bytes : Int/')
+defs=$(printf '%s' "$definitions" | tagged definitions)
+relation "$filled" frames '[[1],[1],[1]]'
+test_archive wrong-zero-block-field 1
+echo 'Replicated bytes and ordered field-domain controls passed.'
+
+# Match the two option branches and all declared layout constructors.
+definitions='namespace MakotoPkg
+
+inductive m_coder.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_coder.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_coder.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_coder.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_coder.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_coder.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_coder.sf_groups x0_value))) ∧ (MakotoPkg.m_coder.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_coder.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_coder.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_coder.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_coder.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_coder.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_coder.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_coder.sf_le_value x0_data x0_at x0_n)))
+
+def m_coder.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_coder.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_coder.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_at : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_at) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_coder.sf_word_width (x0_width : Int) : Prop :=
+  (((x0_width = (1 : Int)) ∨ (x0_width = (2 : Int))) ∨ (x0_width = (4 : Int))) ∨ (x0_width = (8 : Int))
+
+def m_coder.sf_capacity (x0_radix : Int) (x0_n : Int) : Int :=
+  if g0 : (x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int)) then (if c1 : x0_n = (0 : Int) then (1 : Int) else (x0_radix * (MakotoPkg.m_coder.sf_capacity x0_radix (x0_n - (1 : Int))))) else (0 : Int)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+defs=$(printf '%s' "$definitions" | tagged definitions)
+typed_tag='∀ (x0_data : List Int) (x0_start : Int) (x0_limit : Int) (x0_mode : MakotoPkg.m_coder.T_Layout) (x0_layout : MakotoPkg.m_coder.T_Layout) (x0_test : Bool) (x0_raw : Option MakotoPkg.m_coder.T_Number) (x0_answer : Option MakotoPkg.m_coder.T_Number),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : x0_layout = MakotoPkg.m_coder.T_Layout.v_Dense) →\n  (h5 : x0_test = (decide (x0_mode ≠ x0_layout))) →\n  (h6 : x0_test = true) →\n  (h7 : ∀ w0 : MakotoPkg.m_coder.T_Number, (x0_raw = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h8 : match x0_raw with | some b0_tag => (((((((x0_start ≤ b0_tag.f_next) ∧ (b0_tag.f_next ≤ x0_limit)) ∧ (x0_limit ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_coder.sf_word_width (4 : Int))) ∧ (b0_tag.f_next = (x0_start + (4 : Int)))) ∧ (b0_tag.f_value = (MakotoPkg.m_coder.sf_le_value x0_data x0_start (4 : Int)))) ∧ (b0_tag.f_value < (MakotoPkg.m_coder.sf_capacity (256 : Int) (4 : Int)))) | none => (((¬(MakotoPkg.m_coder.sf_word_width (4 : Int))) ∨ (x0_limit > (Makoto.Seq.len x0_data))) ∨ ((x0_start + (4 : Int)) > x0_limit))) →\n  (h9 : x0_answer = x0_raw) →\n  match x0_answer with | some b0_tag => (((((x0_start ≤ b0_tag.f_next) ∧ (b0_tag.f_next ≤ x0_limit)) ∧ (x0_limit ≤ (Makoto.Seq.len x0_data))) ∧ (b0_tag.f_value ≤ (4294967295 : Int))) ∧ (((x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense) → (MakotoPkg.m_coder.sf_prefix x0_data x0_start b0_tag.f_next true b0_tag.f_value)) ∧ ((¬(x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((b0_tag.f_next = (x0_start + (4 : Int))) ∧ (b0_tag.f_value = (MakotoPkg.m_coder.sf_le_value x0_data x0_start (4 : Int))))))) | none => (((x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense) → (¬(MakotoPkg.m_coder.sf_has_prefix x0_data x0_start x0_limit true (4294967295 : Int) false))) ∧ ((¬(x0_mode = MakotoPkg.m_coder.T_Layout.v_Dense)) → ((x0_limit > (Makoto.Seq.len x0_data)) ∨ ((x0_start + (4 : Int)) > x0_limit))))'
+tag_choices='["bounds","bounds","bounds","bounds","bounds","bounds"]'
+tag_rows='[[1],[1],[1],[1],[1],[1]]'
+component_slot "$typed_tag" "$tag_choices" "$tag_rows" 3 cases
+mode="archive-replay-v68"
+test_archive prior-tag-cases 1
+mode="archive-replay-v69"
+test_archive fixed-tag-cases 0
+for edit in '/(h4 /s/v_Dense/v_Compact/' '/(h5 /s/≠/=/' '/(h6 /s/true/false/' \
+    '/(h7 /s/f_next/f_value/g' '/(h8 /s/4 : Int/8 : Int/g' '/(h9 /d' \
+    '/^  match /s/4294967295/4294967294/g'; do
+    bad=$(printf '%b' "$typed_tag" | sed "$edit")
+    [ "$bad" != "$(printf '%b' "$typed_tag")" ]
+    bad=$(printf '%s\n' "$bad" | awk 'NR>1 {printf "\\n"} {printf "%s", $0}')
+    component_slot "$bad" "$tag_choices" "$tag_rows" 3 cases
+    test_archive wrong-tag-contract 1
+done
+for invalid in '["bounds","bounds","bounds"]' '["bounds","bounds","bounds","integer_relations","bounds","bounds"]'; do
+    component_slot "$typed_tag" "$invalid" "$tag_rows" 3 cases
+    test_archive wrong-tag-layout-components 1
+done
+for invalid in '[[1],[1],[1]]' '[[1],[1],[1],[1],[1],[1],[1]]' '[[1],[1],[0],[1],[1],[1]]' '[[1],[1],[1],[1,0],[1],[1]]'; do
+    component_slot "$typed_tag" "$tag_choices" "$invalid" 3 cases
+    test_archive invalid-tag-rows 1
+done
+component_slot "$typed_tag" "$tag_choices" "$tag_rows" 3 components
+test_archive wrong-tag-selector 1
+definitions=$(printf '%s' "$definitions" | sed 's/v_Compact | v_Dense/v_Fixed | v_Dense/')
+defs=$(printf '%s' "$definitions" | tagged definitions)
+component_slot "$typed_tag" "$tag_choices" "$tag_rows" 3 cases
+test_archive repeated-tag-constructor 1
+echo 'Tag reader option, layout and capacity controls passed.'
+
+# Dense open, one prefix per child and paired reads with rollback.
+entries_defs='namespace MakotoPkg
+
+inductive m_words.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_words.T_Layout := ⟨MakotoPkg.m_words.T_Layout.v_Fixed⟩
+
+structure m_series.T_Loop where
+  f_layout : MakotoPkg.m_words.T_Layout
+  f_pos : Int
+  f_end : Int
+  f_left : Int
+  f_map : Bool
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_series.T_Loop :=
+  ⟨({ f_layout := MakotoPkg.m_words.T_Layout.v_Fixed, f_pos := (0 : Int), f_end := (0 : Int), f_left := (0 : Int), f_map := false } : MakotoPkg.m_series.T_Loop)⟩
+
+structure m_words.T_Span where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_words.T_Span :=
+  ⟨({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_words.T_Span)⟩
+
+structure m_series.T_Pair where
+  f_key : MakotoPkg.m_words.T_Span
+  f_value : MakotoPkg.m_words.T_Span
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_series.T_Pair :=
+  ⟨({ f_key := ({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_words.T_Span), f_value := ({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_words.T_Span) } : MakotoPkg.m_series.T_Pair)⟩
+
+def m_series.sf_room (x0_layout : MakotoPkg.m_words.T_Layout) (x0_map : Bool) (x0_left : Int) (x0_pos : Int) (x0_end : Int) : Prop :=
+  (((0 : Int) ≤ x0_left) ∧ ((x0_pos + (x0_left * (if x0_map = true then ((2 : Int) * (if x0_layout = MakotoPkg.m_words.T_Layout.v_Fixed then (8 : Int) else (1 : Int))) else (if x0_layout = MakotoPkg.m_words.T_Layout.v_Fixed then (8 : Int) else (1 : Int))))) ≤ x0_end)) ∧ ((x0_left ≠ (0 : Int)) ∨ (x0_pos = x0_end))
+
+def m_series.sf_final_position (x0_it : MakotoPkg.m_series.T_Loop) (x0_next : Int) : Prop :=
+  ((0 : Int) ≤ x0_next) ∧ (((x0_it.f_left = (1 : Int)) → (x0_next = x0_it.f_end)) ∧ ((¬(x0_it.f_left = (1 : Int))) → (x0_next < x0_it.f_end)))
+
+def m_series.sf_advanced (x0_before : MakotoPkg.m_series.T_Loop) (x0_after : MakotoPkg.m_series.T_Loop) (x0_next : Int) : Prop :=
+  (((((x0_after.f_pos = x0_next) ∧ ((x0_after.f_left + (1 : Int)) = x0_before.f_left)) ∧ (x0_after.f_layout = x0_before.f_layout)) ∧ ((x0_after.f_map = true) ↔ (x0_before.f_map = true))) ∧ (x0_after.f_end = x0_before.f_end)) ∧ (MakotoPkg.m_series.sf_final_position x0_before x0_next)
+
+def m_words.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_words.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_words.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_words.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_words.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_words.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_words.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_words.sf_groups x0_value))) ∧ (MakotoPkg.m_words.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_words.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_series.sf_child (x0_data : List Int) (x0_it : MakotoPkg.m_series.T_Loop) (x0_at : Int) (x0_span : MakotoPkg.m_words.T_Span) : Prop :=
+  ((x0_at < x0_span.f_start) ∧ ((x0_span.f_start ≤ x0_span.f_end) ∧ ((x0_span.f_end ≤ x0_it.f_end) ∧ (x0_it.f_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_words.sf_prefix x0_data x0_at x0_span.f_start (Makoto.toBool (x0_it.f_layout ≠ MakotoPkg.m_words.T_Layout.v_Fixed)) (x0_span.f_end - x0_span.f_start))
+
+def m_words.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_words.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_words.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_words.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_words.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_words.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_words.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_words.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_words.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_words.sf_le_value x0_data x0_at x0_n)))
+
+def m_words.sf_candidate (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_child : Bool) : Int :=
+  @ite Int (((((0 : Int) ≤ x0_at) ∧ (((1 : Int) ≤ x0_n) ∧ (x0_n ≤ (10 : Int)))) ∧ (((x0_at + x0_n) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_words.sf_accepts_prefix x0_data x0_at x0_end x0_n x0_compact (18446744073709551615 : Int) x0_child)) (Classical.propDecidable _) (if x0_compact = true then (MakotoPkg.m_words.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_words.sf_le_value x0_data x0_at x0_n)) (-1 : Int)
+
+def m_series.sf_opened (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_layout : MakotoPkg.m_words.T_Layout) (x0_map : Bool) (x0_result_it : Option MakotoPkg.m_series.T_Loop) : Prop :=
+  match x0_result_it with | some b0_it => (((((((x0_at < b0_it.f_pos) ∧ ((b0_it.f_pos ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (b0_it.f_end = x0_end)) ∧ ((b0_it.f_map = true) ↔ (x0_map = true))) ∧ (b0_it.f_layout = x0_layout)) ∧ (MakotoPkg.m_words.sf_prefix x0_data x0_at b0_it.f_pos (Makoto.toBool (x0_layout = MakotoPkg.m_words.T_Layout.v_Dense)) b0_it.f_left)) ∧ (MakotoPkg.m_series.sf_room x0_layout x0_map b0_it.f_left b0_it.f_pos x0_end)) | none => (¬(∃ b5_n : Int, (((1 : Int) ≤ b5_n) ∧ (b5_n < (11 : Int))) ∧ (MakotoPkg.m_series.sf_room x0_layout x0_map (MakotoPkg.m_words.sf_candidate x0_data x0_at x0_end b5_n (Makoto.toBool (x0_layout = MakotoPkg.m_words.T_Layout.v_Dense)) false) (x0_at + b5_n) x0_end)))
+
+def m_series.sf_child_end (x0_data : List Int) (x0_it : MakotoPkg.m_series.T_Loop) (x0_at : Int) (x0_n : Int) : Int :=
+  if (MakotoPkg.m_words.sf_candidate x0_data x0_at x0_it.f_end x0_n (Makoto.toBool (x0_it.f_layout ≠ MakotoPkg.m_words.T_Layout.v_Fixed)) true) < (0 : Int) then (-1 : Int) else ((x0_at + x0_n) + (MakotoPkg.m_words.sf_candidate x0_data x0_at x0_it.f_end x0_n (Makoto.toBool (x0_it.f_layout ≠ MakotoPkg.m_words.T_Layout.v_Fixed)) true))
+
+end MakotoPkg
+'
+definitions=$entries_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+entries_read='∀ (x0_bytes : List Int) (t0_0 : MakotoPkg.m_words.T_Layout) (cr2 : Option MakotoPkg.m_series.T_Loop) (t1_0 : Option MakotoPkg.m_series.T_Loop) (x0_value : MakotoPkg.m_series.T_Loop) (t2_0 : MakotoPkg.m_series.T_Loop) (x0_it : MakotoPkg.m_series.T_Loop) (cr7 : Option MakotoPkg.m_words.T_Span) (cw7_0 : MakotoPkg.m_series.T_Loop) (x1_it : MakotoPkg.m_series.T_Loop) (t3_0 : Option MakotoPkg.m_words.T_Span) (x0_a : Option MakotoPkg.m_words.T_Span) (cr9 : Option MakotoPkg.m_words.T_Span) (cw9_0 : MakotoPkg.m_series.T_Loop) (x2_it : MakotoPkg.m_series.T_Loop) (t4_0 : Option MakotoPkg.m_words.T_Span) (x0_b : Option MakotoPkg.m_words.T_Span) (cr11 : Option MakotoPkg.m_words.T_Span) (cw11_0 : MakotoPkg.m_series.T_Loop) (x3_it : MakotoPkg.m_series.T_Loop) (t5_0 : Option MakotoPkg.m_words.T_Span) (x0_done : Option MakotoPkg.m_words.T_Span),\n  (h1 : x0_bytes = ([(2 : Int), (0 : Int), (1 : Int), (120 : Int)] : List Int)) →\n  (h2 : t0_0 = MakotoPkg.m_words.T_Layout.v_Dense) →\n  (h3 : MakotoPkg.m_series.sf_opened x0_bytes (0 : Int) (4 : Int) t0_0 false cr2) →\n  (h4 : t1_0 = cr2) →\n  (h5 : (Option.isSome t1_0) = true) →\n  (h6 : ((Option.isSome t1_0) = true) → (t1_0 = (some x0_value))) →\n  (h7 : ((Option.isSome t1_0) = true) → (t2_0 = x0_value)) →\n  (h8 : x0_it = t2_0) →\n  (h9 : match cr7 with | some b0_s => (((¬(x0_it.f_map = true)) ∧ (MakotoPkg.m_series.sf_child x0_bytes x0_it x0_it.f_pos b0_s)) ∧ (MakotoPkg.m_series.sf_advanced x0_it cw7_0 b0_s.f_end)) | none => ((cw7_0 = x0_it) ∧ (((cw7_0.f_map = true) ∨ (cw7_0.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (MakotoPkg.m_series.sf_final_position cw7_0 (MakotoPkg.m_series.sf_child_end x0_bytes cw7_0 cw7_0.f_pos b1_n))))))) →\n  (h10 : x1_it = cw7_0) →\n  (h11 : t3_0 = cr7) →\n  (h12 : x0_a = t3_0) →\n  (h13 : match cr9 with | some b0_s => (((¬(x1_it.f_map = true)) ∧ (MakotoPkg.m_series.sf_child x0_bytes x1_it x1_it.f_pos b0_s)) ∧ (MakotoPkg.m_series.sf_advanced x1_it cw9_0 b0_s.f_end)) | none => ((cw9_0 = x1_it) ∧ (((cw9_0.f_map = true) ∨ (cw9_0.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (MakotoPkg.m_series.sf_final_position cw9_0 (MakotoPkg.m_series.sf_child_end x0_bytes cw9_0 cw9_0.f_pos b1_n))))))) →\n  (h14 : x2_it = cw9_0) →\n  (h15 : t4_0 = cr9) →\n  (h16 : x0_b = t4_0) →\n  (h17 : match cr11 with | some b0_s => (((¬(x2_it.f_map = true)) ∧ (MakotoPkg.m_series.sf_child x0_bytes x2_it x2_it.f_pos b0_s)) ∧ (MakotoPkg.m_series.sf_advanced x2_it cw11_0 b0_s.f_end)) | none => ((cw11_0 = x2_it) ∧ (((cw11_0.f_map = true) ∨ (cw11_0.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (MakotoPkg.m_series.sf_final_position cw11_0 (MakotoPkg.m_series.sf_child_end x0_bytes cw11_0 cw11_0.f_pos b1_n))))))) →\n  (h18 : x3_it = cw11_0) →\n  (h19 : t5_0 = cr11) →\n  (h20 : x0_done = t5_0) →'
+entries_one="$entries_read\n  (x0_a = (some ({ f_start := (2 : Int), f_end := (2 : Int) } : MakotoPkg.m_words.T_Span))) ∧ (x0_b = (some ({ f_start := (3 : Int), f_end := (4 : Int) } : MakotoPkg.m_words.T_Span)))"
+entries_done="$entries_read\n  (x0_done = (none : Option MakotoPkg.m_words.T_Span)) ∧ (x3_it.f_left = (0 : Int))"
+entries_empty='∀ (x0_empty : List Int) (t6_0 : MakotoPkg.m_words.T_Layout) (cr17 : Option MakotoPkg.m_series.T_Loop) (t7_0 : Option MakotoPkg.m_series.T_Loop) (x0_exact : Option MakotoPkg.m_series.T_Loop) (t8_0 : MakotoPkg.m_words.T_Layout) (cr20 : Option MakotoPkg.m_series.T_Loop) (t9_0 : Option MakotoPkg.m_series.T_Loop) (x0_trailing : Option MakotoPkg.m_series.T_Loop),\n  (h1 : x0_empty = ([(0 : Int), (115 : Int)] : List Int)) →\n  (h2 : t6_0 = MakotoPkg.m_words.T_Layout.v_Dense) →\n  (h3 : MakotoPkg.m_series.sf_opened x0_empty (0 : Int) (1 : Int) t6_0 false cr17) →\n  (h4 : t7_0 = cr17) →\n  (h5 : x0_exact = t7_0) →\n  (h6 : t8_0 = MakotoPkg.m_words.T_Layout.v_Dense) →\n  (h7 : MakotoPkg.m_series.sf_opened x0_empty (0 : Int) (2 : Int) t8_0 false cr20) →\n  (h8 : t9_0 = cr20) →\n  (h9 : x0_trailing = t9_0) →\n  (x0_exact ≠ (none : Option MakotoPkg.m_series.T_Loop)) ∧ (x0_trailing = (none : Option MakotoPkg.m_series.T_Loop))'
+entries_pair='∀ (x0_bytes : List Int) (t0_0 : MakotoPkg.m_words.T_Layout) (cr2 : Option MakotoPkg.m_series.T_Loop) (t1_0 : Option MakotoPkg.m_series.T_Loop) (x0_it : MakotoPkg.m_series.T_Loop) (t2_0 : MakotoPkg.m_series.T_Loop) (x0_good : MakotoPkg.m_series.T_Loop) (cr7 : Option MakotoPkg.m_series.T_Pair) (cw7_0 : MakotoPkg.m_series.T_Loop) (x1_good : MakotoPkg.m_series.T_Loop) (t3_0 : Option MakotoPkg.m_series.T_Pair) (x0_entry : Option MakotoPkg.m_series.T_Pair),\n  (h1 : x0_bytes = ([(1 : Int), (1 : Int), (97 : Int), (1 : Int), (98 : Int), (33 : Int)] : List Int)) →\n  (h2 : t0_0 = MakotoPkg.m_words.T_Layout.v_Dense) →\n  (h3 : MakotoPkg.m_series.sf_opened x0_bytes (0 : Int) (!END! : Int) t0_0 true cr2) →\n  (h4 : t1_0 = cr2) →\n  (h5 : (Option.isSome t1_0) = true) →\n  (h6 : ((Option.isSome t1_0) = true) → (t1_0 = (some x0_it))) →\n  (h7 : ((Option.isSome t1_0) = true) → (t2_0 = x0_it)) →\n  (h8 : x0_good = t2_0) →\n  (h9 : match cr7 with | some b0_e => ((((x0_good.f_map = true) ∧ (MakotoPkg.m_series.sf_child x0_bytes x0_good x0_good.f_pos b0_e.f_key)) ∧ (MakotoPkg.m_series.sf_child x0_bytes x0_good b0_e.f_key.f_end b0_e.f_value)) ∧ (MakotoPkg.m_series.sf_advanced x0_good cw7_0 b0_e.f_value.f_end)) | none => ((cw7_0 = x0_good) ∧ (((¬(cw7_0.f_map = true)) ∨ (cw7_0.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (∃ b2_m : Int, (((1 : Int) ≤ b2_m) ∧ (b2_m < (11 : Int))) ∧ (MakotoPkg.m_series.sf_final_position cw7_0 (MakotoPkg.m_series.sf_child_end x0_bytes cw7_0 (MakotoPkg.m_series.sf_child_end x0_bytes cw7_0 cw7_0.f_pos b1_n) b2_m)))))))) →\n  (h10 : x1_good = cw7_0) →\n  (h11 : t3_0 = cr7) →\n  (h12 : x0_entry = t3_0) →'
+entries_ok="$(printf '%s' "$entries_pair" | sed 's/!END!/5/')\n  x0_entry = (some ({ f_key := ({ f_start := (2 : Int), f_end := (3 : Int) } : MakotoPkg.m_words.T_Span), f_value := ({ f_start := (4 : Int), f_end := (5 : Int) } : MakotoPkg.m_words.T_Span) } : MakotoPkg.m_series.T_Pair))"
+entries_bad="$(printf '%s' "$entries_pair" | sed 's/!END!/6/')\n  ((x0_entry = (none : Option MakotoPkg.m_series.T_Pair)) ∧ (x1_good.f_pos = (1 : Int))) ∧ (x1_good.f_left = (1 : Int))"
+
+mode="archive-replay-v69"
+relation "$entries_one" concrete_encodings
+test_archive prior-entries 1
+mode="archive-replay-v70"
+for formula in "$entries_one" "$entries_done" "$entries_empty" "$entries_ok" "$entries_bad"; do
+    relation "$formula" concrete_encodings
+    test_archive dense-iterators 0
+done
+# Different body octets preserve the same delimiters.
+alternate=$(printf '%s' "$entries_ok" | sed -e 's/(97 : Int)/(255 : Int)/' -e 's/(98 : Int)/(0 : Int)/')
+relation "$alternate" concrete_encodings
+test_archive dense-content 0
+entries_change() {
+    modified=$(printf '%s' "$1" | sed "$2")
+    [ "$modified" != "$1" ]
+    relation "$modified" concrete_encodings
+    test_archive changed-collection 1
+}
+entries_change "$entries_one" 's/(120 : Int)/(121 : Int)/;s/f_start := (2/f_start := (3/'
+entries_change "$entries_one" 's/(0 : Int), (1 : Int)/(128 : Int), (1 : Int)/'
+entries_change "$entries_one" 's/v_Dense/v_Compact/'
+entries_change "$entries_one" 's/(Option.isSome t1_0) = true/(Option.isSome t1_0) = false/'
+entries_change "$entries_one" 's/x1_it = cw7_0/x1_it = cw9_0/'
+entries_change "$entries_done" 's/x3_it.f_left = (0/x3_it.f_left = (1/'
+entries_change "$entries_done" 's/x0_done = t5_0/x0_done = t4_0/'
+entries_change "$entries_empty" 's/≠/=/'
+entries_change "$entries_empty" 's/(2 : Int) t8_0/(1 : Int) t8_0/'
+entries_change "$entries_ok" 's/f_end := (5/f_end := (6/'
+entries_change "$entries_ok" 's/(5 : Int) t0_0/(6 : Int) t0_0/'
+entries_change "$entries_ok" 's/b2_m/b1_n/g'
+entries_change "$entries_bad" 's/(6 : Int) t0_0/(5 : Int) t0_0/'
+entries_change "$entries_bad" 's/x1_good.f_pos = (1/x1_good.f_pos = (4/'
+entries_change "$entries_bad" 's/x1_good.f_left = (1/x1_good.f_left = (0/'
+entries_change "$entries_bad" 's/((cw7_0 = x0_good)/((cw7_0 ≠ x0_good)/'
+for edit in 's/f_left : Int/f_left : Bool/' 's/f_key :/f_val :/' 's/≤ x0_left/≤ x0_pos/' 's/x0_next < x0_it/x0_next ≤ x0_it/' 's/(128 : Int)/(127 : Int)/g'; do
+    definitions=$(printf '%s' "$entries_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$entries_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$entries_ok" concrete_encodings
+    test_archive changed-iterator-equations 1
+done
+definitions=$entries_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+for invalid in '[[1,0]]' '[[0]]' '[[1],[1]]' '[[01]]'; do
+    relation "$entries_ok" concrete_encodings "$invalid"
+    test_archive changed-iterator-row 1
+done
+relation "$entries_ok" bounds
+test_archive changed-iterator-selector 1
+echo 'Dense collection, final position and rollback controls passed.'
+
+# The same two singleton branches arise from two distinct case lists.
+prefix_defs='namespace MakotoPkg
+
+structure m_width.T_Number where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_width.T_Number :=
+  ⟨({ f_value := (0 : Int), f_next := (0 : Int) } : MakotoPkg.m_width.T_Number)⟩
+
+def m_width.sf_word_width (x0_width : Int) : Prop :=
+  (((x0_width = (1 : Int)) ∨ (x0_width = (2 : Int))) ∨ (x0_width = (4 : Int))) ∨ (x0_width = (8 : Int))
+
+def m_width.sf_capacity (x0_radix : Int) (x0_n : Int) : Int :=
+  if g0 : (x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int)) then (if c1 : x0_n = (0 : Int) then (1 : Int) else (x0_radix * (MakotoPkg.m_width.sf_capacity x0_radix (x0_n - (1 : Int))))) else (0 : Int)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_digits (x0_data : List Int) (x0_start : Int) (x0_n : Int) (x0_radix : Int) (x0_marker : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int))) ∧ ((0 : Int) ≤ x0_start)) ∧ ((x0_start + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then True else (if c2 : (Makoto.Seq.get x0_data x0_start) = (x0_marker + (x0_value % x0_radix)) then (MakotoPkg.m_width.sf_digits x0_data (x0_start + (1 : Int)) (x0_n - (1 : Int)) x0_radix x0_marker (x0_value / x0_radix)) else False)) (fun g0 => False)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_le_value (x0_data : List Int) (x0_start : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_start) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_start + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_start) + ((256 : Int) * (MakotoPkg.m_width.sf_le_value x0_data (x0_start + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_width.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_var_bytes (x0_data : List Int) (x0_start : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_start; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_start) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_start) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_width.sf_var_bytes x0_data (x0_start + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_prefix (x0_data : List Int) (x0_start : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_start) ∧ ((x0_start < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_start + (MakotoPkg.m_width.sf_groups x0_value))) ∧ (MakotoPkg.m_width.sf_var_bytes x0_data x0_start x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_start + (8 : Int))) ∧ ((MakotoPkg.m_width.sf_le_value x0_data x0_start (8 : Int)) = x0_value))))
+
+def m_width.sf_low_groups (x0_data : List Int) (x0_start : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_start) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_start + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_start) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_width.sf_low_groups x0_data (x0_start + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_width.sf_accepts_prefix (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_width.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_width.sf_le_value x0_data x0_start x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_start + x0_n) + (if x0_compact = true then (MakotoPkg.m_width.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_width.sf_le_value x0_data x0_start x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_width.sf_prefix x0_data x0_start (x0_start + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_width.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_width.sf_le_value x0_data x0_start x0_n)))
+
+def m_width.sf_has_prefix (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_start + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_width.sf_accepts_prefix x0_data x0_start x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+end MakotoPkg
+'
+prefix_fixed='∀ (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_compact : Bool) (t0_0 : Bool) (cr2 : Option MakotoPkg.m_width.T_Number) (t1_0 : Option MakotoPkg.m_width.T_Number),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_end) ∧ (x0_end ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (!x0_compact)) →\n  (h5 : t0_0 = true) →\n  (h6 : ∀ w0 : MakotoPkg.m_width.T_Number, (cr2 = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h7 : match cr2 with | some b0_w => (((((((x0_start ≤ b0_w.f_next) ∧ (b0_w.f_next ≤ x0_end)) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_width.sf_word_width (8 : Int))) ∧ (b0_w.f_next = (x0_start + (8 : Int)))) ∧ (b0_w.f_value = (MakotoPkg.m_width.sf_le_value x0_data x0_start (8 : Int)))) ∧ (b0_w.f_value < (MakotoPkg.m_width.sf_capacity (256 : Int) (8 : Int)))) | none => (((¬(MakotoPkg.m_width.sf_word_width (8 : Int))) ∨ (x0_end > (Makoto.Seq.len x0_data))) ∨ ((x0_start + (8 : Int)) > x0_end))) →\n  (h8 : t1_0 = cr2) →\n  match t1_0 with | some b0_w => (((x0_start < b0_w.f_next) ∧ ((b0_w.f_next ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_width.sf_prefix x0_data x0_start b0_w.f_next x0_compact b0_w.f_value)) | none => (¬(MakotoPkg.m_width.sf_has_prefix x0_data x0_start x0_end x0_compact (18446744073709551615 : Int) false))'
+prefix_compact='∀ (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_compact : Bool) (t0_0 : Bool) (t2_0 : Int) (t3_0 : Bool) (t4_0 : Bool) (t5_0 : Bool) (t4_1 : Bool) (t4_2 : Bool) (x0_pos : Int) (x0_shift : Int) (x0_value : Int) (x1_pos : Int) (x1_shift : Int) (x1_value : Int) (t7_0 : Bool) (t8_0 : Int) (x0_byte : Int) (t9_0 : Int) (x0_group : Int) (t10_0 : Bool) (t12_0 : Bool) (t11_0 : Bool) (t11_1 : Bool) (t11_2 : Bool) (t14_0 : Int) (t15_0 : Int) (t16_0 : Int) (x2_value : Int) (t17_0 : Int) (t18_0 : Int) (x2_pos : Int) (t19_0 : Bool) (t20_0 : Bool) (t22_0 : Bool) (t21_0 : Bool) (t21_1 : Bool) (t21_2 : Bool) (t24_0 : MakotoPkg.m_width.T_Number) (t25_0 : Option MakotoPkg.m_width.T_Number),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_end) ∧ (x0_end ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (!x0_compact)) →\n  (h5 : t0_0 = false) →\n  (h6 : t2_0 = (Makoto.Seq.len x0_data)) →\n  (h7 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h8 : t3_0 = (decide (x0_end > t2_0))) →\n  (h9 : (t3_0 = true) ∨ (t3_0 = false)) →\n  (h10 : (t3_0 = true) → (t4_0 = true)) →\n  (h11 : (t3_0 = false) → (t5_0 = (decide (x0_start > x0_end)))) →\n  (h12 : (t3_0 = false) → (t4_1 = t5_0)) →\n  (h13 : (t3_0 = true) → (t4_2 = t4_0)) →\n  (h14 : (t3_0 = false) → (t4_2 = t4_1)) →\n  (h15 : t4_2 = false) →\n  (h16 : x0_pos = x0_start) →\n  (h17 : ((0 : Int) ≤ x0_pos) ∧ (x0_pos ≤ (18446744073709551615 : Int))) →\n  (h18 : x0_shift = (0 : Int)) →\n  (h19 : ((0 : Int) ≤ x0_shift) ∧ (x0_shift ≤ (4294967295 : Int))) →\n  (h20 : x0_value = (0 : Int)) →\n  (h21 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (18446744073709551615 : Int))) →\n  (h22 : ((0 : Int) ≤ x1_pos) ∧ (x1_pos ≤ (18446744073709551615 : Int))) →\n  (h23 : ((0 : Int) ≤ x1_shift) ∧ (x1_shift ≤ (4294967295 : Int))) →\n  (h24 : ((0 : Int) ≤ x1_value) ∧ (x1_value ≤ (18446744073709551615 : Int))) →\n  (h25 : (x0_start ≤ x1_pos) ∧ (x1_pos ≤ x0_end)) →\n  (h26 : x1_shift = ((x1_pos - x0_start) * (7 : Int))) →\n  (h27 : x1_shift ≤ (63 : Int)) →\n  (h28 : MakotoPkg.m_width.sf_digits x0_data x0_start (x1_pos - x0_start) (128 : Int) (128 : Int) x1_value) →\n  (h29 : x1_value < (MakotoPkg.m_width.sf_capacity (128 : Int) (x1_pos - x0_start))) →\n  (h30 : t7_0 = (decide (x1_pos < x0_end))) →\n  (h31 : t7_0 = true) →\n  (h32 : t8_0 = x1_pos) →\n  (h33 : ((0 : Int) ≤ t8_0) ∧ (t8_0 ≤ (18446744073709551615 : Int))) →\n  (h34 : t8_0 < (Makoto.Seq.len x0_data)) →\n  (h35 : x0_byte = (Makoto.Seq.get x0_data t8_0)) →\n  (h36 : ((0 : Int) ≤ x0_byte) ∧ (x0_byte ≤ (255 : Int))) →\n  (h37 : t9_0 = (Makoto.band (8 : Nat) false x0_byte (127 : Int))) →\n  (h38 : ((0 : Int) ≤ t9_0) ∧ (t9_0 ≤ (255 : Int))) →\n  (h39 : x0_group = t9_0) →\n  (h40 : ((0 : Int) ≤ x0_group) ∧ (x0_group ≤ (18446744073709551615 : Int))) →\n  (h41 : t10_0 = (decide (x1_shift = (63 : Int)))) →\n  (h42 : (t10_0 = true) ∨ (t10_0 = false)) →\n  (h43 : (t10_0 = true) → (t12_0 = (decide (x0_byte ≠ (1 : Int))))) →\n  (h44 : (t10_0 = true) → (t11_0 = t12_0)) →\n  (h45 : (t10_0 = false) → (t11_1 = false)) →\n  (h46 : (t10_0 = true) → (t11_2 = t11_0)) →\n  (h47 : (t10_0 = false) → (t11_2 = t11_1)) →\n  (h48 : t11_2 = false) →\n  (h49 : t14_0 = x1_value) →\n  (h50 : ((0 : Int) ≤ t14_0) ∧ (t14_0 ≤ (18446744073709551615 : Int))) →\n  (h51 : t15_0 = (x0_group * (Makoto.pow2 x1_shift))) →\n  (h52 : ((0 : Int) ≤ t15_0) ∧ (t15_0 ≤ (18446744073709551615 : Int))) →\n  (h53 : t16_0 = (Makoto.bor (64 : Nat) false t14_0 t15_0)) →\n  (h54 : ((0 : Int) ≤ t16_0) ∧ (t16_0 ≤ (18446744073709551615 : Int))) →\n  (h55 : x2_value = t16_0) →\n  (h56 : ((0 : Int) ≤ x2_value) ∧ (x2_value ≤ (18446744073709551615 : Int))) →\n  (h57 : t17_0 = x1_pos) →\n  (h58 : ((0 : Int) ≤ t17_0) ∧ (t17_0 ≤ (18446744073709551615 : Int))) →\n  (h59 : t18_0 = (t17_0 + (1 : Int))) →\n  (h60 : ((0 : Int) ≤ t18_0) ∧ (t18_0 ≤ (18446744073709551615 : Int))) →\n  (h61 : x2_pos = t18_0) →\n  (h62 : ((0 : Int) ≤ x2_pos) ∧ (x2_pos ≤ (18446744073709551615 : Int))) →\n  (h63 : t19_0 = (decide (x0_byte < (128 : Int)))) →\n  (h64 : t19_0 = true) →\n  (h65 : t20_0 = (decide (x1_shift ≠ (0 : Int)))) →\n  (h66 : (t20_0 = true) ∨ (t20_0 = false)) →\n  (h67 : (t20_0 = true) → (t22_0 = (decide (x0_group = (0 : Int))))) →\n  (h68 : (t20_0 = true) → (t21_0 = t22_0)) →\n  (h69 : (t20_0 = false) → (t21_1 = false)) →\n  (h70 : (t20_0 = true) → (t21_2 = t21_0)) →\n  (h71 : (t20_0 = false) → (t21_2 = t21_1)) →\n  (h72 : t21_2 = false) →\n  (h73 : t24_0 = ({ f_value := x2_value, f_next := x2_pos } : MakotoPkg.m_width.T_Number)) →\n  (h74 : (((0 : Int) ≤ t24_0.f_value) ∧ (t24_0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t24_0.f_next) ∧ (t24_0.f_next ≤ (18446744073709551615 : Int)))) →\n  (h75 : t25_0 = (some t24_0)) →\n  (h76 : ∀ w0 : MakotoPkg.m_width.T_Number, (t25_0 = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  match t25_0 with | some b0_w => (((x0_start < b0_w.f_next) ∧ ((b0_w.f_next ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_width.sf_prefix x0_data x0_start b0_w.f_next x0_compact b0_w.f_value)) | none => (¬(MakotoPkg.m_width.sf_has_prefix x0_data x0_start x0_end x0_compact (18446744073709551615 : Int) false))'
+
+definitions=$prefix_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+prefix_rows='[[1],[1]]'
+prefix_split='["recursive","recursive"]'
+prefix_known='["recursive"]'
+component_slot "$prefix_fixed" "$prefix_split" "$prefix_rows" 3 cases
+mode="archive-replay-v70"
+test_archive prior-fixed-prefix 1
+mode="archive-replay-v71"
+test_archive fixed-prefix 0
+component_slot "$prefix_compact" "$prefix_known" "$prefix_rows" 3 cases
+test_archive compact-prefix 0
+component_slot "$prefix_fixed" "$prefix_known" "$prefix_rows" 3 cases
+test_archive missing-prefix-branch 1
+component_slot "$prefix_compact" "$prefix_split" "$prefix_rows" 3 cases
+test_archive extra-prefix-branch 1
+component_slot "$prefix_fixed" "$prefix_split" "$prefix_rows" 3 components
+test_archive wrong-prefix-translation 1
+component_slot "$prefix_fixed" '["recursive","bounds"]' "$prefix_rows" 3 cases
+test_archive prefix-altered-arm 1
+for invalid in '[[1],[0]]' '[[1,1],[1]]' '[[1]]' '[[1],[1],[1]]'; do
+    component_slot "$prefix_compact" "$prefix_known" "$invalid" 3 cases
+    test_archive compact-prefix-weights 1
+done
+prefix_change() {
+    modified=$(printf '%s' "$1" | sed "$3")
+    [ "$modified" != "$1" ]
+    component_slot "$modified" "$2" "$prefix_rows" 3 cases
+    test_archive altered-prefix-contract 1
+}
+prefix_change "$prefix_fixed" "$prefix_split" 's/t0_0 = true/t0_0 = false/'
+prefix_change "$prefix_fixed" "$prefix_split" 's/t1_0 = cr2/t1_0 = (none : Option MakotoPkg.m_width.T_Number)/'
+prefix_change "$prefix_fixed" "$prefix_split" 's/x0_start + (8 : Int)/x0_start + (7 : Int)/'
+prefix_change "$prefix_fixed" "$prefix_split" 's/x0_start < b0_w.f_next/x0_start > b0_w.f_next/'
+prefix_change "$prefix_compact" "$prefix_known" 's/t0_0 = false/t0_0 = true/'
+prefix_change "$prefix_compact" "$prefix_known" 's/t25_0 = (some t24_0)/t25_0 = (none : Option MakotoPkg.m_width.T_Number)/'
+prefix_change "$prefix_compact" "$prefix_known" 's/(127 : Int)/(126 : Int)/'
+prefix_change "$prefix_compact" "$prefix_known" 's/x0_byte < (128 : Int)/x0_byte < (129 : Int)/'
+prefix_change "$prefix_compact" "$prefix_known" 's/x0_start < b0_w.f_next/x0_start > b0_w.f_next/'
+for edit in 's/(128 : Int)/(129 : Int)/g' 's/f_next : Int/f_next : Bool/' 's/(8 : Int)/(7 : Int)/g'; do
+    definitions=$(printf '%s' "$prefix_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$prefix_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    component_slot "$prefix_fixed" "$prefix_split" "$prefix_rows" 3 cases
+    test_archive changed-prefix-definition 1
+done
+echo 'Prefix reader option specialization and recursive weight controls passed.'
+
+# Two option constructors, each crossed with the actual three layouts
+# and both Boolean assignments. Read each row in the emitted order.
+joined_defs='namespace MakotoPkg
+
+inductive m_tagged.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_tagged.T_Layout := ⟨MakotoPkg.m_tagged.T_Layout.v_Fixed⟩
+
+structure m_tagged.T_Window where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_tagged.T_Window :=
+  ⟨({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_tagged.T_Window)⟩
+
+structure m_tagged.T_Result where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_tagged.T_Result :=
+  ⟨({ f_tag := (0 : Int), f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_tagged.T_Result)⟩
+
+def m_tagged.sf_le_value (x0_data : List Int) (x0_start : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_start) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_start + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_start) + ((256 : Int) * (MakotoPkg.m_tagged.sf_le_value x0_data (x0_start + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_tagged.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_tagged.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_tagged.sf_var_bytes (x0_data : List Int) (x0_start : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_start; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_start) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_start) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_tagged.sf_var_bytes x0_data (x0_start + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_tagged.sf_prefix (x0_data : List Int) (x0_start : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_start) ∧ ((x0_start < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_start + (MakotoPkg.m_tagged.sf_groups x0_value))) ∧ (MakotoPkg.m_tagged.sf_var_bytes x0_data x0_start x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_start + (8 : Int))) ∧ ((MakotoPkg.m_tagged.sf_le_value x0_data x0_start (8 : Int)) = x0_value))))
+
+def m_tagged.sf_low_groups (x0_data : List Int) (x0_start : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_start) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_start + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_start) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_tagged.sf_low_groups x0_data (x0_start + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_tagged.sf_accepts_prefix (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_tagged.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_tagged.sf_le_value x0_data x0_start x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_start + x0_n) + (if x0_compact = true then (MakotoPkg.m_tagged.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_tagged.sf_le_value x0_data x0_start x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_tagged.sf_prefix x0_data x0_start (x0_start + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_tagged.sf_low_groups x0_data x0_start x0_n) else (MakotoPkg.m_tagged.sf_le_value x0_data x0_start x0_n)))
+
+def m_tagged.sf_has_prefix (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_start + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_tagged.sf_accepts_prefix x0_data x0_start x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+end MakotoPkg
+'
+joined_tag='∀ (x0_data : List Int) (x0_start : Int) (x0_end : Int) (x0_layout : MakotoPkg.m_tagged.T_Layout) (x0_optional_tag : Bool) (t0_0 : Int) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Bool) (t2_1 : Bool) (t2_2 : Bool) (t4_0 : Bool) (t5_0 : Int) (t6_0 : Int) (t7_0 : Bool) (t4_1 : Bool) (t4_2 : Bool) (t9_0 : Int) (x0_tag : Int) (t11_0 : Bool) (t10_0 : Bool) (t10_1 : Bool) (t10_2 : Bool) (t16_0 : Int) (cr28 : Option MakotoPkg.m_tagged.T_Window) (t17_0 : Option MakotoPkg.m_tagged.T_Window) (x0_span : MakotoPkg.m_tagged.T_Window) (t19_0 : Int) (t20_0 : Int) (t21_0 : MakotoPkg.m_tagged.T_Result) (t18_0 : Option MakotoPkg.m_tagged.T_Result) (t18_1 : Option MakotoPkg.m_tagged.T_Result) (t18_2 : Option MakotoPkg.m_tagged.T_Result),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ (x0_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_end) ∧ (x0_end ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (Makoto.Seq.len x0_data)) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_end > t0_0))) →\n  (h7 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h8 : (t1_0 = true) → (t2_0 = true)) →\n  (h9 : (t1_0 = false) → (t3_0 = (decide (x0_start ≥ x0_end)))) →\n  (h10 : (t1_0 = false) → (t2_1 = t3_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : (t2_2 = true) ∨ (t2_2 = false)) →\n  (h14 : (t2_2 = true) → (t4_0 = true)) →\n  (h15 : (t2_2 = false) → (t5_0 = x0_start)) →\n  (h16 : (t2_2 = false) → (((0 : Int) ≤ t5_0) ∧ (t5_0 ≤ (18446744073709551615 : Int)))) →\n  (h17 : (t2_2 = false) → (t5_0 < (Makoto.Seq.len x0_data))) →\n  (h18 : (t2_2 = false) → (t6_0 = (Makoto.Seq.get x0_data t5_0))) →\n  (h19 : (t2_2 = false) → (((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (255 : Int)))) →\n  (h20 : (t2_2 = false) → (t7_0 = (decide (t6_0 > (1 : Int))))) →\n  (h21 : (t2_2 = false) → (t4_1 = t7_0)) →\n  (h22 : (t2_2 = true) → (t4_2 = t4_0)) →\n  (h23 : (t2_2 = false) → (t4_2 = t4_1)) →\n  (h24 : t4_2 = false) →\n  (h25 : t9_0 = x0_start) →\n  (h26 : ((0 : Int) ≤ t9_0) ∧ (t9_0 ≤ (18446744073709551615 : Int))) →\n  (h27 : t9_0 < (Makoto.Seq.len x0_data)) →\n  (h28 : x0_tag = (Makoto.Seq.get x0_data t9_0)) →\n  (h29 : ((0 : Int) ≤ x0_tag) ∧ (x0_tag ≤ (255 : Int))) →\n  (h30 : (x0_optional_tag = true) ∨ (x0_optional_tag = false)) →\n  (h31 : (x0_optional_tag = true) → (t11_0 = (decide (x0_tag = (0 : Int))))) →\n  (h32 : (x0_optional_tag = true) → (t10_0 = t11_0)) →\n  (h33 : (x0_optional_tag = false) → (t10_1 = false)) →\n  (h34 : (x0_optional_tag = true) → (t10_2 = t10_0)) →\n  (h35 : (x0_optional_tag = false) → (t10_2 = t10_1)) →\n  (h36 : t10_2 = false) →\n  (h37 : t16_0 = (x0_start + (1 : Int))) →\n  (h38 : ((0 : Int) ≤ t16_0) ∧ (t16_0 ≤ (18446744073709551615 : Int))) →\n  (h39 : ∀ w0 : MakotoPkg.m_tagged.T_Window, (cr28 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h40 : match cr28 with | some b0_s => ((((t16_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ x0_end))) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_tagged.sf_prefix x0_data t16_0 b0_s.f_start (Makoto.toBool (x0_layout ≠ MakotoPkg.m_tagged.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_tagged.sf_has_prefix x0_data t16_0 x0_end (Makoto.toBool (x0_layout ≠ MakotoPkg.m_tagged.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h41 : t17_0 = cr28) →\n  (h42 : ((Option.isSome t17_0) = true) ∨ ((Option.isSome t17_0) = false)) →\n  (h43 : ((Option.isSome t17_0) = true) → (t17_0 = (some x0_span))) →\n  (h44 : ((Option.isSome t17_0) = true) → ((((0 : Int) ≤ x0_span.f_start) ∧ (x0_span.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_span.f_end) ∧ (x0_span.f_end ≤ (18446744073709551615 : Int))))) →\n  (h45 : ((Option.isSome t17_0) = true) → (t19_0 = x0_span.f_start)) →\n  (h46 : ((Option.isSome t17_0) = true) → (((0 : Int) ≤ t19_0) ∧ (t19_0 ≤ (18446744073709551615 : Int)))) →\n  (h47 : ((Option.isSome t17_0) = true) → (t20_0 = x0_span.f_end)) →\n  (h48 : ((Option.isSome t17_0) = true) → (((0 : Int) ≤ t20_0) ∧ (t20_0 ≤ (18446744073709551615 : Int)))) →\n  (h49 : ((Option.isSome t17_0) = true) → (t21_0 = ({ f_tag := x0_tag, f_start := t19_0, f_end := t20_0 } : MakotoPkg.m_tagged.T_Result))) →\n  (h50 : ((Option.isSome t17_0) = true) → ((((0 : Int) ≤ t21_0.f_tag) ∧ (t21_0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ t21_0.f_start) ∧ (t21_0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t21_0.f_end) ∧ (t21_0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h51 : ((Option.isSome t17_0) = true) → (t18_0 = (some t21_0))) →\n  (h52 : ((Option.isSome t17_0) = true) → (∀ w0 : MakotoPkg.m_tagged.T_Result, (t18_0 = (some w0)) → ((((0 : Int) ≤ w0.f_tag) ∧ (w0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))))) →\n  (h53 : ((Option.isSome t17_0) = false) → (t18_1 = (none : Option MakotoPkg.m_tagged.T_Result))) →\n  (h54 : ((Option.isSome t17_0) = false) → (∀ w0 : MakotoPkg.m_tagged.T_Result, (t18_1 = (some w0)) → ((((0 : Int) ≤ w0.f_tag) ∧ (w0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))))) →\n  (h55 : ((Option.isSome t17_0) = true) → (t18_2 = t18_0)) →\n  (h56 : ((Option.isSome t17_0) = false) → (t18_2 = t18_1)) →\n  match t18_2 with | some b0_s => (((((x0_start < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ ((b0_s.f_end ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data))))) ∧ (b0_s.f_tag ≤ (1 : Int))) ∧ (b0_s.f_tag = (Makoto.Seq.get x0_data x0_start))) ∧ ((((x0_optional_tag = true) ∧ (b0_s.f_tag = (0 : Int))) → ((b0_s.f_start = (x0_start + (1 : Int))) ∧ (b0_s.f_end = b0_s.f_start))) ∧ ((¬((x0_optional_tag = true) ∧ (b0_s.f_tag = (0 : Int)))) → (MakotoPkg.m_tagged.sf_prefix x0_data (x0_start + (1 : Int)) b0_s.f_start (Makoto.toBool (x0_layout ≠ MakotoPkg.m_tagged.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))))) | none => ((((x0_end > (Makoto.Seq.len x0_data)) ∨ (x0_start ≥ x0_end)) ∨ ((Makoto.Seq.get x0_data x0_start) > (1 : Int))) ∨ (((¬(x0_optional_tag = true)) ∨ ((Makoto.Seq.get x0_data x0_start) ≠ (0 : Int))) ∧ (¬(MakotoPkg.m_tagged.sf_has_prefix x0_data (x0_start + (1 : Int)) x0_end (Makoto.toBool (x0_layout ≠ MakotoPkg.m_tagged.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))))'
+
+definitions=$joined_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+joined_rows() {
+    awk -v n="$1" -v bad="$2" 'BEGIN {
+        printf "["
+        for (i = 1; i <= n; i++) {
+            if (i > 1) printf ","
+            printf "[%d]", (i != bad)
+        }
+        printf "]"
+    }'
+}
+tag_rows=$(joined_rows 36 0)
+mode="archive-replay-v71"
+relation "$joined_tag" frame_return "$tag_rows"
+test_archive prior-tag-join 1
+mode="archive-replay-v72"
+test_archive joined-tag 0
+relation "$joined_tag" frames "$tag_rows"
+test_archive wrong-tag-join-selector 1
+for n in 1 6 12 18 24 30 35 36; do
+    relation "$joined_tag" frame_return "$(joined_rows 36 "$n")"
+    test_archive changed-tag-join-weight 1
+done
+for n in 6 12 18 35 37; do
+    relation "$joined_tag" frame_return "$(joined_rows "$n" 0)"
+    test_archive wrong-tag-join-count 1
+done
+for edit in 's/t3_0 = (decide (x0_start ≥ x0_end))/t3_0 = false/' 's/t10_1 = false/t10_1 = true/' 's/t17_0 = cr28/t17_0 = t17_0/' 's/t18_2 = t18_0/t18_2 = t18_1/' \
+    's/t18_2 = t18_1/t18_2 = t18_0/' 's/t20_0 = x0_span.f_end/t20_0 = x0_span.f_start/' \
+    's/f_tag := x0_tag/f_tag := t6_0/' 's/x0_start < b0_s.f_start/x0_start > b0_s.f_start/' \
+    's/(x0_optional_tag = true) ∧/(x0_optional_tag = false) ∧/' 's/x0_tag = (Makoto.Seq.get x0_data t9_0)/x0_tag = (1 : Int)/' \
+    's/t18_0 = (some t21_0)/t18_0 = (none : Option MakotoPkg.m_tagged.T_Result)/'; do
+    changed=$(printf '%s' "$joined_tag" | sed "$edit")
+    [ "$changed" != "$joined_tag" ]
+    relation "$changed" frame_return "$tag_rows"
+    test_archive wrong-joined-equation 1
+done
+for edit in 's/ | v_Dense//' 's/v_Compact | v_Dense/v_Dense | v_Compact/' 's/f_tag : Int/f_tag : Bool/'; do
+    definitions=$(printf '%s' "$joined_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$joined_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$joined_tag" frame_return "$tag_rows"
+    test_archive wrong-joined-datatype 1
+done
+echo 'Joined tagged return and constructor combination controls passed.'
+
+# Recover the constructor, number of reads and ordered obligations
+# without referring to the original binder or module names.
+read_defs='namespace MakotoPkg
+
+inductive m_prefix.T_Layout where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_prefix.T_Layout := ⟨MakotoPkg.m_prefix.T_Layout.v_Fixed⟩
+
+structure m_reads.T_State where
+  f_layout : MakotoPkg.m_prefix.T_Layout
+  f_pos : Int
+  f_end : Int
+  f_left : Int
+  f_map : Bool
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_reads.T_State :=
+  ⟨({ f_layout := MakotoPkg.m_prefix.T_Layout.v_Fixed, f_pos := (0 : Int), f_end := (0 : Int), f_left := (0 : Int), f_map := false } : MakotoPkg.m_reads.T_State)⟩
+
+structure m_prefix.T_Span where
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_prefix.T_Span :=
+  ⟨({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_prefix.T_Span)⟩
+
+structure m_reads.T_Pair where
+  f_key : MakotoPkg.m_prefix.T_Span
+  f_value : MakotoPkg.m_prefix.T_Span
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_reads.T_Pair :=
+  ⟨({ f_key := ({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_prefix.T_Span), f_value := ({ f_start := (0 : Int), f_end := (0 : Int) } : MakotoPkg.m_prefix.T_Span) } : MakotoPkg.m_reads.T_Pair)⟩
+
+def m_reads.sf_final_position (x0_current : MakotoPkg.m_reads.T_State) (x0_next : Int) : Prop :=
+  ((0 : Int) ≤ x0_next) ∧ (((x0_current.f_left = (1 : Int)) → (x0_next = x0_current.f_end)) ∧ ((¬(x0_current.f_left = (1 : Int))) → (x0_next < x0_current.f_end)))
+
+def m_reads.sf_advanced (x0_before : MakotoPkg.m_reads.T_State) (x0_after : MakotoPkg.m_reads.T_State) (x0_next : Int) : Prop :=
+  (((((x0_after.f_pos = x0_next) ∧ ((x0_after.f_left + (1 : Int)) = x0_before.f_left)) ∧ (x0_after.f_layout = x0_before.f_layout)) ∧ ((x0_after.f_map = true) ↔ (x0_before.f_map = true))) ∧ (x0_after.f_end = x0_before.f_end)) ∧ (MakotoPkg.m_reads.sf_final_position x0_before x0_next)
+
+def m_prefix.sf_le_value (x0_data : List Int) (x0_at : Int) (x0_width : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_width)) ∧ ((x0_at + x0_width) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_width = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_data x0_at) + ((256 : Int) * (MakotoPkg.m_prefix.sf_le_value x0_data (x0_at + (1 : Int)) (x0_width - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_width + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_prefix.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_prefix.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_prefix.sf_var_bytes (x0_data : List Int) (x0_at : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ (x0_value ≥ (0 : Int))) (Classical.propDecidable _) (fun g0 => @dite Prop (let b0_chain : Int := (0 : Int); let b1_chain : Int := x0_at; let b2_chain : Int := Makoto.Seq.len x0_data; if c2 : b0_chain ≤ b1_chain then (b1_chain < b2_chain) else False) (Classical.propDecidable _) (fun c1 => if c3 : x0_value < (128 : Int) then ((Makoto.Seq.get x0_data x0_at) = x0_value) else (if c4 : (Makoto.Seq.get x0_data x0_at) = ((128 : Int) + (x0_value % (128 : Int))) then (MakotoPkg.m_prefix.sf_var_bytes x0_data (x0_at + (1 : Int)) (x0_value / (128 : Int))) else False)) (fun c1 => False)) (fun g0 => False)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_prefix.sf_prefix (x0_data : List Int) (x0_at : Int) (x0_next : Int) (x0_compact : Bool) (x0_value : Int) : Prop :=
+  ((((0 : Int) ≤ x0_at) ∧ ((x0_at < x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_data)))) ∧ (x0_value ≥ (0 : Int))) ∧ (((x0_compact = true) → ((x0_next = (x0_at + (MakotoPkg.m_prefix.sf_groups x0_value))) ∧ (MakotoPkg.m_prefix.sf_var_bytes x0_data x0_at x0_value))) ∧ ((¬(x0_compact = true)) → ((x0_next = (x0_at + (8 : Int))) ∧ ((MakotoPkg.m_prefix.sf_le_value x0_data x0_at (8 : Int)) = x0_value))))
+
+def m_reads.sf_child (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (x0_at : Int) (x0_span : MakotoPkg.m_prefix.T_Span) : Prop :=
+  ((x0_at < x0_span.f_start) ∧ ((x0_span.f_start ≤ x0_span.f_end) ∧ ((x0_span.f_end ≤ x0_current.f_end) ∧ (x0_current.f_end ≤ (Makoto.Seq.len x0_data))))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data x0_at x0_span.f_start (Makoto.toBool (x0_current.f_layout ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (x0_span.f_end - x0_span.f_start))
+
+def m_prefix.sf_low_groups (x0_data : List Int) (x0_at : Int) (x0_n : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_n)) ∧ ((x0_at + x0_n) ≤ (Makoto.Seq.len x0_data)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (0 : Int) else (((Makoto.Seq.get x0_data x0_at) % (128 : Int)) + ((128 : Int) * (MakotoPkg.m_prefix.sf_low_groups x0_data (x0_at + (1 : Int)) (x0_n - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_prefix.sf_accepts_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((if x0_compact = true then (MakotoPkg.m_prefix.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_prefix.sf_le_value x0_data x0_at x0_n)) ≤ x0_limit) ∧ ((¬(x0_include_child = true)) ∨ (((x0_at + x0_n) + (if x0_compact = true then (MakotoPkg.m_prefix.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_prefix.sf_le_value x0_data x0_at x0_n))) ≤ x0_end))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data x0_at (x0_at + x0_n) x0_compact (if x0_compact = true then (MakotoPkg.m_prefix.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_prefix.sf_le_value x0_data x0_at x0_n)))
+
+def m_prefix.sf_has_prefix (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_compact : Bool) (x0_limit : Int) (x0_include_child : Bool) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (∃ b4_n : Int, (((1 : Int) ≤ b4_n) ∧ (b4_n < (11 : Int))) ∧ (((x0_at + b4_n) ≤ x0_end) ∧ (MakotoPkg.m_prefix.sf_accepts_prefix x0_data x0_at x0_end b4_n x0_compact x0_limit x0_include_child)))
+
+def m_prefix.sf_candidate (x0_data : List Int) (x0_at : Int) (x0_end : Int) (x0_n : Int) (x0_compact : Bool) (x0_child : Bool) : Int :=
+  @ite Int (((((0 : Int) ≤ x0_at) ∧ (((1 : Int) ≤ x0_n) ∧ (x0_n ≤ (10 : Int)))) ∧ (((x0_at + x0_n) ≤ x0_end) ∧ (x0_end ≤ (Makoto.Seq.len x0_data)))) ∧ (MakotoPkg.m_prefix.sf_accepts_prefix x0_data x0_at x0_end x0_n x0_compact (18446744073709551615 : Int) x0_child)) (Classical.propDecidable _) (if x0_compact = true then (MakotoPkg.m_prefix.sf_low_groups x0_data x0_at x0_n) else (MakotoPkg.m_prefix.sf_le_value x0_data x0_at x0_n)) (-1 : Int)
+
+def m_reads.sf_child_end (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (x0_at : Int) (x0_n : Int) : Int :=
+  if (MakotoPkg.m_prefix.sf_candidate x0_data x0_at x0_current.f_end x0_n (Makoto.toBool (x0_current.f_layout ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) true) < (0 : Int) then (-1 : Int) else ((x0_at + x0_n) + (MakotoPkg.m_prefix.sf_candidate x0_data x0_at x0_current.f_end x0_n (Makoto.toBool (x0_current.f_layout ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) true))
+
+end MakotoPkg
+'
+read_item='∀ (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (t0_0 : Bool) (t1_0 : Bool) (t2_0 : Int) (t3_0 : Bool) (t1_1 : Bool) (t1_2 : Bool) (t5_0 : Int) (t6_0 : Int) (t7_0 : MakotoPkg.m_prefix.T_Layout) (cr12 : Option MakotoPkg.m_prefix.T_Span) (t8_0 : Option MakotoPkg.m_prefix.T_Span) (x0_field : MakotoPkg.m_prefix.T_Span) (t10_0 : Int) (cr15 : Bool) (t11_0 : Bool) (t12_0 : Bool) (t14_0 : Int) (x1_it : MakotoPkg.m_reads.T_State) (t15_0 : Int) (t16_0 : Int) (x2_it : MakotoPkg.m_reads.T_State) (t9_0 : Option MakotoPkg.m_prefix.T_Span) (t9_1 : Option MakotoPkg.m_prefix.T_Span) (x3_it : MakotoPkg.m_reads.T_State) (t9_2 : Option MakotoPkg.m_prefix.T_Span),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : (((0 : Int) ≤ x0_current.f_pos) ∧ (x0_current.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x0_current.f_end) ∧ (x0_current.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_current.f_left) ∧ (x0_current.f_left ≤ (18446744073709551615 : Int))))) →\n  (h3 : t0_0 = x0_current.f_map) →\n  (h4 : (t0_0 = true) ∨ (t0_0 = false)) →\n  (h5 : (t0_0 = true) → (t1_0 = true)) →\n  (h6 : (t0_0 = false) → (t2_0 = x0_current.f_left)) →\n  (h7 : (t0_0 = false) → (((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int)))) →\n  (h8 : (t0_0 = false) → (t3_0 = (decide (t2_0 = (0 : Int))))) →\n  (h9 : (t0_0 = false) → (t1_1 = t3_0)) →\n  (h10 : (t0_0 = true) → (t1_2 = t1_0)) →\n  (h11 : (t0_0 = false) → (t1_2 = t1_1)) →\n  (h12 : t1_2 = false) →\n  (h13 : t5_0 = x0_current.f_pos) →\n  (h14 : ((0 : Int) ≤ t5_0) ∧ (t5_0 ≤ (18446744073709551615 : Int))) →\n  (h15 : t6_0 = x0_current.f_end) →\n  (h16 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h17 : t7_0 = x0_current.f_layout) →\n  (h18 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr12 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h19 : match cr12 with | some b0_s => ((((t5_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t6_0))) ∧ (t6_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t5_0 b0_s.f_start (Makoto.toBool (t7_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t5_0 t6_0 (Makoto.toBool (t7_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h20 : t8_0 = cr12) →\n  (h21 : ((Option.isSome t8_0) = true) ∨ ((Option.isSome t8_0) = false)) →\n  (h22 : ((Option.isSome t8_0) = true) → (t8_0 = (some x0_field))) →\n  (h23 : ((Option.isSome t8_0) = true) → ((((0 : Int) ≤ x0_field.f_start) ∧ (x0_field.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_field.f_end) ∧ (x0_field.f_end ≤ (18446744073709551615 : Int))))) →\n  (h24 : ((Option.isSome t8_0) = true) → (t10_0 = x0_field.f_end)) →\n  (h25 : ((Option.isSome t8_0) = true) → (((0 : Int) ≤ t10_0) ∧ (t10_0 ≤ (18446744073709551615 : Int)))) →\n  (h26 : ((Option.isSome t8_0) = true) → ((cr15 = true) ↔ (MakotoPkg.m_reads.sf_final_position x0_current t10_0))) →\n  (h27 : ((Option.isSome t8_0) = true) → (t11_0 = cr15)) →\n  (h28 : ((Option.isSome t8_0) = true) → (t12_0 = (!t11_0))) →\n  (h29 : ((Option.isSome t8_0) = true) → (t12_0 = false)) →\n  (h30 : ((Option.isSome t8_0) = true) → (t14_0 = x0_field.f_end)) →\n  (h31 : ((Option.isSome t8_0) = true) → (((0 : Int) ≤ t14_0) ∧ (t14_0 ≤ (18446744073709551615 : Int)))) →\n  (h32 : ((Option.isSome t8_0) = true) → (x1_it = ({ x0_current with f_pos := t14_0 }))) →\n  (h33 : ((Option.isSome t8_0) = true) → ((((0 : Int) ≤ x1_it.f_pos) ∧ (x1_it.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x1_it.f_end) ∧ (x1_it.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x1_it.f_left) ∧ (x1_it.f_left ≤ (18446744073709551615 : Int)))))) →\n  (h34 : ((Option.isSome t8_0) = true) → (t15_0 = x1_it.f_left)) →\n  (h35 : ((Option.isSome t8_0) = true) → (((0 : Int) ≤ t15_0) ∧ (t15_0 ≤ (18446744073709551615 : Int)))) →\n  (h36 : ((Option.isSome t8_0) = true) → (t16_0 = (t15_0 - (1 : Int)))) →\n  (h37 : ((Option.isSome t8_0) = true) → (((0 : Int) ≤ t16_0) ∧ (t16_0 ≤ (18446744073709551615 : Int)))) →\n  (h38 : ((Option.isSome t8_0) = true) → (x2_it = ({ x1_it with f_left := t16_0 }))) →\n  (h39 : ((Option.isSome t8_0) = true) → ((((0 : Int) ≤ x2_it.f_pos) ∧ (x2_it.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x2_it.f_end) ∧ (x2_it.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x2_it.f_left) ∧ (x2_it.f_left ≤ (18446744073709551615 : Int)))))) →\n  (h40 : ((Option.isSome t8_0) = true) → (t9_0 = (some x0_field))) →\n  (h41 : ((Option.isSome t8_0) = true) → (∀ w0 : MakotoPkg.m_prefix.T_Span, (t9_0 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h42 : ((Option.isSome t8_0) = false) → (t9_1 = (none : Option MakotoPkg.m_prefix.T_Span))) →\n  (h43 : ((Option.isSome t8_0) = false) → (∀ w0 : MakotoPkg.m_prefix.T_Span, (t9_1 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h44 : ((Option.isSome t8_0) = true) → (x3_it = x2_it)) →\n  (h45 : ((Option.isSome t8_0) = false) → (x3_it = x0_current)) →\n  (h46 : ((Option.isSome t8_0) = true) → (t9_2 = t9_0)) →\n  (h47 : ((Option.isSome t8_0) = false) → (t9_2 = t9_1)) →\n  match t9_2 with | some b0_s => (((¬(x0_current.f_map = true)) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current x0_current.f_pos b0_s)) ∧ (MakotoPkg.m_reads.sf_advanced x0_current x3_it b0_s.f_end)) | none => ((x3_it = x0_current) ∧ (((x3_it.f_map = true) ∨ (x3_it.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (MakotoPkg.m_reads.sf_final_position x3_it (MakotoPkg.m_reads.sf_child_end x0_data x3_it x3_it.f_pos b1_n))))))'
+read_item_components='["congruence","bounds","congruence","congruence","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","integer_relations","bounds","bounds","bounds","bounds","bounds","bounds","integer_relations"]'
+read_item_weights='[[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1]]'
+read_empty='∀ (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (t0_0 : Bool) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Int) (t4_0 : Bool) (t2_1 : Bool) (t2_2 : Bool) (t6_0 : Int) (t7_0 : Int) (t8_0 : MakotoPkg.m_prefix.T_Layout) (cr13 : Option MakotoPkg.m_prefix.T_Span) (t9_0 : Option MakotoPkg.m_prefix.T_Span) (t11_0 : Option MakotoPkg.m_reads.T_Pair),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : (((0 : Int) ≤ x0_current.f_pos) ∧ (x0_current.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x0_current.f_end) ∧ (x0_current.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_current.f_left) ∧ (x0_current.f_left ≤ (18446744073709551615 : Int))))) →\n  (h3 : t0_0 = x0_current.f_map) →\n  (h4 : t1_0 = (!t0_0)) →\n  (h5 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h6 : (t1_0 = true) → (t2_0 = true)) →\n  (h7 : (t1_0 = false) → (t3_0 = x0_current.f_left)) →\n  (h8 : (t1_0 = false) → (((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int)))) →\n  (h9 : (t1_0 = false) → (t4_0 = (decide (t3_0 = (0 : Int))))) →\n  (h10 : (t1_0 = false) → (t2_1 = t4_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = false) →\n  (h14 : t6_0 = x0_current.f_pos) →\n  (h15 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : t7_0 = x0_current.f_end) →\n  (h17 : ((0 : Int) ≤ t7_0) ∧ (t7_0 ≤ (18446744073709551615 : Int))) →\n  (h18 : t8_0 = x0_current.f_layout) →\n  (h19 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr13 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h20 : match cr13 with | some b0_s => ((((t6_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t7_0))) ∧ (t7_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t6_0 b0_s.f_start (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t6_0 t7_0 (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h21 : t9_0 = cr13) →\n  (h22 : (Option.isSome t9_0) = false) →\n  (h23 : t11_0 = (none : Option MakotoPkg.m_reads.T_Pair)) →\n  (h24 : ∀ w0 : MakotoPkg.m_reads.T_Pair, (t11_0 = (some w0)) → (((((0 : Int) ≤ w0.f_key.f_start) ∧ (w0.f_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_key.f_end) ∧ (w0.f_key.f_end ≤ (18446744073709551615 : Int)))) ∧ ((((0 : Int) ≤ w0.f_value.f_start) ∧ (w0.f_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_value.f_end) ∧ (w0.f_value.f_end ≤ (18446744073709551615 : Int)))))) →\n  match t11_0 with | some b0_e => ((((x0_current.f_map = true) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current x0_current.f_pos b0_e.f_key)) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current b0_e.f_key.f_end b0_e.f_value)) ∧ (MakotoPkg.m_reads.sf_advanced x0_current x0_current b0_e.f_value.f_end)) | none => ((x0_current = x0_current) ∧ (((¬(x0_current.f_map = true)) ∨ (x0_current.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (∃ b2_m : Int, (((1 : Int) ≤ b2_m) ∧ (b2_m < (11 : Int))) ∧ (MakotoPkg.m_reads.sf_final_position x0_current (MakotoPkg.m_reads.sf_child_end x0_data x0_current (MakotoPkg.m_reads.sf_child_end x0_data x0_current x0_current.f_pos b1_n) b2_m)))))))'
+read_empty_components='["integer_relations"]'
+read_empty_weights='[[1]]'
+read_inverse='∀ (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (t0_0 : Bool) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Int) (t4_0 : Bool) (t2_1 : Bool) (t2_2 : Bool) (t6_0 : Int) (t7_0 : Int) (t8_0 : MakotoPkg.m_prefix.T_Layout) (cr13 : Option MakotoPkg.m_prefix.T_Span) (t9_0 : Option MakotoPkg.m_prefix.T_Span) (x0_field : MakotoPkg.m_prefix.T_Span) (t10_0 : MakotoPkg.m_prefix.T_Span) (x0_key : MakotoPkg.m_prefix.T_Span) (t12_0 : Int) (t13_0 : Int) (t14_0 : MakotoPkg.m_prefix.T_Layout) (cr22 : Option MakotoPkg.m_prefix.T_Span) (t15_0 : Option MakotoPkg.m_prefix.T_Span) (x0_value : MakotoPkg.m_prefix.T_Span) (t17_0 : Int) (cr25 : Bool) (t18_0 : Bool) (t19_0 : Bool) (t20_0 : Option MakotoPkg.m_reads.T_Pair),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : (((0 : Int) ≤ x0_current.f_pos) ∧ (x0_current.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x0_current.f_end) ∧ (x0_current.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_current.f_left) ∧ (x0_current.f_left ≤ (18446744073709551615 : Int))))) →\n  (h3 : t0_0 = x0_current.f_map) →\n  (h4 : t1_0 = (!t0_0)) →\n  (h5 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h6 : (t1_0 = true) → (t2_0 = true)) →\n  (h7 : (t1_0 = false) → (t3_0 = x0_current.f_left)) →\n  (h8 : (t1_0 = false) → (((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int)))) →\n  (h9 : (t1_0 = false) → (t4_0 = (decide (t3_0 = (0 : Int))))) →\n  (h10 : (t1_0 = false) → (t2_1 = t4_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = false) →\n  (h14 : t6_0 = x0_current.f_pos) →\n  (h15 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : t7_0 = x0_current.f_end) →\n  (h17 : ((0 : Int) ≤ t7_0) ∧ (t7_0 ≤ (18446744073709551615 : Int))) →\n  (h18 : t8_0 = x0_current.f_layout) →\n  (h19 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr13 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h20 : match cr13 with | some b0_s => ((((t6_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t7_0))) ∧ (t7_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t6_0 b0_s.f_start (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t6_0 t7_0 (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h21 : t9_0 = cr13) →\n  (h22 : (Option.isSome t9_0) = true) →\n  (h23 : ((Option.isSome t9_0) = true) → (t9_0 = (some x0_field))) →\n  (h24 : ((Option.isSome t9_0) = true) → ((((0 : Int) ≤ x0_field.f_start) ∧ (x0_field.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_field.f_end) ∧ (x0_field.f_end ≤ (18446744073709551615 : Int))))) →\n  (h25 : ((Option.isSome t9_0) = true) → (t10_0 = x0_field)) →\n  (h26 : ((Option.isSome t9_0) = true) → ((((0 : Int) ≤ t10_0.f_start) ∧ (t10_0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t10_0.f_end) ∧ (t10_0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h27 : x0_key = t10_0) →\n  (h28 : (((0 : Int) ≤ x0_key.f_start) ∧ (x0_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_key.f_end) ∧ (x0_key.f_end ≤ (18446744073709551615 : Int)))) →\n  (h29 : t12_0 = x0_key.f_end) →\n  (h30 : ((0 : Int) ≤ t12_0) ∧ (t12_0 ≤ (18446744073709551615 : Int))) →\n  (h31 : t13_0 = x0_current.f_end) →\n  (h32 : ((0 : Int) ≤ t13_0) ∧ (t13_0 ≤ (18446744073709551615 : Int))) →\n  (h33 : t14_0 = x0_current.f_layout) →\n  (h34 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr22 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h35 : match cr22 with | some b0_s => ((((t12_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t13_0))) ∧ (t13_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t12_0 b0_s.f_start (Makoto.toBool (t14_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t12_0 t13_0 (Makoto.toBool (t14_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h36 : t15_0 = cr22) →\n  (h37 : (Option.isSome t15_0) = true) →\n  (h38 : t15_0 = (some x0_value)) →\n  (h39 : (((0 : Int) ≤ x0_value.f_start) ∧ (x0_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_value.f_end) ∧ (x0_value.f_end ≤ (18446744073709551615 : Int)))) →\n  (h40 : t17_0 = x0_value.f_end) →\n  (h41 : ((0 : Int) ≤ t17_0) ∧ (t17_0 ≤ (18446744073709551615 : Int))) →\n  (h42 : (cr25 = true) ↔ (MakotoPkg.m_reads.sf_final_position x0_current t17_0)) →\n  (h43 : t18_0 = cr25) →\n  (h44 : t19_0 = (!t18_0)) →\n  (h45 : t19_0 = true) →\n  (h46 : t20_0 = (none : Option MakotoPkg.m_reads.T_Pair)) →\n  (h47 : ∀ w0 : MakotoPkg.m_reads.T_Pair, (t20_0 = (some w0)) → (((((0 : Int) ≤ w0.f_key.f_start) ∧ (w0.f_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_key.f_end) ∧ (w0.f_key.f_end ≤ (18446744073709551615 : Int)))) ∧ ((((0 : Int) ≤ w0.f_value.f_start) ∧ (w0.f_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_value.f_end) ∧ (w0.f_value.f_end ≤ (18446744073709551615 : Int)))))) →\n  match t20_0 with | some b0_e => ((((x0_current.f_map = true) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current x0_current.f_pos b0_e.f_key)) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current b0_e.f_key.f_end b0_e.f_value)) ∧ (MakotoPkg.m_reads.sf_advanced x0_current x0_current b0_e.f_value.f_end)) | none => ((x0_current = x0_current) ∧ (((¬(x0_current.f_map = true)) ∨ (x0_current.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (∃ b2_m : Int, (((1 : Int) ≤ b2_m) ∧ (b2_m < (11 : Int))) ∧ (MakotoPkg.m_reads.sf_final_position x0_current (MakotoPkg.m_reads.sf_child_end x0_data x0_current (MakotoPkg.m_reads.sf_child_end x0_data x0_current x0_current.f_pos b1_n) b2_m)))))))'
+read_inverse_components='["affine_classes"]'
+read_inverse_weights='[[1]]'
+read_pair='∀ (x0_data : List Int) (x0_current : MakotoPkg.m_reads.T_State) (t0_0 : Bool) (t1_0 : Bool) (t2_0 : Bool) (t3_0 : Int) (t4_0 : Bool) (t2_1 : Bool) (t2_2 : Bool) (t6_0 : Int) (t7_0 : Int) (t8_0 : MakotoPkg.m_prefix.T_Layout) (cr13 : Option MakotoPkg.m_prefix.T_Span) (t9_0 : Option MakotoPkg.m_prefix.T_Span) (x0_field : MakotoPkg.m_prefix.T_Span) (t10_0 : MakotoPkg.m_prefix.T_Span) (x0_key : MakotoPkg.m_prefix.T_Span) (t12_0 : Int) (t13_0 : Int) (t14_0 : MakotoPkg.m_prefix.T_Layout) (cr22 : Option MakotoPkg.m_prefix.T_Span) (t15_0 : Option MakotoPkg.m_prefix.T_Span) (x0_value : MakotoPkg.m_prefix.T_Span) (t17_0 : Int) (cr25 : Bool) (t18_0 : Bool) (t19_0 : Bool) (t21_0 : Int) (x1_it : MakotoPkg.m_reads.T_State) (t22_0 : Int) (t23_0 : Int) (x2_it : MakotoPkg.m_reads.T_State) (t24_0 : MakotoPkg.m_reads.T_Pair) (t16_0 : Option MakotoPkg.m_reads.T_Pair) (t16_1 : Option MakotoPkg.m_reads.T_Pair) (x3_it : MakotoPkg.m_reads.T_State) (t16_2 : Option MakotoPkg.m_reads.T_Pair),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_data)) ∧ (((Makoto.Seq.len x0_data) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_data)) → (((0 : Int) ≤ (Makoto.Seq.get x0_data w0)) ∧ ((Makoto.Seq.get x0_data w0) ≤ (255 : Int))))))) →\n  (h2 : (((0 : Int) ≤ x0_current.f_pos) ∧ (x0_current.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x0_current.f_end) ∧ (x0_current.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_current.f_left) ∧ (x0_current.f_left ≤ (18446744073709551615 : Int))))) →\n  (h3 : t0_0 = x0_current.f_map) →\n  (h4 : t1_0 = (!t0_0)) →\n  (h5 : (t1_0 = true) ∨ (t1_0 = false)) →\n  (h6 : (t1_0 = true) → (t2_0 = true)) →\n  (h7 : (t1_0 = false) → (t3_0 = x0_current.f_left)) →\n  (h8 : (t1_0 = false) → (((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int)))) →\n  (h9 : (t1_0 = false) → (t4_0 = (decide (t3_0 = (0 : Int))))) →\n  (h10 : (t1_0 = false) → (t2_1 = t4_0)) →\n  (h11 : (t1_0 = true) → (t2_2 = t2_0)) →\n  (h12 : (t1_0 = false) → (t2_2 = t2_1)) →\n  (h13 : t2_2 = false) →\n  (h14 : t6_0 = x0_current.f_pos) →\n  (h15 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : t7_0 = x0_current.f_end) →\n  (h17 : ((0 : Int) ≤ t7_0) ∧ (t7_0 ≤ (18446744073709551615 : Int))) →\n  (h18 : t8_0 = x0_current.f_layout) →\n  (h19 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr13 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h20 : match cr13 with | some b0_s => ((((t6_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t7_0))) ∧ (t7_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t6_0 b0_s.f_start (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t6_0 t7_0 (Makoto.toBool (t8_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h21 : t9_0 = cr13) →\n  (h22 : (Option.isSome t9_0) = true) →\n  (h23 : ((Option.isSome t9_0) = true) → (t9_0 = (some x0_field))) →\n  (h24 : ((Option.isSome t9_0) = true) → ((((0 : Int) ≤ x0_field.f_start) ∧ (x0_field.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_field.f_end) ∧ (x0_field.f_end ≤ (18446744073709551615 : Int))))) →\n  (h25 : ((Option.isSome t9_0) = true) → (t10_0 = x0_field)) →\n  (h26 : ((Option.isSome t9_0) = true) → ((((0 : Int) ≤ t10_0.f_start) ∧ (t10_0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t10_0.f_end) ∧ (t10_0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h27 : x0_key = t10_0) →\n  (h28 : (((0 : Int) ≤ x0_key.f_start) ∧ (x0_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_key.f_end) ∧ (x0_key.f_end ≤ (18446744073709551615 : Int)))) →\n  (h29 : t12_0 = x0_key.f_end) →\n  (h30 : ((0 : Int) ≤ t12_0) ∧ (t12_0 ≤ (18446744073709551615 : Int))) →\n  (h31 : t13_0 = x0_current.f_end) →\n  (h32 : ((0 : Int) ≤ t13_0) ∧ (t13_0 ≤ (18446744073709551615 : Int))) →\n  (h33 : t14_0 = x0_current.f_layout) →\n  (h34 : ∀ w0 : MakotoPkg.m_prefix.T_Span, (cr22 = (some w0)) → ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int))))) →\n  (h35 : match cr22 with | some b0_s => ((((t12_0 < b0_s.f_start) ∧ ((b0_s.f_start ≤ b0_s.f_end) ∧ (b0_s.f_end ≤ t13_0))) ∧ (t13_0 ≤ (Makoto.Seq.len x0_data))) ∧ (MakotoPkg.m_prefix.sf_prefix x0_data t12_0 b0_s.f_start (Makoto.toBool (t14_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (b0_s.f_end - b0_s.f_start))) | none => (¬(MakotoPkg.m_prefix.sf_has_prefix x0_data t12_0 t13_0 (Makoto.toBool (t14_0 ≠ MakotoPkg.m_prefix.T_Layout.v_Fixed)) (18446744073709551615 : Int) true))) →\n  (h36 : t15_0 = cr22) →\n  (h37 : ((Option.isSome t15_0) = true) ∨ ((Option.isSome t15_0) = false)) →\n  (h38 : ((Option.isSome t15_0) = true) → (t15_0 = (some x0_value))) →\n  (h39 : ((Option.isSome t15_0) = true) → ((((0 : Int) ≤ x0_value.f_start) ∧ (x0_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_value.f_end) ∧ (x0_value.f_end ≤ (18446744073709551615 : Int))))) →\n  (h40 : ((Option.isSome t15_0) = true) → (t17_0 = x0_value.f_end)) →\n  (h41 : ((Option.isSome t15_0) = true) → (((0 : Int) ≤ t17_0) ∧ (t17_0 ≤ (18446744073709551615 : Int)))) →\n  (h42 : ((Option.isSome t15_0) = true) → ((cr25 = true) ↔ (MakotoPkg.m_reads.sf_final_position x0_current t17_0))) →\n  (h43 : ((Option.isSome t15_0) = true) → (t18_0 = cr25)) →\n  (h44 : ((Option.isSome t15_0) = true) → (t19_0 = (!t18_0))) →\n  (h45 : ((Option.isSome t15_0) = true) → (t19_0 = false)) →\n  (h46 : ((Option.isSome t15_0) = true) → (t21_0 = x0_value.f_end)) →\n  (h47 : ((Option.isSome t15_0) = true) → (((0 : Int) ≤ t21_0) ∧ (t21_0 ≤ (18446744073709551615 : Int)))) →\n  (h48 : ((Option.isSome t15_0) = true) → (x1_it = ({ x0_current with f_pos := t21_0 }))) →\n  (h49 : ((Option.isSome t15_0) = true) → ((((0 : Int) ≤ x1_it.f_pos) ∧ (x1_it.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x1_it.f_end) ∧ (x1_it.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x1_it.f_left) ∧ (x1_it.f_left ≤ (18446744073709551615 : Int)))))) →\n  (h50 : ((Option.isSome t15_0) = true) → (t22_0 = x1_it.f_left)) →\n  (h51 : ((Option.isSome t15_0) = true) → (((0 : Int) ≤ t22_0) ∧ (t22_0 ≤ (18446744073709551615 : Int)))) →\n  (h52 : ((Option.isSome t15_0) = true) → (t23_0 = (t22_0 - (1 : Int)))) →\n  (h53 : ((Option.isSome t15_0) = true) → (((0 : Int) ≤ t23_0) ∧ (t23_0 ≤ (18446744073709551615 : Int)))) →\n  (h54 : ((Option.isSome t15_0) = true) → (x2_it = ({ x1_it with f_left := t23_0 }))) →\n  (h55 : ((Option.isSome t15_0) = true) → ((((0 : Int) ≤ x2_it.f_pos) ∧ (x2_it.f_pos ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ x2_it.f_end) ∧ (x2_it.f_end ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x2_it.f_left) ∧ (x2_it.f_left ≤ (18446744073709551615 : Int)))))) →\n  (h56 : ((Option.isSome t15_0) = true) → (t24_0 = ({ f_key := x0_key, f_value := x0_value } : MakotoPkg.m_reads.T_Pair))) →\n  (h57 : ((Option.isSome t15_0) = true) → (((((0 : Int) ≤ t24_0.f_key.f_start) ∧ (t24_0.f_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t24_0.f_key.f_end) ∧ (t24_0.f_key.f_end ≤ (18446744073709551615 : Int)))) ∧ ((((0 : Int) ≤ t24_0.f_value.f_start) ∧ (t24_0.f_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ t24_0.f_value.f_end) ∧ (t24_0.f_value.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h58 : ((Option.isSome t15_0) = true) → (t16_0 = (some t24_0))) →\n  (h59 : ((Option.isSome t15_0) = true) → (∀ w0 : MakotoPkg.m_reads.T_Pair, (t16_0 = (some w0)) → (((((0 : Int) ≤ w0.f_key.f_start) ∧ (w0.f_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_key.f_end) ∧ (w0.f_key.f_end ≤ (18446744073709551615 : Int)))) ∧ ((((0 : Int) ≤ w0.f_value.f_start) ∧ (w0.f_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_value.f_end) ∧ (w0.f_value.f_end ≤ (18446744073709551615 : Int))))))) →\n  (h60 : ((Option.isSome t15_0) = false) → (t16_1 = (none : Option MakotoPkg.m_reads.T_Pair))) →\n  (h61 : ((Option.isSome t15_0) = false) → (∀ w0 : MakotoPkg.m_reads.T_Pair, (t16_1 = (some w0)) → (((((0 : Int) ≤ w0.f_key.f_start) ∧ (w0.f_key.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_key.f_end) ∧ (w0.f_key.f_end ≤ (18446744073709551615 : Int)))) ∧ ((((0 : Int) ≤ w0.f_value.f_start) ∧ (w0.f_value.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_value.f_end) ∧ (w0.f_value.f_end ≤ (18446744073709551615 : Int))))))) →\n  (h62 : ((Option.isSome t15_0) = true) → (x3_it = x2_it)) →\n  (h63 : ((Option.isSome t15_0) = false) → (x3_it = x0_current)) →\n  (h64 : ((Option.isSome t15_0) = true) → (t16_2 = t16_0)) →\n  (h65 : ((Option.isSome t15_0) = false) → (t16_2 = t16_1)) →\n  match t16_2 with | some b0_e => ((((x0_current.f_map = true) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current x0_current.f_pos b0_e.f_key)) ∧ (MakotoPkg.m_reads.sf_child x0_data x0_current b0_e.f_key.f_end b0_e.f_value)) ∧ (MakotoPkg.m_reads.sf_advanced x0_current x3_it b0_e.f_value.f_end)) | none => ((x3_it = x0_current) ∧ (((¬(x3_it.f_map = true)) ∨ (x3_it.f_left = (0 : Int))) ∨ (¬(∃ b1_n : Int, (((1 : Int) ≤ b1_n) ∧ (b1_n < (11 : Int))) ∧ (∃ b2_m : Int, (((1 : Int) ≤ b2_m) ∧ (b2_m < (11 : Int))) ∧ (MakotoPkg.m_reads.sf_final_position x3_it (MakotoPkg.m_reads.sf_child_end x0_data x3_it (MakotoPkg.m_reads.sf_child_end x0_data x3_it x3_it.f_pos b1_n) b2_m)))))))'
+read_pair_components='["congruence","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","congruence","congruence","bounds","bounds","bounds","bounds","bounds","bounds","bounds","integer_relations","bounds","bounds","bounds","affine_classes"]'
+read_pair_weights='[[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1]]'
+
+definitions=$read_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_contract() {
+    component_slot "$1" "$2" "$3" 3 contract_cases
+}
+mode="archive-replay-v72"
+read_contract "$read_item" "$read_item_components" "$read_item_weights"
+test_archive prior-read-sequence 1
+mode="archive-replay-v73"
+test_archive read-sequence 0
+read_contract "$read_empty" "$read_empty_components" "$read_empty_weights"
+test_archive absent-key 0
+read_contract "$read_pair" "$read_pair_components" "$read_pair_weights"
+test_archive read-pair 0
+component_slot "$read_inverse" "$read_inverse_components" "$read_inverse_weights" 3 inverted_cases
+test_archive failed-read-position 0
+read_contract "$read_inverse" "$read_inverse_components" "$read_inverse_weights"
+test_archive wrong-inverted-selector 1
+component_slot "$read_inverse" '["integer_relations"]' "$read_inverse_weights" 3 inverted_cases
+test_archive wrong-inverted-component 1
+component_slot "$read_inverse" "$read_inverse_components" '[[0]]' 3 inverted_cases
+test_archive wrong-inverted-weight 1
+for edit in 's/t19_0 = true/t19_0 = false/' 's/t19_0 = (!t18_0)/t19_0 = t18_0/' \
+    's/t17_0 = x0_value.f_end/t17_0 = x0_value.f_start/' 's/t18_0 = cr25/t18_0 = true/'; do
+    modified=$(printf '%s' "$read_inverse" | sed "$edit")
+    [ "$modified" != "$read_inverse" ]
+    component_slot "$modified" "$read_inverse_components" "$read_inverse_weights" 3 inverted_cases
+    test_archive wrong-inverted-premise 1
+done
+component_slot "$read_item" "$read_item_components" "$read_item_weights" 3 cases
+test_archive wrong-read-envelope 1
+read_contract "$read_item" "$read_pair_components" "$read_pair_weights"
+test_archive swapped-read-shape 1
+read_contract "$read_empty" '["bounds"]' "$read_empty_weights"
+test_archive wrong-absent-component 1
+read_contract "$read_pair" "$(printf '%s' "$read_pair_components" | sed 's/affine_classes/integer_relations/')" "$read_pair_weights"
+test_archive wrong-read-tail 1
+read_contract "$read_item" "$(printf '%s' "$read_item_components" | sed 's/"bounds","congruence"/"congruence","bounds"/')" "$read_item_weights"
+test_archive wrong-read-order 1
+for invalid in '[[1],[1]]' '[[1,0]]' '[[0]]' '[[-1]]'; do
+    read_contract "$read_empty" "$read_empty_components" "$invalid"
+    test_archive bad-absent-weights 1
+done
+read_contract "$read_pair" "$read_pair_components" "$(printf '%s' "$read_pair_weights" | sed 's/1\]\]$/0]]/')"
+test_archive wrong-read-weight 1
+read_contract "$read_item" "$read_item_components" "$(printf '%s' "$read_item_weights" | sed 's/^\[\[1\],/[/')"
+test_archive missing-read-weight 1
+read_contract "$read_pair" "$read_pair_components" "$(printf '%s' "$read_pair_weights" | sed 's/^\[\[1\],/[[1,0],/')"
+test_archive wide-read-weight 1
+read_change() {
+    modified=$(printf '%s' "$1" | sed "$4")
+    [ "$modified" != "$1" ]
+    read_contract "$modified" "$2" "$3"
+    test_archive wrong-read-equation 1
+}
+for edit in 's/t9_2 = t9_1/t9_2 = t9_0/' 's/t14_0 = x0_field.f_end/t14_0 = x0_field.f_start/' \
+    's/x3_it = x0_current/x3_it = x2_it/g' 's/t16_0 = (t15_0 - (1 : Int))/t16_0 = (t15_0 - (2 : Int))/' \
+    's/(11 : Int)/(12 : Int)/g'; do
+    read_change "$read_item" "$read_item_components" "$read_item_weights" "$edit"
+done
+read_change "$read_empty" "$read_empty_components" "$read_empty_weights" 's/(Option.isSome t9_0) = false/(Option.isSome t9_0) = true/'
+read_change "$read_pair" "$read_pair_components" "$read_pair_weights" 's/f_key := x0_key/f_key := x0_value/'
+read_change "$read_pair" "$read_pair_components" "$read_pair_weights" 's/b0_e.f_key.f_end/b0_e.f_key.f_start/g'
+read_change "$read_pair" "$read_pair_components" "$read_pair_weights" 's/t16_2 = t16_0/t16_2 = t16_1/'
+for edit in 's/f_left : Int/f_left : Bool/' 's/(10 : Int)/(11 : Int)/g' 's/f_pos = x0_next/f_end = x0_next/g'; do
+    definitions=$(printf '%s' "$read_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$read_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    read_contract "$read_item" "$read_item_components" "$read_item_weights"
+    test_archive wrong-read-definitions 1
+done
+echo 'Ordered collection return, count and alias controls passed.'
+
+# Exercise a ring counter with a prime modulus, a different record
+# layout and an unconstrained integer offset.
+ring_defs='namespace MakotoPkg
+
+structure m_ring.T_Window where
+  f_offset : Int
+  f_capacity : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+ring_step='∀ (x0_ring : MakotoPkg.m_ring.T_Window) (x0_slot : Int) (x0_index : Int) (t1_0 : Int) (t2_0 : Int) (x1_slot : Int) (t3_0 : Bool) (x2_slot : Int) (x3_slot : Int) (t4_0 : Int) (t5_0 : Int) (x1_index : Int),\n  (h1 : x0_slot = ((x0_ring.f_offset + x0_index) % (23 : Int))) →\n  (h2 : t1_0 = x0_slot) →\n  (h3 : t2_0 = (t1_0 + (1 : Int))) →\n  (h4 : x1_slot = t2_0) →\n  (h5 : t3_0 = (decide (x1_slot = (23 : Int)))) →\n  (h6 : (t3_0 = true) ∨ (t3_0 = false)) →\n  (h7 : (t3_0 = true) → (x2_slot = (0 : Int))) →\n  (h8 : (t3_0 = true) → (x3_slot = x2_slot)) →\n  (h9 : (t3_0 = false) → (x3_slot = x1_slot)) →\n  (h10 : t4_0 = x0_index) →\n  (h11 : t5_0 = (t4_0 + (1 : Int))) →\n  (h12 : x1_index = t5_0) →\n  x3_slot = ((x0_ring.f_offset + x1_index) % (23 : Int))'
+
+definitions=$ring_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v73"
+relation "$ring_step" recursive '[[1]]'
+test_archive prior-ring 1
+mode="archive-replay-v74"
+test_archive ring 0
+ring_alternate=$(printf '%s' "$ring_step" | sed 's/(23 : Int)/(1 : Int)/g')
+relation "$ring_alternate" recursive '[[1]]'
+test_archive single-slot-ring 0
+for edit in 's/(23 : Int)/(0 : Int)/g' 's/(23 : Int)/(67108865 : Int)/g' \
+    's/(23 : Int)/(22 : Int)/' 's/(x1_slot = (23 : Int))/(x1_slot = (22 : Int))/' \
+    's/t4_0 + (1 : Int)/t4_0 + (2 : Int)/' 's/t1_0 + (1 : Int)/t1_0 + (0 : Int)/' \
+    's/x3_slot = x1_slot/x3_slot = x2_slot/' 's/x2_slot = (0 : Int)/x2_slot = (1 : Int)/' \
+    's/x0_ring.f_offset + x1_index/x0_ring.f_capacity + x1_index/' \
+    's/x0_ring.f_offset + x1_index/x0_ring.f_offset + x0_index/' \
+    's/t3_0 = false) →/t3_0 = true) →/' 's/t3_0 : Bool/t3_0 : Int/'; do
+    ring_bad=$(printf '%s' "$ring_step" | sed "$edit")
+    [ "$ring_bad" != "$ring_step" ]
+    relation "$ring_bad" recursive '[[1]]'
+    test_archive wrong-ring-transition 1
+done
+for w in '[[0]]' '[[1,0]]' '[[1],[1]]' '[[-1]]'; do
+    relation "$ring_step" recursive "$w"
+    test_archive bad-ring-proof 1
+done
+definitions="$(printf '%s' "$ring_defs" | sed 's/f_offset : Int/f_offset : Bool/')
+"
+defs=$(printf '%s' "$definitions" | tagged definitions)
+relation "$ring_step" recursive '[[1]]'
+test_archive wrong-ring-offset 1
+echo 'Counter rollover and witness controls passed.'
+
+# At loop entry the empty digit interval still has an arbitrary offset.
+# The two focused arithmetic rows keep their common zero column.
+empty_defs='namespace MakotoPkg
+
+def m_chunk.sf_wrote (x0_before : List Int) (x0_after : List Int) (x0_base : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_base) ∧ ((x0_base ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_base) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_chunk.sf_valid (x0_bytes : List Int) (x0_base : Int) (x0_n : Int) (x0_radix : Int) (x0_marker : Int) (x0_value : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_bytes)) → (((0 : Int) ≤ (Makoto.Seq.get x0_bytes w0)) ∧ ((Makoto.Seq.get x0_bytes w0) ≤ (255 : Int))))) ∧ ((((x0_radix > (0 : Int)) ∧ (x0_n ≥ (0 : Int))) ∧ ((0 : Int) ≤ x0_base)) ∧ ((x0_base + x0_n) ≤ (Makoto.Seq.len x0_bytes)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then True else (if c2 : (Makoto.Seq.get x0_bytes x0_base) = (x0_marker + (x0_value % x0_radix)) then (MakotoPkg.m_chunk.sf_valid x0_bytes (x0_base + (1 : Int)) (x0_n - (1 : Int)) x0_radix x0_marker (x0_value / x0_radix)) else False)) (fun g0 => False)
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_chunk.sf_groups (x0_value : Int) : Int :=
+  if g0 : x0_value ≥ (0 : Int) then (if c1 : x0_value < (128 : Int) then (1 : Int) else ((1 : Int) + (MakotoPkg.m_chunk.sf_groups (x0_value / (128 : Int))))) else (0 : Int)
+termination_by (x0_value + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+empty_put='∀ (x0_buffer : List Int) (x0_base : Int) (x0_varint : Bool) (x0_value : Int) (cr0 : Int) (t0_0 : Int) (x0_n : Int) (t1_0 : Int) (cr3 : Bool) (t2_0 : Bool) (t3_0 : Bool) (t5_0 : Bool) (x0_pos : Int) (x0_rest : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_buffer)) ∧ (((Makoto.Seq.len x0_buffer) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_buffer)) → (((0 : Int) ≤ (Makoto.Seq.get x0_buffer w0)) ∧ ((Makoto.Seq.get x0_buffer w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_base) ∧ (x0_base ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (18446744073709551615 : Int))) →\n  (h4 : ((0 : Int) ≤ cr0) ∧ (cr0 ≤ (18446744073709551615 : Int))) →\n  (h5 : ((1 : Int) ≤ cr0) ∧ (cr0 ≤ (10 : Int))) →\n  (h6 : cr0 = (if x0_varint = true then (MakotoPkg.m_chunk.sf_groups x0_value) else (8 : Int))) →\n  (h7 : t0_0 = cr0) →\n  (h8 : x0_n = t0_0) →\n  (h9 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (18446744073709551615 : Int))) →\n  (h10 : t1_0 = (Makoto.Seq.len x0_buffer)) →\n  (h11 : ((0 : Int) ≤ t1_0) ∧ (t1_0 ≤ (18446744073709551615 : Int))) →\n  (h12 : (cr3 = true) ↔ ((x0_base + x0_n) ≤ t1_0)) →\n  (h13 : t2_0 = cr3) →\n  (h14 : t3_0 = (!t2_0)) →\n  (h15 : t3_0 = false) →\n  (h16 : t5_0 = (!x0_varint)) →\n  (h17 : t5_0 = false) →\n  (h18 : x0_pos = x0_base) →\n  (h19 : ((0 : Int) ≤ x0_pos) ∧ (x0_pos ≤ (18446744073709551615 : Int))) →\n  (h20 : x0_rest = x0_value) →\n  (h21 : ((0 : Int) ≤ x0_rest) ∧ (x0_rest ≤ (18446744073709551615 : Int))) →\n  (h22 : (x0_base ≤ x0_pos) ∧ (x0_pos < (x0_base + x0_n))) →\n  (h23 : (x0_pos + (MakotoPkg.m_chunk.sf_groups x0_rest)) = (x0_base + x0_n)) →\n  (h24 : MakotoPkg.m_chunk.sf_wrote x0_buffer x0_buffer x0_base x0_pos) →\n  MakotoPkg.m_chunk.sf_valid x0_buffer x0_base (x0_pos - x0_base) (128 : Int) (128 : Int) x0_value'
+empty_get='∀ (x0_bytes : List Int) (x0_base : Int) (x0_end : Int) (x0_varint : Bool) (t0_0 : Bool) (t2_0 : Int) (t3_0 : Bool) (t4_0 : Bool) (t5_0 : Bool) (t4_1 : Bool) (t4_2 : Bool) (x0_pos : Int) (x0_shift : Int) (x0_value : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_bytes)) ∧ (((Makoto.Seq.len x0_bytes) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_bytes)) → (((0 : Int) ≤ (Makoto.Seq.get x0_bytes w0)) ∧ ((Makoto.Seq.get x0_bytes w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x0_base) ∧ (x0_base ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_end) ∧ (x0_end ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (!x0_varint)) →\n  (h5 : t0_0 = false) →\n  (h6 : t2_0 = (Makoto.Seq.len x0_bytes)) →\n  (h7 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h8 : t3_0 = (decide (x0_end > t2_0))) →\n  (h9 : (t3_0 = true) ∨ (t3_0 = false)) →\n  (h10 : (t3_0 = true) → (t4_0 = true)) →\n  (h11 : (t3_0 = false) → (t5_0 = (decide (x0_base > x0_end)))) →\n  (h12 : (t3_0 = false) → (t4_1 = t5_0)) →\n  (h13 : (t3_0 = true) → (t4_2 = t4_0)) →\n  (h14 : (t3_0 = false) → (t4_2 = t4_1)) →\n  (h15 : t4_2 = false) →\n  (h16 : x0_pos = x0_base) →\n  (h17 : ((0 : Int) ≤ x0_pos) ∧ (x0_pos ≤ (18446744073709551615 : Int))) →\n  (h18 : x0_shift = (0 : Int)) →\n  (h19 : ((0 : Int) ≤ x0_shift) ∧ (x0_shift ≤ (4294967295 : Int))) →\n  (h20 : x0_value = (0 : Int)) →\n  (h21 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (18446744073709551615 : Int))) →\n  (h22 : (x0_base ≤ x0_pos) ∧ (x0_pos ≤ x0_end)) →\n  (h23 : x0_shift = ((x0_pos - x0_base) * (7 : Int))) →\n  (h24 : x0_shift ≤ (63 : Int)) →\n  MakotoPkg.m_chunk.sf_valid x0_bytes x0_base (x0_pos - x0_base) (128 : Int) (128 : Int) x0_value'
+
+definitions=$empty_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+empty_rows='[[1],[1],[1]]'
+mode="archive-replay-v74"
+relation "$empty_put" recursive "$empty_rows"
+test_archive prior-empty-digits 1
+mode="archive-replay-v75"
+test_archive initial-writer 0
+relation "$empty_get" recursive "$empty_rows"
+test_archive initial-reader 0
+relation "$empty_get" recursive_core "$empty_rows"
+test_archive wrong-empty-rule 1
+for w in '[[1]]' '[[1],[1]]' '[[1],[1],[1],[1]]' '[[0],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]' '[[1],[1,0],[1]]'; do
+    relation "$empty_put" recursive "$w"
+    test_archive invalid-digit-weights 1
+done
+empty_change() {
+    modified=$(printf '%s' "$1" | sed "$2")
+    [ "$modified" != "$1" ]
+    relation "$modified" recursive "$empty_rows"
+    test_archive invalid-digit-interval 1
+}
+for edit in 's/x0_pos = x0_base/x0_pos = (x0_base + (1 : Int))/' 's/x0_pos - x0_base/x0_base - x0_pos/g' \
+    's/(128 : Int)/(0 : Int)/g' 's/(x0_pos - x0_base)/(1 : Int)/g'; do
+    empty_change "$empty_put" "$edit"
+    empty_change "$empty_get" "$edit"
+done
+empty_change "$empty_get" 's/x0_shift = (0 : Int)/x0_shift = (1 : Int)/'
+empty_change "$empty_get" 's/x0_end > t2_0/x0_end < t2_0/'
+empty_change "$empty_put" 's/x0_base + x0_n/x0_base - x0_n/g'
+empty_change "$empty_put" 's/t3_0 = false/t3_0 = true/'
+for edit in 's/then True else/then False else/' 's/x0_radix > (0 : Int)/x0_radix > (128 : Int)/' \
+    's/x0_n - (1 : Int)/x0_n - (2 : Int)/' 's/x0_base + x0_n/x0_base + x0_marker/'; do
+    definitions=$(printf '%s' "$empty_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$empty_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$empty_get" recursive "$empty_rows"
+    test_archive wrong-digit-recurrence 1
+done
+echo 'Entry recurrence, nonnegative difference and residual column controls passed.'
+
+# The opaque callback in this demonstration is an identity operation.
+# Check both batch widths at initialization and after a guarded update.
+batch_defs='namespace MakotoPkg
+
+structure m_ring.T_Queue where
+  f_state : List Int
+  f_block : List Int
+  f_bytes : Int
+deriving DecidableEq
+
+inductive m_batching.T_Mode where
+  | v_Default | v_Other | v_Other_224 | v_Other_256
+deriving DecidableEq
+
+structure m_batching.T_Staged where
+  f_algorithm : MakotoPkg.m_batching.T_Mode
+  f_state : List Int
+  f_block : List Int
+  f_low : Int
+  f_high : Int
+deriving DecidableEq
+
+def m_ring.sf_apply (x0_seed : List Int) (x0_block : List Int) : List Int :=
+  x0_seed
+
+def m_ring.sf_feed (x0_origin : MakotoPkg.m_ring.T_Queue) (x0_input : List Int) (x0_n : Int) : MakotoPkg.m_ring.T_Queue :=
+  @dite MakotoPkg.m_ring.T_Queue ((((((Makoto.Seq.len x0_origin.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_state w0)) ∧ ((Makoto.Seq.get x0_origin.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x0_origin.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_block w0)) ∧ ((Makoto.Seq.get x0_origin.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_origin.f_bytes) ∧ (x0_origin.f_bytes ≤ (18446744073709551615 : Int))))) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_input)) → (((0 : Int) ≤ (Makoto.Seq.get x0_input w0)) ∧ ((Makoto.Seq.get x0_input w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (Makoto.Seq.len x0_input)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then x0_origin else (let b3_prev : MakotoPkg.m_ring.T_Queue := MakotoPkg.m_ring.sf_feed x0_origin x0_input (x0_n - (1 : Int)); let b4_used : Int := ((x0_origin.f_bytes + x0_n) - (1 : Int)) % (64 : Int); let b5_block : List Int := Makoto.Seq.update b3_prev.f_block b4_used (Makoto.Seq.get x0_input (x0_n - (1 : Int))); let b6_state : List Int := if c2 : b4_used = (63 : Int) then (MakotoPkg.m_ring.sf_apply b3_prev.f_state b5_block) else b3_prev.f_state; ({ f_state := b6_state, f_block := b5_block, f_bytes := x0_origin.f_bytes } : MakotoPkg.m_ring.T_Queue))) (fun g0 => ({ f_state := ([] : List Int), f_block := ([] : List Int), f_bytes := (0 : Int) } : MakotoPkg.m_ring.T_Queue))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_batching.sf_apply (x0_seed : List Int) (x0_block : List Int) : List Int :=
+  x0_seed
+
+def m_batching.sf_feed (x0_origin : MakotoPkg.m_batching.T_Staged) (x0_input : List Int) (x0_n : Int) : MakotoPkg.m_batching.T_Staged :=
+  @dite MakotoPkg.m_batching.T_Staged ((((((Makoto.Seq.len x0_origin.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_state w0)) ∧ ((Makoto.Seq.get x0_origin.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x0_origin.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_block w0)) ∧ ((Makoto.Seq.get x0_origin.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x0_origin.f_low) ∧ (x0_origin.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_origin.f_high) ∧ (x0_origin.f_high ≤ (18446744073709551615 : Int)))))) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_input)) → (((0 : Int) ≤ (Makoto.Seq.get x0_input w0)) ∧ ((Makoto.Seq.get x0_input w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (Makoto.Seq.len x0_input)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then x0_origin else (let b3_prev : MakotoPkg.m_batching.T_Staged := MakotoPkg.m_batching.sf_feed x0_origin x0_input (x0_n - (1 : Int)); let b4_used : Int := ((x0_origin.f_low + x0_n) - (1 : Int)) % (128 : Int); let b5_block : List Int := Makoto.Seq.update b3_prev.f_block b4_used (Makoto.Seq.get x0_input (x0_n - (1 : Int))); let b6_state : List Int := if c2 : b4_used = (127 : Int) then (MakotoPkg.m_batching.sf_apply b3_prev.f_state b5_block) else b3_prev.f_state; ({ f_algorithm := x0_origin.f_algorithm, f_state := b6_state, f_block := b5_block, f_low := x0_origin.f_low, f_high := x0_origin.f_high } : MakotoPkg.m_batching.T_Staged))) (fun g0 => ({ f_algorithm := MakotoPkg.m_batching.T_Mode.v_Default, f_state := ([] : List Int), f_block := ([] : List Int), f_low := (0 : Int), f_high := (0 : Int) } : MakotoPkg.m_batching.T_Staged))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+batch_start='∀ (x0_initial : MakotoPkg.m_ring.T_Queue) (x0_items : List Int) (x0_state : List Int) (x0_block : List Int) (t0_0 : Int) (t1_0 : Int) (x0_used : Int) (x0_i : Int),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_initial.f_bytes) ∧ (x0_initial.f_bytes ≤ (18446744073709551615 : Int))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : x0_state = x0_initial.f_state) →\n  (h4 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (4294967295 : Int)))))) →\n  (h5 : x0_block = x0_initial.f_block) →\n  (h6 : ((Makoto.Seq.len x0_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h7 : t0_0 = x0_initial.f_bytes) →\n  (h8 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h9 : t1_0 = (t0_0 % (64 : Int))) →\n  (h10 : ((0 : Int) ≤ t1_0) ∧ (t1_0 ≤ (18446744073709551615 : Int))) →\n  (h11 : x0_used = t1_0) →\n  (h12 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h13 : x0_i = (0 : Int)) →\n  (h14 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h15 : (x0_i ≤ (Makoto.Seq.len x0_items)) ∧ (x0_used < (64 : Int))) →\n  (h16 : x0_used = ((x0_initial.f_bytes + x0_i) % (64 : Int))) →\n  ({ f_state := x0_state, f_block := x0_block, f_bytes := x0_initial.f_bytes } : MakotoPkg.m_ring.T_Queue) = (MakotoPkg.m_ring.sf_feed x0_initial x0_items x0_i)'
+batch_wide='∀ (x0_initial : MakotoPkg.m_batching.T_Staged) (x0_items : List Int) (x0_length : Int) (t0_0 : Int) (t1_0 : Bool) (x0_state : List Int) (x0_block : List Int) (t2_0 : Int) (t3_0 : Int) (x0_used : Int) (x0_i : Int),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x0_initial.f_low) ∧ (x0_initial.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_initial.f_high) ∧ (x0_initial.f_high ≤ (18446744073709551615 : Int)))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : ((0 : Int) ≤ x0_length) ∧ (x0_length ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (Makoto.Seq.len x0_items)) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_length > t0_0))) →\n  (h7 : t1_0 = false) →\n  (h8 : x0_state = x0_initial.f_state) →\n  (h9 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (18446744073709551615 : Int)))))) →\n  (h10 : x0_block = x0_initial.f_block) →\n  (h11 : ((Makoto.Seq.len x0_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h12 : t2_0 = x0_initial.f_low) →\n  (h13 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h14 : t3_0 = (t2_0 % (128 : Int))) →\n  (h15 : ((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : x0_used = t3_0) →\n  (h17 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h18 : x0_i = (0 : Int)) →\n  (h19 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h20 : (x0_i ≤ x0_length) ∧ (x0_used < (128 : Int))) →\n  (h21 : x0_used = ((x0_initial.f_low + x0_i) % (128 : Int))) →\n  ({ f_algorithm := x0_initial.f_algorithm, f_state := x0_state, f_block := x0_block, f_low := x0_initial.f_low, f_high := x0_initial.f_high } : MakotoPkg.m_batching.T_Staged) = (MakotoPkg.m_batching.sf_feed x0_initial x0_items x0_i)'
+batch_next='∀ (x0_initial : MakotoPkg.m_ring.T_Queue) (x0_items : List Int) (x0_state : List Int) (x0_block : List Int) (t0_0 : Int) (t1_0 : Int) (x0_used : Int) (x0_i : Int) (x1_state : List Int) (x1_block : List Int) (x1_used : Int) (x1_i : Int) (t2_0 : Int) (t3_0 : Bool) (t4_0 : Int) (t5_0 : Int) (t6_0 : Int) (x2_block : List Int) (t7_0 : Int) (t8_0 : Int) (x2_used : Int) (t9_0 : Bool) (cw18_0 : List Int) (x2_state : List Int) (x3_used : Int) (x3_state : List Int) (x4_used : Int) (t10_0 : Int) (t11_0 : Int) (x2_i : Int),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_initial.f_bytes) ∧ (x0_initial.f_bytes ≤ (18446744073709551615 : Int))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : x0_state = x0_initial.f_state) →\n  (h4 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (4294967295 : Int)))))) →\n  (h5 : x0_block = x0_initial.f_block) →\n  (h6 : ((Makoto.Seq.len x0_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h7 : t0_0 = x0_initial.f_bytes) →\n  (h8 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h9 : t1_0 = (t0_0 % (64 : Int))) →\n  (h10 : ((0 : Int) ≤ t1_0) ∧ (t1_0 ≤ (18446744073709551615 : Int))) →\n  (h11 : x0_used = t1_0) →\n  (h12 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h13 : x0_i = (0 : Int)) →\n  (h14 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h15 : ((Makoto.Seq.len x1_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_state w0)) ∧ ((Makoto.Seq.get x1_state w0) ≤ (4294967295 : Int)))))) →\n  (h16 : ((Makoto.Seq.len x1_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_block w0)) ∧ ((Makoto.Seq.get x1_block w0) ≤ (255 : Int)))))) →\n  (h17 : ((0 : Int) ≤ x1_used) ∧ (x1_used ≤ (18446744073709551615 : Int))) →\n  (h18 : ((0 : Int) ≤ x1_i) ∧ (x1_i ≤ (18446744073709551615 : Int))) →\n  (h19 : (x1_i ≤ (Makoto.Seq.len x0_items)) ∧ (x1_used < (64 : Int))) →\n  (h20 : x1_used = ((x0_initial.f_bytes + x1_i) % (64 : Int))) →\n  (h21 : ({ f_state := x1_state, f_block := x1_block, f_bytes := x0_initial.f_bytes } : MakotoPkg.m_ring.T_Queue) = (MakotoPkg.m_ring.sf_feed x0_initial x0_items x1_i)) →\n  (h22 : t2_0 = (Makoto.Seq.len x0_items)) →\n  (h23 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h24 : t3_0 = (decide (x1_i < t2_0))) →\n  (h25 : t3_0 = true) →\n  (h26 : t4_0 = x1_used) →\n  (h27 : ((0 : Int) ≤ t4_0) ∧ (t4_0 ≤ (18446744073709551615 : Int))) →\n  (h28 : t4_0 < (Makoto.Seq.len x1_block)) →\n  (h29 : t5_0 = x1_i) →\n  (h30 : ((0 : Int) ≤ t5_0) ∧ (t5_0 ≤ (18446744073709551615 : Int))) →\n  (h31 : t5_0 < (Makoto.Seq.len x0_items)) →\n  (h32 : t6_0 = (Makoto.Seq.get x0_items t5_0)) →\n  (h33 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (255 : Int))) →\n  (h34 : x2_block = (Makoto.Seq.update x1_block t4_0 t6_0)) →\n  (h35 : ((Makoto.Seq.len x2_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_block w0)) ∧ ((Makoto.Seq.get x2_block w0) ≤ (255 : Int)))))) →\n  (h36 : t7_0 = x1_used) →\n  (h37 : ((0 : Int) ≤ t7_0) ∧ (t7_0 ≤ (18446744073709551615 : Int))) →\n  (h38 : t8_0 = (t7_0 + (1 : Int))) →\n  (h39 : ((0 : Int) ≤ t8_0) ∧ (t8_0 ≤ (18446744073709551615 : Int))) →\n  (h40 : x2_used = t8_0) →\n  (h41 : ((0 : Int) ≤ x2_used) ∧ (x2_used ≤ (18446744073709551615 : Int))) →\n  (h42 : t9_0 = (decide (x2_used = (64 : Int)))) →\n  (h43 : (t9_0 = true) ∨ (t9_0 = false)) →\n  (h44 : (t9_0 = true) → (((Makoto.Seq.len cw18_0) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get cw18_0 w0)) ∧ ((Makoto.Seq.get cw18_0 w0) ≤ (4294967295 : Int))))))) →\n  (h45 : (t9_0 = true) → ((Makoto.Seq.len cw18_0) = (Makoto.Seq.len x1_state))) →\n  (h46 : (t9_0 = true) → (cw18_0 = (MakotoPkg.m_ring.sf_apply x1_state x2_block))) →\n  (h47 : (t9_0 = true) → (x2_state = cw18_0)) →\n  (h48 : (t9_0 = true) → (x3_used = (0 : Int))) →\n  (h49 : (t9_0 = true) → (((0 : Int) ≤ x3_used) ∧ (x3_used ≤ (18446744073709551615 : Int)))) →\n  (h50 : (t9_0 = true) → (x3_state = x2_state)) →\n  (h51 : (t9_0 = false) → (x3_state = x1_state)) →\n  (h52 : (t9_0 = true) → (x4_used = x3_used)) →\n  (h53 : (t9_0 = false) → (x4_used = x2_used)) →\n  (h54 : t10_0 = x1_i) →\n  (h55 : ((0 : Int) ≤ t10_0) ∧ (t10_0 ≤ (18446744073709551615 : Int))) →\n  (h56 : t11_0 = (t10_0 + (1 : Int))) →\n  (h57 : ((0 : Int) ≤ t11_0) ∧ (t11_0 ≤ (18446744073709551615 : Int))) →\n  (h58 : x2_i = t11_0) →\n  (h59 : ((0 : Int) ≤ x2_i) ∧ (x2_i ≤ (18446744073709551615 : Int))) →\n  (h60 : (x2_i ≤ (Makoto.Seq.len x0_items)) ∧ (x4_used < (64 : Int))) →\n  (h61 : x4_used = ((x0_initial.f_bytes + x2_i) % (64 : Int))) →\n  ({ f_state := x3_state, f_block := x2_block, f_bytes := x0_initial.f_bytes } : MakotoPkg.m_ring.T_Queue) = (MakotoPkg.m_ring.sf_feed x0_initial x0_items x2_i)'
+batch_more='∀ (x0_initial : MakotoPkg.m_batching.T_Staged) (x0_items : List Int) (x0_length : Int) (t0_0 : Int) (t1_0 : Bool) (x0_state : List Int) (x0_block : List Int) (t2_0 : Int) (t3_0 : Int) (x0_used : Int) (x0_i : Int) (x1_state : List Int) (x1_block : List Int) (x1_used : Int) (x1_i : Int) (t4_0 : Bool) (t5_0 : Int) (t6_0 : Int) (t7_0 : Int) (x2_block : List Int) (t8_0 : Int) (t9_0 : Int) (x2_used : Int) (t10_0 : Bool) (cw21_0 : List Int) (x2_state : List Int) (x3_used : Int) (x3_state : List Int) (x4_used : Int) (t11_0 : Int) (t12_0 : Int) (x2_i : Int),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x0_initial.f_low) ∧ (x0_initial.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_initial.f_high) ∧ (x0_initial.f_high ≤ (18446744073709551615 : Int)))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : ((0 : Int) ≤ x0_length) ∧ (x0_length ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (Makoto.Seq.len x0_items)) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_length > t0_0))) →\n  (h7 : t1_0 = false) →\n  (h8 : x0_state = x0_initial.f_state) →\n  (h9 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (18446744073709551615 : Int)))))) →\n  (h10 : x0_block = x0_initial.f_block) →\n  (h11 : ((Makoto.Seq.len x0_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h12 : t2_0 = x0_initial.f_low) →\n  (h13 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h14 : t3_0 = (t2_0 % (128 : Int))) →\n  (h15 : ((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : x0_used = t3_0) →\n  (h17 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h18 : x0_i = (0 : Int)) →\n  (h19 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h20 : ((Makoto.Seq.len x1_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_state w0)) ∧ ((Makoto.Seq.get x1_state w0) ≤ (18446744073709551615 : Int)))))) →\n  (h21 : ((Makoto.Seq.len x1_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_block w0)) ∧ ((Makoto.Seq.get x1_block w0) ≤ (255 : Int)))))) →\n  (h22 : ((0 : Int) ≤ x1_used) ∧ (x1_used ≤ (18446744073709551615 : Int))) →\n  (h23 : ((0 : Int) ≤ x1_i) ∧ (x1_i ≤ (18446744073709551615 : Int))) →\n  (h24 : (x1_i ≤ x0_length) ∧ (x1_used < (128 : Int))) →\n  (h25 : x1_used = ((x0_initial.f_low + x1_i) % (128 : Int))) →\n  (h26 : ({ f_algorithm := x0_initial.f_algorithm, f_state := x1_state, f_block := x1_block, f_low := x0_initial.f_low, f_high := x0_initial.f_high } : MakotoPkg.m_batching.T_Staged) = (MakotoPkg.m_batching.sf_feed x0_initial x0_items x1_i)) →\n  (h27 : t4_0 = (decide (x1_i < x0_length))) →\n  (h28 : t4_0 = true) →\n  (h29 : t5_0 = x1_used) →\n  (h30 : ((0 : Int) ≤ t5_0) ∧ (t5_0 ≤ (18446744073709551615 : Int))) →\n  (h31 : t5_0 < (Makoto.Seq.len x1_block)) →\n  (h32 : t6_0 = x1_i) →\n  (h33 : ((0 : Int) ≤ t6_0) ∧ (t6_0 ≤ (18446744073709551615 : Int))) →\n  (h34 : t6_0 < (Makoto.Seq.len x0_items)) →\n  (h35 : t7_0 = (Makoto.Seq.get x0_items t6_0)) →\n  (h36 : ((0 : Int) ≤ t7_0) ∧ (t7_0 ≤ (255 : Int))) →\n  (h37 : x2_block = (Makoto.Seq.update x1_block t5_0 t7_0)) →\n  (h38 : ((Makoto.Seq.len x2_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_block w0)) ∧ ((Makoto.Seq.get x2_block w0) ≤ (255 : Int)))))) →\n  (h39 : t8_0 = x1_used) →\n  (h40 : ((0 : Int) ≤ t8_0) ∧ (t8_0 ≤ (18446744073709551615 : Int))) →\n  (h41 : t9_0 = (t8_0 + (1 : Int))) →\n  (h42 : ((0 : Int) ≤ t9_0) ∧ (t9_0 ≤ (18446744073709551615 : Int))) →\n  (h43 : x2_used = t9_0) →\n  (h44 : ((0 : Int) ≤ x2_used) ∧ (x2_used ≤ (18446744073709551615 : Int))) →\n  (h45 : t10_0 = (decide (x2_used = (128 : Int)))) →\n  (h46 : (t10_0 = true) ∨ (t10_0 = false)) →\n  (h47 : (t10_0 = true) → (((Makoto.Seq.len cw21_0) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get cw21_0 w0)) ∧ ((Makoto.Seq.get cw21_0 w0) ≤ (18446744073709551615 : Int))))))) →\n  (h48 : (t10_0 = true) → ((Makoto.Seq.len cw21_0) = (Makoto.Seq.len x1_state))) →\n  (h49 : (t10_0 = true) → (cw21_0 = (MakotoPkg.m_batching.sf_apply x1_state x2_block))) →\n  (h50 : (t10_0 = true) → (x2_state = cw21_0)) →\n  (h51 : (t10_0 = true) → (x3_used = (0 : Int))) →\n  (h52 : (t10_0 = true) → (((0 : Int) ≤ x3_used) ∧ (x3_used ≤ (18446744073709551615 : Int)))) →\n  (h53 : (t10_0 = true) → (x3_state = x2_state)) →\n  (h54 : (t10_0 = false) → (x3_state = x1_state)) →\n  (h55 : (t10_0 = true) → (x4_used = x3_used)) →\n  (h56 : (t10_0 = false) → (x4_used = x2_used)) →\n  (h57 : t11_0 = x1_i) →\n  (h58 : ((0 : Int) ≤ t11_0) ∧ (t11_0 ≤ (18446744073709551615 : Int))) →\n  (h59 : t12_0 = (t11_0 + (1 : Int))) →\n  (h60 : ((0 : Int) ≤ t12_0) ∧ (t12_0 ≤ (18446744073709551615 : Int))) →\n  (h61 : x2_i = t12_0) →\n  (h62 : ((0 : Int) ≤ x2_i) ∧ (x2_i ≤ (18446744073709551615 : Int))) →\n  (h63 : (x2_i ≤ x0_length) ∧ (x4_used < (128 : Int))) →\n  (h64 : x4_used = ((x0_initial.f_low + x2_i) % (128 : Int))) →\n  ({ f_algorithm := x0_initial.f_algorithm, f_state := x3_state, f_block := x2_block, f_low := x0_initial.f_low, f_high := x0_initial.f_high } : MakotoPkg.m_batching.T_Staged) = (MakotoPkg.m_batching.sf_feed x0_initial x0_items x2_i)'
+
+definitions=$batch_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v75"
+relation "$batch_start" recursive '[[1]]'
+test_archive prior-batch-state 1
+mode="archive-replay-v76"
+test_archive batch-state 0
+for source in "$batch_wide" "$batch_next" "$batch_more"; do
+    relation "$source" recursive '[[1]]'
+    test_archive batch-transition 0
+done
+for w in '[[0]]' '[[1,0]]' '[[1],[1]]' '[[-1]]'; do
+    relation "$batch_more" recursive "$w"
+    test_archive invalid-transition-weight 1
+done
+batch_change() {
+    modified=$(printf '%s' "$1" | sed "$2")
+    [ "$modified" != "$1" ]
+    relation "$modified" recursive '[[1]]'
+    test_archive changed-state-fold 1
+}
+for edit in 's/x0_i = (0 : Int)/x0_i = (1 : Int)/' 's/x0_state = x0_initial.f_state/x0_state = x0_initial.f_block/' \
+    's/f_block := x0_block/f_block := x0_state/'; do
+    batch_change "$batch_start" "$edit"
+    batch_change "$batch_wide" "$edit"
+done
+for edit in 's/sf_apply x1_state x2_block/sf_apply x1_state x1_block/' \
+    's/sf_apply x1_state x2_block/sf_feed x0_initial x0_items x1_i/' \
+    's/x0_items x2_i/x0_items x1_i/'; do
+    batch_change "$batch_next" "$edit"
+    batch_change "$batch_more" "$edit"
+done
+# The decision is redundant. The separate index check is the premise
+# that establishes room for the read, even if the decision is weaker.
+for source in "$batch_next" "$batch_more"; do
+    modified=$(printf '%s' "$source" | sed 's/x1_i < /x1_i ≤ /g')
+    [ "$modified" != "$source" ]
+    relation "$modified" recursive '[[1]]'
+    test_archive explicit-index-bound 0
+    batch_change "$modified" 's/_0 < (Makoto.Seq.len x0_items)/_0 ≤ (Makoto.Seq.len x0_items)/g'
+done
+batch_change "$batch_next" 's/x1_block t4_0 t6_0/x1_block t4_0 t4_0/'
+batch_change "$batch_more" 's/f_high := x0_initial.f_high/f_high := x0_initial.f_low/'
+for edit in 's/64 : Int/65 : Int/g' 's/128 : Int/129 : Int/g' 's/f_block : List Int/f_block : Int/g'; do
+    definitions=$(printf '%s' "$batch_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$batch_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    case "$edit" in
+        *128*) relation "$batch_more" recursive '[[1]]' ;;
+        *) relation "$batch_next" recursive '[[1]]' ;;
+    esac
+    test_archive wrong-batch-structure 1
+done
+echo 'Opaque callback, initial state, bounds and next-state controls passed.'
+
+# End-of-input state with either three or five projected fields.
+fold_defs='namespace MakotoPkg
+
+structure m_ring.T_Queue where
+  f_state : List Int
+  f_block : List Int
+  f_bytes : Int
+deriving DecidableEq
+
+inductive m_batching.T_Mode where
+  | v_Default | v_Other | v_Other_224 | v_Other_256
+deriving DecidableEq
+
+structure m_batching.T_Staged where
+  f_algorithm : MakotoPkg.m_batching.T_Mode
+  f_state : List Int
+  f_block : List Int
+  f_low : Int
+  f_high : Int
+deriving DecidableEq
+
+def m_ring.sf_apply (x0_seed : List Int) (x0_block : List Int) : List Int :=
+  x0_seed
+
+def m_ring.sf_feed (x0_origin : MakotoPkg.m_ring.T_Queue) (x0_input : List Int) (x0_n : Int) : MakotoPkg.m_ring.T_Queue :=
+  @dite MakotoPkg.m_ring.T_Queue ((((((Makoto.Seq.len x0_origin.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_state w0)) ∧ ((Makoto.Seq.get x0_origin.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x0_origin.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_block w0)) ∧ ((Makoto.Seq.get x0_origin.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_origin.f_bytes) ∧ (x0_origin.f_bytes ≤ (18446744073709551615 : Int))))) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_input)) → (((0 : Int) ≤ (Makoto.Seq.get x0_input w0)) ∧ ((Makoto.Seq.get x0_input w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (Makoto.Seq.len x0_input)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then x0_origin else (let b3_prev : MakotoPkg.m_ring.T_Queue := MakotoPkg.m_ring.sf_feed x0_origin x0_input (x0_n - (1 : Int)); let b4_used : Int := ((x0_origin.f_bytes + x0_n) - (1 : Int)) % (64 : Int); let b5_block : List Int := Makoto.Seq.update b3_prev.f_block b4_used (Makoto.Seq.get x0_input (x0_n - (1 : Int))); let b6_state : List Int := if c2 : b4_used = (63 : Int) then (MakotoPkg.m_ring.sf_apply b3_prev.f_state b5_block) else b3_prev.f_state; ({ f_state := b6_state, f_block := b5_block, f_bytes := x0_origin.f_bytes } : MakotoPkg.m_ring.T_Queue))) (fun g0 => ({ f_state := ([] : List Int), f_block := ([] : List Int), f_bytes := (0 : Int) } : MakotoPkg.m_ring.T_Queue))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_batching.sf_apply (x0_seed : List Int) (x0_block : List Int) : List Int :=
+  x0_seed
+
+def m_batching.sf_feed (x0_origin : MakotoPkg.m_batching.T_Staged) (x0_input : List Int) (x0_n : Int) : MakotoPkg.m_batching.T_Staged :=
+  @dite MakotoPkg.m_batching.T_Staged ((((((Makoto.Seq.len x0_origin.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_state w0)) ∧ ((Makoto.Seq.get x0_origin.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x0_origin.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_origin.f_block w0)) ∧ ((Makoto.Seq.get x0_origin.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x0_origin.f_low) ∧ (x0_origin.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_origin.f_high) ∧ (x0_origin.f_high ≤ (18446744073709551615 : Int)))))) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_input)) → (((0 : Int) ≤ (Makoto.Seq.get x0_input w0)) ∧ ((Makoto.Seq.get x0_input w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (Makoto.Seq.len x0_input)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then x0_origin else (let b3_prev : MakotoPkg.m_batching.T_Staged := MakotoPkg.m_batching.sf_feed x0_origin x0_input (x0_n - (1 : Int)); let b4_used : Int := ((x0_origin.f_low + x0_n) - (1 : Int)) % (128 : Int); let b5_block : List Int := Makoto.Seq.update b3_prev.f_block b4_used (Makoto.Seq.get x0_input (x0_n - (1 : Int))); let b6_state : List Int := if c2 : b4_used = (127 : Int) then (MakotoPkg.m_batching.sf_apply b3_prev.f_state b5_block) else b3_prev.f_state; ({ f_algorithm := x0_origin.f_algorithm, f_state := b6_state, f_block := b5_block, f_low := x0_origin.f_low, f_high := x0_origin.f_high } : MakotoPkg.m_batching.T_Staged))) (fun g0 => ({ f_algorithm := MakotoPkg.m_batching.T_Mode.v_Default, f_state := ([] : List Int), f_block := ([] : List Int), f_low := (0 : Int), f_high := (0 : Int) } : MakotoPkg.m_batching.T_Staged))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_batching.sf_take (x0_origin : MakotoPkg.m_batching.T_Staged) (x0_input : List Int) (x0_n : Int) : MakotoPkg.m_batching.T_Staged :=
+  ({ f_algorithm := x0_origin.f_algorithm, f_state := (MakotoPkg.m_batching.sf_feed x0_origin x0_input x0_n).f_state, f_block := (MakotoPkg.m_batching.sf_feed x0_origin x0_input x0_n).f_block, f_low := (x0_origin.f_low + (x0_n % (18446744073709551616 : Int))) % (18446744073709551616 : Int), f_high := if ((x0_origin.f_low + (x0_n % (18446744073709551616 : Int))) % (18446744073709551616 : Int)) < x0_origin.f_low then ((x0_origin.f_high + (1 : Int)) % (18446744073709551616 : Int)) else x0_origin.f_high } : MakotoPkg.m_batching.T_Staged)
+
+def m_ring.sf_add (x0_origin : MakotoPkg.m_ring.T_Queue) (x0_input : List Int) : MakotoPkg.m_ring.T_Queue :=
+  ({ f_state := (MakotoPkg.m_ring.sf_feed x0_origin x0_input (Makoto.Seq.len x0_input)).f_state, f_block := (MakotoPkg.m_ring.sf_feed x0_origin x0_input (Makoto.Seq.len x0_input)).f_block, f_bytes := (x0_origin.f_bytes + ((Makoto.Seq.len x0_input) % (18446744073709551616 : Int))) % (18446744073709551616 : Int) } : MakotoPkg.m_ring.T_Queue)
+
+end MakotoPkg
+'
+fold_full='∀ (x0_initial : MakotoPkg.m_ring.T_Queue) (x0_items : List Int) (x0_state : List Int) (x0_block : List Int) (t0_0 : Int) (t1_0 : Int) (x0_used : Int) (x0_i : Int) (x1_state : List Int) (x1_block : List Int) (x1_used : Int) (x1_i : Int) (t2_0 : Int) (t3_0 : Bool) (x1_ctx : MakotoPkg.m_ring.T_Queue) (x2_ctx : MakotoPkg.m_ring.T_Queue) (t12_0 : Int) (t13_0 : Int) (t14_0 : Int) (t15_0 : Int) (x3_ctx : MakotoPkg.m_ring.T_Queue),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_initial.f_bytes) ∧ (x0_initial.f_bytes ≤ (18446744073709551615 : Int))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : x0_state = x0_initial.f_state) →\n  (h4 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (4294967295 : Int)))))) →\n  (h5 : x0_block = x0_initial.f_block) →\n  (h6 : ((Makoto.Seq.len x0_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h7 : t0_0 = x0_initial.f_bytes) →\n  (h8 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h9 : t1_0 = (t0_0 % (64 : Int))) →\n  (h10 : ((0 : Int) ≤ t1_0) ∧ (t1_0 ≤ (18446744073709551615 : Int))) →\n  (h11 : x0_used = t1_0) →\n  (h12 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h13 : x0_i = (0 : Int)) →\n  (h14 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h15 : ((Makoto.Seq.len x1_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_state w0)) ∧ ((Makoto.Seq.get x1_state w0) ≤ (4294967295 : Int)))))) →\n  (h16 : ((Makoto.Seq.len x1_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_block w0)) ∧ ((Makoto.Seq.get x1_block w0) ≤ (255 : Int)))))) →\n  (h17 : ((0 : Int) ≤ x1_used) ∧ (x1_used ≤ (18446744073709551615 : Int))) →\n  (h18 : ((0 : Int) ≤ x1_i) ∧ (x1_i ≤ (18446744073709551615 : Int))) →\n  (h19 : (x1_i ≤ (Makoto.Seq.len x0_items)) ∧ (x1_used < (64 : Int))) →\n  (h20 : x1_used = ((x0_initial.f_bytes + x1_i) % (64 : Int))) →\n  (h21 : ({ f_state := x1_state, f_block := x1_block, f_bytes := x0_initial.f_bytes } : MakotoPkg.m_ring.T_Queue) = (MakotoPkg.m_ring.sf_feed x0_initial x0_items x1_i)) →\n  (h22 : t2_0 = (Makoto.Seq.len x0_items)) →\n  (h23 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h24 : t3_0 = (decide (x1_i < t2_0))) →\n  (h25 : t3_0 = false) →\n  (h26 : x1_ctx = ({ x0_initial with f_state := x1_state })) →\n  (h27 : (((Makoto.Seq.len x1_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_ctx.f_state w0)) ∧ ((Makoto.Seq.get x1_ctx.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x1_ctx.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_ctx.f_block w0)) ∧ ((Makoto.Seq.get x1_ctx.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x1_ctx.f_bytes) ∧ (x1_ctx.f_bytes ≤ (18446744073709551615 : Int))))) →\n  (h28 : x2_ctx = ({ x1_ctx with f_block := x1_block })) →\n  (h29 : (((Makoto.Seq.len x2_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_ctx.f_state w0)) ∧ ((Makoto.Seq.get x2_ctx.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x2_ctx.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_ctx.f_block w0)) ∧ ((Makoto.Seq.get x2_ctx.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x2_ctx.f_bytes) ∧ (x2_ctx.f_bytes ≤ (18446744073709551615 : Int))))) →\n  (h30 : t12_0 = x2_ctx.f_bytes) →\n  (h31 : ((0 : Int) ≤ t12_0) ∧ (t12_0 ≤ (18446744073709551615 : Int))) →\n  (h32 : t13_0 = (Makoto.Seq.len x0_items)) →\n  (h33 : ((0 : Int) ≤ t13_0) ∧ (t13_0 ≤ (18446744073709551615 : Int))) →\n  (h34 : t14_0 = t13_0) →\n  (h35 : ((0 : Int) ≤ t14_0) ∧ (t14_0 ≤ (18446744073709551615 : Int))) →\n  (h36 : t15_0 = ((t12_0 + t14_0) % (18446744073709551616 : Int))) →\n  (h37 : ((0 : Int) ≤ t15_0) ∧ (t15_0 ≤ (18446744073709551615 : Int))) →\n  (h38 : x3_ctx = ({ x2_ctx with f_bytes := t15_0 })) →\n  (h39 : (((Makoto.Seq.len x3_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x3_ctx.f_state w0)) ∧ ((Makoto.Seq.get x3_ctx.f_state w0) ≤ (4294967295 : Int)))))) ∧ ((((Makoto.Seq.len x3_ctx.f_block) = (64 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (64 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x3_ctx.f_block w0)) ∧ ((Makoto.Seq.get x3_ctx.f_block w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x3_ctx.f_bytes) ∧ (x3_ctx.f_bytes ≤ (18446744073709551615 : Int))))) →\n  x3_ctx = (MakotoPkg.m_ring.sf_add x0_initial x0_items)'
+fold_part='∀ (x0_initial : MakotoPkg.m_batching.T_Staged) (x0_items : List Int) (x0_length : Int) (t0_0 : Int) (t1_0 : Bool) (x0_state : List Int) (x0_block : List Int) (t2_0 : Int) (t3_0 : Int) (x0_used : Int) (x0_i : Int) (x1_state : List Int) (x1_block : List Int) (x1_used : Int) (x1_i : Int) (t4_0 : Bool) (x1_ctx : MakotoPkg.m_batching.T_Staged) (x2_ctx : MakotoPkg.m_batching.T_Staged) (t13_0 : Int) (t14_0 : Int) (x0_next : Int) (t15_0 : Int) (t16_0 : Bool) (t17_0 : Int) (t18_0 : Int) (x3_ctx : MakotoPkg.m_batching.T_Staged) (x4_ctx : MakotoPkg.m_batching.T_Staged) (x5_ctx : MakotoPkg.m_batching.T_Staged),\n  (h1 : (((Makoto.Seq.len x0_initial.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_state w0)) ∧ ((Makoto.Seq.get x0_initial.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x0_initial.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_initial.f_block w0)) ∧ ((Makoto.Seq.get x0_initial.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x0_initial.f_low) ∧ (x0_initial.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x0_initial.f_high) ∧ (x0_initial.f_high ≤ (18446744073709551615 : Int)))))) →\n  (h2 : ((0 : Int) ≤ (Makoto.Seq.len x0_items)) ∧ (((Makoto.Seq.len x0_items) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_items)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (255 : Int))))))) →\n  (h3 : ((0 : Int) ≤ x0_length) ∧ (x0_length ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (Makoto.Seq.len x0_items)) →\n  (h5 : ((0 : Int) ≤ t0_0) ∧ (t0_0 ≤ (18446744073709551615 : Int))) →\n  (h6 : t1_0 = (decide (x0_length > t0_0))) →\n  (h7 : t1_0 = false) →\n  (h8 : x0_state = x0_initial.f_state) →\n  (h9 : ((Makoto.Seq.len x0_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_state w0)) ∧ ((Makoto.Seq.get x0_state w0) ≤ (18446744073709551615 : Int)))))) →\n  (h10 : x0_block = x0_initial.f_block) →\n  (h11 : ((Makoto.Seq.len x0_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_block w0)) ∧ ((Makoto.Seq.get x0_block w0) ≤ (255 : Int)))))) →\n  (h12 : t2_0 = x0_initial.f_low) →\n  (h13 : ((0 : Int) ≤ t2_0) ∧ (t2_0 ≤ (18446744073709551615 : Int))) →\n  (h14 : t3_0 = (t2_0 % (128 : Int))) →\n  (h15 : ((0 : Int) ≤ t3_0) ∧ (t3_0 ≤ (18446744073709551615 : Int))) →\n  (h16 : x0_used = t3_0) →\n  (h17 : ((0 : Int) ≤ x0_used) ∧ (x0_used ≤ (18446744073709551615 : Int))) →\n  (h18 : x0_i = (0 : Int)) →\n  (h19 : ((0 : Int) ≤ x0_i) ∧ (x0_i ≤ (18446744073709551615 : Int))) →\n  (h20 : ((Makoto.Seq.len x1_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_state w0)) ∧ ((Makoto.Seq.get x1_state w0) ≤ (18446744073709551615 : Int)))))) →\n  (h21 : ((Makoto.Seq.len x1_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_block w0)) ∧ ((Makoto.Seq.get x1_block w0) ≤ (255 : Int)))))) →\n  (h22 : ((0 : Int) ≤ x1_used) ∧ (x1_used ≤ (18446744073709551615 : Int))) →\n  (h23 : ((0 : Int) ≤ x1_i) ∧ (x1_i ≤ (18446744073709551615 : Int))) →\n  (h24 : (x1_i ≤ x0_length) ∧ (x1_used < (128 : Int))) →\n  (h25 : x1_used = ((x0_initial.f_low + x1_i) % (128 : Int))) →\n  (h26 : ({ f_algorithm := x0_initial.f_algorithm, f_state := x1_state, f_block := x1_block, f_low := x0_initial.f_low, f_high := x0_initial.f_high } : MakotoPkg.m_batching.T_Staged) = (MakotoPkg.m_batching.sf_feed x0_initial x0_items x1_i)) →\n  (h27 : t4_0 = (decide (x1_i < x0_length))) →\n  (h28 : t4_0 = false) →\n  (h29 : x1_ctx = ({ x0_initial with f_state := x1_state })) →\n  (h30 : (((Makoto.Seq.len x1_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_ctx.f_state w0)) ∧ ((Makoto.Seq.get x1_ctx.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x1_ctx.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_ctx.f_block w0)) ∧ ((Makoto.Seq.get x1_ctx.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x1_ctx.f_low) ∧ (x1_ctx.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x1_ctx.f_high) ∧ (x1_ctx.f_high ≤ (18446744073709551615 : Int)))))) →\n  (h31 : x2_ctx = ({ x1_ctx with f_block := x1_block })) →\n  (h32 : (((Makoto.Seq.len x2_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_ctx.f_state w0)) ∧ ((Makoto.Seq.get x2_ctx.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x2_ctx.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x2_ctx.f_block w0)) ∧ ((Makoto.Seq.get x2_ctx.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x2_ctx.f_low) ∧ (x2_ctx.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x2_ctx.f_high) ∧ (x2_ctx.f_high ≤ (18446744073709551615 : Int)))))) →\n  (h33 : t13_0 = x2_ctx.f_low) →\n  (h34 : ((0 : Int) ≤ t13_0) ∧ (t13_0 ≤ (18446744073709551615 : Int))) →\n  (h35 : t14_0 = x0_length) →\n  (h36 : ((0 : Int) ≤ t14_0) ∧ (t14_0 ≤ (18446744073709551615 : Int))) →\n  (h37 : x0_next = ((t13_0 + t14_0) % (18446744073709551616 : Int))) →\n  (h38 : ((0 : Int) ≤ x0_next) ∧ (x0_next ≤ (18446744073709551615 : Int))) →\n  (h39 : t15_0 = x2_ctx.f_low) →\n  (h40 : ((0 : Int) ≤ t15_0) ∧ (t15_0 ≤ (18446744073709551615 : Int))) →\n  (h41 : t16_0 = (decide (x0_next < t15_0))) →\n  (h42 : (t16_0 = true) ∨ (t16_0 = false)) →\n  (h43 : (t16_0 = true) → (t17_0 = x2_ctx.f_high)) →\n  (h44 : (t16_0 = true) → (((0 : Int) ≤ t17_0) ∧ (t17_0 ≤ (18446744073709551615 : Int)))) →\n  (h45 : (t16_0 = true) → (t18_0 = ((t17_0 + (1 : Int)) % (18446744073709551616 : Int)))) →\n  (h46 : (t16_0 = true) → (((0 : Int) ≤ t18_0) ∧ (t18_0 ≤ (18446744073709551615 : Int)))) →\n  (h47 : (t16_0 = true) → (x3_ctx = ({ x2_ctx with f_high := t18_0 }))) →\n  (h48 : (t16_0 = true) → ((((Makoto.Seq.len x3_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x3_ctx.f_state w0)) ∧ ((Makoto.Seq.get x3_ctx.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x3_ctx.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x3_ctx.f_block w0)) ∧ ((Makoto.Seq.get x3_ctx.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x3_ctx.f_low) ∧ (x3_ctx.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x3_ctx.f_high) ∧ (x3_ctx.f_high ≤ (18446744073709551615 : Int))))))) →\n  (h49 : (t16_0 = true) → (x4_ctx = x3_ctx)) →\n  (h50 : (t16_0 = false) → (x4_ctx = x2_ctx)) →\n  (h51 : x5_ctx = ({ x4_ctx with f_low := x0_next })) →\n  (h52 : (((Makoto.Seq.len x5_ctx.f_state) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x5_ctx.f_state w0)) ∧ ((Makoto.Seq.get x5_ctx.f_state w0) ≤ (18446744073709551615 : Int)))))) ∧ ((((Makoto.Seq.len x5_ctx.f_block) = (128 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (128 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x5_ctx.f_block w0)) ∧ ((Makoto.Seq.get x5_ctx.f_block w0) ≤ (255 : Int)))))) ∧ ((((0 : Int) ≤ x5_ctx.f_low) ∧ (x5_ctx.f_low ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ x5_ctx.f_high) ∧ (x5_ctx.f_high ≤ (18446744073709551615 : Int)))))) →\n  (true = true) → (x5_ctx = (MakotoPkg.m_batching.sf_take x0_initial x0_items x0_length))'
+
+definitions=$fold_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+fold_three='[[1],[1],[1]]'
+fold_five='[[1],[1],[1],[1],[1]]'
+mode="archive-replay-v76"
+relation "$fold_full" recursive "$fold_three"
+test_archive prior-fold-fields 1
+mode="archive-replay-v77"
+test_archive fold-three 0
+relation "$fold_part" recursive "$fold_five"
+test_archive fold-five 0
+relation "$fold_full" recursive "$fold_five"
+test_archive extra-fold-field 1
+relation "$fold_part" recursive "$fold_three"
+test_archive missing-fold-field 1
+for w in '[[0],[1],[1],[1],[1]]' '[[1],[0],[1],[1],[1]]' '[[1],[1],[0],[1],[1]]' \
+    '[[1],[1],[1],[0],[1]]' '[[1],[1],[1],[1],[0]]' '[[1],[1,0],[1],[1],[1]]'; do
+    relation "$fold_part" recursive "$w"
+    test_archive invalid-fold-field 1
+done
+fold_change() {
+    modified=$(printf '%s' "$1" | sed "$3")
+    [ "$modified" != "$1" ]
+    relation "$modified" recursive "$2"
+    test_archive changed-final-fold 1
+}
+for edit in 's/with f_block := x1_block/with f_block := x1_state/' 's/with f_state := x1_state/with f_state := x1_block/' \
+    's/sf_feed x0_initial x0_items x1_i/sf_feed x0_initial x1_state x1_i/'; do
+    fold_change "$fold_full" "$fold_three" "$edit"
+    fold_change "$fold_part" "$fold_five" "$edit"
+done
+fold_change "$fold_part" "$fold_five" 's/f_high := t18_0/f_low := t18_0/'
+fold_change "$fold_part" "$fold_five" 's/f_low := x0_next/f_low := x0_length/'
+fold_change "$fold_full" "$fold_three" 's/f_bytes := t15_0/f_bytes := x1_i/'
+fold_change "$fold_full" "$fold_three" 's/sf_add x0_initial x0_items/sf_add x0_initial x1_block/'
+definitions="$(printf '%s' "$fold_defs" | sed 's/f_high : Int/f_extra : Int/')
+"
+defs=$(printf '%s' "$definitions" | tagged definitions)
+relation "$fold_part" recursive "$fold_five"
+test_archive wrong-fold-record 1
+echo 'Record fold fields, transfer and carry controls passed.'
+
+# Original child formula with a single store and a guarded cursor.
+pack_defs='namespace MakotoPkg
+
+def m_store.sf_take (x0_items : List Int) (x0_pos : Int) : Int :=
+  ((Makoto.Seq.get x0_items (x0_pos / (4 : Int))) / (Makoto.pow2 (((3 : Int) - (x0_pos % (4 : Int))) * (8 : Int)))) % (256 : Int)
+
+def m_store.sf_put (x0_items : List Int) (x0_n : Int) : List Int :=
+  @dite (List Int) ((((Makoto.Seq.len x0_items) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_items w0)) ∧ ((Makoto.Seq.get x0_items w0) ≤ (4294967295 : Int)))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (32 : Int)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then (List.replicate (32 : Nat) (0 : Int)) else (Makoto.Seq.update (MakotoPkg.m_store.sf_put x0_items (x0_n - (1 : Int))) (x0_n - (1 : Int)) (MakotoPkg.m_store.sf_take x0_items (x0_n - (1 : Int))))) (fun g0 => ([] : List Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+pack_next='∀ (cw17_0 : List Int) (x3_input : List Int) (x1_buffer : List Int) (x1_i : Int) (t8_0 : Bool) (t9_0 : Int) (t10_0 : Int) (t11_0 : Int) (x0_shift : Int) (t12_0 : Int) (t13_0 : Int) (t14_0 : Int) (t15_0 : Int) (t16_0 : Int) (t17_0 : Int) (x2_result : List Int) (t18_0 : Int) (t19_0 : Int) (x2_i : Int),\n  (h1 : ((Makoto.Seq.len cw17_0) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get cw17_0 w0)) ∧ ((Makoto.Seq.get cw17_0 w0) ≤ (4294967295 : Int)))))) →\n  (h2 : x3_input = cw17_0) →\n  (h3 : ((0 : Int) ≤ x1_i) ∧ (x1_i ≤ (18446744073709551615 : Int))) →\n  (h4 : x1_buffer = (MakotoPkg.m_store.sf_put x3_input x1_i)) →\n  (h5 : t8_0 = (decide (x1_i < (32 : Int)))) →\n  (h6 : t8_0 = true) →\n  (h7 : t9_0 = (x1_i % (4 : Int))) →\n  (h8 : t10_0 = t9_0) →\n  (h9 : t11_0 = ((3 : Int) - t10_0)) →\n  (h10 : x0_shift = (t11_0 * (8 : Int))) →\n  (h11 : t12_0 = x1_i) →\n  (h12 : t13_0 = (x1_i / (4 : Int))) →\n  (h13 : t14_0 = t13_0) →\n  (h14 : t15_0 = (Makoto.Seq.get x3_input t14_0)) →\n  (h15 : t16_0 = (t15_0 / (Makoto.pow2 x0_shift))) →\n  (h16 : t17_0 = (t16_0 % (256 : Int))) →\n  (h17 : x2_result = (Makoto.Seq.update x1_buffer t12_0 t17_0)) →\n  (h18 : t18_0 = x1_i) →\n  (h19 : t19_0 = (t18_0 + (1 : Int))) →\n  (h20 : x2_i = t19_0) →\n  x2_result = (MakotoPkg.m_store.sf_put x3_input x2_i)'
+
+definitions=$pack_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v77"
+relation "$pack_next" recursive '[[1],[1]]'
+test_archive prior-pack-step 1
+mode="archive-replay-v78"
+test_archive pack-step 0
+for w in '[[1]]' '[[1],[1],[1]]' '[[0],[1]]' '[[1],[0]]' '[[1,0],[1]]'; do
+    relation "$pack_next" recursive "$w"
+    test_archive bad-pack-arm 1
+done
+for edit in 's/x1_i < (32 : Int)/x1_i ≤ (32 : Int)/' 's/x1_i % (4 : Int)/x1_i % (3 : Int)/' \
+    's/t9_0 = (x1_i/t9_0 = (x2_i/' 's/t12_0 = x1_i/t12_0 = x2_i/' \
+    's/x3_input t14_0/x1_buffer t14_0/' 's/t16_0 % (256 : Int)/t16_0 % (128 : Int)/' \
+    's/x1_buffer t12_0 t17_0/x1_buffer t14_0 t17_0/' 's/t18_0 + (1 : Int)/t18_0 + (2 : Int)/' \
+    's/sf_put x3_input x2_i/sf_put x1_buffer x2_i/'; do
+    modified=$(printf '%s' "$pack_next" | sed "$edit")
+    [ "$modified" != "$pack_next" ]
+    relation "$modified" recursive '[[1],[1]]'
+    test_archive wrong-packing-step 1
+done
+for edit in 's/(3 : Int) - (x0_pos/(2 : Int) - (x0_pos/' 's/(256 : Int)/(257 : Int)/g' 's/(32 : Int)/(33 : Int)/g'; do
+    definitions=$(printf '%s' "$pack_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$pack_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$pack_next" recursive '[[1],[1]]'
+    test_archive modified-pack-operation 1
+done
+echo 'Packing step, cursor, byte and declaration controls passed.'
+
+# A recursive row transition with one changed and seven copied slots.
+eight_defs='namespace MakotoPkg
+
+def m_row.sf_change (x0_start : List Int) (x0_extra : List Int) (x0_n : Int) : List Int :=
+  @dite (List Int) (((((Makoto.Seq.len x0_start) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_start w0)) ∧ ((Makoto.Seq.get x0_start w0) ≤ (255 : Int)))))) ∧ (((Makoto.Seq.len x0_extra) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_extra w0)) ∧ ((Makoto.Seq.get x0_extra w0) ≤ (255 : Int))))))) ∧ (((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (2 : Int)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_n = (0 : Int) then x0_start else (let b3_v : List Int := MakotoPkg.m_row.sf_change x0_start x0_extra (x0_n - (1 : Int)); let b4_a : Int := Makoto.Seq.get b3_v (0 : Int); let b5_b : Int := Makoto.Seq.get b3_v (1 : Int); let b6_c : Int := Makoto.Seq.get b3_v (2 : Int); let b7_d : Int := Makoto.Seq.get b3_v (3 : Int); let b8_e : Int := Makoto.Seq.get b3_v (4 : Int); let b9_f : Int := Makoto.Seq.get b3_v (5 : Int); let b10_g : Int := Makoto.Seq.get b3_v (6 : Int); let b11_h : Int := Makoto.Seq.get b3_v (7 : Int); let b12_delta : Int := Makoto.Seq.get x0_extra (x0_n - (1 : Int)); let b13_offset : Int := Makoto.Seq.get ([(2 : Int), (1 : Int)] : List Int) (x0_n - (1 : Int)); let b14_amount : Int := b12_delta + b13_offset; ([(b4_a + b14_amount) % (256 : Int), b5_b, b6_c, b7_d, b8_e, b9_f, b10_g, b11_h] : List Int))) (fun g0 => ([] : List Int))
+termination_by (x0_n + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+eight_next='∀ (x0_source : List Int) (x0_values : List Int) (x0_list : List Int) (t0_0 : Bool) (x1_a : Int) (x1_b : Int) (x1_c : Int) (x1_d : Int) (x1_e : Int) (x1_f : Int) (x1_g : Int) (x1_h : Int) (x1_pos : Int) (x2_a : Int) (x2_pos : Int) (t1_0 : Int) (t2_0 : Int) (t3_0 : Int) (t4_0 : Int) (t5_0 : Int) (t6_0 : Int),\n  (h1 : ((Makoto.Seq.len x0_source) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) →\n  (h2 : ((Makoto.Seq.len x0_values) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_values w0)) ∧ ((Makoto.Seq.get x0_values w0) ≤ (255 : Int)))))) →\n  (h3 : ((0 : Int) ≤ x1_pos) ∧ (x1_pos ≤ (18446744073709551615 : Int))) →\n  (h4 : ([x1_a, x1_b, x1_c, x1_d, x1_e, x1_f, x1_g, x1_h] : List Int) = (MakotoPkg.m_row.sf_change x0_source x0_values x1_pos)) →\n  (h5 : t0_0 = (decide (x1_pos < (2 : Int)))) →\n  (h6 : t0_0 = true) →\n  (h7 : t1_0 = x1_pos) →\n  (h8 : t2_0 = (Makoto.Seq.get x0_values t1_0)) →\n  (h9 : x0_list = ([(2 : Int), (1 : Int)] : List Int)) →\n  (h10 : t3_0 = (Makoto.Seq.get x0_list x1_pos)) →\n  (h11 : t4_0 = (t2_0 + t3_0)) →\n  (h12 : x2_a = ((x1_a + t4_0) % (256 : Int))) →\n  (h13 : t5_0 = x1_pos) →\n  (h14 : t6_0 = (t5_0 + (1 : Int))) →\n  (h15 : x2_pos = t6_0) →\n  ([x2_a, x1_b, x1_c, x1_d, x1_e, x1_f, x1_g, x1_h] : List Int) = (MakotoPkg.m_row.sf_change x0_source x0_values x2_pos)'
+
+definitions=$eight_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v78"
+relation "$eight_next" recursive '[[1]]'
+test_archive prior-row-transition 1
+mode="archive-replay-v79"
+test_archive row-transition 0
+for w in '[[0]]' '[[1,0]]' '[[1],[1]]'; do
+    relation "$eight_next" recursive "$w"
+    test_archive bad-row-weight 1
+done
+for edit in 's/x1_c, x1_d/x1_c, x1_b/' 's/sf_change x0_source x0_values x1_pos/sf_change x0_source x0_source x1_pos/' \
+    's/x1_pos < (2 : Int)/x1_pos ≤ (2 : Int)/' 's/t0_0 = true/t0_0 = false/' \
+    's/get x0_values t1_0/get x0_values x2_pos/' 's/t2_0 + t3_0/t3_0 + t2_0/' \
+    's/256/255/' 's/t5_0 + (1 : Int)/t5_0 + (2 : Int)/' 's/x2_a, x1_b/x1_a, x1_b/' \
+    's/sf_change x0_source x0_values x2_pos/sf_change x0_source x0_values x1_pos/'; do
+    modified=$(printf '%s' "$eight_next" | sed "$edit")
+    [ "$modified" != "$eight_next" ]
+    relation "$modified" recursive '[[1]]'
+    test_archive incorrect-row-step 1
+done
+for edit in 's/sf_change x0_start/sf_change x0_extra/' 's/x0_n - (1/x0_n - (2/' \
+    's/get b3_v (0 : Int)/get b3_v (1 : Int)/' 's/b10_g, b11_h/b11_h, b10_g/'; do
+    definitions=$(printf '%s' "$eight_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$eight_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$eight_next" recursive '[[1]]'
+    test_archive modified-row-definition 1
+done
+echo 'List transition, guarded predecessor and alias controls passed.'
+
+# Pointwise result with a length leaf and all eight element leaves.
+cells_defs='namespace MakotoPkg
+
+def m_small.sf_input (x0_data : List Int) (x0_count : Int) : List Int :=
+  x0_data
+
+def m_small.sf_side (x0_data : List Int) (x0_values : List Int) (x0_count : Int) : List Int :=
+  x0_values
+
+def m_small.sf_merge (x0_left : List Int) (x0_src : List Int) : List Int :=
+  ([((Makoto.Seq.get x0_left (0 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (0 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (1 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (1 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (2 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (2 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (3 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (3 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (4 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (4 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (5 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (5 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (6 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (6 : Int))) % (4294967296 : Int), ((Makoto.Seq.get x0_left (7 : Int)) + (Makoto.Seq.get (MakotoPkg.m_small.sf_side x0_left (MakotoPkg.m_small.sf_input x0_src (64 : Int)) (64 : Int)) (7 : Int))) % (4294967296 : Int)] : List Int)
+
+def m_large.sf_input (x0_data : List Int) (x0_count : Int) : List Int :=
+  x0_data
+
+def m_large.sf_side (x0_data : List Int) (x0_values : List Int) (x0_count : Int) : List Int :=
+  x0_values
+
+def m_large.sf_merge (x0_left : List Int) (x0_src : List Int) : List Int :=
+  ([((Makoto.Seq.get x0_left (0 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (0 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (1 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (1 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (2 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (2 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (3 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (3 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (4 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (4 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (5 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (5 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (6 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (6 : Int))) % (18446744073709551616 : Int), ((Makoto.Seq.get x0_left (7 : Int)) + (Makoto.Seq.get (MakotoPkg.m_large.sf_side x0_left (MakotoPkg.m_large.sf_input x0_src (80 : Int)) (80 : Int)) (7 : Int))) % (18446744073709551616 : Int)] : List Int)
+
+end MakotoPkg
+'
+cells_small='∀ (x0_seed : List Int) (x0_src : List Int) (x3_schedule : List Int) (x3_i : Int) (t25_0 : Bool) (x6_i : Int) (x1_a : Int) (x1_b : Int) (x1_c : Int) (x1_d : Int) (x1_e : Int) (x1_f : Int) (x1_g : Int) (x1_h : Int) (t58_0 : Bool) (t85_0 : Int) (t86_0 : Int) (t87_0 : Int) (t88_0 : Int) (x1_state : List Int) (t89_0 : Int) (t90_0 : Int) (t91_0 : Int) (t92_0 : Int) (x2_state : List Int) (t93_0 : Int) (t94_0 : Int) (t95_0 : Int) (t96_0 : Int) (x3_state : List Int) (t97_0 : Int) (t98_0 : Int) (t99_0 : Int) (t100_0 : Int) (x4_state : List Int) (t101_0 : Int) (t102_0 : Int) (t103_0 : Int) (t104_0 : Int) (x5_state : List Int) (t105_0 : Int) (t106_0 : Int) (t107_0 : Int) (t108_0 : Int) (x6_state : List Int) (t109_0 : Int) (t110_0 : Int) (t111_0 : Int) (t112_0 : Int) (x7_state : List Int) (t113_0 : Int) (t114_0 : Int) (t115_0 : Int) (t116_0 : Int) (x8_state : List Int),\n  (h1 : ((Makoto.Seq.len x0_seed) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_seed w0)) ∧ ((Makoto.Seq.get x0_seed w0) ≤ (4294967295 : Int)))))) →\n  (h2 : ((16 : Int) ≤ x3_i) ∧ (x3_i ≤ (64 : Int))) →\n  (h3 : x3_schedule = (MakotoPkg.m_small.sf_input x0_src x3_i)) →\n  (h4 : t25_0 = (decide (x3_i < (64 : Int)))) →\n  (h5 : t25_0 = false) →\n  (h6 : x6_i ≤ (64 : Int)) →\n  (h7 : ([x1_a, x1_b, x1_c, x1_d, x1_e, x1_f, x1_g, x1_h] : List Int) = (MakotoPkg.m_small.sf_side x0_seed x3_schedule x6_i)) →\n  (h8 : t58_0 = (decide (x6_i < (64 : Int)))) →\n  (h9 : t58_0 = false) →\n  (h10 : t85_0 = (0 : Int)) →\n  (h11 : t86_0 = (0 : Int)) →\n  (h12 : t87_0 = (Makoto.Seq.get x0_seed t86_0)) →\n  (h13 : t88_0 = ((t87_0 + x1_a) % (4294967296 : Int))) →\n  (h14 : x1_state = (Makoto.Seq.update x0_seed t85_0 t88_0)) →\n  (h15 : t89_0 = (1 : Int)) →\n  (h16 : t90_0 = (1 : Int)) →\n  (h17 : t91_0 = (Makoto.Seq.get x1_state t90_0)) →\n  (h18 : t92_0 = ((t91_0 + x1_b) % (4294967296 : Int))) →\n  (h19 : x2_state = (Makoto.Seq.update x1_state t89_0 t92_0)) →\n  (h20 : t93_0 = (2 : Int)) →\n  (h21 : t94_0 = (2 : Int)) →\n  (h22 : t95_0 = (Makoto.Seq.get x2_state t94_0)) →\n  (h23 : t96_0 = ((t95_0 + x1_c) % (4294967296 : Int))) →\n  (h24 : x3_state = (Makoto.Seq.update x2_state t93_0 t96_0)) →\n  (h25 : t97_0 = (3 : Int)) →\n  (h26 : t98_0 = (3 : Int)) →\n  (h27 : t99_0 = (Makoto.Seq.get x3_state t98_0)) →\n  (h28 : t100_0 = ((t99_0 + x1_d) % (4294967296 : Int))) →\n  (h29 : x4_state = (Makoto.Seq.update x3_state t97_0 t100_0)) →\n  (h30 : t101_0 = (4 : Int)) →\n  (h31 : t102_0 = (4 : Int)) →\n  (h32 : t103_0 = (Makoto.Seq.get x4_state t102_0)) →\n  (h33 : t104_0 = ((t103_0 + x1_e) % (4294967296 : Int))) →\n  (h34 : x5_state = (Makoto.Seq.update x4_state t101_0 t104_0)) →\n  (h35 : t105_0 = (5 : Int)) →\n  (h36 : t106_0 = (5 : Int)) →\n  (h37 : t107_0 = (Makoto.Seq.get x5_state t106_0)) →\n  (h38 : t108_0 = ((t107_0 + x1_f) % (4294967296 : Int))) →\n  (h39 : x6_state = (Makoto.Seq.update x5_state t105_0 t108_0)) →\n  (h40 : t109_0 = (6 : Int)) →\n  (h41 : t110_0 = (6 : Int)) →\n  (h42 : t111_0 = (Makoto.Seq.get x6_state t110_0)) →\n  (h43 : t112_0 = ((t111_0 + x1_g) % (4294967296 : Int))) →\n  (h44 : x7_state = (Makoto.Seq.update x6_state t109_0 t112_0)) →\n  (h45 : t113_0 = (7 : Int)) →\n  (h46 : t114_0 = (7 : Int)) →\n  (h47 : t115_0 = (Makoto.Seq.get x7_state t114_0)) →\n  (h48 : t116_0 = ((t115_0 + x1_h) % (4294967296 : Int))) →\n  (h49 : x8_state = (Makoto.Seq.update x7_state t113_0 t116_0)) →\n  x8_state = (MakotoPkg.m_small.sf_merge x0_seed x0_src)'
+cells_large='∀ (x0_seed : List Int) (x0_src : List Int) (x3_schedule : List Int) (x4_i : Int) (t13_0 : Bool) (x7_i : Int) (x1_a : Int) (x1_b : Int) (x1_c : Int) (x1_d : Int) (x1_e : Int) (x1_f : Int) (x1_g : Int) (x1_h : Int) (t46_0 : Bool) (t73_0 : Int) (t74_0 : Int) (t75_0 : Int) (t76_0 : Int) (x1_state : List Int) (t77_0 : Int) (t78_0 : Int) (t79_0 : Int) (t80_0 : Int) (x2_state : List Int) (t81_0 : Int) (t82_0 : Int) (t83_0 : Int) (t84_0 : Int) (x3_state : List Int) (t85_0 : Int) (t86_0 : Int) (t87_0 : Int) (t88_0 : Int) (x4_state : List Int) (t89_0 : Int) (t90_0 : Int) (t91_0 : Int) (t92_0 : Int) (x5_state : List Int) (t93_0 : Int) (t94_0 : Int) (t95_0 : Int) (t96_0 : Int) (x6_state : List Int) (t97_0 : Int) (t98_0 : Int) (t99_0 : Int) (t100_0 : Int) (x7_state : List Int) (t101_0 : Int) (t102_0 : Int) (t103_0 : Int) (t104_0 : Int) (x8_state : List Int),\n  (h1 : ((Makoto.Seq.len x0_seed) = (8 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (8 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_seed w0)) ∧ ((Makoto.Seq.get x0_seed w0) ≤ (18446744073709551615 : Int)))))) →\n  (h2 : ((16 : Int) ≤ x4_i) ∧ (x4_i ≤ (80 : Int))) →\n  (h3 : x3_schedule = (MakotoPkg.m_large.sf_input x0_src x4_i)) →\n  (h4 : t13_0 = (decide (x4_i < (80 : Int)))) →\n  (h5 : t13_0 = false) →\n  (h6 : x7_i ≤ (80 : Int)) →\n  (h7 : ([x1_a, x1_b, x1_c, x1_d, x1_e, x1_f, x1_g, x1_h] : List Int) = (MakotoPkg.m_large.sf_side x0_seed x3_schedule x7_i)) →\n  (h8 : t46_0 = (decide (x7_i < (80 : Int)))) →\n  (h9 : t46_0 = false) →\n  (h10 : t73_0 = (0 : Int)) →\n  (h11 : t74_0 = (0 : Int)) →\n  (h12 : t75_0 = (Makoto.Seq.get x0_seed t74_0)) →\n  (h13 : t76_0 = ((t75_0 + x1_a) % (18446744073709551616 : Int))) →\n  (h14 : x1_state = (Makoto.Seq.update x0_seed t73_0 t76_0)) →\n  (h15 : t77_0 = (1 : Int)) →\n  (h16 : t78_0 = (1 : Int)) →\n  (h17 : t79_0 = (Makoto.Seq.get x1_state t78_0)) →\n  (h18 : t80_0 = ((t79_0 + x1_b) % (18446744073709551616 : Int))) →\n  (h19 : x2_state = (Makoto.Seq.update x1_state t77_0 t80_0)) →\n  (h20 : t81_0 = (2 : Int)) →\n  (h21 : t82_0 = (2 : Int)) →\n  (h22 : t83_0 = (Makoto.Seq.get x2_state t82_0)) →\n  (h23 : t84_0 = ((t83_0 + x1_c) % (18446744073709551616 : Int))) →\n  (h24 : x3_state = (Makoto.Seq.update x2_state t81_0 t84_0)) →\n  (h25 : t85_0 = (3 : Int)) →\n  (h26 : t86_0 = (3 : Int)) →\n  (h27 : t87_0 = (Makoto.Seq.get x3_state t86_0)) →\n  (h28 : t88_0 = ((t87_0 + x1_d) % (18446744073709551616 : Int))) →\n  (h29 : x4_state = (Makoto.Seq.update x3_state t85_0 t88_0)) →\n  (h30 : t89_0 = (4 : Int)) →\n  (h31 : t90_0 = (4 : Int)) →\n  (h32 : t91_0 = (Makoto.Seq.get x4_state t90_0)) →\n  (h33 : t92_0 = ((t91_0 + x1_e) % (18446744073709551616 : Int))) →\n  (h34 : x5_state = (Makoto.Seq.update x4_state t89_0 t92_0)) →\n  (h35 : t93_0 = (5 : Int)) →\n  (h36 : t94_0 = (5 : Int)) →\n  (h37 : t95_0 = (Makoto.Seq.get x5_state t94_0)) →\n  (h38 : t96_0 = ((t95_0 + x1_f) % (18446744073709551616 : Int))) →\n  (h39 : x6_state = (Makoto.Seq.update x5_state t93_0 t96_0)) →\n  (h40 : t97_0 = (6 : Int)) →\n  (h41 : t98_0 = (6 : Int)) →\n  (h42 : t99_0 = (Makoto.Seq.get x6_state t98_0)) →\n  (h43 : t100_0 = ((t99_0 + x1_g) % (18446744073709551616 : Int))) →\n  (h44 : x7_state = (Makoto.Seq.update x6_state t97_0 t100_0)) →\n  (h45 : t101_0 = (7 : Int)) →\n  (h46 : t102_0 = (7 : Int)) →\n  (h47 : t103_0 = (Makoto.Seq.get x7_state t102_0)) →\n  (h48 : t104_0 = ((t103_0 + x1_h) % (18446744073709551616 : Int))) →\n  (h49 : x8_state = (Makoto.Seq.update x7_state t101_0 t104_0)) →\n  x8_state = (MakotoPkg.m_large.sf_merge x0_seed x0_src)'
+
+definitions=$cells_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+cells_all='[[1],[1],[1],[1],[1],[1],[1],[1],[1]]'
+mode="archive-replay-v79"
+relation "$cells_small" recursive "$cells_all"
+test_archive prior-pointwise 1
+mode="archive-replay-v80"
+test_archive pointwise-small 0
+relation "$cells_large" recursive "$cells_all"
+test_archive pointwise-large 0
+for w in '[[1],[1],[1],[1],[1],[1],[1],[1]]' '[[1],[1],[1],[1],[1],[1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1],[1],[1],[1],[1],[1,0]]'; do
+    relation "$cells_small" recursive "$w"
+    test_archive bad-pointwise-count 1
+done
+for n in 1 2 3 4 5 6 7 8 9; do
+    w=$(printf '%s' "$cells_all" | sed "s/1/0/$n")
+    relation "$cells_large" recursive "$w"
+    test_archive missing-pointwise-weight 1
+done
+for edit in 's/x1_b, x1_c/x1_c, x1_b/' 's/sf_side/sf_other/' \
+    's/Makoto.Seq.update x0_seed/Makoto.Seq.update x0_src/' \
+    's/Makoto.Seq.update x4_state/Makoto.Seq.update x3_state/' \
+    's/Makoto.Seq.update x7_state/Makoto.Seq.update x2_state/' \
+    's/x8_state = (MakotoPkg/x5_state = (MakotoPkg/' 's/sf_merge x0_seed x0_src/sf_merge x0_seed x0_seed/'; do
+    modified=$(printf '%s' "$cells_small" | sed "$edit")
+    [ "$modified" != "$cells_small" ]
+    relation "$modified" recursive "$cells_all"
+    test_archive changed-pointwise-operand 1
+done
+for edit in 's/sf_input x0_src/sf_input x0_left/' 's/) + (Makoto.Seq.get/) - (Makoto.Seq.get/' \
+    's/x0_left (5 : Int)/x0_left (6 : Int)/' 's/4294967296/4294967297/'; do
+    definitions=$(printf '%s' "$cells_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$cells_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$cells_small" recursive "$cells_all"
+    test_archive changed-pointwise-declaration 1
+done
+echo 'Length and eight pointwise list update controls passed.'
+
+# At termination both subranges span the requested output length.
+head_defs='namespace MakotoPkg
+
+structure m_head.T_Buffer where
+  f_state : List Int
+  f_block : List Int
+  f_bytes : Int
+deriving DecidableEq
+
+def m_head.sf_prior : MakotoPkg.m_head.T_Buffer :=
+  ({ f_state := ([(3 : Int), (4 : Int)] : List Int), f_block := ([(0 : Int), (0 : Int), (0 : Int)] : List Int), f_bytes := (0 : Int) } : MakotoPkg.m_head.T_Buffer)
+
+def m_head.sf_initial : MakotoPkg.m_head.T_Buffer :=
+  ({ f_state := ([(17 : Int), (27 : Int)] : List Int), f_block := List.replicate (3 : Nat) (0 : Int), f_bytes := (0 : Int) } : MakotoPkg.m_head.T_Buffer)
+
+def m_head.sf_absorb (x0_b : MakotoPkg.m_head.T_Buffer) (x0_s : List Int) : MakotoPkg.m_head.T_Buffer :=
+  x0_b
+
+def m_head.sf_out (x0_b : MakotoPkg.m_head.T_Buffer) : List Int :=
+  x0_b.f_state
+
+end MakotoPkg
+'
+head_done='∀ (x0_data : List Int) (cr0 : MakotoPkg.m_head.T_Buffer) (t0_0 : MakotoPkg.m_head.T_Buffer) (x0_ctx : MakotoPkg.m_head.T_Buffer) (t1_0 : List Int) (x1_ctx : MakotoPkg.m_head.T_Buffer) (cw4_0 : MakotoPkg.m_head.T_Buffer) (x2_ctx : MakotoPkg.m_head.T_Buffer) (cr5 : List Int) (t2_0 : List Int) (x0_full : List Int) (x1_out : List Int) (x1_i : Int) (t3_0 : Bool),\n  (h1 : cr0 = MakotoPkg.m_head.sf_prior) →\n  (h2 : t0_0 = cr0) →\n  (h3 : x0_ctx = t0_0) →\n  (h4 : t1_0 = ([(17 : Int), (27 : Int)] : List Int)) →\n  (h5 : x1_ctx = ({ x0_ctx with f_state := t1_0 })) →\n  (h6 : cw4_0 = (MakotoPkg.m_head.sf_absorb x1_ctx x0_data)) →\n  (h7 : x2_ctx = cw4_0) →\n  (h8 : cr5 = (MakotoPkg.m_head.sf_out x2_ctx)) →\n  (h9 : t2_0 = cr5) →\n  (h10 : x0_full = t2_0) →\n  (h11 : ((Makoto.Seq.len x1_out) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x1_out w0)) ∧ ((Makoto.Seq.get x1_out w0) ≤ (255 : Int)))))) →\n  (h12 : x1_i ≤ (2 : Int)) →\n  (h13 : (Makoto.Seq.subrange x1_out (0 : Int) x1_i) = (Makoto.Seq.subrange x0_full (0 : Int) x1_i)) →\n  (h14 : t3_0 = (decide (x1_i < (2 : Int)))) →\n  (h15 : t3_0 = false) →\n  x1_out = (Makoto.Seq.subrange (MakotoPkg.m_head.sf_out (MakotoPkg.m_head.sf_absorb MakotoPkg.m_head.sf_initial x0_data)) (0 : Int) (2 : Int))'
+
+definitions=$head_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v80"
+relation "$head_done" recursive '[[1],[1],[1]]'
+test_archive prior-prefix-copy 1
+mode="archive-replay-v81"
+test_archive prefix-copy 0
+for w in '[[1],[1]]' '[[1],[1],[1],[1]]' '[[1],[1,0],[1]]' '[[0],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]'; do
+    relation "$head_done" recursive "$w"
+    test_archive wrong-copy-weight 1
+done
+for edit in 's/sf_absorb x1_ctx/sf_absorb x0_ctx/' 's/f_state := t1_0/f_block := t1_0/' \
+    's/get x1_out/get x0_full/' 's/x1_i ≤ (2/x1_i ≤ (3/' \
+    's/subrange x0_full/subrange x1_out/' 's/x1_i < (2/x1_i ≤ (2/' 's/t3_0 = false/t3_0 = true/' \
+    's/sf_initial x0_data/sf_prior x0_data/' 's/ (2 : Int))$/ (1 : Int))/'; do
+    modified=$(printf '%s' "$head_done" | sed "$edit")
+    [ "$modified" != "$head_done" ]
+    relation "$modified" recursive '[[1],[1],[1]]'
+    test_archive bad-prefix-copy 1
+done
+for edit in 's/(3 : Nat)/(4 : Nat)/' 's/(27 : Int)/(26 : Int)/' 's/f_bytes : Int/f_bytes : Bool/'; do
+    definitions=$(printf '%s' "$head_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$head_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$head_done" recursive '[[1],[1],[1]]'
+    test_archive modified-copy-source 1
+done
+echo 'Terminated prefix, original inputs and declaration controls passed.'
+
+# Width selected by the input mode, with one indexed output invariant.
+select_defs='namespace MakotoPkg
+
+inductive m_select.T_Mode where
+  | v_First | v_Second | v_Second_224 | v_Second_256
+deriving DecidableEq
+
+structure m_select.T_Record where
+  f_algorithm : MakotoPkg.m_select.T_Mode
+  f_state : List Int
+  f_block : List Int
+  f_low : Int
+  f_high : Int
+deriving DecidableEq
+
+def m_select.sf_combine (x0_initial : List Int) (x0_block : List Int) : List Int :=
+  ([] : List Int)
+
+def m_select.sf_pad (x0_block : List Int) (x0_start : Int) (x0_end : Int) : List Int :=
+  ([] : List Int)
+
+def m_select.sf_mark (x0_block : List Int) (x0_high : Int) (x0_low : Int) (x0_n : Int) : List Int :=
+  ([] : List Int)
+
+def m_select.sf_item (x0_words : List Int) (x0_i : Int) : Int :=
+  (0 : Int)
+
+def m_select.sf_finish (x0_source : MakotoPkg.m_select.T_Record) : List Int :=
+  MakotoPkg.m_select.sf_combine (if (x0_source.f_low % (128 : Int)) ≥ (112 : Int) then (MakotoPkg.m_select.sf_combine x0_source.f_state (MakotoPkg.m_select.sf_pad (Makoto.Seq.update x0_source.f_block (x0_source.f_low % (128 : Int)) (128 : Int)) ((x0_source.f_low % (128 : Int)) + (1 : Int)) (128 : Int))) else x0_source.f_state) (MakotoPkg.m_select.sf_mark (if (x0_source.f_low % (128 : Int)) ≥ (112 : Int) then (List.replicate (128 : Nat) (0 : Int)) else (MakotoPkg.m_select.sf_pad (Makoto.Seq.update x0_source.f_block (x0_source.f_low % (128 : Int)) (128 : Int)) ((x0_source.f_low % (128 : Int)) + (1 : Int)) (128 : Int))) (Makoto.bor (64 : Nat) false ((x0_source.f_high * (8 : Int)) % (18446744073709551616 : Int)) (x0_source.f_low / (2305843009213693952 : Int))) ((x0_source.f_low * (8 : Int)) % (18446744073709551616 : Int)) (8 : Int))
+
+def m_select.sf_selected (x0_source : MakotoPkg.m_select.T_Record) (x0_out : List Int) : Prop :=
+  ((Makoto.Seq.len x0_out) ≤ (64 : Int)) ∧ (∀ b1_i : Int, (((0 : Int) ≤ b1_i) ∧ (b1_i < (Makoto.Seq.len x0_out))) → ((Makoto.Seq.get x0_out b1_i) = (MakotoPkg.m_select.sf_item (MakotoPkg.m_select.sf_finish x0_source) b1_i)))
+
+end MakotoPkg
+'
+select_done='∀ (x0_source : MakotoPkg.m_select.T_Record) (x0_out : List Int) (t0_0 : MakotoPkg.m_select.T_Mode) (t1_0 : Int) (t1_1 : Int) (t1_2 : Int) (t1_3 : Int) (t1_4 : Int) (x0_width : Int) (t2_0 : Int) (t3_0 : Bool) (x0_state : List Int) (x0_block : List Int) (t4_0 : Int) (t5_0 : Int) (x0_used : Int) (t6_0 : Int) (x1_block : List Int) (t7_0 : Int) (cw19_0 : List Int) (x2_block : List Int) (t8_0 : Bool) (cw22_0 : List Int) (x1_state : List Int) (t9_0 : List Int) (x3_block : List Int) (x2_state : List Int) (x4_block : List Int) (t10_0 : Int) (t11_0 : Int) (t12_0 : Int) (t13_0 : Int) (x0_high_bits : Int) (t14_0 : Int) (t15_0 : Int) (cw32_0 : List Int) (x5_block : List Int) (cw33_0 : List Int) (x3_state : List Int) (x1_out : List Int) (x1_i : Int) (t16_0 : Bool),\n  (h1 : t0_0 = x0_source.f_algorithm) →\n  (h2 : (t0_0 = MakotoPkg.m_select.T_Mode.v_First) → (t1_0 = (48 : Int))) →\n  (h3 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second) → (t1_1 = (64 : Int))) →\n  (h4 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second_224) → (t1_2 = (28 : Int))) →\n  (h5 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second_256) → (t1_3 = (32 : Int))) →\n  (h6 : (t0_0 = MakotoPkg.m_select.T_Mode.v_First) → (t1_4 = t1_0)) →\n  (h7 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second) → (t1_4 = t1_1)) →\n  (h8 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second_224) → (t1_4 = t1_2)) →\n  (h9 : (t0_0 = MakotoPkg.m_select.T_Mode.v_Second_256) → (t1_4 = t1_3)) →\n  (h10 : x0_width = t1_4) →\n  (h11 : t2_0 = (Makoto.Seq.len x0_out)) →\n  (h12 : t3_0 = (decide (t2_0 ≠ x0_width))) →\n  (h13 : t3_0 = false) →\n  (h14 : x0_state = x0_source.f_state) →\n  (h15 : x0_block = x0_source.f_block) →\n  (h16 : t4_0 = x0_source.f_low) →\n  (h17 : t5_0 = (t4_0 % (128 : Int))) →\n  (h18 : x0_used = t5_0) →\n  (h19 : t6_0 = x0_used) →\n  (h20 : x1_block = (Makoto.Seq.update x0_block t6_0 (128 : Int))) →\n  (h21 : t7_0 = (x0_used + (1 : Int))) →\n  (h22 : cw19_0 = (MakotoPkg.m_select.sf_pad x1_block t7_0 (128 : Int))) →\n  (h23 : x2_block = cw19_0) →\n  (h24 : t8_0 = (decide (x0_used ≥ (112 : Int)))) →\n  (h25 : (t8_0 = true) → (cw22_0 = (MakotoPkg.m_select.sf_combine x0_state x2_block))) →\n  (h26 : (t8_0 = true) → (x1_state = cw22_0)) →\n  (h27 : (t8_0 = true) → (t9_0 = (List.replicate (128 : Nat) (0 : Int)))) →\n  (h28 : (t8_0 = true) → (x3_block = t9_0)) →\n  (h29 : (t8_0 = true) → (x2_state = x1_state)) →\n  (h30 : (t8_0 = false) → (x2_state = x0_state)) →\n  (h31 : (t8_0 = true) → (x4_block = x3_block)) →\n  (h32 : (t8_0 = false) → (x4_block = x2_block)) →\n  (h33 : t10_0 = x0_source.f_high) →\n  (h34 : t11_0 = ((t10_0 * (8 : Int)) % (18446744073709551616 : Int))) →\n  (h35 : t12_0 = x0_source.f_low) →\n  (h36 : t13_0 = (t12_0 / (2305843009213693952 : Int))) →\n  (h37 : x0_high_bits = (Makoto.bor (64 : Nat) false t11_0 t13_0)) →\n  (h38 : t14_0 = x0_source.f_low) →\n  (h39 : t15_0 = ((t14_0 * (8 : Int)) % (18446744073709551616 : Int))) →\n  (h40 : cw32_0 = (MakotoPkg.m_select.sf_mark x4_block x0_high_bits t15_0 (8 : Int))) →\n  (h41 : x5_block = cw32_0) →\n  (h42 : cw33_0 = (MakotoPkg.m_select.sf_combine x2_state x5_block)) →\n  (h43 : x3_state = cw33_0) →\n  (h44 : (Makoto.Seq.len x1_out) = (Makoto.Seq.len x0_out)) →\n  (h45 : x1_i ≤ x0_width) →\n  (h46 : ∀ b0_j : Int, (((0 : Int) ≤ b0_j) ∧ (b0_j < x1_i)) → ((Makoto.Seq.get x1_out b0_j) = (MakotoPkg.m_select.sf_item x3_state b0_j))) →\n  (h47 : t16_0 = (decide (x1_i < x0_width))) →\n  (h48 : t16_0 = false) →\n  (true = true) → (MakotoPkg.m_select.sf_selected x0_source x1_out)'
+
+definitions=$select_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v81"
+relation "$select_done" recursive '[[1],[1],[1]]'
+test_archive prior-selected-output 1
+mode="archive-replay-v82"
+test_archive selected-output 0
+for w in '[[1],[1]]' '[[1],[1],[1],[1]]' '[[1,0],[1],[1]]' '[[0],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]'; do
+    relation "$select_done" recursive "$w"
+    test_archive invalid-selected-arm 1
+done
+# The mode width can change within the checked upper bound of 64.
+modified=$(printf '%s' "$select_done" | sed 's/t1_0 = (48 : Int)/t1_0 = (49 : Int)/')
+[ "$modified" != "$select_done" ]
+relation "$modified" recursive '[[1],[1],[1]]'
+test_archive alternate-selected-width 0
+for edit in 's/t1_0 = (48 : Int)/t1_0 = (65 : Int)/' 's/v_First/v_Second/' \
+    's/sf_combine x2_state x5_block/sf_combine x2_state x4_block/' \
+    's/x1_i ≤ x0_width/x1_i ≤ x1_i/' 's/get x1_out b0_j/get x0_out b0_j/' \
+    's/sf_item x3_state/sf_item x2_state/' 's/x1_i < x0_width/x1_i ≤ x0_width/' \
+    's/t16_0 = false/t16_0 = true/' 's/sf_selected x0_source x1_out/sf_selected x0_source x0_out/'; do
+    modified=$(printf '%s' "$select_done" | sed "$edit")
+    [ "$modified" != "$select_done" ]
+    relation "$modified" recursive '[[1],[1],[1]]'
+    test_archive invalid-selected-output 1
+done
+for edit in 's/sf_item (MakotoPkg/sf_other (MakotoPkg/' 's/b1_i/x0_out/g'; do
+    definitions=$(printf '%s' "$select_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$select_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$select_done" recursive '[[1],[1],[1]]'
+    test_archive modified-selection 1
+done
+echo 'Mode, width, output predicate and false leaf controls passed.'
+
+# Modes choose distinct lists, with a typed zero-filled buffer.
+pick_defs='namespace MakotoPkg
+
+inductive m_pick.T_Mode where
+  | v_One | v_Two
+deriving DecidableEq
+
+structure m_pick.T_Config where
+  f_algorithm : MakotoPkg.m_pick.T_Mode
+  f_state : List Int
+  f_block : List Int
+  f_low : Int
+  f_high : Int
+deriving DecidableEq
+
+def m_pick.sf_initial (x0_kind : MakotoPkg.m_pick.T_Mode) : MakotoPkg.m_pick.T_Config :=
+  ({ f_algorithm := x0_kind, f_state := match x0_kind with | MakotoPkg.m_pick.T_Mode.v_One => ([(0 : Int), (18446744073709551615 : Int)] : List Int) | MakotoPkg.m_pick.T_Mode.v_Two => ([(15 : Int), (7 : Int)] : List Int), f_block := List.replicate (3 : Nat) (0 : Int), f_low := (0 : Int), f_high := (0 : Int) } : MakotoPkg.m_pick.T_Config)
+
+end MakotoPkg
+'
+pick_source='∀ (x0_tag : MakotoPkg.m_pick.T_Mode) (x0_a : List Int) (x0_b : List Int) (x0_chosen : List Int) (x0_state : List Int) (x0_empty : List Int) (x0_out : MakotoPkg.m_pick.T_Config),\n  (h1 : (x0_tag = MakotoPkg.m_pick.T_Mode.v_One) → (x0_a = ([(0 : Int), (18446744073709551615 : Int)] : List Int))) →\n  (h2 : (x0_tag = MakotoPkg.m_pick.T_Mode.v_Two) → (x0_b = ([(15 : Int), (7 : Int)] : List Int))) →\n  (h3 : (x0_tag = MakotoPkg.m_pick.T_Mode.v_One) → (x0_chosen = x0_a)) →\n  (h4 : (x0_tag = MakotoPkg.m_pick.T_Mode.v_Two) → (x0_chosen = x0_b)) →\n  (h5 : x0_state = x0_chosen) →\n  (h6 : x0_empty = (List.replicate (3 : Nat) (0 : Int))) →\n  (h7 : x0_out = ({ f_algorithm := x0_tag, f_state := x0_state, f_block := x0_empty, f_low := (0 : Int), f_high := (0 : Int) } : MakotoPkg.m_pick.T_Config)) →\n  x0_out = (MakotoPkg.m_pick.sf_initial x0_tag)'
+
+definitions=$pick_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+pick_five='[[1],[1],[1],[1],[1]]'
+mode="archive-replay-v82"
+relation "$pick_source" recursive "$pick_five"
+test_archive prior-mode-record 1
+mode="archive-replay-v83"
+test_archive mode-record 0
+for w in '[[1],[1],[1],[1]]' '[[1],[1],[1],[1],[1],[1]]' '[[1,0],[1],[1],[1],[1]]'; do
+    relation "$pick_source" recursive "$w"
+    test_archive wrong-mode-fields 1
+done
+for n in 1 2 3 4 5; do
+    w=$(printf '%s' "$pick_five" | sed "s/1/0/$n")
+    relation "$pick_source" recursive "$w"
+    test_archive missing-mode-proof 1
+done
+for edit in 's/18446744073709551615/0/' 's/(7 : Int)/(2 : Int)/' \
+    's/v_Two/v_One/' 's/x0_chosen = x0_b/x0_chosen = x0_a/' 's/x0_state = x0_chosen/x0_state = x0_b/' \
+    's/3 : Nat/4 : Nat/' 's/f_state := x0_state/f_state := x0_b/' 's/f_high := (0/f_high := (1/'; do
+    modified=$(printf '%s' "$pick_source" | sed "$edit")
+    [ "$modified" != "$pick_source" ]
+    relation "$modified" recursive "$pick_five"
+    test_archive wrong-mode-arm 1
+done
+for edit in 's/v_Two/v_Two | v_Three/' 's/v_Two/v_One/' 's/f_high : Int/f_high : Bool/' \
+    's/(7 : Int)/(9 : Int)/' 's/(3 : Nat)/(1 : Nat)/' 's/match x0_kind/match x0_other/'; do
+    definitions=$(printf '%s' "$pick_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$pick_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$pick_source" recursive "$pick_five"
+    test_archive changed-mode-fields 1
+done
+echo 'Mode table, literal assignment and all projected fields checked.'
+
+# The caller keeps the success equivalence only under mode preservation.
+width_defs='namespace MakotoPkg
+
+inductive m_width.T_Mode where
+  | v_One | v_Two
+deriving DecidableEq
+
+structure m_width.T_Config where
+  f_algorithm : MakotoPkg.m_width.T_Mode
+  f_state : List Int
+  f_block : List Int
+  f_low : Int
+  f_high : Int
+deriving DecidableEq
+
+def m_width.sf_start (x0_kind : MakotoPkg.m_width.T_Mode) : MakotoPkg.m_width.T_Config :=
+  ({ f_algorithm := x0_kind, f_state := match x0_kind with | MakotoPkg.m_width.T_Mode.v_One => ([(0 : Int), (18446744073709551615 : Int)] : List Int) | MakotoPkg.m_width.T_Mode.v_Two => ([(15 : Int), (7 : Int)] : List Int), f_block := List.replicate (3 : Nat) (0 : Int), f_low := (0 : Int), f_high := (0 : Int) } : MakotoPkg.m_width.T_Config)
+
+def m_width.sf_copy (x0_buf : MakotoPkg.m_width.T_Config) (x0_src : List Int) (x0_n : Int) : MakotoPkg.m_width.T_Config :=
+  x0_buf
+
+def m_width.sf_advanced (x0_prev : MakotoPkg.m_width.T_Config) (x0_data : List Int) (x0_n : Int) : MakotoPkg.m_width.T_Config :=
+  ({ f_algorithm := x0_prev.f_algorithm, f_state := (MakotoPkg.m_width.sf_copy x0_prev x0_data x0_n).f_state, f_block := (MakotoPkg.m_width.sf_copy x0_prev x0_data x0_n).f_block, f_low := (x0_prev.f_low + (x0_n % (18446744073709551616 : Int))) % (18446744073709551616 : Int), f_high := if ((x0_prev.f_low + (x0_n % (18446744073709551616 : Int))) % (18446744073709551616 : Int)) < x0_prev.f_low then ((x0_prev.f_high + (1 : Int)) % (18446744073709551616 : Int)) else x0_prev.f_high } : MakotoPkg.m_width.T_Config)
+
+def m_width.sf_push (x0_before : MakotoPkg.m_width.T_Config) (x0_data : List Int) : MakotoPkg.m_width.T_Config :=
+  MakotoPkg.m_width.sf_advanced x0_before x0_data (Makoto.Seq.len x0_data)
+
+def m_width.sf_count (x0_kind : MakotoPkg.m_width.T_Mode) : Int :=
+  match x0_kind with | MakotoPkg.m_width.T_Mode.v_One => (2 : Int) | MakotoPkg.m_width.T_Mode.v_Two => (3 : Int)
+
+end MakotoPkg
+'
+width_source='∀ (x0_kind : MakotoPkg.m_width.T_Mode) (x0_bytes : List Int) (x0_start : MakotoPkg.m_width.T_Config) (x0_alias : MakotoPkg.m_width.T_Config) (x0_input : MakotoPkg.m_width.T_Config) (x0_next : MakotoPkg.m_width.T_Config) (x0_final : MakotoPkg.m_width.T_Config) (x0_ok : Bool) (x0_written : List Int) (x0_answer : Bool) (x0_output : List Int),\n  (h1 : x0_start = (MakotoPkg.m_width.sf_start x0_kind)) →\n  (h2 : x0_alias = x0_start) →\n  (h3 : x0_input = x0_alias) →\n  (h4 : x0_next = (MakotoPkg.m_width.sf_push x0_input x0_bytes)) →\n  (h5 : x0_final = x0_next) →\n  (h6 : (x0_ok = true) ↔ ((Makoto.Seq.len x0_written) = (MakotoPkg.m_width.sf_count x0_final.f_algorithm))) →\n  (h7 : x0_output = x0_written) →\n  (h8 : x0_answer = x0_ok) →\n  (x0_answer = true) ↔ ((Makoto.Seq.len x0_output) = (MakotoPkg.m_width.sf_count x0_kind))'
+
+definitions=$width_defs
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v83"
+relation "$width_source" contextual '[[1]]'
+test_archive prior-mode-width 1
+mode="archive-replay-v84"
+test_archive preserved-mode-width 0
+for w in '[[1],[1]]' '[[1,0]]' '[[0]]'; do
+    relation "$width_source" contextual "$w"
+    test_archive invalid-width-weight 1
+done
+for edit in 's/sf_start x0_kind/sf_start x0_alias/' 's/x0_alias = x0_start/x0_alias = x0_final/' \
+    's/sf_push x0_input/sf_push x0_final/' 's/x0_final = x0_next/x0_final = x0_input/' \
+    's/x0_ok = true/x0_ok = false/' 's/↔/→/' 's/x0_output = x0_written/x0_output = x0_bytes/' \
+    's/x0_answer = x0_ok/x0_answer = x0_answer/' 's/sf_count x0_kind/sf_count x0_alias.f_algorithm/'; do
+    modified=$(printf '%s' "$width_source" | sed "$edit")
+    [ "$modified" != "$width_source" ]
+    relation "$modified" contextual '[[1]]'
+    test_archive wrong-mode-width 1
+done
+for edit in 's/f_algorithm := x0_kind/f_algorithm := MakotoPkg.m_width.T_Mode.v_One/' \
+    's/f_algorithm := x0_prev.f_algorithm/f_algorithm := MakotoPkg.m_width.T_Mode.v_One/' \
+    's/sf_copy x0_prev/sf_other x0_prev/g' 's/Makoto.Seq.len x0_data/(0 : Int)/'; do
+    definitions=$(printf '%s' "$width_defs" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$width_defs" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$width_source" contextual '[[1]]'
+    test_archive modified-width-field 1
+done
+echo 'Result equivalence, preserved field and stale alias controls passed.'
+
+# A surrogate cannot be a valid scalar for any callback result.
+held_pair='namespace MakotoPkg
+
+structure m_read.T_Pair where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+def m_read.sf_amount (x0_bytes : List Int) (x0_at : Int) (x0_extent : Int) : Int :=
+  @dite Int ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_bytes)) → (((0 : Int) ≤ (Makoto.Seq.get x0_bytes w0)) ∧ ((Makoto.Seq.get x0_bytes w0) ≤ (255 : Int))))) ∧ ((((0 : Int) ≤ x0_at) ∧ ((0 : Int) ≤ x0_extent)) ∧ ((x0_at + x0_extent) ≤ (Makoto.Seq.len x0_bytes)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_extent = (0 : Int) then (0 : Int) else ((Makoto.Seq.get x0_bytes x0_at) + ((256 : Int) * (MakotoPkg.m_read.sf_amount x0_bytes (x0_at + (1 : Int)) (x0_extent - (1 : Int)))))) (fun g0 => (0 : Int))
+termination_by (x0_extent + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+held_test='¬(match (some ({ f_value := (55552 : Int), f_next := (4 : Int) } : MakotoPkg.m_read.T_Pair)) with | some b3_pair => ((((((((0 : Int) ≤ b3_pair.f_next) ∧ (b3_pair.f_next ≤ (4 : Int))) ∧ ((4 : Int) ≤ (Makoto.Seq.len ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int)))) ∧ (b3_pair.f_next = ((0 : Int) + (4 : Int)))) ∧ (b3_pair.f_value = (MakotoPkg.m_read.sf_amount ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int) (0 : Int) (4 : Int)))) ∧ (b3_pair.f_value ≤ (1114111 : Int))) ∧ ((b3_pair.f_value < (55296 : Int)) ∨ (b3_pair.f_value > (57343 : Int)))) | none => (((((4 : Int) > (Makoto.Seq.len ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int))) ∨ (((0 : Int) + (4 : Int)) > (4 : Int))) ∨ ((MakotoPkg.m_read.sf_amount ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int) (0 : Int) (4 : Int)) > (1114111 : Int))) ∨ (((55296 : Int) ≤ (MakotoPkg.m_read.sf_amount ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int) (0 : Int) (4 : Int))) ∧ ((MakotoPkg.m_read.sf_amount ([(0 : Int), (217 : Int), (0 : Int), (0 : Int)] : List Int) (0 : Int) (4 : Int)) ≤ (57343 : Int)))))'
+
+definitions=$held_pair
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v84"
+relation "$held_test" contextual '[[1]]'
+test_archive prior-held-result 1
+mode="archive-replay-v85"
+test_archive ruled-out-surrogate 0
+# A contradiction in the cursor guard can be checked even before
+# the recursive call. Preserve both prior acceptance and bad-weight refusal.
+modified=$(printf '%s' "$held_test" | sed 's/f_next := (4/f_next := (5/')
+[ "$modified" != "$held_test" ]
+mode="archive-replay-v84"
+relation "$modified" contextual '[[1]]'
+test_archive earlier-cursor-contradiction 0
+mode="archive-replay-v85"
+test_archive retained-cursor-contradiction 0
+relation "$modified" contextual '[[0]]'
+test_archive retained-cursor-bad-weight 1
+for w in '[[0]]' '[[1,0]]' '[[1],[1]]' '[[-1]]'; do
+    relation "$held_test" contextual "$w"
+    test_archive bad-surrogate-matrix 1
+done
+# An ordinary literal encoded by the supplied four bytes passes all
+# positive conditions. Denying that property must fail.
+modified=$(printf '%s' "$held_test" | sed 's/(55552 : Int)/(65 : Int)/;s/(0 : Int), (217 : Int)/(65 : Int), (0 : Int)/g')
+relation "$modified" contextual '[[1]]'
+test_archive false-surrogate-rejection 1
+for edit in 's/(55552 : Int)/(57344 : Int)/' 's/(55552 : Int)/(55295 : Int)/' \
+    's/(217 : Int)/(256 : Int)/g' \
+    's/b3_pair.f_value </b3_pair.f_value >/' 's/b3_pair.f_value =/b3_pair.f_next =/' \
+    's/(57343 : Int)/(55297 : Int)/' 's/sf_amount/sf_missing/' 's/b3_pair.f_next/b4_old.f_next/'; do
+    modified=$(printf '%s' "$held_test" | sed "$edit")
+    [ "$modified" != "$held_test" ]
+    relation "$modified" contextual '[[1]]'
+    test_archive changed-scalar-guards 1
+done
+for edit in 's/f_next : Int/f_next : Bool/' 's/x0_extent - (1/x0_extent - (2/' \
+    's/(256 : Int)/(128 : Int)/' 's/x0_extent/x0_bytes/g' 's/decreasing_by makoto_decreasing/decreasing_by other/'; do
+    definitions=$(printf '%s' "$held_pair" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$held_pair" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$held_test" contextual '[[1]]'
+    test_archive wrong-held-definition 1
+done
+echo 'Held integer result, surrogate exclusion and nonzero width controls passed.'
+
+# A successful one-byte assignment cannot return an empty result.
+held_empty='namespace MakotoPkg
+
+def m_view.sf_scan (x0_src : List Int) (x0_i : Int) (x0_n : Int) (x0_acc : Int) : Prop :=
+  False
+
+def m_view.sf_trailing (x0_byte : Int) : Int :=
+  (0 : Int)
+
+def m_view.sf_second_ok (x0_a : Int) (x0_b : Int) : Prop :=
+  False
+
+def m_view.sf_check (x0_bytes : List Int) (x0_at : Int) (x0_stop : Int) : Prop :=
+  @dite Prop ((∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_bytes)) → (((0 : Int) ≤ (Makoto.Seq.get x0_bytes w0)) ∧ ((Makoto.Seq.get x0_bytes w0) ≤ (255 : Int))))) ∧ (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_stop) ∧ (x0_stop ≤ (Makoto.Seq.len x0_bytes))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_at = x0_stop then True else (let b4_lead : Int := Makoto.Seq.get x0_bytes x0_at; if c2 : b4_lead < (128 : Int) then (MakotoPkg.m_view.sf_check x0_bytes (x0_at + (1 : Int)) x0_stop) else (if c3 : (x0_stop - x0_at) ≥ (16 : Int) then (MakotoPkg.m_view.sf_scan x0_bytes x0_at x0_stop (0 : Int)) else (@dite Prop (if c5 : b4_lead < (194 : Int) then True else (b4_lead > (244 : Int))) (Classical.propDecidable _) (fun c4 => False) (fun c4 => if c6 : (MakotoPkg.m_view.sf_trailing (Makoto.Seq.get x0_bytes x0_at)) ≤ (0 : Int) then False else (let b5_stop : Int := (x0_at + (1 : Int)) + (MakotoPkg.m_view.sf_trailing b4_lead); @dite Prop (@dite Prop (if c9 : b5_stop ≤ x0_stop then (MakotoPkg.m_view.sf_second_ok b4_lead (Makoto.Seq.get x0_bytes (x0_at + (1 : Int)))) else False) (Classical.propDecidable _) (fun c8 => let m0 : Int := x0_at + (1 : Int); let m1 : Int := b5_stop; ∀ b6_i : Int, if c10 : (m0 ≤ b6_i) ∧ (b6_i < m1) then (let b7_chain : Int := (128 : Int); let b8_chain : Int := Makoto.Seq.get x0_bytes b6_i; let b9_chain : Int := (191 : Int); if c11 : b7_chain ≤ b8_chain then (b8_chain ≤ b9_chain) else False) else True) (fun c8 => False)) (Classical.propDecidable _) (fun c7 => MakotoPkg.m_view.sf_check x0_bytes b5_stop x0_stop) (fun c7 => False))))))) (fun g0 => False)
+termination_by ((x0_stop - x0_at) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+def m_view.sf_all (x0_bytes : List Int) (x0_at : Int) (x0_stop : Int) : Prop :=
+  (((0 : Int) ≤ x0_at) ∧ ((x0_at ≤ x0_stop) ∧ (x0_stop ≤ (Makoto.Seq.len x0_bytes)))) ∧ (MakotoPkg.m_view.sf_check x0_bytes x0_at x0_stop)
+
+structure m_store.T_Output where
+  f_bytes : List Int
+  f_used : Int
+deriving DecidableEq
+
+def m_store.sf_empty_value : MakotoPkg.m_store.T_Output :=
+  ({ f_bytes := List.replicate (65535 : Nat) (0 : Int), f_used := (0 : Int) } : MakotoPkg.m_store.T_Output)
+
+end MakotoPkg
+'
+held_transfer='¬(((true = true) ↔ (((Makoto.Seq.len ([(0 : Int)] : List Int)) ≤ (65535 : Int)) ∧ (MakotoPkg.m_view.sf_all ([(0 : Int)] : List Int) (0 : Int) (Makoto.Seq.len ([(0 : Int)] : List Int))))) ∧ (((((Makoto.Seq.len ([(0 : Int)] : List Int)) ≤ (65535 : Int)) ∧ (∀ b3_index : Int, (((0 : Int) ≤ b3_index) ∧ (b3_index < (Makoto.Seq.len ([(0 : Int)] : List Int)))) → ((Makoto.Seq.get ([(0 : Int)] : List Int) b3_index) < (128 : Int)))) → (true = true)) ∧ ((((Makoto.Seq.len ([(0 : Int)] : List Int)) = (2 : Int)) → ((true = true) ↔ ((((Makoto.Seq.get ([(0 : Int)] : List Int) (0 : Int)) < (128 : Int)) ∧ ((Makoto.Seq.get ([(0 : Int)] : List Int) (1 : Int)) < (128 : Int))) ∨ ((((194 : Int) ≤ (Makoto.Seq.get ([(0 : Int)] : List Int) (0 : Int))) ∧ ((Makoto.Seq.get ([(0 : Int)] : List Int) (0 : Int)) ≤ (223 : Int))) ∧ (((128 : Int) ≤ (Makoto.Seq.get ([(0 : Int)] : List Int) (1 : Int))) ∧ ((Makoto.Seq.get ([(0 : Int)] : List Int) (1 : Int)) ≤ (191 : Int))))))) ∧ (((true = true) → ((((MakotoPkg.m_store.sf_empty_value.f_used) = (Makoto.Seq.len ([(0 : Int)] : List Int))) ∧ ((MakotoPkg.m_store.sf_empty_value.f_used) ≤ (Makoto.Seq.len (MakotoPkg.m_store.sf_empty_value.f_bytes)))) ∧ ((Makoto.Seq.subrange (MakotoPkg.m_store.sf_empty_value.f_bytes) (0 : Int) (MakotoPkg.m_store.sf_empty_value.f_used)) = ([(0 : Int)] : List Int)))) ∧ ((¬(true = true)) → (MakotoPkg.m_store.sf_empty_value = MakotoPkg.m_store.sf_empty_value))))))'
+
+definitions=$held_empty
+defs=$(printf '%s' "$definitions" | tagged definitions)
+mode="archive-replay-v85"
+relation "$held_transfer" contextual '[[1]]'
+test_archive prior-held-proposition 1
+mode="archive-replay-v86"
+test_archive mismatched-length 0
+# A contradiction in the capacity guard can be checked even before
+# the recursive call. Preserve both prior acceptance and bad-weight refusal.
+modified=$(printf '%s' "$held_transfer" | sed 's/(65535 : Int)/(0 : Int)/g')
+[ "$modified" != "$held_transfer" ]
+mode="archive-replay-v85"
+relation "$modified" contextual '[[1]]'
+test_archive earlier-capacity-contradiction 0
+mode="archive-replay-v86"
+test_archive retained-capacity-contradiction 0
+relation "$modified" contextual '[[0]]'
+test_archive retained-capacity-bad-weight 1
+for w in '[[0]]' '[[1,0]]' '[[1],[1]]' '[[-1]]'; do
+    relation "$held_transfer" contextual "$w"
+    test_archive bad-held-proposition-matrix 1
+done
+for edit in 's/\[(0 : Int)\]/[(256 : Int)]/g' 's/\[(0 : Int)\]/[(0 : Int), (1 : Int)]/g' \
+    's/true = true/true = false/g' 's/sf_empty_value.f_used/sf_empty_value.f_bytes/' \
+    's/sf_all/sf_check/' 's/b3_index : Int/b4_local : Int/'; do
+    modified=$(printf '%s' "$held_transfer" | sed "$edit")
+    [ "$modified" != "$held_transfer" ]
+    relation "$modified" contextual '[[1]]'
+    test_archive changed-output-transfer 1
+done
+# A single zero in one occupied byte satisfies the output equation.
+# Flipping the occupancy alone therefore falsifies the rejection.
+for edit in 's/f_used := (0/f_used := (1/' 's/f_bytes : List Int/f_bytes : Int/' \
+    's/x0_at + (1/x0_at + (2/' 's/x0_stop/x0_at/g' 's/65535 : Nat/0 : Nat/' \
+    's/decreasing_by makoto_decreasing/decreasing_by other/'; do
+    definitions=$(printf '%s' "$held_empty" | sed "$edit")
+    definitions="$definitions
+"
+    [ "$definitions" != "$held_empty" ]
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$held_transfer" contextual '[[1]]'
+    test_archive wrong-held-output 1
+done
+echo 'Opaque proposition, output occupancy and binder controls passed.'
+
+# Presence and unpacked fields are separate columns. A four-byte read
+# needs at least four bytes of progress even after all type bounds.
+
+read_decls='namespace MakotoPkg
+
+structure m_input.T_Step where
+  f_value : Int
+  f_next : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$read_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_progress='∀ (x0_src : List Int) (x2_offset : Int) (x0_limit : Int) (r7 : Option MakotoPkg.m_input.T_Step) (b4_event : MakotoPkg.m_input.T_Step),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_offset) ∧ (x2_offset ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : ∀ w0 : MakotoPkg.m_input.T_Step, (r7 = (some w0)) → ((((0 : Int) ≤ w0.f_value) ∧ (w0.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int))))) →\n  (h5 : (Option.isSome r7) = true) →\n  (h6 : r7 = (some b4_event)) →\n  (h7 : (((0 : Int) ≤ b4_event.f_value) ∧ (b4_event.f_value ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ b4_event.f_next) ∧ (b4_event.f_next ≤ (18446744073709551615 : Int)))) →\n  (h8 : (((x2_offset ≤ b4_event.f_next) ∧ (b4_event.f_next ≤ x0_limit)) ∧ (x0_limit ≤ (Makoto.Seq.len x0_src))) ∧ (b4_event.f_next = (x2_offset + (4 : Int)))) →\n  (((0 : Int) ≤ x2_offset) ∧ ((0 : Int) ≤ (4 : Int))) ∧ ((x2_offset + (4 : Int)) ≤ (Makoto.Seq.len x0_src))'
+read_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,1]]'
+mode="archive-replay-v86"
+relation "$read_progress" contextual "$read_weights"
+test_archive earlier-progress 1
+mode="archive-replay-v87"
+test_archive projected-progress 0
+for w in '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0]]' \
+    '[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,1,0]]' \
+    '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,1]]' \
+    '[[-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,1]]'; do
+    relation "$read_progress" contextual "$w"
+    test_archive bad-progress-rows 1
+done
+relation "$read_progress" contextual "[[1],$read_weights]"
+test_archive malformed-progress-weights 1
+relation "$read_progress" direct "$read_weights"
+test_archive wrong-progress-selector 1
+
+modified=$(printf '%s' "$read_progress" | sed 's/(4 : Int)/(6 : Int)/g')
+relation "$modified" contextual "$read_weights"
+test_archive changed-consistent-width 0
+for edit in 's/+ (4 : Int)/+ (3 : Int)/' \
+    's/(4 : Int)/(5 : Int)/2;s/(4 : Int)/(5 : Int)/2' \
+    's/(some b4_event)/(some r7)/' \
+    's/Option.isSome r7) = true/Option.isSome r7) = false/' \
+    's/f_next ≤ x0_limit/f_next ≤ x2_offset/' \
+    's/b4_event\.f_next/b4_event.f_other/' \
+    's/x2_offset/x8_seen/g' \
+    's/x2_offset/x0_limit/g' \
+    's/≤ x0_limit/≤ x0_src/' \
+    's/r7 : Option/r7 : List/' \
+    's/w0\.f_next/b4_event.f_next/'; do
+    modified=$(printf '%s' "$read_progress" | sed "$edit")
+    [ "$modified" != "$read_progress" ]
+    relation "$modified" contextual "$read_weights"
+    test_archive changed-progress-statement 1
+done
+for edit in 's/f_next : Int/f_next : Bool/' \
+    's/f_next : Int/f_start : Int/' \
+    's/f_value : Int/f_next : Int/' \
+    's/deriving DecidableEq/f_extra : Int/' \
+    's/structure/inductive/'; do
+    modified=$(printf '%s' "$read_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$read_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$read_progress" contextual "$read_weights"
+    test_archive changed-progress-declaration 1
+done
+
+read_decls='namespace MakotoPkg
+
+structure m_input.T_Pair where
+  f_low : Int
+  f_high : Int
+  f_next : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$read_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_paired='∀ (x0_src : List Int) (x2_offset : Int) (x0_limit : Int) (r7 : Option MakotoPkg.m_input.T_Pair) (b4_event : MakotoPkg.m_input.T_Pair),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_offset) ∧ (x2_offset ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : ∀ w0 : MakotoPkg.m_input.T_Pair, (r7 = (some w0)) → ((((0 : Int) ≤ w0.f_low) ∧ (w0.f_low ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ w0.f_high) ∧ (w0.f_high ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_next) ∧ (w0.f_next ≤ (18446744073709551615 : Int)))))) →\n  (h5 : (Option.isSome r7) = true) →\n  (h6 : r7 = (some b4_event)) →\n  (h7 : (((0 : Int) ≤ b4_event.f_low) ∧ (b4_event.f_low ≤ (18446744073709551615 : Int))) ∧ ((((0 : Int) ≤ b4_event.f_high) ∧ (b4_event.f_high ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ b4_event.f_next) ∧ (b4_event.f_next ≤ (18446744073709551615 : Int))))) →\n  (h8 : (((x2_offset ≤ b4_event.f_next) ∧ (b4_event.f_next ≤ x0_limit)) ∧ (x0_limit ≤ (Makoto.Seq.len x0_src))) ∧ (b4_event.f_next = (x2_offset + (16 : Int)))) →\n  (((0 : Int) ≤ x2_offset) ∧ ((0 : Int) ≤ (8 : Int))) ∧ ((x2_offset + (8 : Int)) ≤ (Makoto.Seq.len x0_src))'
+read_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,1]]'
+mode="archive-replay-v86"
+relation "$read_paired" contextual "$read_weights"
+test_archive earlier-paired 1
+mode="archive-replay-v87"
+test_archive projected-paired 0
+for edit in 's/f_high/f_low/g' \
+    's/(16 : Int)/(7 : Int)/'; do
+    modified=$(printf '%s' "$read_paired" | sed "$edit")
+    [ "$modified" != "$read_paired" ]
+    relation "$modified" contextual "$read_weights"
+    test_archive changed-paired-statement 1
+done
+
+read_decls='namespace MakotoPkg
+
+inductive m_input.T_Mode where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_input.T_Block where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$read_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_span='∀ (x0_src : List Int) (x2_offset : Int) (x0_limit : Int) (x1_scheme : MakotoPkg.m_input.T_Mode) (x1_mode : Bool) (r7 : Option MakotoPkg.m_input.T_Block) (b6_span : MakotoPkg.m_input.T_Block),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_offset) ∧ (x2_offset ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : ∀ w0 : MakotoPkg.m_input.T_Block, (r7 = (some w0)) → ((((0 : Int) ≤ w0.f_tag) ∧ (w0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h5 : (Option.isSome r7) = true) →\n  (h6 : r7 = (some b6_span)) →\n  (h7 : (((0 : Int) ≤ b6_span.f_tag) ∧ (b6_span.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ b6_span.f_start) ∧ (b6_span.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ b6_span.f_end) ∧ (b6_span.f_end ≤ (18446744073709551615 : Int))))) →\n  (h8 : ((x2_offset < b6_span.f_start) ∧ ((b6_span.f_start ≤ b6_span.f_end) ∧ ((b6_span.f_end ≤ x0_limit) ∧ (x0_limit ≤ (Makoto.Seq.len x0_src))))) ∧ (b6_span.f_tag ≤ (1 : Int))) →\n  ((0 : Int) ≤ x2_offset) ∧ (x2_offset < (Makoto.Seq.len x0_src))'
+read_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,0]]'
+mode="archive-replay-v86"
+relation "$read_span" contextual "$read_weights"
+test_archive earlier-span 1
+mode="archive-replay-v87"
+test_archive projected-span 0
+for edit in 's/x2_offset < b6_span/x2_offset ≤ b6_span/' \
+    's/f_start/f_end/g' \
+    's/f_tag ≤ (255/f_tag ≤ (256/' \
+    's/f_end ≤ x0_limit/f_end ≤ x2_offset/'; do
+    modified=$(printf '%s' "$read_span" | sed "$edit")
+    [ "$modified" != "$read_span" ]
+    relation "$modified" contextual "$read_weights"
+    test_archive changed-span-statement 1
+done
+echo 'Presence binder, scalar widths and ordered fields checked.'
+
+# Negative option guard with a total indexed read. Changing either
+# disjunct can leave the index beyond the list.
+
+read_decls='namespace MakotoPkg
+
+inductive m_input.T_Mode where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_input.T_Block where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$read_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_fallback='∀ (x0_src : List Int) (x2_offset : Int) (x0_limit : Int) (x1_scheme : MakotoPkg.m_input.T_Mode) (r7 : Option MakotoPkg.m_input.T_Block),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_offset) ∧ (x2_offset ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : ∀ w0 : MakotoPkg.m_input.T_Block, (r7 = (some w0)) → ((((0 : Int) ≤ w0.f_tag) ∧ (w0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h5 : (Option.isSome r7) = false) →\n  (h6 : ¬(((x0_limit > (Makoto.Seq.len x0_src)) ∨ (x2_offset ≥ x0_limit)) ∨ ((Makoto.Seq.get x0_src x2_offset) > (1 : Int)))) →\n  ((0 : Int) ≤ x2_offset) ∧ (x2_offset < (Makoto.Seq.len x0_src))'
+read_weights='[[0,0,1,0,0,0,0,0,0,0,0,1,1]]'
+mode="archive-replay-v87"
+relation "$read_fallback" contextual "$read_weights"
+test_archive earlier-fallback 1
+mode="archive-replay-v88"
+test_archive projected-fallback 0
+for w in '[[0,0,0,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,1,0,0,0,0,0,0,0,0,1]]' \
+    '[[0,0,1,0,0,0,0,0,0,0,0,1,1,0]]' \
+    '[[0,0,0,0,0,0,0,0,0,0,0,1,1]]' \
+    '[[0,0,-1,0,0,0,0,0,0,0,0,1,1]]'; do
+    relation "$read_fallback" contextual "$w"
+    test_archive bad-fallback-rows 1
+done
+relation "$read_fallback" contextual "[[1],$read_weights]"
+test_archive malformed-fallback-weights 1
+relation "$read_fallback" direct "$read_weights"
+test_archive wrong-fallback-selector 1
+for edit in 's/x2_offset ≥ x0_limit/x2_offset > x0_limit/' \
+    's/x0_limit > (Makoto.Seq.len/x0_limit < (Makoto.Seq.len/' \
+    's/Option.isSome r7) = false/Option.isSome r7) = true/' \
+    's/Seq.get x0_src x2_offset/Seq.get x0_src x0_limit/' \
+    's/x2_offset/x8_element/g' \
+    's/w0\.f_start/w0.f_end/' \
+    's/¬(((/(((/' \
+    's/(1 : Int)/(0 : Int)/' \
+    's/x2_offset : Int/x2_offset : Bool/'; do
+    modified=$(printf '%s' "$read_fallback" | sed "$edit")
+    [ "$modified" != "$read_fallback" ]
+    relation "$modified" contextual "$read_weights"
+    test_archive changed-fallback-statement 1
+done
+for edit in 's/f_start : Int/f_end : Int/' \
+    's/v_Dense/v_Other/' \
+    's/f_tag : Int/f_tag : Bool/' \
+    's/inductive/structure/'; do
+    modified=$(printf '%s' "$read_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$read_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$read_fallback" contextual "$read_weights"
+    test_archive changed-fallback-declaration 1
+done
+
+read_decls='namespace MakotoPkg
+
+inductive m_input.T_Mode where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+
+structure m_input.T_Block where
+  f_tag : Int
+  f_start : Int
+  f_end : Int
+deriving DecidableEq
+
+end MakotoPkg
+'
+definitions=$read_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+read_conditional='∀ (x0_src : List Int) (x2_offset : Int) (x0_limit : Int) (x1_scheme : MakotoPkg.m_input.T_Mode) (x1_mode : Bool) (r7 : Option MakotoPkg.m_input.T_Block),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_src)) ∧ (((Makoto.Seq.len x0_src) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_src)) → (((0 : Int) ≤ (Makoto.Seq.get x0_src w0)) ∧ ((Makoto.Seq.get x0_src w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_offset) ∧ (x2_offset ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_limit) ∧ (x0_limit ≤ (18446744073709551615 : Int))) →\n  (h4 : ∀ w0 : MakotoPkg.m_input.T_Block, (r7 = (some w0)) → ((((0 : Int) ≤ w0.f_tag) ∧ (w0.f_tag ≤ (255 : Int))) ∧ ((((0 : Int) ≤ w0.f_start) ∧ (w0.f_start ≤ (18446744073709551615 : Int))) ∧ (((0 : Int) ≤ w0.f_end) ∧ (w0.f_end ≤ (18446744073709551615 : Int)))))) →\n  (h5 : (Option.isSome r7) = false) →\n  (h6 : ¬(((x0_limit > (Makoto.Seq.len x0_src)) ∨ (x2_offset ≥ x0_limit)) ∨ ((Makoto.Seq.get x0_src x2_offset) > (1 : Int)))) →\n  (h7 : ¬(¬(x1_mode = true))) →\n  ((0 : Int) ≤ x2_offset) ∧ (x2_offset < (Makoto.Seq.len x0_src))'
+read_weights='[[0,0,1,0,0,0,0,0,0,0,0,1,1,0]]'
+mode="archive-replay-v87"
+relation "$read_conditional" contextual "$read_weights"
+test_archive earlier-conditional 1
+mode="archive-replay-v88"
+test_archive projected-conditional 0
+for edit in 's/¬(¬(x1_mode = true))/¬(x1_mode = true)/' \
+    's/x1_mode : Bool/x1_mode : Int/' \
+    's/x1_mode/x8_seen/g'; do
+    modified=$(printf '%s' "$read_conditional" | sed "$edit")
+    [ "$modified" != "$read_conditional" ]
+    relation "$modified" contextual "$read_weights"
+    test_archive changed-conditional-statement 1
+done
+echo 'Absent option, total read and guard controls passed.'
+
+# Recover each original return domain twice, for declaration and caller.
+
+induction_decls='namespace MakotoPkg
+
+def m_demo.sf_fill (x0_source : List Int) (x0_count : Int) : List Int :=
+  @dite (List Int) ((((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (2 : Int)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then (List.replicate (2 : Nat) (0 : Int)) else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source (x0_count - (1 : Int))) (x0_count - (1 : Int)) (1 : Int))) (fun g0 => ([] : List Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$induction_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+induction_input='∀ (x0_source : List Int) (x0_count : Int),\n  (h1 : ((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) →\n  (h2 : ((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (2 : Int))) →\n  ((Makoto.Seq.len (if x0_count = (0 : Int) then (List.replicate (2 : Nat) (0 : Int)) else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source (x0_count - (1 : Int))) (x0_count - (1 : Int)) (1 : Int)))) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get (if x0_count = (0 : Int) then (List.replicate (2 : Nat) (0 : Int)) else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source (x0_count - (1 : Int))) (x0_count - (1 : Int)) (1 : Int))) w0)) ∧ ((Makoto.Seq.get (if x0_count = (0 : Int) then (List.replicate (2 : Nat) (0 : Int)) else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source (x0_count - (1 : Int))) (x0_count - (1 : Int)) (1 : Int))) w0) ≤ (255 : Int)))))'
+induction_kinds='["bounds","direct","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]'
+induction_rows='[[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]'
+mode="archive-replay-v88"
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+test_archive prior-replicate-induction 1
+mode="archive-replay-v89"
+test_archive accepted-replicate-induction 0
+
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 components
+test_archive mismatched-induction-selector 1
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 4 induction
+test_archive mismatched-induction-version 1
+for bad_step in '["direct","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]' \
+    '["bounds","direct","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds"]' \
+    '["bounds","direct","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds"]' \
+    '["bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]'; do
+    component_slot "$induction_input" "$bad_step" "$induction_rows" 3 induction
+    test_archive changed-replicate-selectors 1
+done
+for bad_step in '[[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1]]' \
+    '[[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1]]' \
+    '[[1],[0,0,0,0,0,0,0],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[-1,-1,-1,-1,-1,-1,-1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1,0,0,0,0,0,1,0],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0],[1],[1],[1],[1]]' \
+    '[[0],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[0]]' \
+    '[[1],[1,0],[1],[1],[1],[1],[1],[1,0,0,0,0,0,1],[1],[1],[1],[1]]'; do
+    component_slot "$induction_input" "$induction_kinds" "$bad_step" 3 induction
+    test_archive changed-replicate-weights 1
+done
+for edit in 's/x0_count - (1/x0_count - (2/g' \
+    's/x0_count = (0/x0_count = (1/g' \
+    's/x0_count ≤ (2/x0_count ≤ (3/' \
+    's/x0_count/x0_source/g' \
+    's/w0 < (2/w0 < (3/' \
+    's/(2 : Nat)/(3 : Nat)/g' \
+    's/(2 : Nat) (0 : Int)/(2 : Nat) (256 : Int)/g' \
+    's/) (1 : Int))))/) (256 : Int))))/g'; do
+    modified=$(printf '%s' "$induction_input" | sed "$edit")
+    [ "$modified" != "$induction_input" ]
+    component_slot "$modified" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-replicate-input 1
+done
+for edit in 's/termination_by/decreasing/' \
+    's/x0_count - (1/x0_count - (0/g' \
+    's/x0_count ≤ (2/x0_count ≤ (1/' \
+    's/x0_source : List Int/x0_source : Int/' \
+    's/(2 : Nat) (0/(2 : Nat) (256/' \
+    's/) (1 : Int))/) (256 : Int))/'; do
+    modified=$(printf '%s' "$induction_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$induction_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-replicate-decls 1
+done
+
+induction_decls='namespace MakotoPkg
+
+def m_demo.sf_fill (x0_source : List Int) (x0_start : Int) (x0_count : Int) : List Int :=
+  @dite (List Int) ((((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) ∧ (((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_count) ∧ (x0_count ≤ (2 : Int))))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = x0_start then x0_source else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source x0_start (x0_count - (1 : Int))) (x0_count - (1 : Int)) (0 : Int))) (fun g0 => ([] : List Int))
+termination_by ((x0_count - x0_start) + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$induction_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+induction_input='∀ (x0_source : List Int) (x0_start : Int) (x0_count : Int),\n  (h1 : ((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) →\n  (h2 : ((0 : Int) ≤ x0_start) ∧ ((x0_start ≤ x0_count) ∧ (x0_count ≤ (2 : Int)))) →\n  ((Makoto.Seq.len (if x0_count = x0_start then x0_source else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source x0_start (x0_count - (1 : Int))) (x0_count - (1 : Int)) (0 : Int)))) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get (if x0_count = x0_start then x0_source else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source x0_start (x0_count - (1 : Int))) (x0_count - (1 : Int)) (0 : Int))) w0)) ∧ ((Makoto.Seq.get (if x0_count = x0_start then x0_source else (Makoto.Seq.update (MakotoPkg.m_demo.sf_fill x0_source x0_start (x0_count - (1 : Int))) (x0_count - (1 : Int)) (0 : Int))) w0) ≤ (255 : Int)))))'
+induction_kinds='["bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]'
+induction_rows='[[1],[1],[1],[1,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,1],[1],[1],[1],[1]]'
+mode="archive-replay-v88"
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+test_archive prior-subrange-induction 1
+mode="archive-replay-v89"
+test_archive accepted-subrange-induction 0
+for edit in 's/x0_count - (1/x0_count - (2/g' \
+    's/x0_count = x0_start/x0_count = x0_count/g' \
+    's/x0_start ≤ x0_count/x0_count ≤ x0_start/' \
+    's/x0_count/x0_source/g' \
+    's/w0 < (2/w0 < (3/' \
+    's/x0_count = x0_start/x0_count = (0 : Int)/g' \
+    's/x0_source x0_start/x0_source x0_count/g'; do
+    modified=$(printf '%s' "$induction_input" | sed "$edit")
+    [ "$modified" != "$induction_input" ]
+    component_slot "$modified" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-subrange-input 1
+done
+for edit in 's/termination_by/decreasing/' \
+    's/x0_count - (1/x0_count - (0/g' \
+    's/x0_count ≤ (2/x0_count ≤ (1/' \
+    's/x0_source : List Int/x0_source : Int/'; do
+    modified=$(printf '%s' "$induction_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$induction_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-subrange-decls 1
+done
+echo 'Array induction, zero and variable lower bounds checked.'
+
+# The second list is a separate length column. The arithmetic
+# callback has no authority over either list domain.
+
+induction_decls='namespace MakotoPkg
+
+def m_demo.sf_sum (x0_a : Int) (x0_b : Int) : Int :=
+  x0_a + x0_b
+
+def m_demo.sf_fill (x0_source : List Int) (x0_feed : List Int) (x0_count : Int) : List Int :=
+  @dite (List Int) (((((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) ∧ (((Makoto.Seq.len x0_feed) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_feed w0)) ∧ ((Makoto.Seq.get x0_feed w0) ≤ (255 : Int))))))) ∧ (((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (2 : Int)))) (Classical.propDecidable _) (fun g0 => if c1 : x0_count = (0 : Int) then x0_source else (let b1_prev : List Int := MakotoPkg.m_demo.sf_fill x0_source x0_feed (x0_count - (1 : Int)); let b2_keep : Int := Makoto.Seq.get b1_prev (0 : Int); ([b2_keep, ((MakotoPkg.m_demo.sf_sum (1 : Int) (2 : Int)) % (256 : Int))] : List Int))) (fun g0 => ([] : List Int))
+termination_by (x0_count + (1 : Int)).toNat
+decreasing_by makoto_decreasing
+
+end MakotoPkg
+'
+definitions=$induction_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+induction_input='∀ (x0_source : List Int) (x0_feed : List Int) (x0_count : Int),\n  (h1 : ((Makoto.Seq.len x0_source) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int)))))) →\n  (h2 : ((Makoto.Seq.len x0_feed) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get x0_feed w0)) ∧ ((Makoto.Seq.get x0_feed w0) ≤ (255 : Int)))))) →\n  (h3 : ((0 : Int) ≤ x0_count) ∧ (x0_count ≤ (2 : Int))) →\n  ((Makoto.Seq.len (if x0_count = (0 : Int) then x0_source else ([Makoto.Seq.get (MakotoPkg.m_demo.sf_fill x0_source x0_feed (x0_count - (1 : Int))) (0 : Int), ((MakotoPkg.m_demo.sf_sum (1 : Int) (2 : Int)) % (256 : Int))] : List Int))) = (2 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (2 : Int)) → (((0 : Int) ≤ (Makoto.Seq.get (if x0_count = (0 : Int) then x0_source else ([Makoto.Seq.get (MakotoPkg.m_demo.sf_fill x0_source x0_feed (x0_count - (1 : Int))) (0 : Int), ((MakotoPkg.m_demo.sf_sum (1 : Int) (2 : Int)) % (256 : Int))] : List Int)) w0)) ∧ ((Makoto.Seq.get (if x0_count = (0 : Int) then x0_source else ([Makoto.Seq.get (MakotoPkg.m_demo.sf_fill x0_source x0_feed (x0_count - (1 : Int))) (0 : Int), ((MakotoPkg.m_demo.sf_sum (1 : Int) (2 : Int)) % (256 : Int))] : List Int)) w0) ≤ (255 : Int)))))'
+induction_kinds='["bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]'
+induction_rows='[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]'
+mode="archive-replay-v89"
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+test_archive prior-copied-induction 1
+mode="archive-replay-v90"
+test_archive accepted-copied-induction 0
+
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 components
+test_archive mismatched-induction-selector 1
+component_slot "$induction_input" "$induction_kinds" "$induction_rows" 4 induction
+test_archive mismatched-induction-version 1
+for bad_step in '["direct","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]' \
+    '["bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds"]' \
+    '["bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds","bounds"]' \
+    '["bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","bounds","direct","bounds","bounds","bounds","bounds"]'; do
+    component_slot "$induction_input" "$bad_step" "$induction_rows" 3 induction
+    test_archive changed-copied-selectors 1
+done
+for bad_step in '[[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[0,0,0,0,0,0,0,0,0,0],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1,0],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,0],[1],[1],[1],[1]]' \
+    '[[0],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]' \
+    '[[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[0]]' \
+    '[[1],[1,0],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1],[1],[1],[1],[1,0,0,0,0,0,0,0,0,1],[1],[1],[1],[1]]'; do
+    component_slot "$induction_input" "$induction_kinds" "$bad_step" 3 induction
+    test_archive changed-copied-weights 1
+done
+for edit in 's/x0_count - (1/x0_count - (2/g' \
+    's/x0_count = (0/x0_count = (1/g' \
+    's/x0_count ≤ (2/x0_count ≤ (3/' \
+    's/x0_count/x0_source/g' \
+    's/w0 < (2/w0 < (3/' \
+    's/) (0 : Int),/) (3 : Int),/g' \
+    's/% (256/% (257/g' \
+    's/x0_source x0_feed/x0_feed x0_source/g' \
+    's/MakotoPkg.m_demo.sf_sum/MakotoPkg.m_demo.sf_missing/g'; do
+    modified=$(printf '%s' "$induction_input" | sed "$edit")
+    [ "$modified" != "$induction_input" ]
+    component_slot "$modified" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-copied-input 1
+done
+for edit in 's/termination_by/decreasing/' \
+    's/x0_count - (1/x0_count - (0/g' \
+    's/x0_count ≤ (2/x0_count ≤ (1/' \
+    's/x0_source : List Int/x0_source : Int/' \
+    's/x0_b : Int/x0_b : List Int/' \
+    's/x0_a + x0_b/MakotoPkg.m_demo.sf_sum x0_a x0_b/' \
+    's/get b1_prev (0/get b1_prev (2/' \
+    's/let b2_keep : Int/let b1_prev : Int/'; do
+    modified=$(printf '%s' "$induction_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$induction_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    component_slot "$induction_input" "$induction_kinds" "$induction_rows" 3 induction
+    test_archive changed-copied-decls 1
+done
+echo 'Copied member and opaque scalar callback controls passed.'
+
+# A successful write gives a cursor bound on the actual destination.
+# Keep the cursor step and the requested width separate.
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_advance='∀ (x0_source : List Int) (x2_start : Int) (x0_low : Int) (x0_high : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_low) ∧ (x0_low ≤ (18446744073709551615 : Int))) →\n  (h4 : ((0 : Int) ≤ x0_high) ∧ (x0_high ≤ (18446744073709551615 : Int))) →\n  (h5 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h6 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h7 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h8 : (Option.isSome r9) = true) →\n  (h9 : r9 = (some b2_cursor)) →\n  (h10 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h11 : (MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (b2_cursor = (x2_start + (16 : Int)))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ (8 : Int))) ∧ ((x2_start + (8 : Int)) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0]]'
+mode="archive-replay-v90"
+relation "$store_advance" contextual "$store_weights"
+test_archive earlier-advance 1
+mode="archive-replay-v91"
+test_archive cursor-advance 0
+for w in '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0]]' \
+    '[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0]]' \
+    '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0]]' \
+    '[[-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0]]' \
+    '[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0],[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0]]'; do
+    relation "$store_advance" contextual "$w"
+    test_archive bad-advance-rows 1
+done
+relation "$store_advance" contextual "[[1],$store_weights]"
+test_archive malformed-advance-weights 1
+relation "$store_advance" direct "$store_weights"
+test_archive wrong-advance-selector 1
+
+modified=$(printf '%s' "$store_advance" | sed 's/(16 : Int)/(18 : Int)/;s/(8 : Int)/(9 : Int)/g')
+relation "$modified" contextual "$store_weights"
+test_archive independent-valid-step 0
+for edit in 's/(16 : Int)/(7 : Int)/' \
+    's/(8 : Int)/(17 : Int)/g' \
+    's/(16 : Int)/(0 : Int)/' \
+    's/Option.isSome r9) = true/Option.isSome r9) = false/' \
+    's/(some b2_cursor)/(some x2_start)/' \
+    's/x1_dest/x0_source/g' \
+    's/x2_start/x8_seen/g' \
+    's/r9 : Option Int/r9 : Option Bool/' \
+    's/Seq.len x1_dest/Seq.len x0_source/' \
+    's/sf_saved x0_source x1_dest/sf_saved x1_dest x0_source/'; do
+    modified=$(printf '%s' "$store_advance" | sed "$edit")
+    [ "$modified" != "$store_advance" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-advance-statement 1
+done
+for edit in 's/x0_next ≤/x0_next </' \
+    's/x0_next : Int/x0_next : Bool/' \
+    's/x0_after/x0_before/g' \
+    's/Seq.get x0_after/Seq.get x0_before/' \
+    's/def m_output/def m_other/'; do
+    modified=$(printf '%s' "$store_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$store_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$store_advance" contextual "$store_weights"
+    test_archive changed-advance-declaration 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_one='∀ (x0_source : List Int) (x2_start : Int) (x0_value : Bool) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h4 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h5 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h6 : (Option.isSome r9) = true) →\n  (h7 : r9 = (some b2_cursor)) →\n  (h8 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h9 : (MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (b2_cursor = (x2_start + (1 : Int)))) →\n  ((0 : Int) ≤ x2_start) ∧ (x2_start < (Makoto.Seq.len x1_dest))'
+store_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0]]'
+mode="archive-replay-v90"
+relation "$store_one" contextual "$store_weights"
+test_archive earlier-one 1
+mode="archive-replay-v91"
+test_archive cursor-one 0
+for edit in 's/(1 : Int)/(0 : Int)/' \
+    's/x0_value : Bool/x0_value : Int/'; do
+    modified=$(printf '%s' "$store_one" | sed "$edit")
+    [ "$modified" != "$store_one" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-one-statement 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+inductive m_output.T_Mode where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_output.T_Mode := ⟨MakotoPkg.m_output.T_Mode.v_Fixed⟩
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_additional='∀ (x0_source : List Int) (x2_start : Int) (x0_choice : MakotoPkg.m_output.T_Mode) (x0_present : Bool) (x0_bytes : List Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ (Makoto.Seq.len x0_bytes)) ∧ (((Makoto.Seq.len x0_bytes) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_bytes)) → (((0 : Int) ≤ (Makoto.Seq.get x0_bytes w0)) ∧ ((Makoto.Seq.get x0_bytes w0) ≤ (255 : Int))))))) →\n  (h4 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h5 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h6 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h7 : (Option.isSome r9) = true) →\n  (h8 : r9 = (some b2_cursor)) →\n  (h9 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h10 : (MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (x2_start < b2_cursor)) →\n  ((0 : Int) ≤ x2_start) ∧ (x2_start < (Makoto.Seq.len x1_dest))'
+store_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0]]'
+mode="archive-replay-v90"
+relation "$store_additional" contextual "$store_weights"
+test_archive earlier-additional 1
+mode="archive-replay-v91"
+test_archive cursor-additional 0
+for edit in 's/x2_start < b2_cursor/x2_start ≤ b2_cursor/' \
+    's/x0_bytes : List Int/x0_bytes : Int/'; do
+    modified=$(printf '%s' "$store_additional" | sed "$edit")
+    [ "$modified" != "$store_additional" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-additional-statement 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_unicode='∀ (x0_source : List Int) (x2_start : Int) (x0_value : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (4294967295 : Int))) →\n  (h4 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h5 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h6 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h7 : (Option.isSome r9) = true) →\n  (h8 : r9 = (some b2_cursor)) →\n  (h9 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h10 : (((MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (b2_cursor = (x2_start + (4 : Int)))) ∧ (x0_value ≤ (1114111 : Int))) ∧ ((x0_value < (55296 : Int)) ∨ (x0_value > (57343 : Int)))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ (4 : Int))) ∧ ((x2_start + (4 : Int)) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0]]'
+mode="archive-replay-v90"
+relation "$store_unicode" contextual "$store_weights"
+test_archive earlier-unicode 1
+mode="archive-replay-v91"
+test_archive cursor-unicode 0
+for edit in 's/(4 : Int)/(2 : Int)/' \
+    's/(55296 : Int)/(55295 : Int)/'; do
+    modified=$(printf '%s' "$store_unicode" | sed "$edit")
+    [ "$modified" != "$store_unicode" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-unicode-statement 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+inductive m_output.T_Mode where
+  | v_Fixed | v_Compact | v_Dense
+deriving DecidableEq
+instance : Inhabited MakotoPkg.m_output.T_Mode := ⟨MakotoPkg.m_output.T_Mode.v_Fixed⟩
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_variant='∀ (x0_source : List Int) (x2_start : Int) (x0_choice : MakotoPkg.m_output.T_Mode) (x0_value : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (4294967295 : Int))) →\n  (h4 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h5 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h6 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h7 : (Option.isSome r9) = true) →\n  (h8 : r9 = (some b2_cursor)) →\n  (h9 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h10 : MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) →\n  (h11 : ¬(x0_choice = MakotoPkg.m_output.T_Mode.v_Dense)) →\n  (h12 : b2_cursor = (x2_start + (4 : Int))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ (4 : Int))) ∧ ((x2_start + (4 : Int)) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0]]'
+mode="archive-replay-v90"
+relation "$store_variant" contextual "$store_weights"
+test_archive earlier-variant 1
+mode="archive-replay-v91"
+test_archive cursor-variant 0
+for edit in 's/v_Dense/v_Compact/' \
+    's/¬(x0_choice/(x0_choice/'; do
+    modified=$(printf '%s' "$store_variant" | sed "$edit")
+    [ "$modified" != "$store_variant" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-variant-statement 1
+done
+for edit in 's/v_Dense/v_Unused/' \
+    's/v_Fixed | v_Compact/v_Compact | v_Fixed/'; do
+    modified=$(printf '%s' "$store_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$store_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$store_variant" contextual "$store_weights"
+    test_archive changed-variant-declaration 1
+done
+echo 'Successful cursor, width and output frame controls passed.'
+
+# Every finite alternative contributes its own signed branches.
+# Keep earlier scalar bounds even if another branch makes them unused.
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_output.sf_allowed (x0_span : Int) : Prop :=
+  (((x0_span = (1 : Int)) ∨ (x0_span = (2 : Int))) ∨ (x0_span = (4 : Int))) ∨ (x0_span = (8 : Int))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_variable='∀ (x0_source : List Int) (x2_start : Int) (x0_span : Int) (x0_value : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_span) ∧ (x0_span ≤ (18446744073709551615 : Int))) →\n  (h4 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (18446744073709551615 : Int))) →\n  (h5 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h6 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h7 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h8 : (Option.isSome r9) = true) →\n  (h9 : r9 = (some b2_cursor)) →\n  (h10 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h11 : ((MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (MakotoPkg.m_output.sf_allowed x0_span)) ∧ (b2_cursor = (x2_start + x0_span))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ x0_span)) ∧ ((x2_start + x0_span) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]'
+mode="archive-replay-v91"
+relation "$store_variable" contextual "$store_weights"
+test_archive earlier-variable 1
+mode="archive-replay-v92"
+test_archive cursor-variable 0
+for w in '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,0,0,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0]]' \
+    '[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]'; do
+    relation "$store_variable" contextual "$w"
+    test_archive bad-variable-rows 1
+done
+relation "$store_variable" contextual "[[1],$store_weights]"
+test_archive malformed-variable-weights 1
+relation "$store_variable" direct "$store_weights"
+test_archive wrong-variable-selector 1
+for edit in 's/sf_allowed x0_span/sf_allowed x0_value/' \
+    's/sf_allowed/sf_missing/' \
+    's/x2_start + x0_span/x2_start + x0_value/' \
+    's/x2_start + x0_span/x2_start + x0_value/2' \
+    's/≤ x0_span/≤ x0_value/' \
+    's/x0_value : Int/x0_value : Bool/' \
+    's/x0_span/x8_seen/g' \
+    's/Option.isSome r9) = true/Option.isSome r9) = false/' \
+    's/x0_value/x0_span/g'; do
+    modified=$(printf '%s' "$store_variable" | sed "$edit")
+    [ "$modified" != "$store_variable" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-variable-statement 1
+done
+for edit in 's/(8 : Int)/(9 : Int)/' \
+    's/(4 : Int)/(2 : Int)/' \
+    's/x0_span : Int/x0_span : Bool/' \
+    's/x0_span = (1/x0_next = (1/' \
+    's/sf_allowed/sf_other/' \
+    's/x0_next ≤/x0_next >/'; do
+    modified=$(printf '%s' "$store_decls" | sed "$edit")
+    modified="$modified
+"
+    [ "$modified" != "$store_decls" ]
+    definitions=$modified
+    defs=$(printf '%s' "$definitions" | tagged definitions)
+    relation "$store_variable" contextual "$store_weights"
+    test_archive changed-variable-declaration 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_output.sf_allowed (x0_span : Int) : Prop :=
+  (((x0_span = (1 : Int)) ∨ (x0_span = (2 : Int))) ∨ (x0_span = (4 : Int))) ∨ (x0_span = (8 : Int))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_signed='∀ (x0_source : List Int) (x2_start : Int) (x0_span : Int) (x0_value : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_span) ∧ (x0_span ≤ (18446744073709551615 : Int))) →\n  (h4 : ((-9223372036854775808 : Int) ≤ x0_value) ∧ (x0_value ≤ (9223372036854775807 : Int))) →\n  (h5 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h6 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h7 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h8 : (Option.isSome r9) = true) →\n  (h9 : r9 = (some b2_cursor)) →\n  (h10 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h11 : ((MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (MakotoPkg.m_output.sf_allowed x0_span)) ∧ (b2_cursor = (x2_start + x0_span))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ x0_span)) ∧ ((x2_start + x0_span) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0]]'
+mode="archive-replay-v91"
+relation "$store_signed" contextual "$store_weights"
+test_archive earlier-signed 1
+mode="archive-replay-v92"
+test_archive cursor-signed 0
+for edit in 's/-9223372036854775808/-9223372036854775807/' \
+    's/9223372036854775807/9223372036854775806/'; do
+    modified=$(printf '%s' "$store_signed" | sed "$edit")
+    [ "$modified" != "$store_signed" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-signed-statement 1
+done
+
+store_decls='namespace MakotoPkg
+
+def m_output.sf_saved (x0_before : List Int) (x0_after : List Int) (x0_begin : Int) (x0_next : Int) : Prop :=
+  ((((0 : Int) ≤ x0_begin) ∧ ((x0_begin ≤ x0_next) ∧ (x0_next ≤ (Makoto.Seq.len x0_after)))) ∧ ((Makoto.Seq.len x0_before) = (Makoto.Seq.len x0_after))) ∧ (∀ b4_i : Int, (((0 : Int) ≤ b4_i) ∧ (b4_i < (Makoto.Seq.len x0_before))) → (((b4_i < x0_begin) ∨ (b4_i ≥ x0_next)) → ((Makoto.Seq.get x0_after b4_i) = (Makoto.Seq.get x0_before b4_i))))
+
+def m_output.sf_allowed (x0_span : Int) : Prop :=
+  (((x0_span = (1 : Int)) ∨ (x0_span = (2 : Int))) ∨ (x0_span = (4 : Int))) ∨ (x0_span = (8 : Int))
+
+end MakotoPkg
+'
+definitions=$store_decls
+defs=$(printf '%s' "$definitions" | tagged definitions)
+store_nonzero='∀ (x0_source : List Int) (x2_start : Int) (x0_span : Int) (x0_value : Int) (r9 : Option Int) (x1_dest : List Int) (b2_cursor : Int),\n  (h1 : ((0 : Int) ≤ (Makoto.Seq.len x0_source)) ∧ (((Makoto.Seq.len x0_source) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x0_source)) → (((0 : Int) ≤ (Makoto.Seq.get x0_source w0)) ∧ ((Makoto.Seq.get x0_source w0) ≤ (255 : Int))))))) →\n  (h2 : ((0 : Int) ≤ x2_start) ∧ (x2_start ≤ (18446744073709551615 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_span) ∧ (x0_span ≤ (18446744073709551615 : Int))) →\n  (h4 : ((0 : Int) ≤ x0_value) ∧ (x0_value ≤ (18446744073709551615 : Int))) →\n  (h5 : ∀ w0 : Int, (r9 = (some w0)) → (((0 : Int) ≤ w0) ∧ (w0 ≤ (18446744073709551615 : Int)))) →\n  (h6 : ((0 : Int) ≤ (Makoto.Seq.len x1_dest)) ∧ (((Makoto.Seq.len x1_dest) ≤ (67108864 : Int)) ∧ (∀ w0 : Int, ((0 : Int) ≤ w0) → ((w0 < (Makoto.Seq.len x1_dest)) → (((0 : Int) ≤ (Makoto.Seq.get x1_dest w0)) ∧ ((Makoto.Seq.get x1_dest w0) ≤ (255 : Int))))))) →\n  (h7 : (Makoto.Seq.len x1_dest) = (Makoto.Seq.len x0_source)) →\n  (h8 : (Option.isSome r9) = true) →\n  (h9 : r9 = (some b2_cursor)) →\n  (h10 : ((0 : Int) ≤ b2_cursor) ∧ (b2_cursor ≤ (18446744073709551615 : Int))) →\n  (h11 : ((((MakotoPkg.m_output.sf_saved x0_source x1_dest x2_start b2_cursor) ∧ (MakotoPkg.m_output.sf_allowed x0_span)) ∧ (x0_span > (1 : Int))) ∧ (b2_cursor = (x2_start + x0_span))) ∧ (x0_value > (0 : Int))) →\n  (((0 : Int) ≤ x2_start) ∧ ((0 : Int) ≤ x0_span)) ∧ ((x2_start + x0_span) ≤ (Makoto.Seq.len x1_dest))'
+store_weights='[[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0,0,0,0,0]]'
+mode="archive-replay-v91"
+relation "$store_nonzero" contextual "$store_weights"
+test_archive earlier-nonzero 1
+mode="archive-replay-v92"
+test_archive cursor-nonzero 0
+for edit in 's/x0_value > (0/x0_value ≥ (0/' \
+    's/x0_span > (1/x0_span > (0/' \
+    's/x2_start + x0_span/x2_start + x0_value/'; do
+    modified=$(printf '%s' "$store_nonzero" | sed "$edit")
+    [ "$modified" != "$store_nonzero" ]
+    relation "$modified" contextual "$store_weights"
+    test_archive changed-nonzero-statement 1
+done
+echo 'Finite width, signed value and nonzero controls passed.'
 mode="archive-replay-v1"
 if [ "$#" = 1 ]; then exit 0; fi
 [ "$#" = 2 ]
@@ -3222,4 +8078,710 @@ for edit in 's/\[1\]/[0]/' 's/,\[1\]/,[0]/' 's/\[1\]/[1,0]/' 's/,\[1\]//' 's/\[1
     if cmp -s "$here/norito.layouts" "$d/changed"; then exit 1; fi
     pack_slots "$d/changed" > "$d/slots"
     test_archive altered-layout-evidence 1
+done
+
+sort -n "$d/layouts-contexts" "$here/norito.joins" > "$d/joins-contexts"
+pack_slots "$d/joins-contexts" > "$d/slots"
+test_archive v43-refuses-joins-pack 1 1cb8c10f78c2f36ff5ce7d2b9716c0cce0ad3a7151b90d65153d160ed191756d
+mode="archive-replay-v44"
+test_archive norito-joins 3 1cb8c10f78c2f36ff5ce7d2b9716c0cce0ad3a7151b90d65153d160ed191756d
+grep -q '^makoto-archive-replay/44 total 2804 replayed 2228 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 22 recursive 42 functions 10 grounded 26 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 16 cases 4 exits 8 inverted_cases 1 frame_return 1 omitted 576$' "$d/out"
+cat "$d/out"
+for n in 1579 1582; do
+    sed "/^$n /s/\\[\\[1\\]\\]/[[0]]/" "$here/norito.joins" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-joins-weight 1
+done
+
+sort -n "$d/joins-contexts" "$here/norito.prefixes" > "$d/prefixes-contexts"
+pack_slots "$d/prefixes-contexts" > "$d/slots"
+test_archive v44-refuses-prefixes-pack 1 9fa3e4fa4b7b8dfc7f6e2db9fa0b176a1492d7fc2e706e9d5b6be4bc325f4a12
+mode="archive-replay-v45"
+test_archive norito-prefixes 3 9fa3e4fa4b7b8dfc7f6e2db9fa0b176a1492d7fc2e706e9d5b6be4bc325f4a12
+grep -q '^makoto-archive-replay/45 total 2804 replayed 2230 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 22 recursive 42 functions 10 grounded 26 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 16 cases 4 exits 10 inverted_cases 1 frame_return 1 omitted 574$' "$d/out"
+cat "$d/out"
+for n in 2231 2431; do
+    sed "/^$n /s/\\[\\[1\\]\\]/[[0]]/" "$here/norito.prefixes" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-prefixes-weight 1
+done
+
+sort -n "$d/prefixes-contexts" "$here/norito.failed" > "$d/failed-contexts"
+pack_slots "$d/failed-contexts" > "$d/slots"
+test_archive v45-refuses-failed-pack 1 2bf96a4bca4ac43f4162511a719b3b474f0a35f65e9441693d19845b85ac79b5
+mode="archive-replay-v46"
+test_archive norito-failed 3 2bf96a4bca4ac43f4162511a719b3b474f0a35f65e9441693d19845b85ac79b5
+grep -q '^makoto-archive-replay/46 total 2804 replayed 2233 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 22 recursive 42 functions 10 grounded 26 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 16 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 571$' "$d/out"
+cat "$d/out"
+for n in 1865 1882 1896; do
+    sed "/^$n /s/\\[\\[1\\]\\]/[[0]]/" "$here/norito.failed" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-failed-weight 1
+done
+
+sort -n "$d/failed-contexts" "$here/norito.arrays" > "$d/arrays-contexts"
+pack_slots "$d/arrays-contexts" > "$d/slots"
+test_archive v46-refuses-arrays-pack 1 0493e0187433e443fc1096f1159e6978209c74be4a5aae6e895cc9acd31c870f
+mode="archive-replay-v47"
+test_archive norito-arrays 3 0493e0187433e443fc1096f1159e6978209c74be4a5aae6e895cc9acd31c870f
+grep -q '^makoto-archive-replay/47 total 2804 replayed 2236 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 25 recursive 42 functions 10 grounded 26 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 16 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 568$' "$d/out"
+cat "$d/out"
+for n in 2330 2336 2341; do
+    sed "/^$n /s/\\[\\[1\\]\\]/[[0]]/" "$here/norito.arrays" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-arrays-weight 1
+done
+
+sort -n "$d/arrays-contexts" "$here/norito.reads" > "$d/reads-contexts"
+pack_slots "$d/reads-contexts" > "$d/slots"
+test_archive v47-refuses-reads-pack 1 b152d8d747d88f28a203ba36961e24e4897a70674e778ad9ea5198b51d07d235
+mode="archive-replay-v48"
+test_archive norito-reads 3 b152d8d747d88f28a203ba36961e24e4897a70674e778ad9ea5198b51d07d235
+grep -q '^makoto-archive-replay/48 total 2804 replayed 2239 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 42 functions 10 grounded 26 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 16 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 565$' "$d/out"
+cat "$d/out"
+for n in 2331 2338 2342; do
+    sed "/^$n /s/\\[\\[1\\]\\]/[[0]]/" "$here/norito.reads" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-reads-weight 1
+done
+
+sort -n "$d/reads-contexts" "$here/norito.samples" > "$d/samples-contexts"
+pack_slots "$d/samples-contexts" > "$d/slots"
+test_archive v48-refuses-samples-pack 1 5e19c382afe22b36d3220c45ff8f1deb0624158cbc1dea5a147dfb295dd12aff
+mode="archive-replay-v49"
+test_archive norito-samples 3 5e19c382afe22b36d3220c45ff8f1deb0624158cbc1dea5a147dfb295dd12aff
+grep -q '^makoto-archive-replay/49 total 2804 replayed 2243 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 42 functions 10 grounded 28 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 18 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 561$' "$d/out"
+cat "$d/out"
+for n in 2283 2291 2365 2369; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.samples" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-samples-weight 1
+done
+sed '/^2369 /s/"concrete_encodings"/"bounds"/' "$here/norito.samples" > "$d/changed"
+grep -q '^2369 .*"bounds"' "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-samples-selector 1
+
+sort -n "$d/samples-contexts" "$here/norito.folds" > "$d/folds-contexts"
+pack_slots "$d/folds-contexts" > "$d/slots"
+test_archive v49-refuses-folds-pack 1 92b90d352e8ba160c6bf4feff677b6989d4df542d58f72b457db2461a4b873fc
+mode="archive-replay-v50"
+test_archive norito-folds 3 92b90d352e8ba160c6bf4feff677b6989d4df542d58f72b457db2461a4b873fc
+grep -q '^makoto-archive-replay/50 total 2804 replayed 2247 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 19 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 18 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 557$' "$d/out"
+cat "$d/out"
+for n in 74 177 1333 1338; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.folds" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-folds-weight 1
+done
+
+sort -n "$d/folds-contexts" "$here/norito.joint" > "$d/joint-contexts"
+pack_slots "$d/joint-contexts" > "$d/slots"
+test_archive v50-refuses-joint-pack 1 0675118325d999c40aab90a64c01058ad8543432b686e3955abe3bcf5d16d762
+mode="archive-replay-v51"
+test_archive norito-joint 3 0675118325d999c40aab90a64c01058ad8543432b686e3955abe3bcf5d16d762
+grep -q '^makoto-archive-replay/51 total 2804 replayed 2253 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 22 cases 4 exits 13 inverted_cases 1 frame_return 1 omitted 551$' "$d/out"
+cat "$d/out"
+for n in 1104 1117 1264 1276 1289 2133; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.joint" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-joint-weight 1
+done
+
+sort -n "$d/joint-contexts" "$here/norito.frames" > "$d/frames-contexts"
+pack_slots "$d/frames-contexts" > "$d/slots"
+test_archive v51-refuses-frames-pack 1 8b15f33c50daf8aedfc2c5710a869e0910a644989a0e8eb49a05a125440e1745
+mode="archive-replay-v52"
+test_archive norito-frames 3 8b15f33c50daf8aedfc2c5710a869e0910a644989a0e8eb49a05a125440e1745
+grep -q '^makoto-archive-replay/52 total 2804 replayed 2257 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 22 cases 4 exits 13 inverted_cases 1 frame_return 1 frames 4 omitted 547$' "$d/out"
+cat "$d/out"
+for n in 1160 1502 2063 2228; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.frames" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-frames-weight 1
+done
+
+sort -n "$d/frames-contexts" "$here/norito.successful" > "$d/successful-contexts"
+pack_slots "$d/successful-contexts" > "$d/slots"
+test_archive v52-refuses-successful-pack 1 5616382fbb20d6219157d267a504ad7321df5e6c592510a75c7f804a5e206eb8
+mode="archive-replay-v53"
+test_archive norito-successful 3 5616382fbb20d6219157d267a504ad7321df5e6c592510a75c7f804a5e206eb8
+grep -q '^makoto-archive-replay/53 total 2804 replayed 2260 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 10 focused 1 components 22 cases 4 exits 13 inverted_cases 1 frame_return 4 frames 4 omitted 544$' "$d/out"
+cat "$d/out"
+for n in 1193 1277 1325; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.successful" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-successful-weight 1
+done
+
+sort -n "$d/successful-contexts" "$here/norito.writers" > "$d/writers-contexts"
+pack_slots "$d/writers-contexts" > "$d/slots"
+test_archive v53-refuses-writers-pack 1 0055bd1c286fd6a65217d8f6a21fec76be75e0a2e9ac48e1679ab04b10a16318
+mode="archive-replay-v54"
+test_archive norito-writers 3 0055bd1c286fd6a65217d8f6a21fec76be75e0a2e9ac48e1679ab04b10a16318
+grep -q '^makoto-archive-replay/54 total 2804 replayed 2263 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 5 exits 13 inverted_cases 2 frame_return 4 frames 4 omitted 541$' "$d/out"
+cat "$d/out"
+for n in 1500 1965 2180; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.writers" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-writers-weight 1
+done
+
+sort -n "$d/writers-contexts" "$here/norito.rejected" > "$d/rejected-contexts"
+pack_slots "$d/rejected-contexts" > "$d/slots"
+test_archive v54-refuses-rejected-pack 1 aedee4f337713196720b9e1402b0b3f7d425090d02775b31b6188dec26e3431f
+mode="archive-replay-v55"
+test_archive norito-rejected 3 aedee4f337713196720b9e1402b0b3f7d425090d02775b31b6188dec26e3431f
+grep -q '^makoto-archive-replay/55 total 2804 replayed 2267 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 28 recursive 46 functions 10 grounded 28 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 5 exits 13 inverted_cases 2 frame_return 4 frames 4 rejected_cell 2 case_components 1 control 1 omitted 537$' "$d/out"
+cat "$d/out"
+for n in 1266 1273 1318 1322; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.rejected" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-rejected-weight 1
+done
+
+sort -n "$d/rejected-contexts" "$here/norito.serialized" > "$d/serialized-contexts"
+pack_slots "$d/serialized-contexts" > "$d/slots"
+test_archive v55-refuses-serialized-pack 1 d3a3c30067a77fb266e6ff6f62f013b73316ad0d68315175d67492b815536f8b
+mode="archive-replay-v56"
+test_archive norito-serialized 3 d3a3c30067a77fb266e6ff6f62f013b73316ad0d68315175d67492b815536f8b
+grep -q '^makoto-archive-replay/56 total 2804 replayed 2280 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 35 recursive 48 functions 13 grounded 29 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 5 exits 13 inverted_cases 2 frame_return 4 frames 4 rejected_cell 2 case_components 1 control 1 omitted 524$' "$d/out"
+cat "$d/out"
+for n in 330 1762 1766 1779 1793 1809 1811 1812 2292 2311 2314 2317 2374; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.serialized" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-serialized-weight 1
+done
+
+sort -n "$d/serialized-contexts" "$here/norito.payloads" > "$d/payloads-contexts"
+pack_slots "$d/payloads-contexts" > "$d/slots"
+test_archive v56-refuses-payloads-pack 1 1df42a480835561f438373acb71b4295db20e27bd1e46ef371714ec4f55362d3
+mode="archive-replay-v57"
+test_archive norito-payloads 3 1df42a480835561f438373acb71b4295db20e27bd1e46ef371714ec4f55362d3
+grep -q '^makoto-archive-replay/57 total 2804 replayed 2298 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 50 recursive 48 functions 13 grounded 30 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 7 exits 13 inverted_cases 2 frame_return 4 frames 4 rejected_cell 2 case_components 1 control 1 omitted 506$' "$d/out"
+cat "$d/out"
+for n in 2297 2299 2301 2302 2303 2306 2307 2318 2319 2320 2321 2322 2323 2324 2345 2347 2348 2352; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.payloads" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-payloads-weight 1
+done
+# The retained columns in these cases require a different matrix.
+while IFS= read -r record; do
+    printf '%s\n' "$record" > "$d/short-payloads"
+    pack_slots "$d/short-payloads" > "$d/slots"
+    test_archive norito-payloads-shortened 1
+done <<'PAYLOADS_WIDTH'
+2295 {"base":"sha256:510e0bcb7b81611208f3e57b083f3b4d258ca9b7ab315bfd84dd962c5e42e143","goal":"sha256:3fdf3fc2b81bb46dd57727f9e8ea64b66c87302445238f7d3d0a34c6de138b36","id":"payload::boolean_and_character_payloads#s10.assert.1","profile":"makoto-linear/3","translation":"grounded","weights":[[1]]}
+2296 {"base":"sha256:510e0bcb7b81611208f3e57b083f3b4d258ca9b7ab315bfd84dd962c5e42e143","goal":"sha256:ae49b844c4efa4ce7cd50140179393d40594b16b44a4dd7ba410201a29c38263","id":"payload::boolean_and_character_payloads#s11.assert.1","profile":"makoto-linear/3","translation":"grounded","weights":[[1]]}
+2346 {"base":"sha256:510e0bcb7b81611208f3e57b083f3b4d258ca9b7ab315bfd84dd962c5e42e143","goal":"sha256:ddd2021468c92083338b41ee185ba948cae49e87f7eecffe99fa50c464444c9d","id":"payload::option_result_and_field_boundaries#s10.assert.1","profile":"makoto-linear/3","translation":"grounded","weights":[[1]]}
+PAYLOADS_WIDTH
+
+sort -n "$d/payloads-contexts" "$here/norito.nested" > "$d/nested-contexts"
+pack_slots "$d/nested-contexts" > "$d/slots"
+test_archive v57-refuses-nested-pack 1 fe4797bcef089abb51ceae7e2488b696d215d3ed51a152d8b153edfd5e6c1657
+mode="archive-replay-v58"
+test_archive norito-nested 3 fe4797bcef089abb51ceae7e2488b696d215d3ed51a152d8b153edfd5e6c1657
+grep -q '^makoto-archive-replay/58 total 2804 replayed 2305 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 55 recursive 48 functions 13 grounded 30 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 2 frame_return 4 frames 4 rejected_cell 2 case_components 1 control 1 finite_range 1 omitted 499$' "$d/out"
+cat "$d/out"
+for n in 2220 2353 2355 2356 2361 2362 2363; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.nested" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-nested-weight 1
+done
+
+sort -n "$d/nested-contexts" "$here/norito.views" > "$d/views-contexts"
+pack_slots "$d/views-contexts" > "$d/slots"
+test_archive v58-refuses-views-pack 1 ae923a9784eeb073ffac4cdac2adc75c0f364e0c098ada186d29284a0deac984
+mode="archive-replay-v59"
+test_archive norito-views 3 ae923a9784eeb073ffac4cdac2adc75c0f364e0c098ada186d29284a0deac984
+grep -q '^makoto-archive-replay/59 total 2804 replayed 2317 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 263 computed 121 encodings 63 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 omitted 487$' "$d/out"
+cat "$d/out"
+for n in 1515 1520 1522 1523 1528 1536 1537 1538 1539 1550 1559 1562; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.views" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-views-weight 1
+done
+
+sort -n "$d/views-contexts" "$here/norito.reading" > "$d/reading-contexts"
+pack_slots "$d/reading-contexts" > "$d/slots"
+test_archive v59-refuses-reading-pack 1 3bc69847da9f60f9bc967022ed28a146bf6af0e8d3dafd2d9549bf5c4bc543cc
+mode="archive-replay-v60"
+test_archive norito-reading 3 3bc69847da9f60f9bc967022ed28a146bf6af0e8d3dafd2d9549bf5c4bc543cc
+grep -q '^makoto-archive-replay/60 total 2804 replayed 2320 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 63 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 omitted 484$' "$d/out"
+cat "$d/out"
+for n in 334 335 840; do
+    sed "/^$n /s/\"weights\":.*/\"weights\":[[0]]}/" "$here/norito.reading" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-reading-weight 1
+done
+
+sort -n "$d/reading-contexts" "$here/norito.headers" > "$d/headers-contexts"
+pack_slots "$d/headers-contexts" > "$d/slots"
+test_archive v60-refuses-headers-pack 1 dbe68ff82d959512c0352ab0e474d9159afd312dd453bdeec6776f715708c8e9
+mode="archive-replay-v61"
+test_archive norito-headers 3 dbe68ff82d959512c0352ab0e474d9159afd312dd453bdeec6776f715708c8e9
+grep -q '^makoto-archive-replay/61 total 2804 replayed 2324 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 67 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 21 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 omitted 480$' "$d/out"
+cat "$d/out"
+for n in 1565 1568 1575 1577; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.headers" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-headers-weight 1
+done
+
+sort -n "$d/headers-contexts" "$here/norito.sealed" > "$d/sealed-contexts"
+pack_slots "$d/sealed-contexts" > "$d/slots"
+test_archive v61-refuses-sealed-pack 1 84394427b5cfe8b38a920102a6f685c3e49aad0a745151c0f656a20469103ee5
+mode="archive-replay-v62"
+test_archive norito-sealed 3 84394427b5cfe8b38a920102a6f685c3e49aad0a745151c0f656a20469103ee5
+grep -q '^makoto-archive-replay/62 total 2804 replayed 2328 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 70 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 omitted 476$' "$d/out"
+cat "$d/out"
+for n in 1507 1509 1570 1572; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.sealed" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-sealed-weight 1
+done
+
+sort -n "$d/sealed-contexts" "$here/norito.alignment" > "$d/alignment-contexts"
+pack_slots "$d/alignment-contexts" > "$d/slots"
+test_archive v62-refuses-alignment-pack 1 b08692f0594bc17bd3befd09026865c409d6b39015576c5f8cab5a0c38607592
+mode="archive-replay-v63"
+test_archive norito-alignment 3 b08692f0594bc17bd3befd09026865c409d6b39015576c5f8cab5a0c38607592
+grep -q '^makoto-archive-replay/63 total 2804 replayed 2329 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 70 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 omitted 475$' "$d/out"
+cat "$d/out"
+sed "/^1508 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.alignment" > "$d/changed"
+grep -q "^1508 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-alignment-weight 1
+
+sort -n "$d/alignment-contexts" "$here/norito.stalled" > "$d/stalled-contexts"
+pack_slots "$d/stalled-contexts" > "$d/slots"
+test_archive v63-refuses-stalled-pack 1 9aa49002e00ffde69bc3deaebc3d9d7df08de160ec84dfdd2740211fc536c4f8
+mode="archive-replay-v64"
+test_archive norito-stalled 3 9aa49002e00ffde69bc3deaebc3d9d7df08de160ec84dfdd2740211fc536c4f8
+grep -q '^makoto-archive-replay/64 total 2804 replayed 2330 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 71 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 omitted 474$' "$d/out"
+cat "$d/out"
+sed "/^1165 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.stalled" > "$d/changed"
+grep -q "^1165 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-stalled-weight 1
+
+sort -n "$d/stalled-contexts" "$here/norito.prefix-tree" > "$d/prefix-tree-contexts"
+pack_slots "$d/prefix-tree-contexts" > "$d/slots"
+test_archive v64-refuses-prefix-tree-pack 1 65684a2ae0b6ada3c98c7b160c07fff478a4d0e6898fe0ce8b26079e52334efa
+mode="archive-replay-v65"
+test_archive norito-prefix-tree 3 65684a2ae0b6ada3c98c7b160c07fff478a4d0e6898fe0ce8b26079e52334efa
+grep -q '^makoto-archive-replay/65 total 2804 replayed 2331 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 71 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 11 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 473$' "$d/out"
+cat "$d/out"
+sed "/^2391 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.prefix-tree" > "$d/changed"
+grep -q "^2391 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-prefix-tree-weight 1
+
+sort -n "$d/prefix-tree-contexts" "$here/norito.text-owned" > "$d/text-owned-contexts"
+pack_slots "$d/text-owned-contexts" > "$d/slots"
+test_archive v65-refuses-text-owned-pack 1 ac08681e7e3ad35b70ff84f41341962281424daaae3cbe62ce617f08658f120c
+mode="archive-replay-v66"
+test_archive norito-text-owned 3 ac08681e7e3ad35b70ff84f41341962281424daaae3cbe62ce617f08658f120c
+grep -q '^makoto-archive-replay/66 total 2804 replayed 2334 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 266 computed 121 encodings 73 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 470$' "$d/out"
+cat "$d/out"
+for n in 2454 2455 2456; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.text-owned" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-text-owned-weight 1
+done
+
+sort -n "$d/text-owned-contexts" "$here/norito.span-controls" > "$d/span-controls-contexts"
+pack_slots "$d/span-controls-contexts" > "$d/slots"
+test_archive v66-refuses-span-controls-pack 1 2f5a825288a1dfaafcfdca7d3ecc2b6b640f5a32171e30905fc4849c87be3661
+mode="archive-replay-v67"
+test_archive norito-span-controls 3 2f5a825288a1dfaafcfdca7d3ecc2b6b640f5a32171e30905fc4849c87be3661
+grep -q '^makoto-archive-replay/67 total 2804 replayed 2336 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 73 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 4 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 468$' "$d/out"
+cat "$d/out"
+for n in 838 851; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.span-controls" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-span-controls-weight 1
+done
+
+sort -n "$d/span-controls-contexts" "$here/norito.filled" > "$d/filled-contexts"
+pack_slots "$d/filled-contexts" > "$d/slots"
+test_archive v67-refuses-filled-pack 1 c7c95d4518e06a6bfaa1e6252000fc150d97560c1188774ec8f4774b2fa6fc98
+mode="archive-replay-v68"
+test_archive norito-filled 3 c7c95d4518e06a6bfaa1e6252000fc150d97560c1188774ec8f4774b2fa6fc98
+grep -q '^makoto-archive-replay/68 total 2804 replayed 2338 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 73 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 8 exits 13 inverted_cases 3 frame_return 4 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 466$' "$d/out"
+cat "$d/out"
+for n in 379 2791; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.filled" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-filled-weight 1
+done
+
+sort -n "$d/filled-contexts" "$here/norito.typed-tag" > "$d/typed-tag-contexts"
+pack_slots "$d/typed-tag-contexts" > "$d/slots"
+test_archive v68-refuses-typed-tag-pack 1 b70f0013838962a33a9ebd3f56c184699e3e5b01d8760885be5040812b9367af
+mode="archive-replay-v69"
+test_archive norito-typed-tag 3 b70f0013838962a33a9ebd3f56c184699e3e5b01d8760885be5040812b9367af
+grep -q '^makoto-archive-replay/69 total 2804 replayed 2339 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 73 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 9 exits 13 inverted_cases 3 frame_return 4 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 465$' "$d/out"
+cat "$d/out"
+sed "/^1919 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.typed-tag" > "$d/changed"
+grep -q "^1919 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-typed-tag-weight 1
+
+sort -n "$d/typed-tag-contexts" "$here/norito.entries" > "$d/entries-contexts"
+pack_slots "$d/entries-contexts" > "$d/slots"
+test_archive v69-refuses-entries-pack 1 c29c5c68cce191d46df540afa3182415ccdbae7ec761934d021cce7106c24992
+mode="archive-replay-v70"
+test_archive norito-entries 3 c29c5c68cce191d46df540afa3182415ccdbae7ec761934d021cce7106c24992
+grep -q '^makoto-archive-replay/70 total 2804 replayed 2344 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 9 exits 13 inverted_cases 3 frame_return 4 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 460$' "$d/out"
+cat "$d/out"
+for n in 1087 1088 1089 1091 1093; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.entries" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-entries-weight 1
+done
+
+sort -n "$d/entries-contexts" "$here/norito.prefix-cases" > "$d/prefix-cases-contexts"
+pack_slots "$d/prefix-cases-contexts" > "$d/slots"
+test_archive v70-refuses-prefix-cases-pack 1 525886c2d499b6c2a977dedbe82c7a90619896a5aef82abc04449505e72e9d0f
+mode="archive-replay-v71"
+test_archive norito-prefix-cases 3 525886c2d499b6c2a977dedbe82c7a90619896a5aef82abc04449505e72e9d0f
+grep -q '^makoto-archive-replay/71 total 2804 replayed 2346 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 3 frame_return 4 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 458$' "$d/out"
+cat "$d/out"
+for n in 2197 2223; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.prefix-cases" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-prefix-cases-weight 1
+done
+
+sort -n "$d/prefix-cases-contexts" "$here/norito.joined-tag" > "$d/joined-tag-contexts"
+pack_slots "$d/joined-tag-contexts" > "$d/slots"
+test_archive v71-refuses-joined-tag-pack 1 3abf712f9940c305f3082f64423a5da723ce955251e9365b017eb52b225ff968
+mode="archive-replay-v72"
+test_archive norito-joined-tag 3 3abf712f9940c305f3082f64423a5da723ce955251e9365b017eb52b225ff968
+grep -q '^makoto-archive-replay/72 total 2804 replayed 2347 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 3 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 omitted 457$' "$d/out"
+cat "$d/out"
+sed "/^2277 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.joined-tag" > "$d/changed"
+grep -q "^2277 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-joined-tag-weight 1
+
+sort -n "$d/joined-tag-contexts" "$here/norito.contract-reads" > "$d/contract-reads-contexts"
+pack_slots "$d/contract-reads-contexts" > "$d/slots"
+test_archive v72-refuses-contract-reads-pack 1 69e7438d70332568c5b2ef0c8409da7f4bab50f3c5837d461d1425fc49f385dd
+mode="archive-replay-v73"
+test_archive norito-contract-reads 3 69e7438d70332568c5b2ef0c8409da7f4bab50f3c5837d461d1425fc49f385dd
+grep -q '^makoto-archive-replay/73 total 2804 replayed 2351 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 48 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 453$' "$d/out"
+cat "$d/out"
+for n in 1073 1075 1076 1078; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.contract-reads" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-contract-reads-weight 1
+done
+
+sort -n "$d/contract-reads-contexts" "$here/norito.ring" > "$d/ring-contexts"
+pack_slots "$d/ring-contexts" > "$d/slots"
+test_archive v73-refuses-ring-pack 1 860e965117485f2a55f413e78f97a50292f9ccdd639aeaee5bf25dc33c32f146
+mode="archive-replay-v74"
+test_archive norito-ring 3 860e965117485f2a55f413e78f97a50292f9ccdd639aeaee5bf25dc33c32f146
+grep -q '^makoto-archive-replay/74 total 2804 replayed 2353 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 50 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 451$' "$d/out"
+cat "$d/out"
+for n in 540 650; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.ring" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-ring-weight 1
+done
+
+sort -n "$d/ring-contexts" "$here/norito.empty-digits" > "$d/empty-digits-contexts"
+pack_slots "$d/empty-digits-contexts" > "$d/slots"
+test_archive v74-refuses-empty-digits-pack 1 3884c39062c72d10c37b56c6f816ae1a7b1fc0e1fc64540282bc7da5c9f7a266
+mode="archive-replay-v75"
+test_archive norito-empty-digits 3 3884c39062c72d10c37b56c6f816ae1a7b1fc0e1fc64540282bc7da5c9f7a266
+grep -q '^makoto-archive-replay/75 total 2804 replayed 2355 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 52 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 449$' "$d/out"
+cat "$d/out"
+for n in 2158 2203; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.empty-digits" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-empty-digits-weight 1
+done
+
+sort -n "$d/empty-digits-contexts" "$here/norito.batch" > "$d/batch-contexts"
+pack_slots "$d/batch-contexts" > "$d/slots"
+test_archive v75-refuses-batch-pack 1 9577bbdcd9cef0665ebd984c3e4e94bf7859631ebac252e37b30330284a5b68e
+mode="archive-replay-v76"
+test_archive norito-batch 3 9577bbdcd9cef0665ebd984c3e4e94bf7859631ebac252e37b30330284a5b68e
+grep -q '^makoto-archive-replay/76 total 2804 replayed 2359 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 56 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 445$' "$d/out"
+cat "$d/out"
+for n in 535 542 645 652; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.batch" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-batch-weight 1
+done
+
+sort -n "$d/batch-contexts" "$here/norito.fold-fields" > "$d/fold-fields-contexts"
+pack_slots "$d/fold-fields-contexts" > "$d/slots"
+test_archive v76-refuses-fold-fields-pack 1 540de132556d2e5745d82c925241d90b0cadf50df82af00bf8b7bce696ff811a
+mode="archive-replay-v77"
+test_archive norito-fold-fields 3 540de132556d2e5745d82c925241d90b0cadf50df82af00bf8b7bce696ff811a
+grep -q '^makoto-archive-replay/77 total 2804 replayed 2361 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 58 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 443$' "$d/out"
+cat "$d/out"
+for n in 549 661; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.fold-fields" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-fold-fields-weight 1
+done
+
+sort -n "$d/fold-fields-contexts" "$here/norito.packed-step" > "$d/packed-step-contexts"
+pack_slots "$d/packed-step-contexts" > "$d/slots"
+test_archive v77-refuses-packed-step-pack 1 4bcd1fe4b70b7fd546db6c46a2c695bce087dcaeff0736df762fda7448bf0c85
+mode="archive-replay-v78"
+test_archive norito-packed-step 3 4bcd1fe4b70b7fd546db6c46a2c695bce087dcaeff0736df762fda7448bf0c85
+grep -q '^makoto-archive-replay/78 total 2804 replayed 2362 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 59 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 442$' "$d/out"
+cat "$d/out"
+sed "/^561 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.packed-step" > "$d/changed"
+grep -q "^561 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-packed-step-weight 1
+
+sort -n "$d/packed-step-contexts" "$here/norito.row-transition" > "$d/row-transition-contexts"
+pack_slots "$d/row-transition-contexts" > "$d/slots"
+test_archive v78-refuses-row-transition-pack 1 08d2c793337a710596ac96aefd22f33abcec4ee1d390456676a6ed69b3156d75
+mode="archive-replay-v79"
+test_archive norito-row-transition 3 08d2c793337a710596ac96aefd22f33abcec4ee1d390456676a6ed69b3156d75
+grep -q '^makoto-archive-replay/79 total 2804 replayed 2364 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 61 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 440$' "$d/out"
+cat "$d/out"
+for n in 501 760; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.row-transition" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-row-transition-weight 1
+done
+
+sort -n "$d/row-transition-contexts" "$here/norito.pointwise" > "$d/pointwise-contexts"
+pack_slots "$d/pointwise-contexts" > "$d/slots"
+test_archive v79-refuses-pointwise-pack 1 de6ddf811e69fe888debc1916ba72b68fa7a0bce5d24a1715b5c7804274f8310
+mode="archive-replay-v80"
+test_archive norito-pointwise 3 de6ddf811e69fe888debc1916ba72b68fa7a0bce5d24a1715b5c7804274f8310
+grep -q '^makoto-archive-replay/80 total 2804 replayed 2366 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 63 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 438$' "$d/out"
+cat "$d/out"
+for n in 528 787; do
+    sed "/^$n /s/\\[1\\]\\]}/[0]]}/" "$here/norito.pointwise" > "$d/changed"
+    grep -q "^$n .*\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-pointwise-weight 1
+done
+
+sort -n "$d/pointwise-contexts" "$here/norito.prefix-copy" > "$d/prefix-copy-contexts"
+pack_slots "$d/prefix-copy-contexts" > "$d/slots"
+test_archive v80-refuses-prefix-copy-pack 1 ab414c6de32a6edc648f447e95cb6922f272c7cea5a594f2353c2d209de43f51
+mode="archive-replay-v81"
+test_archive norito-prefix-copy 3 ab414c6de32a6edc648f447e95cb6922f272c7cea5a594f2353c2d209de43f51
+grep -q '^makoto-archive-replay/81 total 2804 replayed 2367 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 64 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 437$' "$d/out"
+cat "$d/out"
+sed "/^589 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.prefix-copy" > "$d/changed"
+grep -q "^589 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-prefix-copy-weight 1
+
+sort -n "$d/prefix-copy-contexts" "$here/norito.selector-output" > "$d/selector-output-contexts"
+pack_slots "$d/selector-output-contexts" > "$d/slots"
+test_archive v81-refuses-selector-output-pack 1 49622a54a6ca96582700ef3ce1e02960a4c6246c76304be1f52a51866f1c60e1
+mode="archive-replay-v82"
+test_archive norito-selector-output 3 49622a54a6ca96582700ef3ce1e02960a4c6246c76304be1f52a51866f1c60e1
+grep -q '^makoto-archive-replay/82 total 2804 replayed 2368 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 65 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 436$' "$d/out"
+cat "$d/out"
+sed "/^697 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.selector-output" > "$d/changed"
+grep -q "^697 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-selector-output-weight 1
+
+sort -n "$d/selector-output-contexts" "$here/norito.presets-map" > "$d/presets-map-contexts"
+pack_slots "$d/presets-map-contexts" > "$d/slots"
+test_archive v82-refuses-presets-map-pack 1 2a821a1209ef3b85f28223fd84f6f1f109ec3a60f11618254c252377f3d21991
+mode="archive-replay-v83"
+test_archive norito-presets-map 3 2a821a1209ef3b85f28223fd84f6f1f109ec3a60f11618254c252377f3d21991
+grep -q '^makoto-archive-replay/83 total 2804 replayed 2369 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 268 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 435$' "$d/out"
+cat "$d/out"
+sed "/^634 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.presets-map" > "$d/changed"
+grep -q "^634 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-presets-map-weight 1
+
+sort -n "$d/presets-map-contexts" "$here/norito.observed-width" > "$d/observed-width-contexts"
+pack_slots "$d/observed-width-contexts" > "$d/slots"
+test_archive v83-refuses-observed-width-pack 1 01504f5f140f2d917e80cc27c676b01dcd55310488501560d1fd4e705dc58ae6
+mode="archive-replay-v84"
+test_archive norito-observed-width 3 01504f5f140f2d917e80cc27c676b01dcd55310488501560d1fd4e705dc58ae6
+grep -q '^makoto-archive-replay/84 total 2804 replayed 2370 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 269 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 434$' "$d/out"
+cat "$d/out"
+sed "/^698 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.observed-width" > "$d/changed"
+grep -q "^698 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-observed-width-weight 1
+
+sort -n "$d/observed-width-contexts" "$here/norito.held-scalar" > "$d/held-scalar-contexts"
+pack_slots "$d/held-scalar-contexts" > "$d/slots"
+test_archive v84-refuses-held-scalar-pack 1 f967745050be5b1c3e00590cbceea9338f9a029e94188ece2f1842c88a600d72
+mode="archive-replay-v85"
+test_archive norito-held-scalar 3 f967745050be5b1c3e00590cbceea9338f9a029e94188ece2f1842c88a600d72
+grep -q '^makoto-archive-replay/85 total 2804 replayed 2371 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 270 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 433$' "$d/out"
+cat "$d/out"
+sed "/^2696 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.held-scalar" > "$d/changed"
+grep -q "^2696 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-held-scalar-weight 1
+
+sort -n "$d/held-scalar-contexts" "$here/norito.held-output" > "$d/held-output-contexts"
+pack_slots "$d/held-output-contexts" > "$d/slots"
+test_archive v85-refuses-held-output-pack 1 8dba010a99e4e29a2369cb9cb059550f62cd61cb7ee60a146e2c540b074a8d18
+mode="archive-replay-v86"
+test_archive norito-held-output 3 8dba010a99e4e29a2369cb9cb059550f62cd61cb7ee60a146e2c540b074a8d18
+grep -q '^makoto-archive-replay/86 total 2804 replayed 2372 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 271 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 432$' "$d/out"
+cat "$d/out"
+sed "/^2800 /s/\\[1\\]\\]}/[0]]}/" "$here/norito.held-output" > "$d/changed"
+grep -q "^2800 .*\\[0\\]\\]}" "$d/changed"
+pack_slots "$d/changed" > "$d/slots"
+test_archive norito-held-output-weight 1
+
+sort -n "$d/held-output-contexts" "$here/norito.present-read" > "$d/present-read-contexts"
+pack_slots "$d/present-read-contexts" > "$d/slots"
+test_archive v86-refuses-present-read-pack 1 e0a55d2f3293502939ea789589a3182465e846143340b31aaddc70f23ef7c9ba
+mode="archive-replay-v87"
+test_archive norito-present-read 3 e0a55d2f3293502939ea789589a3182465e846143340b31aaddc70f23ef7c9ba
+grep -q '^makoto-archive-replay/87 total 2804 replayed 2378 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 277 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 426$' "$d/out"
+cat "$d/out"
+for n in 1873 1886 1899 2017 2021 2267; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.present-read" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-present-read-weight 1
+done
+
+sort -n "$d/present-read-contexts" "$here/norito.absent-read" > "$d/absent-read-contexts"
+pack_slots "$d/absent-read-contexts" > "$d/slots"
+test_archive v87-refuses-absent-read-pack 1 567c86e80d84ce19c51fd31de28863d43cefb6e96eb245ac99a072157844615c
+mode="archive-replay-v88"
+test_archive norito-absent-read 3 567c86e80d84ce19c51fd31de28863d43cefb6e96eb245ac99a072157844615c
+grep -q '^makoto-archive-replay/88 total 2804 replayed 2380 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 279 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 omitted 424$' "$d/out"
+cat "$d/out"
+for n in 2019 2269; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.absent-read" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-absent-read-weight 1
+done
+
+sort -n "$d/absent-read-contexts" "$here/norito.induced-update" > "$d/induced-update-contexts"
+pack_slots "$d/induced-update-contexts" > "$d/slots"
+test_archive v88-refuses-induced-update-pack 1 07d2f8a5c9d57be5d3661c8a647a99496f6fd22e4660dd70ab4feb2618a55bf4
+mode="archive-replay-v89"
+test_archive norito-induced-update 3 07d2f8a5c9d57be5d3661c8a647a99496f6fd22e4660dd70ab4feb2618a55bf4
+grep -q '^makoto-archive-replay/89 total 2804 replayed 2386 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 279 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 induction 6 omitted 418$' "$d/out"
+cat "$d/out"
+for n in 21 88 94 124 192 200; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.induced-update" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-induced-update-weight 1
+done
+
+sort -n "$d/induced-update-contexts" "$here/norito.induced-copy" > "$d/induced-copy-contexts"
+pack_slots "$d/induced-copy-contexts" > "$d/slots"
+test_archive v89-refuses-induced-copy-pack 1 34639029fd77fe15ff7dab84bbf089ed1af75b45abcd5f477d75a8848295b1cd
+mode="archive-replay-v90"
+test_archive norito-induced-copy 3 34639029fd77fe15ff7dab84bbf089ed1af75b45abcd5f477d75a8848295b1cd
+grep -q '^makoto-archive-replay/90 total 2804 replayed 2388 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 279 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 induction 8 omitted 416$' "$d/out"
+cat "$d/out"
+for n in 55 158; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.induced-copy" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-induced-copy-weight 1
+done
+
+sort -n "$d/induced-copy-contexts" "$here/norito.wrote-byte" > "$d/wrote-byte-contexts"
+pack_slots "$d/wrote-byte-contexts" > "$d/slots"
+test_archive v90-refuses-wrote-byte-pack 1 6b363b370d194656c0fd5a31e5e47c7ecf40bcf835da578da05368d3e30052a5
+mode="archive-replay-v91"
+test_archive norito-wrote-byte 3 6b363b370d194656c0fd5a31e5e47c7ecf40bcf835da578da05368d3e30052a5
+grep -q '^makoto-archive-replay/91 total 2804 replayed 2395 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 286 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 induction 8 omitted 409$' "$d/out"
+cat "$d/out"
+for n in 1863 1881 1894 1913 2009 2014 2261; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.wrote-byte" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-wrote-byte-weight 1
+done
+
+sort -n "$d/wrote-byte-contexts" "$here/norito.wrote-word" > "$d/wrote-word-contexts"
+pack_slots "$d/wrote-word-contexts" > "$d/slots"
+test_archive v91-refuses-wrote-word-pack 1 d9281e01174a3f852fe0d170c984b771e952248532824d0ad26d74791cde31af
+mode="archive-replay-v92"
+test_archive norito-wrote-word 3 d9281e01174a3f852fe0d170c984b771e952248532824d0ad26d74791cde31af
+grep -q '^makoto-archive-replay/92 total 2804 replayed 2398 direct 250 bounds 368 congruence 78 integer 34 projected 611 normalized 324 contextual 289 computed 121 encodings 78 recursive 66 functions 13 grounded 31 list_context 12 cuts 2 relational 22 recursive_core 2 affine 1 pointwise 2 sliced 12 focused 1 components 22 cases 11 exits 13 inverted_cases 4 frame_return 5 frames 6 rejected_cell 2 case_components 3 control 1 finite_range 1 word_cases 1 tree 1 contract_cases 3 induction 8 omitted 406$' "$d/out"
+cat "$d/out"
+for n in 1815 1833 1855; do
+    awk -v n="$n" '{
+        if ($1 == n) {
+            if (sub(/"weights":.*/, "\"weights\":[[0]]}") != 1) exit 1
+        }
+        print
+    }' "$here/norito.wrote-word" > "$d/changed"
+    grep -q "^$n .*\\[\\[0\\]\\]}" "$d/changed"
+    pack_slots "$d/changed" > "$d/slots"
+    test_archive norito-wrote-word-weight 1
 done

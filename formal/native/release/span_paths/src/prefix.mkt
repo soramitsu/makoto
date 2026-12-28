@@ -1,0 +1,286 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+
+// Constants below 2^16 are immediate scalars. Other registers carry
+// symbolic expressions. VALUE+i is the original length shifted right i
+// bits. MARK+i is that value with the continuation bit set.
+const VALUE: u64 = 65536;
+const MARK: u64 = 65792;
+const POS: u64 = 66048;
+const DIRECT: u64 = 66304;
+const LIMIT: u64 = 66560;
+const ROOM: u64 = 66561;
+const END: u64 = 66562;
+const SRC: u64 = 66563;
+const DATA: u64 = 66564;
+const UNKNOWN: u64 = 66600;
+
+struct Trace {
+    x: [u64;32],
+    a: u64,
+    b: u64,
+    width: u64,
+    witness: u64,
+    compact: bool,
+    stores: u64,
+    guards: Pool,
+    fault: usize,
+}
+
+fn state(text: bool, k: usize) -> Option<Trace> uses alloc {
+    if k > 10 { return None; }
+    let mut x = [UNKNOWN;32];
+    x[19] = VALUE;
+    x[31] = 0;
+    if text {
+        x[1] = POS;
+        x[3] = SRC;
+        x[8] = LIMIT;
+        x[9] = DATA;
+        x[10] = 1;
+        x[11] = ROOM;
+    } else {
+        x[1] = SRC;
+        x[2] = VALUE;
+        x[8] = POS;
+        x[9] = if k > 0 { 1 } else { 0 };
+        x[10] = LIMIT;
+        x[11] = DATA;
+        x[12] = ROOM;
+    }
+    let lo = if k <= 1 { 0u64 } else { 1u64 <<% (7*((k-1) as u32)) };
+    Some(Trace { x: x, a: UNKNOWN, b: UNKNOWN, width: if k == 0 { 8u64 } else { k as u64 },
+                 witness: lo, compact: k > 0, stores: 0, guards: pool(), fault: 0 })
+}
+
+fn cursor(n: u64) -> u64 {
+    if n < 2 { POS + n } else if n < 256 { DIRECT + n } else { UNKNOWN }
+}
+
+fn eval(t: &Trace, v: u64) -> Option<u64> {
+    if v < VALUE { return Some(v); }
+    if v >= VALUE && v < VALUE+64 { return Some(t.witness >> ((v-VALUE) as u32)); }
+    if v == VALUE+70 { return Some(0); }
+    if v >= POS && v <= POS+10 { return Some(10+(v-POS)); }
+    if v >= DIRECT && v < LIMIT { return Some(10+(v-DIRECT)); }
+    if v == LIMIT && t.width <= 10 { return Some(10+t.width); }
+    if v == ROOM { return Some(t.width); }
+    None
+}
+
+fn term(out: &mut Writer, v: u64) -> Option<bool> uses alloc {
+    if v < VALUE { number(&mut out, v); }
+    else if v == VALUE { put(&mut out, b"v"); }
+    else if v > VALUE && v <= VALUE+70 {
+        put(&mut out, b"(v / ");
+        if v == VALUE+70 { put(&mut out, b"1180591620717411303424"); }
+        else if v < VALUE+64 { number(&mut out, 1u64 <<% ((v-VALUE) as u32)); }
+        else { return None; }
+        put(&mut out, b")");
+    } else if v >= POS && v <= POS+10 {
+        for i in POS..v { put(&mut out, b"("); }
+        put(&mut out, b"pos");
+        for i in POS..v { put(&mut out, b" + 1)"); }
+    } else if v >= DIRECT && v < LIMIT {
+        put(&mut out, b"(pos + ");
+        number(&mut out, v-DIRECT);
+        put(&mut out, b")");
+    } else if v == LIMIT { put(&mut out, b"lim"); }
+    else if v == ROOM { put(&mut out, b"(lim - pos)"); }
+    else if v == END { put(&mut out, b"18446744073709551616"); }
+    else { return None; }
+    Some(true)
+}
+
+// EQ, LT, LE are represented by 0, 1, 2. The witness selects the path.
+// Lean must prove every nonconstant decision over the full width interval.
+fn compare(t: &mut Trace, a: u64, op: u8, b: u64) -> Option<bool> uses alloc {
+    let left = eval(&t, a)?;
+    let right = if b == END { 0u64 } else { eval(&t, b)? };
+    let result_value = if b == END { true } else if op == 0 { left == right }
+                       else if op == 1 { left < right } else { left <= right };
+    if a != b && (a >= VALUE || b >= VALUE) {
+        let mut out = writer();
+        if !result_value { put(&mut out, b"¬ "); }
+        put(&mut out, b"(");
+        term(&mut out, a)?;
+        if op == 0 { put(&mut out, b" = "); }
+        else if op == 1 { put(&mut out, b" < "); }
+        else { put(&mut out, b" ≤ "); }
+        term(&mut out, b)?;
+        put(&mut out, b")");
+        let data = finish(out)?;
+        let id = intern(&mut t.guards, &data)?;
+    }
+    Some(result_value)
+}
+
+fn next_cursor(t: &mut Trace, base: u64, delta: u64) -> Option<u64> uses alloc {
+    if base < VALUE && delta < 4096 { return Some(base+delta); }
+    if base < POS || base > POS+9 || delta > 255 { return None; }
+    let next = if delta == 1 { base + 1 } else if base == POS { cursor(delta) }
+               else { return None; };
+    let negative = compare(&mut t, next, 1, 0)?;
+    let small = compare(&mut t, next, 1, END)?;
+    if negative || !small { return None; }
+    Some(next)
+}
+
+fn store(t: &mut Trace, out: &mut Writer, offset: u64, value: u64, wide: bool) -> Option<bool> uses alloc {
+    let i = t.stores;
+    if i >= 10 || i >= t.width { return None; }
+    let start = compare(&mut t, offset, 0, cursor(i))?;
+    if !start { return None; }
+    let limit = if wide { cursor(8) } else if offset >= POS && offset < POS+10 { offset + 1 }
+                else { return None; };
+    let space = compare(&mut t, limit, 2, LIMIT)?;
+    if !space { return None; }
+    let more = value >= MARK && value < MARK+64;
+    let val = if more { value - MARK + VALUE } else { value };
+    if t.compact {
+        if wide || val != VALUE + 7*i { t.fault = 3; return None; }
+        if more != (i+1 < t.width) { t.fault = 2; return None; }
+        if !more {
+            let last = compare(&mut t, val, 1, 128)?;
+            if !last { return None; }
+        }
+    } else if !wide || i != 0 || val != VALUE || more { return None; }
+    if val < VALUE || val >= VALUE+64 { return None; }
+    let n = if wide { 8u64 } else { 1u64 };
+    for j in 0u64..n {
+        if j >= 8 { return None; }
+        if i > 0 || j > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, (val-VALUE)+8*j);
+        if more { put(&mut out, b",true]"); } else { put(&mut out, b",false]"); }
+    }
+    if n > 8 { return None; }
+    t.stores = i+n;
+    Some(true)
+}
+
+fn branch(pc: usize, delta: u64, range: u64) -> Option<usize> {
+    if pc >= 1024 || delta >= range || range > 0x4000000 { return None; }
+    let next = (pc as u64)+4*delta;
+    if delta < range/2 { return Some(next as usize); }
+    if next < 4*range { return None; }
+    Some((next-4*range) as usize)
+}
+
+fn step(t: &mut Trace, out: &mut Writer, pc: usize, w: u64) -> Option<usize> uses alloc {
+    if pc >= 1024 { return None; }
+    let dst = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if dst >= 32 || n >= 32 || m >= 32 { return None; }
+    let v = t.x[n];
+    let source = t.x[m];
+    if (w & 0x7e000000) == 0x34000000 {
+        let x = t.x[dst];
+        if w >> 31 == 0 && x >= VALUE { return None; }
+        let zero = compare(&mut t, x, 0, 0)?;
+        if zero != ((w & 0x1000000) != 0) { return branch(pc, (w >> 5) & 0x7ffff, 0x80000); }
+    } else if (w & 0xff000010) == 0x54000000 {
+        let cc = w & 15;
+        let a = t.a;
+        let b = t.b;
+        if cc != 2 && cc != 3 && cc != 9 { return None; }
+        let op = if cc == 9 { 1u8 } else { 2u8 };
+        let ok = compare(&mut t, b, op, a)?;
+        if ok == (cc == 2) { return branch(pc, (w >> 5) & 0x7ffff, 0x80000); }
+    } else if w >> 26 == 5 { return branch(pc, w & 0x3ffffff, 0x4000000); }
+    else if (w & 0xffc0001f) == 0xf100001f {
+        t.a = v;
+        t.b = (w >> 10) & 4095;
+    } else if (w & 0xffe0fc1f) == 0xeb00001f {
+        t.a = v;
+        t.b = source;
+    } else if (w & 0xffe0fc00) == 0x38206800 || (w & 0xffe0fc00) == 0xf8206800 {
+        if v != DATA { t.fault = 1; return None; }
+        let x = t.x[dst];
+        if x == UNKNOWN { t.fault = 32 + dst; return None; }
+        store(&mut t, &mut out, source, x, w >> 30 == 3)?;
+    } else {
+        if dst >= 18 && dst != 20 { return None; }
+        if (w & 0xffc0fc00) == 0xd340fc00 {
+            if v < VALUE || v >= VALUE+64 { return None; }
+            t.x[dst] = v + ((w >> 16) & 63);
+        } else if (w & 0xffe00000) == 0xd2800000 {
+            t.x[dst] = (w >> 5) & 65535;
+        } else if (w & 0xffe0ffe0) == 0xaa0003e0 {
+            if source == UNKNOWN { return None; }
+            t.x[dst] = source;
+        } else if (w & 0xfffffc00) == 0x32190000 {
+            if v < VALUE || v >= VALUE+64 { return None; }
+            t.x[dst] = MARK+(v-VALUE);
+        } else if (w & 0xffc00000) == 0x91000000 {
+            let value = next_cursor(&mut t, v, (w >> 10) & 4095)?;
+            t.x[dst] = value;
+        } else { return None; }
+    }
+    Some(pc+4)
+}
+
+fn exit(t: &mut Trace, text: bool) -> Option<bool> uses alloc {
+    let actual = t.x[20];
+    let expected = cursor(t.width);
+    let ok = compare(&mut t, actual, 0, expected)?;
+    if !ok && actual == DIRECT+9 && expected == DIRECT+8 { t.fault = 4; }
+    if !ok || t.stores != t.width || t.x[19] != VALUE { return None; }
+    if text { return Some(t.x[3] == SRC && t.x[8] == LIMIT && t.x[9] == DATA); }
+    Some(t.x[1] == SRC && t.x[2] == VALUE && t.x[10] == LIMIT && t.x[11] == DATA)
+}
+
+fn project(out: &mut Writer, code: &[u64], seen: &mut [bool], text: bool, k: usize)
+    -> Option<usize> uses alloc
+{
+    if k > 10 { return None; }
+    let stop = if text { 0x150usize } else { 0x13cusize };
+    let mut t = state(text, k)?;
+    let mut pc = 0x90usize;
+    put(&mut out, b"{\"digits\":[");
+    for fuel in 0usize..320 {
+        if pc == stop { break; }
+        let at = pc/4;
+        if pc % 4 != 0 || at >= code.len() || at >= seen.len() { return None; }
+        seen[at] = true;
+        let next = step(&mut t, &mut out, pc, code[at]);
+        match next {
+            Some(n) => { pc = n; },
+            None => {
+                if t.fault == 0 { return None; }
+                return Some(t.fault);
+            },
+        }
+    }
+    if pc != stop { return None; }
+    let done = exit(&mut t, text);
+    if t.fault != 0 { return Some(t.fault); }
+    if done != Some(true) { return None; }
+    put(&mut out, b"],\"guards\":[");
+    for i in 0usize..size(&t.guards) {
+        let g = entry(&t.guards, i)?;
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put(&mut out, &g);
+        put(&mut out, b"\"");
+    }
+    put(&mut out, b"]}");
+    Some(0)
+}
+
+pub fn run_prefix(code: &[u64], seen: &mut [bool], text: bool, k: usize) -> Option<Prefix> {
+    if k > 10 { return None; }
+    let mut out = writer();
+    let fault = project(&mut out, &code, &mut seen, text, k)?;
+    let data = finish(out)?;
+    Some(Prefix { data: data, fault: fault })
+}

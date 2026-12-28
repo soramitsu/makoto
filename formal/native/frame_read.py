@@ -5,9 +5,8 @@ import json
 from pathlib import Path
 import struct
 
-from core_binding import binding_digest
+from core_binding import binding_digest, padding, verify_frame as verify_obligation
 from core_expr import Terms, boolean
-from frame_kernel import padding, verify as verify_obligation
 from flow import signed
 from header_write import Descriptor, Header
 from macho import Image, require

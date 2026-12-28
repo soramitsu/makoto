@@ -1,0 +1,657 @@
+// Recompute the call closure and compare the original and observed
+// programs, including lvalue conversions, before running either one.
+mod erase;
+use erase::project;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::is_value;
+use std::json::end;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+
+fn library(d: &[u8], name: usize) -> bool {
+    is_value(&d,name,b"\"calloc\"") ||
+    is_value(&d,name,b"\"malloc\"") ||
+    is_value(&d,name,b"\"free\"") ||
+    is_value(&d,name,b"\"memcpy\"") ||
+    is_value(&d,name,b"\"memcmp\"") ||
+    is_value(&d,name,b"\"memmove\"") ||
+    is_value(&d,name,b"\"memset\"") ||
+    is_value(&d,name,b"\"strcmp\"") ||
+    is_value(&d,name,b"\"strlen\"") ||
+    is_value(&d,name,b"\"exit\"") ||
+    is_value(&d,name,b"\"scanf\"") ||
+    is_value(&d,name,b"\"printf\"") ||
+    is_value(&d,name,b"\"putchar\"") ||
+    is_value(&d,name,b"\"fopen\"") ||
+    is_value(&d,name,b"\"fclose\"") ||
+    is_value(&d,name,b"\"ferror\"") ||
+    is_value(&d,name,b"\"fprintf\"") ||
+    is_value(&d,name,b"\"fputc\"") ||
+    is_value(&d,name,b"\"fputs\"") ||
+    is_value(&d,name,b"\"fwrite\"") ||
+    is_value(&d,name,b"\"vfprintf\"") ||
+    is_value(&d,name,b"\"vsnprintf\"") ||
+    is_value(&d,name,b"\"fflush\"") ||
+    is_value(&d,name,b"\"open\"") ||
+    is_value(&d,name,b"\"close\"") ||
+    is_value(&d,name,b"\"ftello\"") ||
+    is_value(&d,name,b"\"fileno\"") ||
+    is_value(&d,name,b"\"fstat\"") ||
+    is_value(&d,name,b"\"pread\"") ||
+    is_value(&d,name,b"\"__builtin_object_size\"") ||
+    is_value(&d,name,b"\"__builtin_va_start\"") ||
+    is_value(&d,name,b"\"__builtin_va_end\"") ||
+    is_value(&d,name,b"\"__builtin_va_copy\"") ||
+    is_value(&d,name,b"\"__builtin___vsnprintf_chk\"") ||
+    is_value(&d,name,b"\"__builtin___memset_chk\"") ||
+    is_value(&d,name,b"\"__asan_poison_memory_region\"") ||
+    is_value(&d,name,b"\"__asan_unpoison_memory_region\"")
+}
+
+struct Unit {
+    rows: Vec<usize>, keys: Vec<Key>,
+}
+
+fn load(d: &[u8]) -> Option<Unit> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() >= 512 { return None; }
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = item(&d,rows[i],0);
+        let limit = end(&d,name);
+        if name >= d.len() || d[name] != 34 || limit <= name { return None; }
+        let ok = vec_try_reserve(&mut keys,1);
+        if !ok { return None; }
+        vec_push(&mut keys,Key { start: name, end: limit, value: i });
+    }
+    let unique = sort_unique(&d,&mut keys);
+    if !unique { return None; }
+    Some(Unit { rows: rows, keys: keys })
+}
+
+fn position(u: &Unit, d: &[u8], callee: usize) -> Option<usize> {
+    let stop = end(&d,callee);
+    if stop <= callee || stop > d.len() { return None; }
+    lookup(&d,&u.keys,&d[callee..stop])
+}
+
+fn selected(d: &[u8], name: usize) -> bool {
+    let stop = end(&d,name);
+    if name >= stop || stop > d.len() { return false; }
+    starts_with(&d[name..stop],b"\"mk_") || is_value(&d,name,b"\"main\"") ||
+    is_value(&d,name,b"\"checked_release\"") || is_value(&d,name,b"\"release\"")
+}
+
+struct Graph {
+    reached: [bool;512], total: usize, pending: [usize;4096], n: usize,
+    calls: usize, src: [usize;1024], dst: [usize;1024], times: [usize;1024],
+    byte_loads: usize,
+}
+
+fn edge(g: &mut Graph, d: &[u8], caller: usize, callee: usize) -> Option<()> {
+    for i in 0usize..g.calls {
+        if i >= 1024 { return None; }
+        if g.src[i] == caller && same(&d,g.dst[i],callee) {
+            if g.times[i] >= d.len() { return None; }
+            g.times[i] += 1;
+            return Some(());
+        }
+    }
+    if g.calls >= 1024 { return None; }
+    g.src[g.calls] = caller;
+    g.dst[g.calls] = callee;
+    g.times[g.calls] = 1;
+    g.calls += 1;
+    Some(())
+}
+
+// Visit calls inside arguments and conditions in source order. The
+// pending stack preserves the original depth-first expansion order.
+fn calls(g: &mut Graph, u: &Unit, d: &[u8], caller: usize, p: usize, fuel: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if p >= d.len() || fuel == 0 { return None; }
+    if d[p] != 91 { return Some(()); }
+    let parts = array_offsets(&d,p)?;
+    if parts.len() >= 2 && is_value(&d,parts[0],b"\"call\"") {
+        let name = parts[1];
+        edge(&mut g,&d,caller,name)?;
+        match position(&u,&d,name) {
+            Some(k) => {
+                if g.n >= 4096 { return None; }
+                g.pending[g.n] = k;
+                g.n += 1;
+            },
+            None => {
+                if !library(&d,name) {
+                    let text = string(&d,name)?;
+                    put(&mut err,b"unreviewed external operation ");
+                    put(&mut err,&text);
+                    return None;
+                }
+            },
+        }
+    }
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        calls(&mut g,&u,&d,caller,parts[i],fuel-1,&mut err)?;
+    }
+    Some(())
+}
+
+fn closure(u: &Unit, d: &[u8], err: &mut Writer) -> Option<Graph> uses alloc {
+    let main = lookup(&d,&u.keys,b"\"main\"")?;
+    let mut g = Graph { reached: [false;512], total: 0, pending: [0usize;4096], n: 1,
+        calls: 0, src: [0usize;1024], dst: [0usize;1024], times: [0usize;1024], byte_loads: 0 };
+    g.pending[0] = main;
+    for step in 0usize..4096 {
+        if g.n == 0 { return Some(g); }
+        if g.n > 4096 { return None; }
+        g.n -= 1;
+        let slot = g.pending[g.n];
+        if slot >= 512 || slot >= u.rows.len() { return None; }
+        if g.reached[slot] { continue; }
+        if g.total >= 512 { return None; }
+        g.total += 1;
+        g.reached[slot] = true;
+        let entry = u.rows[slot];
+        let n = count(&d,item(&d,entry,3))?;
+        if n > d.len() || g.byte_loads > d.len()-n { return None; }
+        g.byte_loads += n;
+        calls(&mut g,&u,&d,item(&d,entry,0),item(&d,entry,2),256,&mut err)?;
+    }
+    None
+}
+
+fn report(g: &Graph, u: &Unit, d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[[");
+    let mut seen = false;
+    for i in 0usize..u.keys.len() {
+        if i >= u.keys.len() { return None; }
+        let k = u.keys[i].value;
+        if k >= 512 { return None; }
+        if !g.reached[k] { continue; }
+        if seen { put(&mut w,b","); }
+        put_json(&mut w,&d,u.keys[i].start)?;
+        seen = true;
+    }
+    put(&mut w,b"],[");
+    for i in 0usize..g.calls {
+        if i >= 1024 { return None; }
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put_json(&mut w,&d,g.src[i])?;
+        put(&mut w,b",");
+        put_json(&mut w,&d,g.dst[i])?;
+        put(&mut w,b",");
+        number(&mut w,g.times[i] as u64);
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"],");
+    number(&mut w,g.byte_loads as u64);
+    put(&mut w,b",[");
+    let mut typed = false;
+    for i in 0usize..u.keys.len() {
+        if i >= u.keys.len() { return None; }
+        let k = u.keys[i].value;
+        if k >= 512 { return None; }
+        if g.reached[k] && selected(&d,u.keys[i].start) {
+            if typed { put(&mut w,b","); }
+            number(&mut w,k as u64);
+            typed = true;
+        }
+    }
+    put(&mut w,b"]]");
+    finish(w)
+}
+
+fn projected(d: &[u8], name: usize, p: usize, probes: &[u8], err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    match project(&d,name,p,&probes) {
+        Ok(v) => Some(v),
+        Err(msg) => { put(&mut err,&msg); None },
+    }
+}
+
+fn projections(g: &Graph, u: &Unit, d: &[u8], probes: &[u8], err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut seen = false;
+    for i in 0usize..u.keys.len() {
+        if i >= u.keys.len() { return None; }
+        let k = u.keys[i].value;
+        let name = u.keys[i].start;
+        if k >= 512 || k >= u.rows.len() { return None; }
+        if !g.reached[k] || !selected(&d,name) { continue; }
+        let body = projected(&d,name,item(&d,u.rows[k],2),&probes,&mut err)?;
+        let typed = projected(&d,name,item(&d,u.rows[k],4),&probes,&mut err)?;
+        if seen { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put_json(&mut w,&d,name)?;
+        put(&mut w,b",");
+        put(&mut w,&body);
+        put(&mut w,b",");
+        put(&mut w,&typed);
+        put(&mut w,b"]");
+        seen = true;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// Check every caller of a watched operation, including any occurrence
+// in an argument or conditional expression.
+struct Expected {
+    n: usize, src: [usize;32], dst: [usize;32], times: [usize;32],
+}
+
+fn active(rules: &[u8], at: usize, observed: bool, reuse: bool, readback: bool) -> Option<bool> {
+    if is_value(&rules,at,b"\"all\"") { return Some(true); }
+    if is_value(&rules,at,b"\"system\"") { return Some(!reuse); }
+    if is_value(&rules,at,b"\"reuse\"") { return Some(reuse); }
+    if is_value(&rules,at,b"\"observed\"") { return Some(observed); }
+    if is_value(&rules,at,b"\"plain\"") { return Some(!observed); }
+    if is_value(&rules,at,b"\"readback\"") { return Some(observed && readback); }
+    None
+}
+
+fn expected(rules: &[u8], observed: bool, reuse: bool, readback: bool) -> Option<Expected> {
+    let mut x = Expected { n: 0, src: [0usize;32], dst: [0usize;32], times: [0usize;32] };
+    let mut p = 0usize;
+    for i in 0usize..29 {
+        let row = line(&rules,p)?;
+        if count(&rules,p)? != 4 || end(&rules,p) != row.end { return None; }
+        if active(&rules,item(&rules,p,0),observed,reuse,readback)? {
+            if x.n >= 32 { return None; }
+            let times = unsigned(&rules,item(&rules,p,3))?;
+            if times < 1 || times > 2 { return None; }
+            x.src[x.n] = item(&rules,p,1);
+            x.dst[x.n] = item(&rules,p,2);
+            x.times[x.n] = times as usize;
+            x.n += 1;
+        }
+        p = row.next;
+    }
+    if p != rules.len() { return None; }
+    Some(x)
+}
+
+fn wanted(x: &Expected, rules: &[u8], d: &[u8], src: usize, dst: usize) -> Option<usize> {
+    let mut watched = false;
+    for i in 0usize..x.n {
+        if i >= 32 { return None; }
+        if !same_encoded(&rules,x.dst[i],&d,dst) { continue; }
+        watched = true;
+        if same_encoded(&rules,x.src[i],&d,src) { return Some(x.times[i]); }
+    }
+    if watched { return Some(0); }
+    None
+}
+
+fn discrepancy(w: &mut Writer, d: &[u8], src: usize, dst: usize, n: usize, seen: bool)
+    -> Option<()> uses alloc
+{
+    if seen { put(&mut w,b", "); } else { put(&mut w,b"{"); }
+    let left = string(&d,src)?;
+    let right = string(&d,dst)?;
+    put(&mut w,b"('");
+    put(&mut w,&left);
+    put(&mut w,b"', '");
+    put(&mut w,&right);
+    put(&mut w,b"'): ");
+    number(&mut w,n as u64);
+    Some(())
+}
+
+fn inventory(g: &Graph, d: &[u8], x: &Expected, rules: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"memory site mismatch: missing Counter(");
+    let mut missing = false;
+    for i in 0usize..x.n {
+        if i >= 32 { return None; }
+        let mut observed = 0usize;
+        for j in 0usize..g.calls {
+            if j >= 1024 { return None; }
+            if same_encoded(&rules,x.src[i],&d,g.src[j]) && same_encoded(&rules,x.dst[i],&d,g.dst[j]) {
+                observed = g.times[j];
+                break;
+            }
+        }
+        if observed < x.times[i] {
+            discrepancy(&mut w,&rules,x.src[i],x.dst[i],x.times[i]-observed,missing)?;
+            missing = true;
+        }
+    }
+    if missing { put(&mut w,b"}"); }
+    put(&mut w,b"), extra Counter(");
+    let mut extra = false;
+    for j in 0usize..g.calls {
+        if j >= 1024 { return None; }
+        match wanted(&x,&rules,&d,g.src[j],g.dst[j]) {
+            Some(n) => {
+                if n < g.times[j] {
+                    discrepancy(&mut w,&d,g.src[j],g.dst[j],g.times[j]-n,extra)?;
+                    extra = true;
+                }
+            },
+            None => {},
+        }
+    }
+    if extra { put(&mut w,b"}"); }
+    if missing || extra {
+        put(&mut w,b")");
+        let reason = finish(w)?;
+        put(&mut err,&reason);
+        return None;
+    }
+    Some(())
+}
+
+fn call(d: &[u8], p: usize, name: &[u8]) -> bool {
+    is_value(&d,item(&d,p,0),b"\"call\"") && is_value(&d,item(&d,p,1),&name)
+}
+
+struct Pairs { seen: [bool;6], n: usize }
+
+fn adjacent(t: &mut Pairs, d: &[u8], name: usize, block: &[usize], i: usize,
+            err: &mut Writer) -> Option<()> uses alloc
+{
+    if i >= block.len() { return None; }
+    let op = block[i];
+    let mut slot = 6usize;
+    if call(&d,op,b"\"transfer_begin\"") && count(&d,op) == Some(5) {
+        let address = item(&d,op,3);
+        let size = item(&d,op,4);
+        if !is_value(&d,item(&d,address,0),b"\"&\"") || count(&d,address)? != 2 ||
+           !is_value(&d,item(&d,size,0),b"\"sizeof\"") || count(&d,size)? != 2 { return Some(()); }
+        if block.len()-i <= 2 { put(&mut err,b"missing transfer statement"); return None; }
+        let tag = item(&d,op,2);
+        let store = block[i+1];
+        let done = block[i+2];
+        let lhs = item(&d,store,1);
+        let mut rhs = item(&d,store,2);
+        let mut width = rhs;
+        if is_value(&d,item(&d,store,0),b"\"VarDecl\"") && count(&d,store)? == 4 {
+            rhs = item(&d,store,3);
+            if !is_value(&d,tag,b"3") { width = rhs; }
+        } else if !is_value(&d,item(&d,store,0),b"\"=\"") || count(&d,store)? != 3 {
+            put(&mut err,b"missing bracketed assignment"); return None;
+        }
+        let arg = item(&d,done,2);
+        if !same(&d,item(&d,address,1),rhs) || !same(&d,item(&d,size,1),width) ||
+           !call(&d,done,b"\"transfer_end\"") || count(&d,done)? != 3 ||
+           !is_value(&d,item(&d,arg,0),b"\"&\"") || count(&d,arg)? != 2 ||
+           !same(&d,item(&d,arg,1),lhs) {
+            put(&mut err,b"wrong assignment observation"); return None;
+        }
+        if is_value(&d,name,b"\"mk_fn28\"") && is_value(&d,tag,b"1") &&
+           is_value(&d,lhs,b"[\"[]\",[\".\",[\"*\",\"v0\"],\"ptr\"],[\".\",[\"*\",\"v0\"],\"len\"]]") { slot = 0; }
+        if is_value(&d,name,b"\"mk_fn30\"") && is_value(&d,tag,b"2") &&
+           is_value(&d,lhs,b"[\".\",[\"*\",\"v0\"],\"f1\"]") { slot = 1; }
+        if is_value(&d,name,b"\"mk_fn30\"") && is_value(&d,tag,b"5") && is_value(&d,lhs,b"\"previous\"") { slot = 2; }
+        if is_value(&d,name,b"\"mk_fn32\"") && is_value(&d,tag,b"3") && is_value(&d,lhs,b"\"removed\"") { slot = 3; }
+        if slot >= 4 { put(&mut err,b"wrong assignment kind"); return None; }
+    } else if call(&d,op,b"\"transfer_free\"") && count(&d,op) == Some(6) {
+        if block.len()-i > 1 {
+            let next = block[i+1];
+            if is_value(&d,name,b"\"mk_heap_realloc\"") &&
+               is_value(&d,op,b"[\"call\",\"transfer_free\",0,\"p\",\"old_size\",\"align\"]") &&
+               is_value(&d,next,b"[\"call\",\"checked_release\",\"p\",[\"+\",[\"enum\",\"size\"],\"old_size\"],\"align\"]") { slot = 4; }
+            if is_value(&d,name,b"\"mk_heap_free\"") &&
+               is_value(&d,op,b"[\"call\",\"transfer_free\",1,\"p\",\"size\",\"align\"]") &&
+               is_value(&d,next,b"[\"call\",\"checked_release\",\"p\",[\"+\",\"size\",[\"enum\",\"old_size\"]],\"align\"]") { slot = 5; }
+        }
+        if slot >= 6 { put(&mut err,b"release and observer disagree"); return None; }
+    } else { return Some(()); }
+    if slot >= 6 || t.n >= 6 || t.seen[slot] { put(&mut err,b"missing adjacent observer"); return None; }
+    t.seen[slot] = true;
+    t.n += 1;
+    Some(())
+}
+
+fn brackets(t: &mut Pairs, d: &[u8], name: usize, p: usize, fuel: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    if d[p] != 91 { return Some(()); }
+    let nodes = array_offsets(&d,p)?;
+    if nodes.len() > 0 && is_value(&d,nodes[0],b"\"CompoundStmt\"") {
+        for j in 0usize..nodes.len() {
+            if j > 0 { adjacent(&mut t,&d,name,&nodes,j,&mut err)?; }
+        }
+    }
+    for j in 0usize..nodes.len() {
+        if j >= nodes.len() { return None; }
+        brackets(&mut t,&d,name,nodes[j],fuel-1,&mut err)?;
+    }
+    Some(())
+}
+
+struct Reads { loads: usize, memory: usize, updates: usize }
+
+fn update(d: &[u8], op: usize) -> bool {
+    is_value(&d,op,b"\"++\"") ||
+    is_value(&d,op,b"\"--\"") ||
+    is_value(&d,op,b"\"post++\"") ||
+    is_value(&d,op,b"\"post--\"") ||
+    is_value(&d,op,b"\"+=\"") ||
+    is_value(&d,op,b"\"-=\"") ||
+    is_value(&d,op,b"\"*=\"") ||
+    is_value(&d,op,b"\"/=\"") ||
+    is_value(&d,op,b"\"%=\"") ||
+    is_value(&d,op,b"\"&=\"") ||
+    is_value(&d,op,b"\"|=\"") ||
+    is_value(&d,op,b"\"^=\"") ||
+    is_value(&d,op,b"\">>=\"") ||
+    is_value(&d,op,b"\"<<=\"")
+}
+
+fn reads(stats: &mut Reads, d: &[u8], p: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    if d[p] != 91 { return Some(()); }
+    let children = array_offsets(&d,p)?;
+    let n = children.len();
+    if n < 1 { return None; }
+    if is_value(&d,children[0],b"\"load\"") {
+        if stats.loads >= 2097152 { return None; }
+        stats.loads += 1;
+        let op = item(&d,children[n-1],0);
+        if is_value(&d,op,b"\".\"") || is_value(&d,op,b"\"*\"") || is_value(&d,op,b"\"[]\"") {
+            if stats.memory >= 2097152 { return None; }
+            stats.memory += 1;
+        }
+    } else if update(&d,children[0]) {
+        if stats.updates >= 2097152 { return None; }
+        stats.updates += 1;
+    }
+    for i in 0usize..n {
+        if i >= children.len() { return None; }
+        reads(&mut stats,&d,children[i],fuel-1)?;
+    }
+    Some(())
+}
+
+fn relevant(u: &Unit, g: &Graph, d: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut list: Vec<usize> = vec_new();
+    for i in 0usize..u.keys.len() {
+        if i >= u.keys.len() { return None; }
+        let k = u.keys[i].value;
+        if k >= 512 || k >= u.rows.len() { return None; }
+        // The separate observer pass is given these same rows. Recheck
+        // the reachability bit transported by the host for every entry.
+        let tag = item(&d,u.rows[k],5);
+        if g.reached[k] {
+            if !is_value(&d,tag,b"true") { return None; }
+        } else if !is_value(&d,tag,b"false") { return None; }
+        if !g.reached[k] || !selected(&d,u.keys[i].start) { continue; }
+        let typed = item(&d,u.rows[k],4);
+        if typed >= d.len() || d[typed] != 91 { return None; }
+        let ready = vec_try_reserve(&mut list,1);
+        if !ready { return None; }
+        vec_push(&mut list,u.rows[k]);
+    }
+    Some(list)
+}
+
+fn generated(before: &[u8], lhs: &[usize], after: &[u8], rhs: &[usize], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if lhs.len() != 30 || rhs.len() != 30 {
+        put(&mut err,b"changed reachable generated functions");
+        return None;
+    }
+    for i in 0usize..30 {
+        if !same_encoded(&before,item(&before,lhs[i],0),&after,item(&after,rhs[i],0)) {
+            put(&mut err,b"changed reachable generated functions");
+            return None;
+        }
+    }
+    let mut pairs = Pairs { seen: [false;6], n: 0 };
+    let mut n = 0usize;
+    for i in 0usize..30 {
+        let name = item(&after,rhs[i],0);
+        let stop = end(&after,name);
+        if stop <= name || stop > after.len() { return None; }
+        if starts_with(&after[name..stop],b"\"mk_") {
+            if n >= 30 { return None; }
+            n += 1;
+            brackets(&mut pairs,&after,name,item(&after,rhs[i],2),256,&mut err)?;
+        }
+    }
+    if n != 27 {
+        put(&mut err,b"changed reachable generated functions");
+        return None;
+    }
+    if pairs.n != 6 { put(&mut err,b"missing adjacent observer"); return None; }
+    Some(())
+}
+
+fn changed(err: &mut Writer, d: &[u8], name: usize, typed: bool) -> Option<()> uses alloc {
+    let fn_name = string(&d,name)?;
+    if typed { put(&mut err,b"changed typed reads in "); }
+    else { put(&mut err,b"changed projected body of "); }
+    put(&mut err,&fn_name);
+    None
+}
+
+fn compare(stats: &mut Reads, before: &[u8], lhs: &[usize], after: &[u8], rhs: &[usize],
+           probes: &[u8], typed: bool, err: &mut Writer) -> Option<()> uses alloc
+{
+    let k = if typed { 4usize } else { 2usize };
+    for i in 0usize..lhs.len() {
+        if i >= lhs.len() || i >= rhs.len() { return None; }
+        let p = lhs[i];
+        let q = rhs[i];
+        let name = item(&before,p,0);
+        if !typed && !same_encoded(&before,item(&before,p,1),&after,item(&after,q,1)) {
+            let failure = changed(&mut err,&before,name,false);
+            return failure;
+        }
+        let a = projected(&before,name,item(&before,p,k),&probes,&mut err)?;
+        let b = projected(&after,item(&after,q,0),item(&after,q,k),&probes,&mut err)?;
+        if !equal(&a,&b) {
+            let failure = changed(&mut err,&before,name,typed);
+            return failure;
+        }
+        if typed { reads(&mut stats,&a,0,256)?; }
+    }
+    Some(())
+}
+
+fn pair(before: &[u8], after: &[u8], probes: &[u8], rules: &[u8], reuse: bool, readback: bool,
+        err: &mut Writer) -> Option<Vec<u8>> uses alloc
+{
+    let plain = load(&before)?;
+    let observed = load(&after)?;
+    let left = closure(&plain,&before,&mut err)?;
+    let right = closure(&observed,&after,&mut err)?;
+    let x = expected(&rules,false,reuse,false)?;
+    let y = expected(&rules,true,reuse,readback)?;
+    inventory(&left,&before,&x,&rules,&mut err)?;
+    inventory(&right,&after,&y,&rules,&mut err)?;
+    let lhs = relevant(&plain,&left,&before)?;
+    let rhs = relevant(&observed,&right,&after)?;
+    generated(&before,&lhs,&after,&rhs,&mut err)?;
+    let mut stats = Reads { loads: 0, memory: 0, updates: 0 };
+    compare(&mut stats,&before,&lhs,&after,&rhs,&probes,false,&mut err)?;
+    compare(&mut stats,&before,&lhs,&after,&rhs,&probes,true,&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    number(&mut w,left.total as u64);
+    put(&mut w,b",");
+    number(&mut w,right.total as u64);
+    put(&mut w,b",{\"loads\":");
+    number(&mut w,stats.loads as u64);
+    put(&mut w,b",\"memory\":");
+    number(&mut w,stats.memory as u64);
+    put(&mut w,b",\"updates\":");
+    number(&mut w,stats.updates as u64);
+    put(&mut w,b"}]");
+    finish(w)
+}
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let d = read_argument(2,2097152)?;
+    if !arg(b"closure") && !arg(b"project") {
+        let reuse = arg(b"reuse") || arg(b"reuse-readback");
+        let readback = arg(b"system-readback") || arg(b"reuse-readback");
+        if !reuse && !readback && !arg(b"system") { return None; }
+        let obs = read_argument(3,2097152)?;
+        let probes = read_argument(4,8192)?;
+        let rules = read_argument(5,16384)?;
+        let answer = pair(&d,&obs,&probes,&rules,reuse,readback,&mut err);
+        return answer;
+    }
+    let u = load(&d)?;
+    let g = closure(&u,&d,&mut err)?;
+    if arg(b"closure") { return report(&g,&u,&d); }
+    let probes = read_argument(3,8192)?;
+    let answer = projections(&g,&u,&d,&probes,&mut err);
+    answer
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

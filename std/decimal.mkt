@@ -1,3 +1,12 @@
+use std::bytes::append_decimal;
+
+pub fn digits(value: u64) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut out, value);
+    if !ok { return None; }
+    Some(out)
+}
+
 pub fn parse_u64(digits: &[u8]) -> Option<u64> {
     if digits.len() == 0 {
         return None;
@@ -16,6 +25,26 @@ pub fn parse_u64(digits: &[u8]) -> Option<u64> {
         }
     }
     Some(n as u64)
+}
+
+pub fn parse_i64(text: &[u8]) -> Option<i64> {
+    if text.len() == 0 { return None; }
+    let negative = text[0] == 45;
+    let start = if negative { 1usize } else { 0usize };
+    if start >= text.len() { return None; }
+    let n = parse_u64(&text[start..text.len()])?;
+    let limit = 9223372036854775808u64;
+    if n >= limit {
+        if negative && n == limit { return Some(i64::MIN); }
+        return None;
+    }
+    let value = n as i64;
+    if negative { Some(-value) } else { Some(value) }
+}
+
+pub fn canonical_u64(digits: &[u8]) -> Option<u64> {
+    if digits.len() > 1 && digits[0] == 48 { return None; }
+    parse_u64(&digits)
 }
 
 pub fn parse_u128(digits: &[u8]) -> Option<u128> {
@@ -38,6 +67,22 @@ pub fn parse_u128(digits: &[u8]) -> Option<u128> {
     Some(n)
 }
 
+pub fn canonical_i128(text: &[u8]) -> Option<i128> {
+    if text.len() == 0 || text.len() > 40 { return None; }
+    let negative = text[0] == 45;
+    let at = if negative { 1usize } else { 0usize };
+    if at >= text.len() || (text[at] == 48 && text.len() != 1) { return None; }
+    let n = parse_u128(&text[at..text.len()])?;
+    // The minimum value's magnitude has no positive i128 representation.
+    let limit = 170141183460469231731687303715884105728u128;
+    if n >= limit {
+        if negative && n == limit { return Some(i128::MIN); }
+        return None;
+    }
+    let value = n as i128;
+    if negative { Some(-value) } else { Some(value) }
+}
+
 pub fn argument(index: usize, maximum: u64) -> Option<u64> {
     let mut bytes = [0u8; 20];
     let size = os_arg(index, &mut bytes);
@@ -48,4 +93,12 @@ pub fn argument(index: usize, maximum: u64) -> Option<u64> {
         Some(n) => if n <= maximum { Some(n) } else { None },
         None => None,
     }
+}
+
+pub fn is_canonical_positive(text: &[u8]) -> bool {
+    if text.len() == 0 || text[0] == 48 { return false; }
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return false; }
+    }
+    true
 }

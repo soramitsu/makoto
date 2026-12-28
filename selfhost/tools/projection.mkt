@@ -11,6 +11,7 @@ fn make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64, r: u64) -
     let mut k = ((op * 3 + (l % 32749) * 509 + (r % 32749) * 1031) % 32749) as usize;
     let mut fuel: usize = 96;
     while fuel > 0
+        invariant k < 32749
         decreases fuel
     {
         fuel -= 1;
@@ -27,6 +28,7 @@ fn make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64, r: u64) -
                 else if op == 26 || op == 38 { size += 3; }
                 else if op == 41 || op == 32 { size += 1; }
                 else if op == 8 || op == 9 || op == 13 { size += 1; }
+                if m[l as usize + 3] > 512 || (r != 0 && m[r as usize + 3] > 512) { return 0; }
                 size += m[l as usize + 3];
                 if r != 0 { size += m[r as usize + 3]; }
             }
@@ -35,7 +37,7 @@ fn make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64, r: u64) -
             m[p + 1] = l;
             m[p + 2] = r;
             m[p + 3] = size;
-            m[0] += 4;
+            m[0] = (p + 4) as u64;
             ctx[cell] = p as u64;
             return p;
         }
@@ -47,27 +49,32 @@ fn make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64, r: u64) -
     return 0;
 }
 
-fn permits(m: &[u64], p: usize, v: usize, depth: usize) -> bool {
+fn permits(m: &[u64], p: usize, v: usize, depth: usize, conditional: bool) -> bool
+    decreases depth
+{
     if m.len() != 65535 || p == 0 || p > 65531 || depth == 0 || p == v { return false; }
     // Only the focused projection records outer ordinals in m[2].
     // Exclude vector field projections from its copied definitions.
-    if (m[2] != 0 && m[p] == 31) || m[p] == 12 || m[p] == 7 || m[p] == 39 || m[p] == 40 || m[p] == 43 || m[p] == 36 { return false; }
+    if (m[2] != 0 && m[p] == 31) || (m[p] == 12 && !conditional)
+        || m[p] == 7 || m[p] == 39 || m[p] == 40 || m[p] == 43 || m[p] == 36 { return false; }
     if m[p] <= 6 || m[p] == 28 { return true; }
     let l = m[p + 1] as usize;
     let r = m[p + 2] as usize;
-    if l >= p || r >= p || !permits(&m, l, v, depth - 1) { return false; }
-    return r == 0 || permits(&m, r, v, depth - 1);
+    if l >= p || r >= p || !permits(&m, l, v, depth - 1, conditional) { return false; }
+    return r == 0 || permits(&m, r, v, depth - 1, conditional);
 }
 
-fn learn(m: &[u64], ctx: &mut [u64; 65535], p: usize, depth: usize, first: bool) -> bool {
+fn learn(m: &[u64], ctx: &mut [u64; 65535], p: usize, depth: usize, first: bool, conditional: bool) -> bool
+    decreases depth
+{
     if m.len() != 65535 || p == 0 || p > 65531 || depth == 0 { return false; }
     let mut l = m[p + 1] as usize;
     let mut r = m[p + 2] as usize;
     if m[p] == 22 && first {
         if l >= p || r >= p { return false; }
-        let ok = learn(&m, &mut ctx, l, depth - 1, true);
+        let ok = learn(&m, &mut ctx, l, depth - 1, true, conditional);
         if !ok { return false; }
-        return learn(&m, &mut ctx, r, depth - 1, true);
+        return learn(&m, &mut ctx, r, depth - 1, true, conditional);
     }
     if m[p] == 16 {
         if l == 0 || r == 0 || l >= p || r >= p { return false; }
@@ -81,10 +88,10 @@ fn learn(m: &[u64], ctx: &mut [u64; 65535], p: usize, depth: usize, first: bool)
             if slot == 0 || slot > 1024 { return false; }
             let mut max: u64 = 32;
             if first { max = 96; }
-            if ctx[slot] == 0 && m[r + 3] <= max && permits(&m, r, l, 96) { ctx[slot] = r as u64; }
+            if ctx[slot] == 0 && m[r + 3] <= max && permits(&m, r, l, 96, conditional) { ctx[slot] = r as u64; }
         }
     }
-    if first && m[p + 3] <= 96 && permits(&m, p, 0, 96) {
+    if first && m[p + 3] <= 96 && permits(&m, p, 0, 96, conditional) {
         if m[p] == 15 {
             let atom = m[p + 1] as usize;
             if atom >= p { return false; }
@@ -128,6 +135,7 @@ fn simplify(m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize) -> usize {
     if op == 15 {
         if m[l] == 15 { return m[l + 1] as usize; }
         if m[l] == 2 {
+            if m[l + 1] > 1 { return 0; }
             let bit = 1 - m[l + 1];
             return make(&mut m, &mut ctx, 2, bit, 0);
         }
@@ -160,6 +168,7 @@ fn order(s: &[u8], a: &mut [u64; 65535]) -> bool uses alloc {
         let mut b = s[p];
         if b == 62 { b = 60; }
         if b == 165 && p >= 2 && s[p - 2] == 226 && s[p - 1] == 137 { b = 164; }
+        if !vec_try_reserve(&mut flipped, 1) { return false; }
         vec_push(&mut flipped, b);
         p += 1;
     }
@@ -167,8 +176,9 @@ fn order(s: &[u8], a: &mut [u64; 65535]) -> bool uses alloc {
     let claim = statement_tree(&flipped, &mut other);
     if claim == 0 || a[0] != other[0] || a[2] != other[2] || a[3] != other[3] { return false; }
     let mut i = a[2] as usize;
-    while i < a[0] as usize
-        decreases a[0] as usize - i
+    let stop = a[0] as usize;
+    while i < stop
+        decreases stop - i
     {
         if i > 65529 || a[i] != other[i] { return false; }
         if (a[i] == 18 || a[i] == 19) && a[i + 1] != other[i + 1] {
@@ -192,7 +202,8 @@ fn resolve(a: &[u64], ctx: &[u64], child: usize) -> usize {
     return a[child + 3] as usize;
 }
 
-fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool uses alloc {
+fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let root = statement_tree(&s, &mut a);
     if root == 0 || root > 65529 || a[2] > 6150 || a[0] > 65535 { return false; }
@@ -244,7 +255,7 @@ fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 6
             if n >= 1024 { return false; }
             goal[n + 2] = p as u64;
             goal[0] += 1;
-            if cases && !learn(&m, &mut ctx, p, 128, true) { return false; }
+            if cases && !learn(&m, &mut ctx, p, 128, true, false) { return false; }
         }
         i += 6;
     }
@@ -254,7 +265,9 @@ fn project_source(cases: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 6
 
 // Only small positive definitions rewrite later terms. Unlike case
 // specialization, the second pass learns left-variable equations only.
-fn rewrite(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize {
+fn rewrite(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize
+    decreases depth
+{
     if p < 4 || p > 65531 || depth == 0 || m[1] == 0 { return 0; }
     m[1] -= 1;
     let op = m[p];
@@ -287,7 +300,9 @@ fn rewrite(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, dep
     return make(&mut m, &mut ctx, op, l as u64, r as u64);
 }
 
-fn split(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64; 1026], p: usize, depth: usize) -> bool {
+fn split(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64; 1026], p: usize, depth: usize) -> bool
+    decreases depth
+{
     if p < 4 || p > 65531 || depth == 0 { return false; }
     if m[p] == 22 {
         let x = m[p + 1] as usize;
@@ -300,14 +315,14 @@ fn split(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], out: &mut [u64;
     let q = rewrite(&s, &mut m, &mut ctx, p, 128);
     if q < 4 || q > 65531 { return false; }
     if m[q] == 2 && m[q + 1] == 1 { return true; }
-    if out[0] >= 1024 || !learn(&m, &mut ctx, q, 128, false) { return false; }
+    if out[0] >= 1024 || !learn(&m, &mut ctx, q, 128, false, false) { return false; }
     out[out[0] as usize + 2] = q as u64;
     out[0] += 1;
     return true;
 }
 
 fn ordered_context(limit: u64, opening: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source: &[u64], out: &mut [u64; 1026]) -> bool {
-    if source.len() != 1026 || source[0] > limit || source[1] > 65531 { return false; }
+    if source.len() != 1026 || source[0] > limit || source[0] > 1024 || source[1] > 65531 { return false; }
     let mut i: usize = 0;
     while i <= 1024
         decreases 1025 - i
@@ -335,12 +350,12 @@ fn ordered_context(limit: u64, opening: bool, s: &[u8], m: &mut [u64; 65535], ct
     return true;
 }
 
-pub fn normalize_cases(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool uses alloc {
+pub fn normalize_cases(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
     let valid = project_source(true, &s, &mut m, &mut ctx, &mut goal);
     return valid && goal[0] > 96;
 }
 
-pub fn boolean_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool uses alloc {
+pub fn boolean_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
     return project_source(true, &s, &mut m, &mut ctx, &mut goal);
 }
 
@@ -350,7 +365,7 @@ pub fn introduce(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], source:
 
 // The focused profile keeps the original syntax for the first selection.
 // Its three context passes use only left-variable definitions.
-pub fn focus_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool uses alloc {
+pub fn focus_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
     return project_source(false, &s, &mut m, &mut ctx, &mut goal);
 }
 
@@ -366,7 +381,9 @@ pub fn focus_make(m: &mut [u64; 65535], ctx: &mut [u64; 65535], op: u64, l: u64,
 // Specialize a case under a single additional premise. Each rewrite
 // uses only that premise and earlier positive hypotheses. In particular,
 // no fact learned inside a guarded formula enters the outer context.
-fn case_term(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize {
+fn case_term(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usize, depth: usize) -> usize
+    decreases depth
+{
     if depth == 0 || p < 4 || p > 65531 || m[1] == 0 { return 0; }
     m[1] -= 1;
     let op = m[p];
@@ -379,7 +396,7 @@ fn case_term(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usi
     if op <= 6 || op == 28 { return p; }
     if x >= p || y >= p { return 0; }
     let l = case_term(logical, &mut m, &mut ctx, x, depth - 1);
-    if l == 0 { return 0; }
+    if l == 0 || l > 65531 { return 0; }
     let mut r: usize = 0;
     if y != 0 {
         r = case_term(logical, &mut m, &mut ctx, y, depth - 1);
@@ -387,6 +404,7 @@ fn case_term(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usi
     }
     if logical && op == 13 && m[l] == 2 {
         let bit = m[l + 1];
+        if bit > 1 { return 0; }
         return make(&mut m, &mut ctx, 3 + bit, bit, 0);
     }
     let raw = make(&mut m, &mut ctx, op, l as u64, r as u64);
@@ -395,6 +413,22 @@ fn case_term(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], p: usi
 
 pub fn case_rewrite(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], add: usize) -> bool {
     if g[0] > 1024 || add > 65531 || m[2] != 0 { return false; }
+    return case_scan(logical, false, &mut m, &mut ctx, &mut g, add);
+}
+
+// The pruned profile additionally substitutes closed ordinary if-terms
+// under the same outer-binder, occurrence and copy-size checks. Keep both
+// arms in the interned pair throughout rewriting and premise selection.
+pub fn prefix_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], goal: &mut [u64; 1026]) -> bool {
+    if !project_source(false, &s, &mut m, &mut ctx, &mut goal) { return false; }
+    m[2] = 0;
+    return case_scan(false, true, &mut m, &mut ctx, &mut goal, 0);
+}
+
+// Retain the binder ordinals in a focused projection. In particular
+// permits() must still exclude vector field projections from copying.
+fn case_scan(logical: bool, conditional: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], add: usize) -> bool {
+    if g[0] > 1024 || add > 65531 { return false; }
     let mut i: usize = 0;
     while i < 32768
         decreases 32768 - i
@@ -402,24 +436,26 @@ pub fn case_rewrite(logical: bool, m: &mut [u64; 65535], ctx: &mut [u64; 65535],
         ctx[i] = 0;
         i += 1;
     }
-    if add != 0 && !learn(&m, &mut ctx, add, 128, true) { return false; }
+    if add != 0 && !learn(&m, &mut ctx, add, 128, true, conditional) { return false; }
     m[1] = 100000;
     i = 0;
-    while i <= g[0] as usize
-        decreases g[0] as usize + 1 - i
+    let total = g[0] as usize;
+    let slots = total + 1;
+    while i < slots
+        decreases slots - i
     {
         let mut slot = i + 2;
-        if i == g[0] as usize { slot = 1; }
+        if i == total { slot = 1; }
         let term = case_term(logical, &mut m, &mut ctx, g[slot] as usize, 128);
         if term == 0 { return false; }
         g[slot] = term as u64;
-        if slot != 1 && !learn(&m, &mut ctx, term, 128, true) { return false; }
+        if slot != 1 && !learn(&m, &mut ctx, term, 128, true, conditional) { return false; }
         i += 1;
     }
     if add != 0 {
-        if g[0] >= 1024 { return false; }
-        g[2 + g[0] as usize] = add as u64;
-        g[0] += 1;
+        if total >= 1024 { return false; }
+        g[2 + total] = add as u64;
+        g[0] = slots as u64;
     }
     i = 0;
     while i < 32768
@@ -462,4 +498,70 @@ pub fn case_choice(m: &[u64], g: &[u64], right: bool) -> usize {
         i += 1;
     }
     return 0;
+}
+
+// Normalize each tree frame. Only unconditional literal equations
+// under positive conjunctions are eligible for global substitution.
+// Traverse in reverse order, matching constructor propagation.
+fn tree_literals(m: &[u64], ctx: &mut [u64; 65535], p: usize, depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || depth == 0 || p < 4 || p > 65531 { return false; }
+    if m[p] != 22 && m[p] != 16 { return true; }
+    let l = m[p + 1] as usize;
+    let r = m[p + 2] as usize;
+    if l < 4 || r < 4 || l >= p || r >= p { return false; }
+    if m[p] == 22 {
+        if !tree_literals(&m, &mut ctx, r, depth - 1) { return false; }
+        return tree_literals(&m, &mut ctx, l, depth - 1);
+    }
+    let mut a = l;
+    let mut b = r;
+    if m[a] != 5 { a = r; b = l; }
+    if m[a] == 5 && (m[b] == 1 || m[b] == 3 || m[b] == 4) {
+        let sort = m[a + 2];
+        if (m[b] == 1 && sort != 1) || (m[b] != 1 && sort != 2) { return false; }
+        let slot = m[a + 1] as usize;
+        if slot == 0 || slot > 1024 { return false; }
+        if ctx[slot] == 0 {
+            ctx[slot] = b as u64;
+            ctx[0] = 1;
+        }
+    }
+    return true;
+}
+
+pub fn tree_case(m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+    if g[0] > 1024 || g[1] < 4 || g[1] > 65531 || m[2] == 0 || m[2] > 1024 { return false; }
+    let count = g[0] as usize;
+    if !case_scan(false, false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    let mut fuel: usize = 3;
+    while fuel > 0
+        decreases fuel
+    {
+        fuel -= 1;
+        let mut i = count;
+        while i > 0
+            invariant i <= 1024
+            decreases i
+        {
+            if !tree_literals(&m, &mut ctx, g[1 + i] as usize, 128) { return false; }
+            i -= 1;
+        }
+        if ctx[0] == 0 {
+            return g[1] >= 4 && g[1] <= 65531;
+        }
+        m[1] = 100000;
+        i = 1;
+        while i < count + 2
+            decreases count + 2 - i
+        {
+            let p = case_term(false, &mut m, &mut ctx, g[i] as usize, 128);
+            if p == 0 { return false; }
+            g[i] = p as u64;
+            i += 1;
+        }
+        if !case_scan(false, false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    }
+    return g[1] >= 4 && g[1] <= 65531;
 }

@@ -16,3 +16,54 @@ example compact(b"{\"x\":-1.0e+}") admits None;
 example compact(b"true false") admits None;
 example compact(b"\"\\x\"") admits None;
 example compact(b"\"\\uabcd\"") admits Some([34, 92, 117, 97, 98, 99, 100, 34]);
+
+/// Validate one JSON value and write a single space after each comma
+/// and colon outside strings. Keep the token spellings and member order
+/// as in compact, including any repeated keys.
+pub fn spaced(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+
+example spaced(b" [ 1,2 ] ") admits Some([91,49,44,32,50,93]);
+example spaced(b"{\"x\":\",\"}") admits Some([123,34,120,34,58,32,34,44,34,125]);
+example spaced(b"\"\\\":,\"") admits Some([34,92,34,58,44,34]);
+example spaced(b"[0,]") admits None;
+example spaced(b"true") forbids Some([]);
+
+/// Collect one JSON value per line into a compact JSON array. Accept LF,
+/// CRLF or CR endings, including a final unterminated record. Empty input
+/// yields an empty array. Reject blank records, invalid UTF-8, malformed
+/// JSON and nesting beyond 512 containers including the enclosing array.
+/// Preserve token spelling and object member order as in compact.
+pub fn from_lines(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+
+example from_lines(b"") admits Some([91,93]);
+example from_lines(b" 1 \r\n [2, 3]\n") admits Some([91,49,44,91,50,44,51,93,93]);
+example from_lines(b"{}\rtrue\rnull") admits Some([91,123,125,44,116,114,117,101,44,110,117,108,108,93]);
+example from_lines(b"\"a\\nb\"\n") admits Some([91,34,97,92,110,98,34,93]);
+example from_lines(b"\n") admits None;
+example from_lines(b"true\n\nfalse") admits None;
+example from_lines(b"false\r\n  \r\n") admits None;
+example from_lines(b"1,2\n3") admits None;
+example from_lines(b"[\n0\n]\n") admits None;
+example from_lines(b"0\n1") forbids Some([]);
+
+/// Validate one document and put each array item and object member on its
+/// own line. Use spaces per nesting level, a single space after a colon,
+/// and no final newline. Keep empty containers on one line. As in compact,
+/// preserve scalar spellings, object order and repeated keys. Return None
+/// on invalid input, indentation overflow or allocation failure.
+pub fn indented(data: &[u8], spaces: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() > 0, None => true, };
+
+example indented(b" [ 1,2 ] ", 2) admits Some([91,10,32,32,49,44,10,32,32,50,10,93]);
+example indented(b"{\"x\":[]}", 1) admits Some([123,10,32,34,120,34,58,32,91,93,10,125]);
+example indented(b"[{},[0]]", 0) admits Some([91,10,123,125,44,10,91,10,48,10,93,10,93]);
+example indented(b"\"\\\":,}\"", 2) admits Some([34,92,34,58,44,125,34]);
+example indented(b" -0.01E+2 ", 2) admits Some([45,48,46,48,49,69,43,50]);
+example indented(b"{ }", 2) admits Some([123,125]);
+example indented(b"[null,]", 2) admits None;
+example indented(b"[true]", 2) forbids Some([]);

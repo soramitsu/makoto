@@ -2,7 +2,7 @@ import LocalPlan
 
 /-!
 The five paths through the direct insert and erase helpers. A site
-number names an observation in local_capture.py. All incoming edges
+number names an observation in local_probes/sites.tsv. All incoming edges
 name an earlier observation of the same descriptor, except at the two
 inputs, the two saves from bucket memory and the zero initializer.
 Ordinals count nonlocal markers in the shared log within this call.

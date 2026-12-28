@@ -92,7 +92,7 @@ def check(archive, out, lean_bin, objdump=None):
         entry = audit.grouped_arm.generate(image, out, objdump)
         call = generate(image, out, entry)
     sources = verify.inventory(out)
-    modules = audit.compare_batches.build([*IMPORTS, "Linked", "Wrapper", "GroupedEntry",
+    modules = verify.prove_modules([*IMPORTS, "Linked", "Wrapper", "GroupedEntry",
                                            "AdapterCall"], out, lean_bin, prove=prove)
     for name, digest in sources.items():
         require(verify.digest((out / name).read_bytes()) == digest, "changed source " + name)

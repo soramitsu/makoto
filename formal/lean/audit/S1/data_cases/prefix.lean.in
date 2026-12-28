@@ -1,0 +1,49 @@
+import Lean
+import DataSafe
+import DataInstance
+import DataRelations
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`DataPrefix, `DataInvariant, `DataInstance, `DataSafe, `DataRelations] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`Makoto.S1.Raw.Data.Prefix.tentative,
+               `Makoto.S1.Raw.Data.Prefix.preserved,
+               `Makoto.S1.Raw.Data.Prefix.locateFailure,
+               `Makoto.S1.Raw.Data.Prefix.beforeFailure,
+               `Makoto.S1.Raw.Data.Invariant.total,
+               `Makoto.S1.Raw.Data.Invariant.contract,
+               `Makoto.S1.Raw.Data.Invariant.forInputs,
+               `Makoto.S1.Raw.Data.Example.one,
+               `Makoto.S1.Raw.Data.Example.two,
+               `Makoto.S1.Raw.Data.Example.certificate,
+               `Makoto.S1.Raw.Data.Example.allPairs,
+               `Makoto.S1.Raw.Data.Example.reversed,
+               `Makoto.S1.Raw.Data.Prefix.reaches,
+               `Makoto.S1.Raw.Data.Prefix.noFault,
+               `Makoto.S1.Raw.Data.Prefix.resume,
+               `Makoto.S1.Raw.Data.Prefix.onlyExhausted,
+               `Makoto.S1.Raw.Relational.invariant,
+               `Makoto.S1.Raw.Relational.projectsCut,
+               `Makoto.S1.Raw.Relational.sound,
+               `Makoto.S1.Raw.Relational.complete,
+               `Makoto.S1.Raw.Relational.total,
+               `Makoto.S1.Raw.Relational.result,
+               `Makoto.S1.Raw.Relational.forBytes,
+               `Makoto.S1.Raw.Relational.reject,
+               `Makoto.S1.Raw.Relational.concrete] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

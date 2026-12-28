@@ -14,6 +14,8 @@ check, read, digest = flags.check, flags.read, flags.digest
 gen, reset = flags.gen, flags.boot.reset
 MODEL, OBJECT = flags.barrier.MODELS[0], flags.barrier.OBJECTS[0]
 PIN = "025d3810021516d64c1ae6114ac4f67562bd1362f861c1b7ad3ddae306f26598"
+SHIFT_BASE = "d5770a018f6fe7b4dae2eea68c1bbd807b1f3176009d91df33adc9f442bacb52"
+SHIFT_FIXED = "6039a7dea71d6d06f95578187aa64555a515c1330c98d05a770eefe6370a331f"
 COUNT = 258
 WIDTH = COUNT+1
 RECORD = COUNT+WIDTH+COUNT+2
@@ -143,21 +145,43 @@ def samples(names,initial):
     return bytes(inputs),bytes(expected),flags_at
 
 
-def run(packet,obj,gmp,clang,driver,inputs):
-    check(gen.file_sha(obj) == OBJECT,"wrong Arm object")
+def shift_runtime(mode,source):
+    from operand_proofs import run_checker
+    check(reset.NEW_RUNTIME["sail.c"]==SHIFT_BASE,"different Sail release")
+    return run_checker("reconciliation/a32_runtime",[mode],[source])
+
+
+def library(packet):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)/"lib"
+        gen.stage_library(packet/"inputs/releases/sail-0.19.tbz",root)
+        return {name:reset.checked(root/name,pin) for name,pin in reset.NEW_RUNTIME.items()}
+
+
+def link(files,obj,gmp,clang,driver,inputs,*,features=False,repaired=False):
+    check(gen.file_sha(obj)==OBJECT,"wrong Arm object")
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        gen.stage_library(packet/"inputs/releases/sail-0.19.tbz",root/"lib")
         for name,pin in reset.NEW_RUNTIME.items():
-            (root/name).write_bytes(reset.checked(root/"lib"/name,pin))
-        (root/"features.c").write_bytes(driver)
-        exe = root/"features"
-        subprocess.run([clang,"-Wl,-reproducible","-O0","-DHAVE_SETCONFIG","-I",gmp/"include","features.c","elf.c",
-                        "rts.c","sail.c","sail_failure.c","sail_config.c","cJSON.c",obj.resolve(),
-                        "-L",gmp/"lib","-lgmp","-lz","-o",exe],cwd=root,check=True)
+            raw = files[name]
+            check(digest(raw)==pin,"different runtime file "+name)
+            if name=="sail.c" and repaired:
+                raw = shift_runtime("repair",raw)
+            (root/name).write_bytes(raw)
+        # Keep the original basenames and object order for both builds.
+        name = "features" if features else "trial"
+        (root/(name+".c")).write_bytes(driver)
+        exe = root/name
+        subprocess.run([clang,"-Wl,-reproducible","-O0","-DHAVE_SETCONFIG","-I",gmp/"include",
+                        name+".c","elf.c","rts.c","sail.c","sail_failure.c","sail_config.c","cJSON.c",
+                        obj.resolve(),"-L",gmp/"lib","-lgmp","-lz","-o",exe],cwd=root,check=True)
         result = subprocess.run([exe],input=inputs,cwd=root,timeout=120,capture_output=True,check=True)
-        check(not result.stderr,"unexpected feature diagnostics")
+        check(not result.stderr,"unexpected native diagnostics")
         return result.stdout,gen.file_sha(exe)
+
+
+def run(packet,obj,gmp,clang,driver,inputs):
+    return link(library(packet),obj,gmp,clang,driver,inputs,features=True)
 
 
 def compare(actual,expected):

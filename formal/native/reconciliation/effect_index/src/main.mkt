@@ -1,0 +1,336 @@
+// Cross-check separate family packets against the common ordered labels,
+// signature declarations, argument tables and control graph.
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::append;
+use std::bytes::equal;
+use std::csv::encode;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::Index;
+use std::json_text::compact;
+
+struct Row {
+    declaration: usize,
+    family: usize,
+    calls: usize,
+    decoders: usize,
+    sail: usize,
+    generated: usize,
+    gated: usize,
+}
+
+struct Coverage {
+    names: Pool,
+    rows: Vec<Row>,
+    claims: Vec<usize>,
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(i, 32*1024*1024)?;
+    compact(&raw)
+}
+
+fn create(sigs: &[u8], labels: &[usize]) -> Option<Coverage> uses alloc {
+    let table = index(&sigs, 0)?;
+    if table.keys.len() != 2573 || labels.len() != 11235 { return None; }
+    let mut names = pool();
+    let mut rows: Vec<Row> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() { return None; }
+        let id = intern(&mut names, &table.names[a..b])?;
+        if id != i { return None; }
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok { return None; }
+        vec_push(&mut rows, Row { declaration: table.keys[i].value, family: 0, calls: 0,
+                                 decoders: 0, sail: 0, generated: 0, gated: 0 });
+    }
+    let mut claims: Vec<usize> = vec_new();
+    for i in 0usize..labels.len() {
+        let ok = vec_try_reserve(&mut claims, 1);
+        if !ok { return None; }
+        vec_push(&mut claims, 0);
+    }
+    Some(Coverage { names: names, rows: rows, claims: claims })
+}
+
+fn compare_label(labels: &[u8], l: usize, records: &[u8], packet: usize, nested: bool)
+    -> Option<()> uses alloc
+{
+    let row = if nested { item(&records, packet, 1) } else { packet };
+    let offset = if nested { 0usize } else { 1usize };
+    if nested && count(&records, row)? != 3 { return None; }
+    let d = string(&labels, item(&labels, l, 0))?;
+    let decoder = string(&records, item(&records, row, offset))?;
+    let t = string(&labels, item(&labels, l, 2))?;
+    let target = string(&records, item(&records, row, offset+2))?;
+    if !equal(&d, &decoder) || !equal(&t, &target) { return None; }
+    if unsigned(&labels, item(&labels, l, 1))? != unsigned(&records, item(&records, row, offset+1))? {
+        return None;
+    }
+    Some(())
+}
+
+// Each packet must own exactly the positions for its target set. Accept
+// any order within a packet, but reject duplicates even across packets.
+fn assign(c: &mut Coverage, labels: &[u8], positions: &[usize], family: usize,
+          names: &[u8], records: &[u8]) -> Option<()> uses alloc
+{
+    let keys = array_offsets(&names, 0)?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = string(&names, keys[i])?;
+        let id = locate(&c.names, &key)?;
+        if id >= c.rows.len() || c.rows[id].family != 0 { return None; }
+        c.rows[id].family = family;
+    }
+    let sites = array_offsets(&records, 0)?;
+    for j in 0usize..sites.len() {
+        if j >= sites.len() { return None; }
+        let p = sites[j];
+        let n = unsigned(&records, item(&records, p, 0))? as usize;
+        if n >= positions.len() || n >= c.claims.len() || c.claims[n] != 0 { return None; }
+        let ok = compare_label(&labels, positions[n], &records, p, family == 3 || family == 6)?;
+        c.claims[n] = family;
+    }
+    Some(())
+}
+
+fn add(a: usize, b: usize) -> Option<usize> {
+    let value = a as u128 + b as u128;
+    if value > 18446744073709551615 { return None; }
+    Some(value as usize)
+}
+
+fn count_call(row: &mut Row, fresh: bool, gate: bool, decl: &[u8], call: usize) -> Option<()> {
+    if count(&decl, call)? != 3 { return None; }
+    if fresh { row.decoders = add(row.decoders, 1)?; }
+    if gate { row.gated = add(row.gated, 1)?; }
+    row.calls = add(row.calls, 1)?;
+    row.sail = add(row.sail, count(&decl, item(&decl, call, 0))?)?;
+    row.generated = add(row.generated, count(&decl, item(&decl, call, 1))?)?;
+    Some(())
+}
+
+fn sites(c: &mut Coverage, declared: &[u8], labels: &[u8], positions: &[usize],
+         gates: &[u8], indices: &[u8]) -> Option<()> uses alloc
+{
+    let order = index(&declared, 0)?;
+    let slots = array_offsets(&gates, 0)?;
+    let selected = array_offsets(&indices, 0)?;
+    if slots.len() != positions.len() || c.claims.len() != positions.len() { return None; }
+    let mut next = 0usize;
+    let mut decoders = pool();
+    for i in 0usize..positions.len() {
+        if i >= slots.len() || i >= c.claims.len() { return None; }
+        let l = positions[i];
+        if count(&labels, l)? != 3 || count(&gates, slots[i])? != 2 { return None; }
+        let d = string(&labels, item(&labels, l, 0))?;
+        let local = unsigned(&labels, item(&labels, l, 1))? as usize;
+        let k = string(&labels, item(&labels, l, 2))?;
+        let id = locate(&c.names, &k)?;
+        if id >= c.rows.len() || c.claims[i] != c.rows[id].family { return None; }
+        if c.rows[id].family != 2 {
+            if next >= selected.len() || unsigned(&indices, selected[next])? != i as u64 { return None; }
+            next = next + 1;
+        }
+        let p = get(&order, &d)?;
+        let t = string(&declared, field(&declared, p, b"target"))?;
+        if !equal(&k, &t) { return None; }
+        let call = item(&declared, field(&declared, p, b"calls"), local);
+        let gate = boolean(&gates, item(&gates, slots[i], 0))?;
+        let previous = size(&decoders);
+        let decoder = intern(&mut decoders, &d)?;
+        let ok = count_call(&mut c.rows[id], decoder == previous, gate, &declared, call)?;
+    }
+    if next != selected.len() { return None; }
+    Some(())
+}
+
+fn family(out: &mut Writer, id: usize) uses alloc {
+    if id == 1 { put(&mut out, b"a32"); }
+    else if id == 2 { put(&mut out, b"count"); }
+    else if id == 3 { put(&mut out, b"mops trials"); }
+    else if id == 4 { put(&mut out, b"predicate"); }
+    else if id == 5 { put(&mut out, b"remaining"); }
+    else if id == 6 { put(&mut out, b"search"); }
+    else if id == 7 { put(&mut out, b"vector"); }
+    else { put(&mut out, b"projection only"); }
+}
+
+fn summary(out: &mut Writer, rows: &[Row]) -> Option<()> uses alloc {
+    let order = [1usize,2,3,4,0,5,6,7];
+    let mut calls = 0usize;
+    let mut sail = 0usize;
+    let mut generated = 0usize;
+    for j in 0usize..order.len() {
+        let mut targets = 0usize;
+        let mut sites = 0usize;
+        let mut total = 0usize;
+        for i in 0usize..rows.len() {
+            if rows[i].family == order[j] {
+                targets = add(targets, 1)?;
+                sites = add(sites, rows[i].calls)?;
+                total = add(total, rows[i].generated)?;
+                sail = add(sail, rows[i].sail)?;
+            }
+        }
+        if targets != 0 {
+            family(&mut out, order[j]);
+            put(&mut out, b" ");
+            number(&mut out, targets as u64);
+            put(&mut out, b" targets ");
+            number(&mut out, sites as u64);
+            put(&mut out, b" calls ");
+            number(&mut out, total as u64);
+            put(&mut out, b" positions\n");
+            calls = add(calls, sites)?;
+            generated = add(generated, total)?;
+        }
+    }
+    if calls != 11235 || sail != 74418 || generated != 74449 { return None; }
+    Some(())
+}
+
+// Order unclassified projections first, then descending call count,
+// decoded source filename and finally the generated C name.
+fn sorted_rows(c: &Coverage, sigs: &[u8], selected: &Index) -> Option<Vec<Key>> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let mut hits = 0usize;
+    for i in 0usize..c.rows.len() {
+        let key = entry(&c.names, i)?;
+        let label = string(&sigs, field(&sigs, c.rows[i].declaration, b"file"))?;
+        let present = match get(&selected, &key) { Some(_) => true, None => false, };
+        if present != (c.rows[i].family != 2) { return None; }
+        if present { hits = add(hits, 1)?; }
+        let category = if c.rows[i].family == 0 { 0u8 } else { 1u8 };
+        let n = c.rows[i].calls;
+        if n > 11235 { return None; }
+        let rank = 11235usize - n;
+        let start = names.len();
+        let head = [category,(rank/256) as u8,(rank%256) as u8];
+        let a = append(&mut names, &head);
+        let b = append(&mut names, &label);
+        let d = append(&mut names, b"\x00");
+        let e = append(&mut names, &key);
+        if !a || !b || !d || !e { return None; }
+        let room = vec_try_reserve(&mut keys, 1);
+        if !room { return None; }
+        vec_push(&mut keys, Key { start: start, end: names.len(), value: i });
+    }
+    if hits != selected.keys.len() { return None; }
+    let sorted = sort_unique(&names, &mut keys);
+    if !sorted { return None; }
+    Some(keys)
+}
+
+fn cell(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&value)?;
+    put(&mut out, b",");
+    put(&mut out, &encoded);
+    Some(())
+}
+
+fn numeric(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out, b",");
+    number(&mut out, n as u64);
+}
+
+fn render(c: &Coverage, sigs: &[u8], order: &[Key], ids: &[u8], graphs: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let targets = index(&ids, 0)?;
+    if targets.keys.len() != c.rows.len() { return None; }
+    let code = array_offsets(&graphs, 0)?;
+    let mut out = writer();
+    let ok = summary(&mut out, &c.rows)?;
+    put(&mut out, b"\nfamily_packet,sail_source,sail_function,generated_c_function,");
+    put(&mut out, b"inner_decoders,call_sites,sail_arguments,c_positions,gated_sites,");
+    put(&mut out, b"graph_index,graph_nodes,graph_actions,graph_branches\n");
+    for j in 0usize..order.len() {
+        let i = order[j].value;
+        if i >= c.rows.len() { return None; }
+        let key = entry(&c.names, i)?;
+        let file = string(&sigs, field(&sigs, c.rows[i].declaration, b"file"))?;
+        let name = string(&sigs, field(&sigs, c.rows[i].declaration, b"name"))?;
+        let id = unsigned(&ids, get(&targets, &key)?)? as usize;
+        if id >= code.len() { return None; }
+        let graph = array_offsets(&graphs, item(&graphs, code[id], 0))?;
+        let mut acts = 0usize;
+        let mut tests = 0usize;
+        for k in 0usize..graph.len() {
+            if k >= graph.len() { return None; }
+            let kind = string(&graphs, item(&graphs, graph[k], 0))?;
+            if equal(&kind, b"?") { tests = add(tests, 1)?; }
+            else if !equal(&kind, b"return") && !equal(&kind, b"fault") { acts = add(acts, 1)?; }
+        }
+        family(&mut out, c.rows[i].family);
+        let a = cell(&mut out, &file)?;
+        let b = cell(&mut out, &name)?;
+        let d = cell(&mut out, &key)?;
+        numeric(&mut out, c.rows[i].decoders);
+        numeric(&mut out, c.rows[i].calls);
+        numeric(&mut out, c.rows[i].sail);
+        numeric(&mut out, c.rows[i].generated);
+        numeric(&mut out, c.rows[i].gated);
+        numeric(&mut out, id);
+        numeric(&mut out, graph.len());
+        numeric(&mut out, acts);
+        numeric(&mut out, tests);
+        put(&mut out, b"\n");
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let sigs = input(1)?;
+    let declared = input(2)?;
+    let labels = input(3)?;
+    let flags = input(4)?;
+    let positions = array_offsets(&labels, 0)?;
+    let mut c = create(&sigs, &positions)?;
+    for i in 1usize..8 {
+        let targets = input(7 + 2*i)?;
+        let records = input(8 + 2*i)?;
+        let done = assign(&mut c, &labels, &positions, i, &targets, &records)?;
+    }
+    let ids = input(5)?;
+    let graphs = input(6)?;
+    let values = input(7)?;
+    let selected = index(&values, 0)?;
+    let indices = input(8)?;
+    let checked = sites(&mut c, &declared, &labels, &positions, &flags, &indices)?;
+    let order = sorted_rows(&c, &sigs, &selected)?;
+    render(&c, &sigs, &order, &ids, &graphs)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(table) => { print_bytes(&table); 0 },
+        None => { eprint_bytes(b"invalid effect inventory\n"); 1 },
+    }
+}

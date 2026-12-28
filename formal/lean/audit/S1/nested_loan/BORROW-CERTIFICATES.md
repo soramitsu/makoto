@@ -13,6 +13,10 @@ to the ordinary procedures on every legal starting frame.
 
 ## Reproduction
 
+Build the [Makoto observer](BORROW-CHAIN.md#reproduce) once and set
+`S1_LOAN_OBSERVER` to its absolute path. Without this setting the host
+builds the observer with the current Makoto toolchain before checking the archive.
+
 Use the indexed source, Core and inventory files from the ranked call
 audit. Set `bundle` to the published directory containing `s1/nested`,
 `s1/nested-indices`, `certificate` and `certificate-tags`. Run from the repository root.
@@ -23,6 +27,34 @@ python3.12 -OB "$here/borrow_certificate.py" --bundle "$bundle"
 ```
 
 This default check runs offline using Python 3.12 and this source checkout.
+The [Makoto renderer](observer/src/certificates.mkt) receives the observed
+Core, raw certificate bytes, statements and host calls. It emits the
+kernel and four witness groups, the exact signed rows, six pairs of Core
+and receipt modules and the audit of 393 conclusions. It checks the raw
+certificate bytes against their decoded fields before emitting the
+receipt proofs. Set `KAMOTSU` to a matching build from this checkout or
+`S1_LOAN_OBSERVER` to a prebuilt `s1_loans` binary. The Python host calls
+the independent Core declaration and projected hypothesis printers.
+
+The [Makoto observer](observer/src/observations.mkt) computes release
+labels from the source, Core, Ofuda and artifact bytes, compares the
+ordered lock entries and checks both pairs of build and verifier records.
+It reconstructs each certificate from the recorded goal, selector and
+weights. It checks binder order, the original hypotheses, direct lowering
+graphs and matrix dimensions. The independent receipt, field-slice and
+signed-matrix readers still check the original declarations, prepared
+goals and host calls. The host runs the compiler and trace harness,
+decodes TOML and gzip, and submits all six re-tagged witnesses to the
+independent verifier during a new production run.
+
+The [Makoto replay planner](observer/src/replay.mkt) follows the reviewed
+Lean imports, preserves first-visit order, and checks each log for missing,
+repeated or premature module checks. For a fresh replay it computes ready
+batches with `std::graph::batches`. The host writes each source once and
+runs Lean and `leanchecker` on a complete batch before starting the next.
+Run `sh "$here/observer/check.sh" "$bundle"` on a bundle with
+`borrow-indices.json` to exercise import, scheduling and log mutations.
+
 It recomputes the tagged digests, releasable source edits, ordered goal
 inventories, certificate bytes, matrix dimensions, host argument vectors,
 control mutations, Lean source hashes and audit names. It checks the
@@ -43,7 +75,7 @@ For a complete production qualification, set `tool` to the frozen
 `kamotsu` executable and `observer` to the matching native proof test
 harness. The two executable SHA-256 pins are in
 `certificate/observed/tools.json`. The six historical Ofuda IDs are
-pinned in [the observation code](borrow_cert_observe.py). Use a fresh
+pinned in [the observation plan](observer/observations.json). Use a fresh
 output path and the same source checkout and Lean installation.
 
 ```sh
@@ -92,7 +124,7 @@ identity, profile route, selector, branch count and ordered kernel checks.
 subproof across files. The specialized leaves call
 [the field-slice reader](../../NativeProof/FieldSliceReceipt.lean).
 
-[The generated modules](borrow_cert_emit.py) include each exact input
+The [Makoto generator](observer/src/certificates.mkt) includes each exact input
 Core byte vector, the actual quantified conjunction for that release,
 the expected identity table and every individual witness byte. They
 establish canonical encoding, actual decoding and acceptance for every
@@ -125,7 +157,7 @@ evidence directory, compressed observations and both verification records.
 ## Tagged evidence names
 
 [BorrowCertTags.lean](BorrowCertTags.lean) and the
-[generated tag proofs](borrow_cert_tags.py) add 15 modules and 107
+[generated tag proofs](observer/src/tags.mkt) add 15 modules and 107
 named conclusions for a combined 241 modules and 501 conclusions.
 Each of the 96 distinct evidence byte arrays is the exact term already
 used by the acceptance proof. The kernel reduces the S1 SHA-256
@@ -133,6 +165,14 @@ implementation on the `makoto.evidence.v1` domain, one zero byte and
 the witness payload. This covers 28,782 bytes including the domain
 frames. The resulting lowercase hexadecimal string must equal the
 Ofuda label with its `sha256:` prefix.
+
+The [host](borrow_certificate.py) passes the exact bytes in Ofuda order
+to the Makoto observer. It recomputes every domain-separated hash and
+emits twelve groups of eight proofs, the catalogue and its audit. Use a
+Kamotsu built from this checkout, or set `S1_LOAN_OBSERVER` to the absolute
+path of a matching `s1_loans` executable. The [focused test](observer/check.sh)
+also checks all generated sources on 96 synthetic witnesses, altered batch
+sizes, invalid hexadecimal data and duplicate theorem names.
 
 `Tags.authenticated` gives a proven release and the full ordered
 evidence name list for each in-range index. `Tags.position` recovers

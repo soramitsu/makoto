@@ -1,0 +1,97 @@
+/// Incremental CRC-32/ISO-HDLC state. The stored checksum is in its finalized form.
+#[derive(Copy)]
+pub struct Hasher {
+    crc: u32,
+    bytes: u64,
+}
+
+pub fn new() -> Hasher
+    ensures result.bytes == 0 && result.crc == 0;
+
+pub fn new_with_initial(initial: u32) -> Hasher
+    ensures result.bytes == 0 && result.crc == initial;
+
+pub fn new_with_initial_len(initial: u32, length: u64) -> Hasher
+    ensures result.bytes == length && result.crc == initial;
+
+pub fn total_len(state: &Hasher) -> u64
+    ensures result == state.bytes;
+
+pub fn finalize(state: &Hasher) -> u32
+    ensures result == state.crc;
+
+pub fn reset(state: &mut Hasher)
+    ensures state.bytes == 0 && state.crc == 0;
+
+/// Accept a chunk when the total message length fits in the u64 byte count.
+pub fn update(state: &mut Hasher, input: &[u8])
+    requires state.bytes + input.len() <= u64::MAX
+    ensures state.bytes == old(state).bytes + input.len()
+    ensures input.len() == 0 ==> state.crc == old(state).crc;
+
+pub fn hash(input: &[u8]) -> u32
+    ensures input.len() == 0 ==> result == 0;
+
+/// Append an independently hashed suffix whose byte count is known.
+pub fn combine(state: &mut Hasher, suffix: &Hasher)
+    requires state.bytes + suffix.bytes <= u64::MAX
+    ensures state.bytes == old(state).bytes + suffix.bytes
+    ensures suffix.bytes == 0 ==> state.crc == old(state).crc;
+
+const EMPTY: Hasher = Hasher { crc: 0, bytes: 0 };
+const LEFT: Hasher = Hasher { crc: 0x9be3e0a3, bytes: 4 };
+const RIGHT: Hasher = Hasher { crc: 0x131da070, bytes: 5 };
+const FULL: Hasher = Hasher { crc: 0xcbf43926, bytes: 9 };
+const SEEDED: Hasher = Hasher { crc: 0x9be3e0a3, bytes: 0 };
+const SEEDED_FULL: Hasher = Hasher { crc: 0xcbf43926, bytes: 5 };
+const LONG_LEFT: Hasher = Hasher { crc: 0x7f6a4306, bytes: 0 };
+const LONG_RIGHT: Hasher = Hasher { crc: 0xbc929646, bytes: 0x828cde72b3e25301 };
+const LONG_BOTH: Hasher = Hasher { crc: 0xef922dda, bytes: 0x828cde72b3e25301 };
+const UNUSED_SEED: Hasher = Hasher { crc: 0x12345678, bytes: 0 };
+const LAST: Hasher = Hasher { crc: 1, bytes: 0xffffffffffffffff };
+const ALL_BYTES: [u8; 256] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+    64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+    96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+    128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+];
+
+example new() == EMPTY;
+example new() != LEFT;
+example new_with_initial(0x9be3e0a3) == SEEDED;
+example new_with_initial(1) != EMPTY;
+example new_with_initial_len(0x9be3e0a3, 4) == LEFT;
+example new_with_initial_len(0x9be3e0a3, 4) != SEEDED;
+example total_len(FULL) == 9;
+example total_len(FULL) != 0;
+example finalize(FULL) == 0xcbf43926;
+example finalize(FULL) != 0;
+example reset(FULL => EMPTY);
+example reset(FULL => FULL) != ();
+example update(EMPTY => LEFT, b"1234");
+example update(LEFT => FULL, b"56789");
+example update(SEEDED => SEEDED_FULL, b"56789");
+example update(FULL => FULL, b"");
+example update(Hasher { crc: 0xdeadbeef, bytes: 0 } => Hasher { crc: 0xc2bf5872, bytes: 256 }, ALL_BYTES);
+example update(LEFT => LEFT, b"56789") != ();
+example hash(b"") == 0;
+example hash(b"123456789") == 0xcbf43926;
+example hash(ALL_BYTES) == 0x29058c73;
+example hash(b"") != 1;
+example combine(LEFT => FULL, RIGHT);
+example combine(LONG_LEFT => LONG_BOTH, LONG_RIGHT);
+example combine(LONG_BOTH => LONG_BOTH, UNUSED_SEED);
+example combine(EMPTY => LAST, LAST);
+example combine(LEFT => LEFT, RIGHT) != ();

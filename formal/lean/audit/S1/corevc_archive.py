@@ -10,9 +10,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-import corevc_inventory as inventory
 import corevc_native as base
-import corevc_native_short as short
 
 # These digests cover every archived Lean file before any of it is used.
 # check_results.py separately regenerates the inputs from the release bytes.
@@ -61,7 +59,7 @@ def plan(bundle, root, copy=False):
         if not copy and table != "minimum":
             roots.append("CoreVCNativeShortControls")
         if table == "distance":
-            (folder / "CoreVCNativeDistance.lean").write_text(inventory.distance_proof())
+            (folder / "CoreVCNativeDistance.lean").write_text(base.distance_proof())
             roots.append("CoreVCNativeDistance")
         keys = {}
         for name, rel in base.modules(folder, roots):
@@ -99,7 +97,7 @@ def replay(root, key):
     lean = ["lean", "-j1", "-s131072", "-M6500", "-DwarningAsError=true"]
     commands = [([*lean, "-o", rel + ".olean", rel + ".lean"], None), (["leanchecker", name], None)]
     if name == "CoreVCNativeShortControls":
-        commands.append(([*lean, "--stdin"], short.SHORT_AUDIT))
+        commands.append(([*lean, "--stdin"], base.SHORT_AUDIT))
     lines = []
     for cmd, source in commands:
         p = subprocess.run(cmd, input=source, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

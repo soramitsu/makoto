@@ -1,0 +1,116 @@
+// Both rows use the same two addresses and extents. Keep the coordinates
+// explicit so an extra observation in either row invalidates the controls.
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::source_text::replace_span;
+use std::decimal::parse_u64;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn row(data: &[u8], n: usize) -> Option<Span> {
+    let mut i = 0usize;
+    for j in 0usize..n {
+        let r = line(&data, i)?;
+        i = r.next;
+    }
+    line(&data, i)
+}
+
+fn field(data: &[u8], n: usize, k: usize) -> Option<Span> {
+    let r = row(&data, n)?;
+    let mut i = r.start;
+    for j in 0usize..k {
+        let token = word(&data, i)?;
+        i = token.next;
+    }
+    let token = word(&data, i)?;
+    if token.end > r.end { return None; }
+    Some(token)
+}
+
+fn edit(data: &[u8], n: usize, k: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let token = field(&data, n, k)?;
+    replace_span(&data, token.start, token.end, &replacement)
+}
+
+fn stale(data: &[u8], target: usize, k: usize, source: usize) -> Option<Vec<u8>> uses alloc {
+    let t = field(&data, source, k)?;
+    if t.start >= t.end || t.end > data.len() { return None; }
+    edit(&data, target, k, &data[t.start..t.end])
+}
+
+fn rows(data: &[u8], start: usize, stop: usize, from: usize, to: usize) -> Option<Vec<u8>> uses alloc {
+    let a = row(&data, start)?;
+    let b = row(&data, stop)?;
+    let source = row(&data, from)?;
+    let limit = row(&data, to)?;
+    if source.start > limit.start || limit.start > data.len() { return None; }
+    replace_span(&data, a.start, b.start, &data[source.start..limit.start])
+}
+
+fn lookup(data: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i > 7 { return None; }
+    let n = 4+i/2;
+    if i % 2 == 0 { return edit(&data, n, 2, b"6"); }
+    if i == 3 { return edit(&data, n, 5, b"0"); }
+    if i == 7 { return edit(&data, n, 8, b"0"); }
+    let ptr = field(&data, 4, 4)?;
+    if ptr.end > data.len() || ptr.start >= ptr.end { return None; }
+    let p = parse_u64(&data[ptr.start..ptr.end])?;
+    if p > 18446744073709551231 { return None; }
+    let mut out = writer();
+    number(&mut out, p+384);
+    let other = finish(out)?;
+    edit(&data, n, 4, &other)
+}
+
+pub fn change(data: &[u8], index: usize) -> Option<Vec<u8>> {
+    if data.len() == 0 || index >= 73 { return None; }
+    if index >= 65 { return lookup(&data, index-65); }
+    if index < 8 {
+        let i = index/2;
+        if index % 2 == 1 { return edit(&data, 13+i, 3, b"2"); }
+        return rows(&data, 13+i, 14+i, 5+i, 6+i);
+    }
+    if index == 8 { return rows(&data, 12, 13, 4, 5); }
+    if index == 9 { return rows(&data, 13, 13, 5, 9); }
+    if index == 10 { return rows(&data, 16, 17, 0, 0); }
+    if index == 11 { return stale(&data, 13, 2, 14); }
+    if index == 12 { return stale(&data, 14, 2, 13); }
+    if index == 13 { return stale(&data, 15, 2, 14); }
+    if index == 14 { return rows(&data, 10, 12, 2, 4); }
+    if index == 15 {
+        let a = row(&data, 10)?;
+        let b = row(&data, 11)?;
+        if a.start >= b.start || b.start >= b.next || b.next > data.len() { return None; }
+        let mut out = writer();
+        put(&mut out, &data[b.start..b.next]);
+        put(&mut out, &data[a.start..b.start]);
+        let swapped = finish(out)?;
+        return replace_span(&data, a.start, b.next, &swapped);
+    }
+    if index == 16 { return rows(&data, 12, 12, 10, 11); }
+    if index < 59 {
+        // Delete each registration and alter every individual field,
+        // including the final digit of each byte image.
+        let n = if index < 35 { 9usize } else if index < 47 { 10usize } else { 11usize };
+        let offset = if index < 35 { 17usize } else if index < 47 { 35usize } else { 47usize };
+        if offset > index { return None; }
+        if index == offset { return rows(&data, n, n+1, 0, 0); }
+        let token = field(&data, n, index-offset)?;
+        if token.end == 0 || token.end > data.len() { return None; }
+        let digit = if data[token.end-1] == 48 { 49u8 } else { 48u8 };
+        let changed = [digit];
+        return replace_span(&data, token.end-1, token.end, &changed);
+    }
+    let target = 10+(index-59)/3;
+    let source = target-8;
+    let choice = (index-59)%3;
+    if choice == 2 { return stale(&data, target, 6, source); }
+    let altered = stale(&data, target, 10, source)?;
+    if choice == 0 { return Some(altered); }
+    stale(&altered, target, 11, source)
+}

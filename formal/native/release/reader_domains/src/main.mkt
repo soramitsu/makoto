@@ -1,0 +1,253 @@
+mod domains;
+use domains::Site;
+use domains::inspect;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+
+fn id(out: &mut Writer, label: &[u8], n: usize) uses alloc {
+    put(&mut out, &label);
+    number(&mut out, n as u64);
+}
+
+fn flag(out: &mut Writer, b: bool) uses alloc {
+    if b { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn optional(out: &mut Writer, x: u64) uses alloc {
+    if x == u64::MAX { put(&mut out, b"null"); } else { number(&mut out, x); }
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool> uses alloc {
+    let stop = end(&d, p);
+    if p >= stop || stop > d.len() || d[p] != 34 { return None; }
+    put(&mut out, &d[p..stop]);
+    Some(true)
+}
+
+fn records(out: &mut Writer, d: &[u8], sites: &[Site], excluded: bool) -> Option<bool> uses alloc {
+    let mut first = true;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let op = sites[i].cursor;
+        if (op == 5) != excluded { continue; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        put(&mut out, b"{\"caller\":");
+        token(&mut out, &d, sites[i].name)?;
+        put(&mut out, b",\"address\":");
+        let base = sites[i].base;
+        let index = sites[i].index;
+        if base > 0xffffffff || index > 0xffffffff { return None; }
+        number(&mut out, base+4*(index as u64));
+        if !excluded {
+            put(&mut out, b",\"callee\":");
+            if op == 3 { put(&mut out, b"\"simdutf8::valid_utf8\""); }
+            else { put(&mut out, b"\"payload::get_prefix\""); }
+            put(&mut out, b",\"target\":");
+            number(&mut out, sites[i].target);
+            put(&mut out, b",\"caller_base\":");
+            number(&mut out, base);
+            id(&mut out, b",\"word_index\":", index);
+            put(&mut out, b",\"frame\":");
+            number(&mut out, sites[i].frame);
+            put(&mut out, b",\"descriptor_offset\":");
+            optional(&mut out, sites[i].desc);
+            put(&mut out, b",\"result_offset\":");
+            optional(&mut out, sites[i].hidden);
+            put(&mut out, b",\"cursor\":");
+            if op == 0 { put(&mut out, b"\"raw\""); }
+            else if op == 1 { put(&mut out, b"\"secondField\""); }
+            else if op == 2 { put(&mut out, b"\"afterTag\""); }
+            else if op == 3 { put(&mut out, b"\"textExtent\""); }
+            else if op == 4 { put(&mut out, b"\"tail\""); }
+            else { return None; }
+        }
+        put(&mut out, b"}");
+    }
+    Some(true)
+}
+
+fn manifest(out: &mut Writer, d: &[u8], sites: &[Site]) -> Option<bool> uses alloc {
+    put(&mut out, b"{\"image_sha256\":");
+    token(&mut out, &d, field(&d, 0, b"image"))?;
+    put(&mut out, b",\"canonical_json_sha256\":");
+    token(&mut out, &d, field(&d, 0, b"core"))?;
+    put(&mut out, b",\"sites\":[");
+    records(&mut out, &d, &sites, false)?;
+    put(&mut out, b"],\"excluded_fixture_sites\":[");
+    records(&mut out, &d, &sites, true)?;
+    put(&mut out, b"]}");
+    Some(true)
+}
+
+fn code(out: &mut Writer, n: usize, site: &Site, raw: &[u8]) -> Option<bool> uses alloc {
+    let lo = site.lo;
+    let hi = site.hi;
+    if lo >= hi || hi > raw.len() || hi > 0xffffffff || (hi-lo)%4 != 0 { return None; }
+    id(&mut out, b"\nsection site", n);
+    id(&mut out, b"\nprivate def code", n);
+    put(&mut out, b" : Array Nat := #[");
+    let mut setup = usize::MAX;
+    for j in 0usize..(hi-lo)/4 {
+        if j > 0xffffffff { return None; }
+        let w = load32(&raw, lo+4*j) as u64;
+        if j != 0 { put(&mut out, b", "); }
+        number(&mut out, w);
+        // Keep the latest matching ADD X8, SP, #offset before the call.
+        let slot = site.hidden;
+        if j < site.index && slot <= 0xffffffff && w == 0x910003e8+slot*1024 { setup = j; }
+    }
+    id(&mut out, b"]\nexample : targetAt code", n);
+    put(&mut out, b" ");
+    number(&mut out, site.base);
+    id(&mut out, b" ", site.index);
+    put(&mut out, b" ");
+    flag(&mut out, site.cursor == 4);
+    put(&mut out, b" = some ");
+    number(&mut out, site.target);
+    put(&mut out, b" := by decide +kernel\n");
+    if site.hidden != u64::MAX {
+        if setup == usize::MAX { return None; }
+        // Pass the zero-based word index of the address calculation.
+        return frame(&mut out, n, &site, setup);
+    }
+    if site.cursor != 4 { return frame(&mut out, n, &site, 0); }
+    Some(true)
+}
+
+fn frame(out: &mut Writer, n: usize, site: &Site, setup: usize) -> Option<bool> uses alloc {
+    id(&mut out, b"example : frameSize code", n);
+    put(&mut out, b"[0]! = some ");
+    number(&mut out, site.frame);
+    put(&mut out, b" := by decide +kernel\n");
+    let slot = site.hidden;
+    if slot != u64::MAX {
+        id(&mut out, b"example : code", n);
+        id(&mut out, b"[", setup);
+        put(&mut out, b"]! = 0x910003e8 + ");
+        number(&mut out, slot);
+        put(&mut out, b"*1024 := by decide +kernel\nexample : resultSlot ");
+        number(&mut out, site.frame);
+        put(&mut out, b" ");
+        number(&mut out, slot);
+        put(&mut out, b" := by decide +kernel\n");
+    }
+    let desc = site.desc;
+    if desc != u64::MAX {
+        put(&mut out, b"example : ");
+        number(&mut out, desc);
+        put(&mut out, b" % 8 = 0 ∧ ");
+        number(&mut out, desc);
+        put(&mut out, b"+16 ≤ ");
+        number(&mut out, site.frame);
+        put(&mut out, b" := by decide +kernel\n");
+        if slot != u64::MAX {
+            put(&mut out, b"example : ");
+            number(&mut out, desc);
+            put(&mut out, b"+16 ≤ ");
+            number(&mut out, slot);
+            put(&mut out, b" ∨ ");
+            number(&mut out, slot);
+            put(&mut out, b"+24 ≤ ");
+            number(&mut out, desc);
+            put(&mut out, b" := by decide +kernel\n");
+        }
+    }
+    Some(true)
+}
+
+fn context(out: &mut Writer, n: usize, site: &Site) uses alloc {
+    id(&mut out, b"code", n);
+    id(&mut out, b" ", site.index);
+    put(&mut out, b" ");
+    flag(&mut out, site.cursor == 3);
+}
+
+fn cursor(out: &mut Writer, n: usize, site: &Site, d: &[u8]) uses alloc {
+    if site.cursor == 4 {
+        let count = is_value(&d, site.name, b"\"payload::read_count\"");
+        id(&mut out, b"example : code", n);
+        put(&mut out, b"[0]! = ");
+        number(&mut out, if count { 0x7100087fu64 } else { 0x7100007fu64 });
+        id(&mut out, b" ∧ code", n);
+        put(&mut out, b"[1]! = ");
+        number(&mut out, if count { 0x1a9f17e3u64 } else { 0x1a9f07e3u64 });
+        put(&mut out, b" := by decide +kernel\n");
+    } else if site.cursor == 1 || site.cursor == 3 {
+        id(&mut out, b"example : matchesBefore code", n);
+        id(&mut out, b" ", site.index);
+        if site.cursor == 1 { put(&mut out, b" mapGuard"); }
+        else { put(&mut out, b" textGuard"); }
+        id(&mut out, b" = true := by decide +kernel\ntheorem site", n);
+        put(&mut out, b"_bounded (ok : Bool) (pos next count stop size : Nat)\n");
+        put(&mut out, b"    (post : ok = true → PrefixPost pos next stop size) :\n    runGuard ");
+        context(&mut out, n, &site);
+        put(&mut out, b" ok next count stop = some (if ok then handoff next count stop else none) ∧\n");
+        put(&mut out, b"    (∀ final, runGuard ");
+        context(&mut out, n, &site);
+        put(&mut out, b" ok next count stop = some (some final) →\n");
+        put(&mut out, b"      next ≤ final ∧ final ≤ stop ∧ final ≤ size ∧ final < 2^64) := by\n");
+        put(&mut out, b"  exact guardDomain ");
+        context(&mut out, n, &site);
+        put(&mut out, b" ok pos next count stop size (by decide +kernel) post\n");
+    } else if site.cursor == 2 {
+        id(&mut out, b"theorem site", n);
+        put(&mut out, b"_tagged (pos stop size : Nat) (h : pos < stop ∧ stop ≤ size ∧ size < 2^64) :\n");
+        put(&mut out, b"    pos+1 ≤ stop ∧ pos+1 < 2^64 := tagDomain pos stop size h\n");
+    }
+    id(&mut out, b"end site", n);
+}
+
+fn source(d: &[u8], sites: &[Site], raw: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &header);
+    let mut n = 0usize;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if sites[i].cursor == 5 { continue; }
+        if n >= 16 { return None; }
+        code(&mut out, n, &sites[i], &raw)?;
+        cursor(&mut out, n, &sites[i], &d);
+        n += 1;
+    }
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8;1];
+    let fourth = os_arg(4, &mut extra);
+    if fourth != -2 { return None; }
+    let doc = read_argument(1, 16777216)?;
+    let raw = read_argument(2, 67108864)?;
+    let header = read_argument(3, 65536)?;
+    if header.len() == 0 { return None; }
+    let d = compact(&doc)?;
+    let sites = inspect(&d, &raw)?;
+    let text = source(&d, &sites, &raw, &header)?;
+    let escaped = encode(&text)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    manifest(&mut out, &d, &sites)?;
+    put(&mut out, b",");
+    put(&mut out, &escaped);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked reader domain\n"); 1 },
+    }
+}

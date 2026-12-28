@@ -1,0 +1,189 @@
+// Read certificate bytes independently of Rust serde and the Lean reader.
+mod record;
+mod cases;
+mod controls;
+use controls::exercise;
+use std::source_text::snake_case;
+use cases::payloads;
+use cases::export_cases;
+use std::json_text::compact;
+use record::Registry;
+use record::Expected;
+use record::typed;
+use record::digest;
+use record::check;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_order::sorted_utf8;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::path::join;
+
+fn arg(i: usize) -> Option<Vec<u8>> uses env,alloc {
+    let mut bytes = [0u8;4096];
+    let n = os_arg(i,&mut bytes);
+    if n <= 0 { return None; }
+    copy(&bytes[0..n as usize])
+}
+
+fn token(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d,p);
+    if q <= p || q > d.len() { return None; }
+    copy(&d[p..q])
+}
+
+fn registry(schema: &[u8], coverage: &[u8]) -> Option<Registry> uses alloc {
+    let selectors = token(&coverage,item(&coverage,0,0))?;
+    let profiles = token(&coverage,item(&coverage,0,1))?;
+    let kinds = token(&schema,item(&schema,0,2))?;
+    let group = array_offsets(&schema,item(&schema,0,1))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..group.len() {
+        if i >= group.len() { return None; }
+        let name = string(&schema,group[i])?;
+        let wire = snake_case(&name)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&wire);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    Some(Registry { selectors:selectors, components:finish(out)?, kinds:kinds, profiles:profiles })
+}
+
+fn optional(d: &[u8], pos: usize, wanted: &[u8]) -> bool {
+    pos == d.len() || is_value(&d,pos,&wanted)
+}
+
+fn profile(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let t = field(&doc,0,b"toolchain");
+    let kernel = field(&doc,t,b"kernel");
+    let build = field(&doc,t,b"build");
+    if build >= doc.len() || !same(&doc,build,field(&doc,kernel,b"build"))
+        || !is_value(&doc,field(&doc,kernel,b"name"),b"\"makoto-linear\"") { return None; }
+    let name = string(&doc,field(&doc,t,b"saniwa_profile"))?;
+    let language = field(&doc,t,b"makoto");
+    let portfolio = field(&doc,t,b"portfolio");
+    let version = field(&doc,kernel,b"version");
+    let rules = field(&doc,t,b"ukehi_rules");
+    if equal(&name,b"makoto-linear/4") {
+        if !is_value(&doc,rules,b"2") || !is_value(&doc,version,b"\"4\"")
+            || !optional(&doc,language,b"\"0.2.0\"") || !optional(&doc,portfolio,b"\"linear-elimination/4\"") { return None; }
+    } else if equal(&name,b"makoto-linear/3") {
+        if !is_value(&doc,rules,b"1") || !is_value(&doc,version,b"\"3\"")
+            || !optional(&doc,language,b"\"0.1.0\"") || !optional(&doc,portfolio,b"\"linear-elimination/3\"") { return None; }
+    } else { return None; }
+    Some(name)
+}
+
+// Reject noninteger numeric tokens in the manifest, including fields
+// outside this reader's scope. Strings can themselves contain digits.
+fn integers(doc: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < doc.len()
+        decreases doc.len()-i
+    {
+        let c = doc[i];
+        if c == 34 || c == 45 || (48 <= c && c <= 57) {
+            let after = end(&doc,i);
+            if after <= i || after > doc.len() { return false; }
+            if c != 34 {
+                for j in i+1..after {
+                    if doc[j] < 48 || doc[j] > 57 { return false; }
+                }
+            }
+            i = after;
+        } else { i += 1; }
+    }
+    true
+}
+
+fn archive(rules: &Registry) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(4,268435456)?;
+    let doc = sorted_utf8(&raw)?;
+    if !integers(&doc) { return None; }
+    let directory = arg(5)?;
+    let filename = arg(6)?;
+    let identity = profile(&doc)?;
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    let goals = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let mut seen: Vec<Key> = vec_new();
+    let mut prepared = 0usize;
+    for i in 0usize..goals.len()
+        invariant prepared <= i
+    {
+        if i >= goals.len() { return None; }
+        let goal = goals[i];
+        if !is_value(&doc,field(&doc,goal,b"status"),b"\"proved\"") { return None; }
+        let p = field(&doc,goal,b"id");
+        let id = string(&doc,p)?;
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen, Key { start:p, end:end(&doc,p), value:i });
+        let address = string(&doc,field(&doc,goal,b"evidence"))?;
+        if !digest(&address) || address.len() != 71 { return None; }
+        let file = match join(&directory,&address[7..71]) { Ok(path) => path, Err(_) => { return None; }, };
+        let data = match read(&file,1048576) { Ok(data) => data, Err(_) => { return None; }, };
+        let target = string(&doc,field(&doc,goal,b"goal"))?;
+        let wanted = Expected { profile:copy(&identity)?, base:copy(&base)?, id:id, goal:target };
+        if check(&data,&address,&wanted,&rules)? { prepared += 1; }
+    }
+    let distinct = sort_unique(&doc,&mut seen);
+    if !distinct { return None; }
+    let mut out = writer();
+    put(&mut out,&filename);
+    put(&mut out,b" (");
+    put(&mut out,&identity);
+    put(&mut out,b"): matched ");
+    number(&mut out,goals.len() as u64);
+    put(&mut out,b" canonical certificates, ");
+    number(&mut out,prepared as u64);
+    put(&mut out,b" prepared.\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = arg(1)?;
+    let schema = read_argument(2,1048576)?;
+    if equal(&mode,b"payloads") {
+        let raw = read_argument(3,1048576)?;
+        let edits = compact(&raw)?;
+        let profile = arg(4)?;
+        let cases = payloads(&schema,&edits,&profile)?;
+        return export_cases(&cases);
+    }
+    let coverage = read_argument(3,1048576)?;
+    let registry_data = registry(&schema,&coverage)?;
+    if equal(&mode,b"controls") {
+        let raw = read_argument(4,1048576)?;
+        let edits = compact(&raw)?;
+        return exercise(&schema,&edits,&registry_data);
+    }
+    if equal(&mode,b"archive") { return archive(&registry_data); }
+    if equal(&mode,b"typed") {
+        let data = read_argument(4,1048576)?;
+        if typed(&data,&registry_data) { return Some(vec_new()); }
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid certificate encoding, evidence binding or archive\n"); 1 },
+    }
+}

@@ -1,0 +1,160 @@
+// Inputs are checkout Core and the output of the focused verifier. This
+// program never executes the image or treats a failed build as a refusal.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::end;
+use std::json_edit::replace_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn payload(d: &[u8], name: &[u8]) -> Option<usize> uses alloc {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut p = d.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let q = field(&d,fns[i],b"name");
+        if is_value(&d,field(&d,q,b"module"),b"\"payload\"") &&
+            is_value(&d,field(&d,q,b"name"),&name) {
+            if p != d.len() { return None; }
+            p = fns[i];
+        }
+    }
+    if p >= d.len() { return None; }
+    Some(p)
+}
+
+fn strict(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = payload(&d,b"\"fits\"")?;
+    let op = at_path(&d,p,b"[\"body\",0,\"kind\",\"Let\",\"rv\",\"Binary\",\"op\"]",0)?;
+    if !is_value(&d,op,b"\"Le\"") { return None; }
+    replace_value(&d,op,b"\"Lt\"")
+}
+
+fn destination(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = payload(&d,b"\"copy_bytes\"")?;
+    let limit = end(&d,p);
+    if p >= limit || limit > d.len() { return None; }
+    store_edit(&d[p..limit])
+}
+
+fn store_edit(f: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let body = at_path(&f,0,b"[\"body\",1,\"kind\",\"While\",\"body\"]",0)?;
+    let rows = array_offsets(&f,body)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let store = field(&f,field(&f,rows[i],b"kind"),b"Assign");
+        if store < f.len() {
+            let proj = at_path(&f,store,b"[\"place\",\"proj\"]",0)?;
+            let ix = field(&f,item(&f,proj,0),b"Index");
+            if ix < f.len() {
+                if !is_value(&f,ix,b"7") { return None; }
+                return replace_value(&f,ix,b"8");
+            }
+        }
+    }
+    None
+}
+
+// Return a relative path confined to the new proof directory, followed
+// by a second report in which only the image identity has changed.
+fn archive(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dir = string(&d,field(&d,0,b"proof_directory"))?;
+    if dir.len() <= 7 || !starts_with(&dir,b"proofs-") { return None; }
+    for i in 7usize..dir.len() {
+        if i >= dir.len() { return None; }
+        let c = dir[i];
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return None; }
+    }
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    if entries.len() != 1 || !is_value(&d,field(&d,entries[0],b"name"),b"\"sha2::rotate_right\"") { return None; }
+    let id = unsigned(&d,field(&d,entries[0],b"id"))?;
+    let digest = field(&d,0,b"image_sha256");
+    let original = string(&d,digest)?;
+    if original.len() != 64 { return None; }
+    let zero = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    if is_value(&d,digest,&zero) { return None; }
+    let changed = replace_value(&d,digest,&zero)?;
+    let mut out = writer();
+    put(&mut out,&dir);
+    put(&mut out,b"/CoreNative");
+    number(&mut out,id);
+    put(&mut out,b"/refutation.lrat\n");
+    put(&mut out,&changed);
+    finish(out)
+}
+
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"copy\":\"different Core copy destination\",\"entry\":\"sha2::rotate_right\",");
+    put(&mut out,b"\"replay\":[[\"empty\",\"missing archived refutation\"],[\"identity\",\"mismatched replay image identity\"]],");
+    put(&mut out,b"\"cnf\":\"p cnf 1 2\\n1 0\\n-1 0\\n\",\"proof\":\"3 0 1 2 0\\n\",");
+    put(&mut out,b"\"invalid\":[[\"nonconflicting LRAT hint\",\"3 0 1 0\\n\"],");
+    put(&mut out,b"[\"missing LRAT clause\",\"3 0 1 7 0\\n\"],[\"no empty LRAT clause\",\"3 1 0 1 0\\n\"]]}");
+    finish(out)
+}
+
+fn mentions(log: &[u8], marker: &[u8]) -> bool {
+    find(&log,&marker,0) < log.len()
+}
+
+fn verdict(d: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if unsigned(&d,field(&d,0,b"status"))? == 0 ||
+        !is_value(&d,field(&d,0,b"published"),b"false") { return None; }
+    let kind = field(&d,0,b"kind");
+    let label = string(&d,field(&d,0,b"label"))?;
+    if label.len() == 0 || mentions(&label,b"\n") { return None; }
+    let ok = if is_value(&d,kind,b"\"image\"") {
+        mentions(&log,b"Unsupported:") || mentions(&log,b"`grind` failed") ||
+        mentions(&log,b"unsolved goals") || mentions(&log,b"counterexample") ||
+        mentions(&log,b"tactic 'bv_decide' failed")
+    } else if is_value(&d,kind,b"\"copy\"") { mentions(&log,b"Core byte access") }
+    else if is_value(&d,kind,b"\"empty\"") {
+        mentions(&log,b"proof contains no empty clause") ||
+        mentions(&log,b"SAT solver produced invalid LRAT: offset 0: unexpected end of input")
+    }
+    else if is_value(&d,kind,b"\"rup-empty\"") { mentions(&log,b"proof contains no empty clause") }
+    else if is_value(&d,kind,b"\"identity\"") { mentions(&log,b"replay artifact identity mismatch") }
+    else { is_value(&d,kind,b"\"rup\"") };
+    if !ok { return None; }
+    let mut out = writer();
+    put(&mut out,b"Rejected ");
+    put(&mut out,&label);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"plan") { return plan(); }
+    let raw = read_argument(2,67108864)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"strict") { return strict(&d); }
+    if equal(&mode,b"destination") { return destination(&d); }
+    if equal(&mode,b"archive") { return archive(&d); }
+    if equal(&mode,b"verdict") {
+        let log = read_argument(3,67108864)?;
+        return verdict(&d,&log);
+    }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid Core control or unexpected verification outcome\n"); 1 },
+    }
+}

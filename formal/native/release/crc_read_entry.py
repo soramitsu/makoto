@@ -9,13 +9,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import crc64_edges as arm
-from core_binding import encoded, run_checker
+from core_binding import assert_objects, closure, encoded, run_checker
 from flow import PIN, words
 from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
 from release.frame_success_imports import validated_imports
-from release.module_identity import assert_objects, closure
 from release.string_results import archived
 
 

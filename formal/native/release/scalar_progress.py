@@ -1,4 +1,4 @@
-"""Prove bounded completion of linked scalar codec paths under their source contracts."""
+"""Prove bounded completion and store ranges of linked scalar codec paths under their source contracts."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +9,9 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker, verify_frame
 from core_expr import boolean
+from release.acyclic_progress import compile_module
 from core_verify import contract_domain, equivalence, inputs, linked_callees
 from flow import signed, words
 from macho import Image, require
@@ -23,6 +25,11 @@ NAMES = {
     "payload::put_le", "payload::get_le", "payload::put_prefix", "payload::get_prefix",
     "encoder::write_tag", "encoder::write_count", "encoder::write_length",
     "payload::write_tag", "payload::write_count", "payload::write_length", "payload::read_tag",
+}
+
+WRITERS = {n for n in NAMES if n.split('::')[1].startswith(('write_', 'put_'))} | {
+    'frame::write_word','payload::write_wide','payload::write_char','encoder::write_char',
+    'payload::write_bool','encoder::write_bool',
 }
 
 
@@ -126,11 +133,143 @@ def run(image, core, out, replay=None):
     return report
 
 
+def scalar_events(image, core, entry):
+    """Record events from the independent Core and linked-instruction observer."""
+    from release.link_slot_memory import proposed_kind
+    from core_expr import typename
+    fid, (pc, body) = entry
+    fn = core['fns'][fid]
+    visits, returns, accesses = set(), [], set()
+
+    def returned(guard, counts):
+        visits.update(pc+4*i for i in counts)
+        returns.append(guard)
+
+    def store(site, guard, index, width, cap):
+        accesses.add((site, guard.name, index.name, width, cap.name))
+
+    terms, _, rejected = equivalence(core, fid, body, pc, image, returned, record_slice_store=store)
+    values, _, abi = inputs(core, fn, terms)
+    domain = contract_domain(fn, terms, values, abi)
+    coverage = boolean(False)
+    for guard in returns:
+        coverage = terms.either(coverage, guard)
+    return dict(fid=fid, start=pc, binders=terms.binders(), vars=list(terms.vars),
+                memory=terms.memory, extra=sorted(terms.extra_memories),
+                lines=[[v.name, typename(v.width), rhs] for v, rhs in terms.lines],
+                roots=[domain.name, coverage.name], events=list(accesses),
+                indirect=[pc+4*i for i, w in enumerate(words(body)) if proposed_kind(w)=='indirect'],
+                visits=sorted(visits), returns=len(returns), excluded=sorted(rejected))
+
+SLOT_MODELS = HERE/'slot_claims'
+ACCESS = SLOT_MODELS/'Access.lean.inc'
+PROOFS = [ACCESS, *(SLOT_MODELS/(name+'.lean.inc') for name in ('Bounds','Spill','Physical'))]
+
+
+def project_slots(image, core, entry):
+    body = entry[1][1]
+    data = scalar_events(image, core, entry)
+    bounds, saved, physical, row = json.loads(run_checker("release/slot_claims", ["--scalar"],
+                                              [encoded(data), body], trailing=PROOFS))
+    row['machine_sha256'] = sha(body)
+    return bounds, saved, physical, row
+
+
+def prove_slots(image, core, entry, out):
+    fid = entry[0]
+    name = '::'.join(core['fns'][fid]['name'][k] for k in ('module','name'))
+    part = out/name.replace('::','-')
+    source, saved, _, row = project_slots(image, core, entry)
+    ns = 'SlotScalar'+str(fid)
+    verify_frame(part, ns+'Proof', ns+'.checked', source, namespace_audit=True)
+    composed = compile_module(part, ns+'Spill', saved, [part])
+    row.update(saved_bytes_sha256=composed,
+               source_sha256=sha((part/(ns+'Proof.lean')).read_bytes()),
+               lrat_sha256=sha((part/'refutation.lrat').read_bytes()))
+    return name, row
+
+
+def check_store_control(image, core, out):
+    """Trace both sides of the one-byte control in memory and check the two Lean verdicts."""
+    fid, (start, body) = next((fid, entry) for fid,entry in image.core_entries(core).items()
+        if core['fns'][fid]['name'] == {'module':'payload','name':'write_bool'})
+    insns = words(body)
+    index, = [i for i,w in enumerate(insns) if w == 0x38216909]
+    # STRB W9,[X8,X1] uses the cursor. X2 holds the incoming Boolean.
+    insns[index] = 0x38226909
+    mutated = b''.join(w.to_bytes(4,'little') for w in insns)
+    data = dict(pc=start+4*index, original=scalar_events(image,core,(fid,(start,body))),
+                changed=scalar_events(image,core,(fid,(start,mutated))))
+    source = run_checker("release/slot_claims", ["--control"], [encoded(data), body], trailing=[ACCESS])
+    proof = compile_module(out, 'ScalarStoreMutation', source.decode(), [out])
+    return dict(pc=start+4*index,original=hex(0x38216909),mutated=hex(insns[index]),proof_sha256=proof)
+
+
+def slots(image, corepath, out, names=WRITERS):
+    out = out.resolve()
+    raw = corepath.read_bytes()
+    core = json.loads(raw)
+    entries = [(fid,row) for fid,row in image.core_entries(core).items()
+               if '::'.join(core['fns'][fid]['name'][s] for s in ('module','name')) in names]
+    require(len(entries) == len(names), 'missing requested scalar writer')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rows = dict(pool.map(lambda entry: prove_slots(image, core, entry, out),entries))
+    report = dict(image_sha256=sha(image.data),core_sha256=sha(raw),entries=rows,
+                  store_mutation=check_store_control(image,core,out))
+    write_json(out/'link-slot-scalars.json',report)
+    return report
+
+
+def physical_entries(image, core, scalar, models):
+    """Use the independently checked byte decoder in the direct-stack proof archive."""
+    out = scalar.resolve()
+    direct = models.resolve()
+    paths = [out,direct]
+    memory = compile_module(out, 'StoreEffects', (HERE/'store_effects.lean.inc').read_text(), paths)
+    common = compile_module(out, 'SlotScalarStore', (HERE/'slot_scalar_store.lean.inc').read_text(), paths)
+    raw = (out/'link-slot-scalars.json').read_bytes()
+    baseline = json.loads(raw)
+    require(baseline['image_sha256'] == sha(image.data), 'different scalar proof image')
+    done = {}
+    for fid, entry in image.core_entries(core).items():
+        name = '::'.join(core['fns'][fid]['name'][k] for k in ('module','name'))
+        if name not in baseline['entries']:
+            continue
+        part = out/name.replace('::','-')
+        _, _, physical, row = project_slots(image,core,(fid,entry))
+        ns = 'SlotScalar'+str(fid)
+        previous = baseline['entries'][name]
+        require(all(previous[k] == v for k,v in row.items()) and
+                previous['source_sha256'] == sha((part/(ns+'Proof.lean')).read_bytes()) and
+                previous['saved_bytes_sha256'] == sha((part/(ns+'Spill.lean')).read_bytes()),
+                'different scalar events or compiled spill proof')
+        done[name] = compile_module(part, ns+'Native', physical, [part,*paths])
+    require(set(done) == set(baseline['entries']), 'missing physical scalar store proof')
+    record = dict(image_sha256=sha(image.data), source_receipt_sha256=sha(raw), model_sha256=memory,
+                  common_sha256=common,proofs=done)
+    write_json(out/'physical-scalar-stores.json',record)
+    return record
+
+
 if __name__ == "__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
     for key in ("image","core","out"):
         parser.add_argument(key,type=Path)
     parser.add_argument("--replay",type=Path)
-    args=parser.parse_args()
-    ans=run(Image(args.image),json.loads(args.core.read_bytes()),args.out,args.replay.resolve() if args.replay else None)
-    print("Checked",len(ans["entries"]),"scalar progress bounds")
+    parser.add_argument("--slots",action="store_true",help="prove scalar store bounds and saved-byte preservation")
+    parser.add_argument("--only",action="append",choices=sorted(WRITERS),help="repeatable writer filter for --slots")
+    parser.add_argument("--physical",type=Path,metavar="DIRECT",help="use the direct-stack archive to check physical stores")
+    args = parser.parse_args()
+    if args.slots:
+        if args.replay:
+            parser.error("--replay applies to scalar progress")
+        image = Image(args.image)
+        ans = slots(image, args.core, args.out, set(args.only) if args.only else WRITERS)
+        if args.physical:
+            physical_entries(image, json.loads(args.core.read_bytes()), args.out, args.physical)
+        print("Checked",len(ans["entries"]),"scalar writers")
+    else:
+        if args.only or args.physical:
+            parser.error("--only and --physical require --slots")
+        ans = run(Image(args.image),json.loads(args.core.read_bytes()),args.out,args.replay)
+        print("Checked",len(ans["entries"]),"scalar progress bounds")

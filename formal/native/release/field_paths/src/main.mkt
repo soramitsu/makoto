@@ -1,0 +1,187 @@
+mod classes;
+mod wrapper;
+use wrapper::rank;
+use classes::generate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::json_text::compact;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::template::render;
+
+fn n(out: &mut Writer, prefix: &[u8], value: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, value);
+}
+
+fn decimal(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out, value);
+    finish(out)
+}
+
+fn argument(args: &mut Vec<Vec<u8>>, s: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, s);
+    Some(())
+}
+
+fn progress(d: &[u8], pc: u64, image: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let template = read_argument(4, 131072)?;
+    if raw.len() > 16384 || pc > u64::MAX-16384 { return None; }
+    let cases = generate(&d, pc, pc + raw.len() as u64, b"", 0)?;
+    let memmove = unsigned(&d, field(&d, 0, b"memmove"))?;
+    let mut words = writer();
+    for i in 0usize..raw.len()/4 {
+        if i >= 4096 { return None; }
+        if i > 0 { put(&mut words, b", "); }
+        number(&mut words, load32(&raw, i*4) as u64);
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args, decimal(pc)?)?;
+    argument(&mut args, decimal(memmove)?)?;
+    argument(&mut args, finish(words)?)?;
+    argument(&mut args, string(&d, field(&d, 0, b"partition"))?)?;
+    argument(&mut args, string(&d, field(&d, 0, b"widths"))?)?;
+    let start = render(&template, &args)?;
+    let source = concat(&start, &cases.source)?;
+    let digest = hex(&source);
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",{\"image_sha256\":\"");
+    put(&mut out, &image);
+    n(&mut out, b"\",\"entries\":{\"payload::finish_field\":{\"pc\":", pc);
+    n(&mut out, b",\"instruction_bound_including_ret\":", cases.cap);
+    put(&mut out, b",\"instruction_counts\":{");
+    put(&mut out, &cases.counts);
+    put(&mut out, b"}}},\"proof_sha256\":\"");
+    put(&mut out, &digest);
+    n(&mut out, b"\",\"classes\":48,\"distinct_paths\":", cases.paths as u64);
+    put(&mut out, b",\"domain\":\"valid initialized mutable slice descriptor, nonwrapping byte range, typed Layout, private stack and returning Darwin memmove\"}]");
+    finish(out)
+}
+
+const IMAGE: u8 = 1;
+const BINDING: u8 = 2;
+const COST: u8 = 3;
+const CALL: u8 = 4;
+
+fn compose(d: &[u8], pc: u64, image: &[u8], raw: &[u8], error: &mut [u8;1])
+    -> Option<Vec<u8>> uses env, fs, alloc {
+    let receipt = read_argument(4, 1048576)?;
+    let doc = compact(&receipt)?;
+    error[0] = IMAGE;
+    let identity = string(&doc, field(&doc, 0, b"image_sha256"))?;
+    if !equal(&identity, &image) { return None; }
+    error[0] = BINDING;
+    let payload = field(&doc, field(&doc, 0, b"entries"), b"payload::finish_field");
+    if pc != unsigned(&doc, field(&doc, payload, b"pc"))? { return None; }
+    let child_source = read_argument(5, 16777216)?;
+    let digest = hex(&child_source);
+    let required = string(&doc, field(&doc, 0, b"proof_sha256"))?;
+    if !equal(&digest, &required) { return None; }
+    error[0] = COST;
+    let counts = field(&doc, payload, b"instruction_counts");
+    if raw.len() > 16384 || pc > u64::MAX-16384 { return None; }
+    let cases = generate(&d, pc, pc+raw.len() as u64, &doc, counts)?;
+    let limit = unsigned(&doc, field(&doc, payload, b"instruction_bound_including_ret"))?;
+    if cases.cap != limit { return None; }
+    error[0] = CALL;
+    let code = read_argument(6, 1024)?;
+    let start = unsigned(&d, field(&d, 0, b"caller"))?;
+    let plan = rank(&code, start, pc, limit)?;
+    error[0] = 0;
+    let template = read_argument(7, 131072)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args, copy(&plan.table)?)?;
+    argument(&mut args, decimal(start)?)?;
+    argument(&mut args, decimal(pc)?)?;
+    argument(&mut args, decimal(plan.site)?)?;
+    argument(&mut args, decimal(limit)?)?;
+    argument(&mut args, decimal(plan.bound)?)?;
+    argument(&mut args, decimal((code.len()/4) as u64)?)?;
+    let source = render(&template, &args)?;
+    let total_hash = hex(&cases.source);
+    let proof_hash = hex(&source);
+    let total = encode(&cases.source)?;
+    let quoted = encode(&source)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &total);
+    put(&mut out, b",");
+    put(&mut out, &quoted);
+    put(&mut out, b",{\"image_sha256\":\"");
+    put(&mut out, &image);
+    put(&mut out, b"\",\"total_sha256\":\"");
+    put(&mut out, &total_hash);
+    put(&mut out, b"\",\"proof_sha256\":\"");
+    put(&mut out, &proof_hash);
+    n(&mut out, b"\",\"entries\":{\"encoder::finish_field\":{\"pc\":", start);
+    n(&mut out, b",\"instruction_bound_including_ret\":", plan.bound);
+    n(&mut out, b",\"callee_site\":", plan.site);
+    n(&mut out, b",\"callee\":", pc);
+    n(&mut out, b",\"callee_bound\":", limit);
+    put(&mut out, b"}},\"theorem\":\"FieldWriter.nativeReturns\",");
+    put(&mut out, b"\"domain\":\"valid private Darwin stack, disjoint writer and mutable buffer loans, typed Layout, and returning Darwin memmove\"}]");
+    finish(out)
+}
+
+fn run(error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;16];
+    let mut extra = [0u8;1];
+    let len = os_arg(1, &mut mode);
+    if len <= 0 { return None; }
+    let request = read_argument(2, 4194304)?;
+    let d = compact(&request)?;
+    let raw = read_argument(3, 16384)?;
+    let pc = unsigned(&d, field(&d, 0, b"pc"))?;
+    if raw.len() == 0 || raw.len() % 4 != 0 || pc % 4 != 0 || pc > u64::MAX-16384 { return None; }
+    let image = string(&d, field(&d, 0, b"image_sha256"))?;
+    if image.len() != 64 { return None; }
+    for i in 0usize..64 {
+        if i >= image.len() { return None; }
+        let b = image[i];
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return None; }
+    }
+    if equal(&mode[0..len as usize], b"compose") {
+        let trailing = os_arg(8, &mut extra);
+        if trailing != -2 { return None; }
+        return compose(&d, pc, &image, &raw, &mut error);
+    }
+    if equal(&mode[0..len as usize], b"progress") {
+        let trailing = os_arg(5, &mut extra);
+        if trailing != -2 { return None; }
+        return progress(&d, pc, &image, &raw);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut error = [0u8;1];
+    let checked = run(&mut error);
+    match checked {
+        Some(output) => { print_bytes(&output); 0 },
+        None => {
+            if error[0] == IMAGE { eprint_bytes(b"field-progress.json checked a different linked candidate\n"); }
+            else if error[0] == BINDING { eprint_bytes(b"unbound field backpatch proof\n"); }
+            else if error[0] == COST { eprint_bytes(b"field instruction count changed\n"); }
+            else if error[0] == CALL { eprint_bytes(b"changed field handoff\n"); }
+            else { eprint_bytes(b"invalid field progress inputs\n"); }
+            1
+        },
+    }
+}

@@ -1,0 +1,689 @@
+// Read executable rows directly from the linked function. These tags are
+// private aliases for operationTypes in the independent history model.
+// They never replace the compiler's indices on the wire.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+
+const UNIT: u8 = 1;
+const BOOL: u8 = 2;
+const TAG: u8 = 3;
+const DEPTH: u8 = 4;
+const BYTES: u8 = 5;
+const VIEW: u8 = 6;
+const PREVIOUS: u8 = 7;
+const TABLE: u8 = 8;
+const KEY: u8 = 9;
+const ERROR: u8 = 10;
+const STORE: u8 = 11;
+const NODE: u8 = 12;
+const RAW: u8 = 13;
+const BOXED: u8 = 14;
+const STACK: u8 = 15;
+const FOUND: u8 = 16;
+const RESULT_UNIT: u8 = 17;
+const RESULT_BOOL: u8 = 18;
+const RESULT_DEPTH: u8 = 19;
+const RESULT_KEY: u8 = 20;
+const RESULT_DATA: u8 = 21;
+
+struct Context {
+    method: usize,
+    params: usize,
+    ids: [u64;40],
+    slots: Vec<usize>,
+    types: [u8;53],
+    mutable: [bool;53],
+    proof_slot: [bool;53],
+    written: [bool;53],
+    erased: [bool;53],
+}
+
+fn context(d: &[u8], ids: &[u8], types: &[u8], method: usize, err: &mut Writer)
+    -> Option<Context> uses alloc
+{
+    if method < 7 || method > 10 { return None; }
+    let params = field(&d,0,b"params");
+    if method == 7 && !is_value(&d,params,b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Ref\"},{\"local\":2,\"mode\":\"Ref\"}]") {
+        put(&mut err,b"wrong signature for kvstore::put"); return None;
+    }
+    if method == 8 && !is_value(&d,params,b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Ref\"}]") {
+        put(&mut err,b"wrong signature for kvstore::delete"); return None;
+    }
+    let slots = array_offsets(&d,field(&d,0,b"locals"))?;
+    let alphabet = array_offsets(&types,0)?;
+    let refs = array_offsets(&ids,0)?;
+    if slots.len() > 53 || alphabet.len() != 22 || refs.len() != 40 { return None; }
+    let mut c = Context {
+        method: method, params: count(&d,params)?, slots: slots, ids: [0u64;40],
+        types: [0u8;53], mutable: [false;53], proof_slot: [false;53],
+        written: [false;53], erased: [false;53]
+    };
+    for i in 0usize..40 {
+        if i >= refs.len() { return None; }
+        c.ids[i] = unsigned(&ids,refs[i])?;
+    }
+    for i in 0usize..c.slots.len() {
+        if i >= c.slots.len() || i >= 53 { return None; }
+        let slot = c.slots[i];
+        let ty = field(&d,slot,b"ty");
+        for j in 1usize..22 {
+            if j >= alphabet.len() { return None; }
+            if same_encoded(&d,ty,&types,alphabet[j]) { c.types[i] = j as u8; }
+        }
+        if c.types[i] == 0 { return None; }
+        c.mutable[i] = boolean(&d,field(&d,slot,b"mutable"))?;
+        c.proof_slot[i] = boolean(&d,field(&d,slot,b"ghost"))?;
+    }
+    if method <= 8 && (c.types[0] != STORE || c.types[1] != VIEW || (method == 7 && c.types[2] != VIEW)) {
+        if method == 7 { put(&mut err,b"wrong signature for kvstore::put"); }
+        else { put(&mut err,b"wrong signature for kvstore::delete"); }
+        return None;
+    }
+    Some(c)
+}
+
+fn number_at(d: &[u8], p: usize, err: &mut Writer) -> Option<u64> uses alloc {
+    match unsigned(&d,p) {
+        Some(v) => { if v <= 4294967295 { return Some(v); } },
+        None => {},
+    }
+    put(&mut err,b"expected a Core index");
+    None
+}
+
+fn local(c: &Context, d: &[u8], p: usize, dst: bool, err: &mut Writer) -> Option<usize> uses alloc {
+    let index_value = number_at(&d,p,&mut err)?; let i = index_value as usize;
+    if i >= 53 || i >= c.slots.len() || c.proof_slot[i] {
+        if c.method == 9 { put(&mut err,b"unknown local"); }
+        else { put(&mut err,b"non-executable local"); }
+        return None;
+    }
+    if c.method <= 8 && dst && i < c.params { put(&mut err,b"cannot bind a parameter"); return None; }
+    Some(i)
+}
+
+fn reply(method: usize) -> u8 {
+    if method == 7 || method == 9 { return RESULT_UNIT; }
+    RESULT_BOOL
+}
+
+fn payload(t: u8, tag: u64) -> Option<u8> {
+    if t < FOUND || t > RESULT_DATA || tag > 1 { return None; }
+    if tag == 1 { return Some(ERROR); }
+    if t == FOUND { return Some(PREVIOUS); }
+    if t == RESULT_UNIT { return Some(UNIT); }
+    if t == RESULT_BOOL { return Some(BOOL); }
+    if t == RESULT_DEPTH { return Some(DEPTH); }
+    if t == RESULT_KEY { return Some(KEY); }
+    Some(BYTES)
+}
+
+fn operand(w: &mut Writer, c: &Context, d: &[u8], p: usize, expect: u8, err: &mut Writer)
+    -> Option<u8> uses alloc
+{
+    if count(&d,p)? != 1 { return None; }
+    let cp = field(&d,p,b"Copy");
+    let mv = field(&d,p,b"Move");
+    let value = field(&d,p,b"Const");
+    let mut ty = UNIT;
+    if cp < d.len() || mv < d.len() {
+        let source = if cp < d.len() { cp } else { mv };
+        let i = local(&c,&d,source,false,&mut err)?;
+        if i >= 53 { return None; }
+        ty = c.types[i];
+        if cp < d.len() { put(&mut w,b"(.copy "); }
+        else { put(&mut w,b"(.move "); }
+        number(&mut w,i as u64);
+        put(&mut w,b")");
+    } else if is_value(&d,value,b"\"Unit\"") && c.method != 10 {
+        put(&mut w,b".unit");
+    } else if value < d.len() && c.method != 9 && count(&d,value)? == 1 {
+        ty = BOOL;
+        if boolean(&d,field(&d,value,b"Bool"))? { put(&mut w,b"(.flag true)"); }
+        else { put(&mut w,b"(.flag false)"); }
+    } else { return None; }
+    if c.method <= 8 && expect != 0 && ty != expect {
+        put(&mut err,b"wrong operand type"); return None;
+    }
+    Some(ty)
+}
+
+fn place(w: &mut Writer, c: &mut Context, d: &[u8], p: usize, write: bool, err: &mut Writer)
+    -> Option<u8> uses alloc
+{
+    if count(&d,p)? != 2 { return None; }
+    let i = local(&c,&d,field(&d,p,b"local"),false,&mut err)?;
+    if i >= 53 { return None; }
+    let path = field(&d,p,b"proj");
+    if path >= d.len() || d[path] != 91 { return None; }
+    let size = count(&d,path)?;
+    let base = c.types[i];
+    if write && i != 0 && c.method <= 8 {
+        if !c.mutable[i] { put(&mut err,b"immutable edit target"); return None; }
+        c.written[i] = true;
+    }
+    if size == 0 {
+        put(&mut w,b"(.reg ");
+        number(&mut w,i as u64);
+        put(&mut w,b")");
+        return Some(base);
+    }
+    if size > 2 { return None; }
+    let first = item(&d,path,0);
+    let last = item(&d,path,size-1);
+    if count(&d,last)? != 1 { return None; }
+    let j = number_at(&d,field(&d,last,b"Field"),&mut err)?;
+    let mut ty = base;
+    let mut variant = false;
+    let mut tag = 0u64;
+    if size == 1 && c.method != 9 {
+        if c.method <= 8 {
+            if base != STORE { put(&mut err,b"unexpected edit field base"); return None; }
+            if j > 1 { put(&mut err,b"unexpected store field"); return None; }
+            ty = if j == 0 { TABLE } else { STACK };
+        }
+        put(&mut w,b"(.field ");
+    } else if size == 2 && c.method != 9 && is_value(&d,first,b"\"Deref\"") {
+        if c.method <= 8 {
+            if base != BOXED { put(&mut err,b"unexpected edit dereference"); return None; }
+            if j > 3 { put(&mut err,b"unexpected node field"); return None; }
+            let node_fields = [KEY,PREVIOUS,STACK,DEPTH];
+            ty = node_fields[j as usize];
+        }
+        put(&mut w,b"(.boxed ");
+    } else if size == 2 && c.method != 10 && count(&d,first)? == 1 {
+        variant = true;
+        tag = number_at(&d,field(&d,first,b"Variant"),&mut err)?;
+        if c.method <= 8 {
+            if base != FOUND { put(&mut err,b"wrong edited result"); return None; }
+            if tag != 1 || j != 0 || write { put(&mut err,b"unexpected edit projection"); return None; }
+            ty = ERROR;
+            put(&mut w,b"(.payload ");
+        } else { put(&mut w,b"(.field "); }
+    } else { return None; }
+    number(&mut w,i as u64);
+    if variant { put(&mut w,b" "); number(&mut w,tag); }
+    put(&mut w,b" ");
+    number(&mut w,j);
+    put(&mut w,b")");
+    Some(ty)
+}
+
+// Only known links enter the generated text. The method number is the
+// row of history_functions.json, never an index into an untrusted array.
+fn target(w: &mut Writer, c: &Context, id: u64, err: &mut Writer) -> Option<usize> uses alloc {
+    let mut op = 0usize;
+    for i in 1usize..21 {
+        if c.ids[i] == id { op = i; }
+    }
+    if c.method == 10 {
+        if op == 15 { put(&mut w,b"newMap"); }
+        else if op == 9 { put(&mut w,b"restore"); }
+        else if op == 19 || op == 20 { put(&mut w,b"replace"); }
+        else { put(&mut err,b"unexpected undo callee"); return None; }
+    } else if c.method == 9 {
+        if op == 2 { put(&mut w,b"cloneKey"); }
+        else if op == 4 { put(&mut w,b"copyBytes"); }
+        else if op == 16 { put(&mut w,b"insertInto"); }
+        else if op == 17 { put(&mut w,b"removeFrom"); }
+        else { put(&mut err,b"unexpected restore callee"); return None; }
+    } else if op == 5 { put(&mut w,b"depthOf"); }
+    else if op == 1 { put(&mut w,b"makeKey"); }
+    else if op == 4 { put(&mut w,b"copyBytes"); }
+    else if op == 12 { put(&mut w,b"loadSaved"); }
+    else if op == 18 { put(&mut w,b"makeBox"); }
+    else if op == 15 { put(&mut w,b"newMap"); }
+    else if op == 19 { put(&mut w,b"swapMap"); }
+    else if op == 16 { put(&mut w,b"insertInto"); }
+    else if op == 17 { put(&mut w,b"removeFrom"); }
+    else if op == 6 { put(&mut w,b"push"); }
+    else { put(&mut err,b"unexpected edit call"); return None; }
+    Some(op)
+}
+
+fn invocation(w: &mut Writer, c: &mut Context, d: &[u8], p: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let callee = field(&d,p,b"callee");
+    let args = field(&d,p,b"args");
+    if count(&d,p)? != 4 || count(&d,callee)? != 1 { return None; }
+    if !is_value(&d,field(&d,p,b"ghost_args"),b"[]") || args >= d.len() || d[args] != 91 {
+        if c.method <= 8 { put(&mut err,b"unexpected edit call"); }
+        else if c.method == 9 { put(&mut err,b"unknown call"); }
+        else { put(&mut err,b"unknown undo call"); }
+        return None;
+    }
+    let fid = number_at(&d,field(&d,callee,b"Fn"),&mut err)?;
+    let op = target(&mut w,&c,fid,&mut err)?;
+    // First column is the return type. Nonzero trailing columns are the
+    // parameter types. Reference modes are checked independently below.
+    let signature = if op == 1 { [RESULT_KEY,VIEW,0,0] }
+        else if op == 2 { [RESULT_KEY,KEY,0,0] }
+        else if op == 4 { [RESULT_DATA,VIEW,0,0] }
+        else if op == 5 { [RESULT_DEPTH,STACK,0,0] }
+        else if op == 6 { [UNIT,STORE,BOXED,0] }
+        else if op == 9 { [RESULT_UNIT,TABLE,KEY,PREVIOUS] }
+        else if op == 12 { [FOUND,TABLE,KEY,0] }
+        else if op == 15 { [TABLE,0,0,0] }
+        else if op == 16 { [FOUND,TABLE,KEY,BYTES] }
+        else if op == 17 { [PREVIOUS,TABLE,KEY,0] }
+        else if op == 18 { [STACK,NODE,0,0] }
+        else if op == 19 { [TABLE,TABLE,TABLE,0] }
+        else { [STACK,STACK,STACK,0] };
+    let dst = field(&d,p,b"dst");
+    if signature[0] == UNIT {
+        if !is_value(&d,dst,b"null") { put(&mut err,b"unexpected unit destination"); return None; }
+    } else {
+        let i = local(&c,&d,dst,true,&mut err)?;
+        if i >= 53 { return None; }
+        if c.types[i] != signature[0] {
+            if c.method == 10 { put(&mut err,b"wrong undo call destination type"); }
+            else if c.method == 9 { put(&mut err,b"wrong restore call destination type"); }
+            else { put(&mut err,b"wrong edit call destination"); }
+            return None;
+        }
+        put(&mut w,b" ");
+        number(&mut w,i as u64);
+    }
+    let n = count(&d,args)?;
+    if n > 3 { return None; }
+    for i in 0usize..3 {
+        if i >= n {
+            if signature[i+1] != 0 { return None; }
+            continue;
+        }
+        let a = item(&d,args,i);
+        if count(&d,a)? != 1 || signature[i+1] == 0 { return None; }
+        put(&mut w,b" ");
+        let mut ty = 0u8;
+        if op == 18 || (i > 0 && (op == 6 || op == 16 || op == 19 || op == 20)) {
+            ty = operand(&mut w,&c,&d,field(&d,a,b"Value"),0,&mut err)?;
+        } else if i == 0 && op != 12 && op >= 6 {
+            ty = place(&mut w,&mut c,&d,field(&d,a,b"Mut"),true,&mut err)?;
+        } else {
+            ty = place(&mut w,&mut c,&d,field(&d,a,b"Shared"),false,&mut err)?;
+        }
+        if c.method <= 8 && ty != signature[i+1] { put(&mut err,b"wrong edit argument type"); return None; }
+    }
+    Some(())
+}
+
+fn bind(w: &mut Writer, c: &mut Context, d: &[u8], p: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if count(&d,p)? != 2 { return None; }
+    let rv = field(&d,p,b"rv");
+    let i = local(&c,&d,field(&d,p,b"dst"),true,&mut err)?;
+    if i >= 53 { return None; }
+    let ty = c.types[i];
+    if is_value(&d,rv,b"\"None\"") && c.method != 9 {
+        if c.method == 10 { put(&mut w,b"emptyStack "); }
+        else if ty == PREVIOUS { put(&mut w,b"noValue "); }
+        else if ty == STACK { put(&mut w,b"noTail "); }
+        else { put(&mut err,b"wrong None destination"); return None; }
+        number(&mut w,i as u64);
+        return Some(());
+    }
+    if count(&d,rv)? != 1 { return None; }
+    let assign = field(&d,rv,b"Use");
+    let some = field(&d,rv,b"Some");
+    let coerce = field(&d,rv,b"Coerce");
+    let record = field(&d,rv,b"Struct");
+    let tag = field(&d,rv,b"Tag");
+    let load = field(&d,rv,b"Load");
+    let variant = field(&d,rv,b"Variant");
+    if assign < d.len() || (some < d.len() && c.method == 10) || (coerce < d.len() && c.method <= 8) {
+        let mut expected = ty;
+        let mut src = assign;
+        if some < d.len() { put(&mut w,b"someBox "); src = some; }
+        else if coerce < d.len() {
+            if ty != NODE { put(&mut err,b"wrong node coercion"); return None; }
+            put(&mut w,b"coerce ");
+            expected = RAW;
+            src = coerce;
+        } else if c.method == 10 { put(&mut w,b"assign (.reg "); }
+        else { put(&mut w,b"assign "); }
+        number(&mut w,i as u64);
+        if c.method == 10 && assign < d.len() { put(&mut w,b")"); }
+        put(&mut w,b" ");
+        operand(&mut w,&c,&d,src,expected,&mut err)?;
+    } else if record < d.len() && c.method <= 8 {
+        if count(&d,record)? != 2 { return None; }
+        let index = number_at(&d,field(&d,record,b"ty"),&mut err)?;
+        let args = field(&d,record,b"fields");
+        if ty == ERROR && index == c.ids[29] {
+            if !is_value(&d,args,b"[]") { put(&mut err,b"unexpected error fields"); return None; }
+            put(&mut w,b"allocError ");
+            number(&mut w,i as u64);
+        } else {
+            if ty != RAW || index != c.ids[36] { put(&mut err,b"wrong struct destination"); return None; }
+            if args >= d.len() || d[args] != 91 || count(&d,args)? != 4 { return None; }
+            put(&mut w,b"makeNode ");
+            number(&mut w,i as u64);
+            let fields = [KEY,PREVIOUS,STACK,DEPTH];
+            for j in 0usize..4 {
+                put(&mut w,b" ");
+                operand(&mut w,&c,&d,item(&d,args,j),fields[j],&mut err)?;
+            }
+        }
+    } else if (tag < d.len() || load < d.len()) && c.method != 10 {
+        if tag < d.len() { put(&mut w,b"tagOf "); } else { put(&mut w,b"fetch "); }
+        number(&mut w,i as u64);
+        put(&mut w,b" ");
+        let src = if tag < d.len() { tag } else { load };
+        let actual = place(&mut w,&mut c,&d,src,false,&mut err)?;
+        if c.method <= 8 {
+            if tag < d.len() && (ty != TAG || (actual != PREVIOUS && actual != FOUND)) {
+                put(&mut err,b"wrong tag types"); return None;
+            }
+            if load < d.len() && (ty != ERROR || actual != ERROR) { put(&mut err,b"wrong error load"); return None; }
+        }
+    } else if variant < d.len() {
+        if count(&d,variant)? != 3 { return None; }
+        let index = number_at(&d,field(&d,variant,b"ty"),&mut err)?;
+        let result_ty = reply(c.method);
+        let nominal = if result_ty == RESULT_UNIT { c.ids[31] } else { c.ids[37] };
+        if nominal != index || (c.method <= 8 && ty != result_ty) {
+            if c.method == 9 { put(&mut err,b"unknown return type"); }
+            else if c.method == 10 { put(&mut err,b"unexpected result type"); }
+            else { put(&mut err,b"wrong reply constructor"); }
+            return None;
+        }
+        let arm = number_at(&d,field(&d,variant,b"index"),&mut err)?;
+        let fields = field(&d,variant,b"fields");
+        if fields >= d.len() || d[fields] != 91 || count(&d,fields)? != 1 { return None; }
+        let mut expected = 0u8;
+        if c.method <= 8 {
+            if arm > 1 { put(&mut err,b"wrong reply tag"); return None; }
+            expected = payload(result_ty,arm)?;
+        }
+        put(&mut w,b"result ");
+        number(&mut w,i as u64);
+        put(&mut w,b" ");
+        number(&mut w,arm);
+        put(&mut w,b" ");
+        operand(&mut w,&c,&d,item(&d,fields,0),expected,&mut err)?;
+    } else {
+        if c.method == 10 { put(&mut err,b"unsupported undo expression"); }
+        else if c.method == 9 { put(&mut err,b"unsupported restore expression"); }
+        else { put(&mut err,b"unknown edit expression"); }
+        return None;
+    }
+    Some(())
+}
+
+fn pattern(w: &mut Writer, c: &Context, d: &[u8], p: usize, ty: u8, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if c.method != 10 && (ty == TAG || c.method == 9) {
+        if is_value(&d,p,b"\"Wildcard\"") { put(&mut w,b".wild"); return Some(()); }
+        let value = field(&d,p,b"Int");
+        if value < d.len() && count(&d,p)? == 1 {
+            if is_value(&d,value,b"\"0\"") { put(&mut w,b".tag 0"); }
+            else if is_value(&d,value,b"\"1\"") { put(&mut w,b".tag 1"); }
+            else {
+                if c.method == 9 { put(&mut err,b"expected a Boolean tag"); }
+                else { put(&mut err,b"unknown tag pattern"); }
+                return None;
+            }
+            return Some(());
+        }
+        if c.method != 9 { return None; }
+    }
+    if c.method != 9 && is_value(&d,p,b"\"None\"") {
+        if c.method <= 8 && ty != STACK { put(&mut err,b"wrong absent pattern"); return None; }
+        put(&mut w,b".absent");
+        return Some(());
+    }
+    let binding = field(&d,p,b"Bind");
+    let slots = field(&d,binding,b"binds");
+    if count(&d,p)? != 1 || count(&d,binding)? != 2 || count(&d,slots)? != 1 { return None; }
+    let tag = number_at(&d,field(&d,binding,b"variant"),&mut err)?;
+    let dst = item(&d,slots,0);
+    put(&mut w,b".bind ");
+    number(&mut w,tag);
+    put(&mut w,b" ");
+    if c.method == 10 && is_value(&d,dst,b"null") { put(&mut w,b"none"); return Some(()); }
+    let i = local(&c,&d,dst,true,&mut err)?;
+    if i >= 53 { return None; }
+    if c.method <= 8 {
+        let mut expected = BOXED;
+        if ty == STACK {
+            if tag != 1 { put(&mut err,b"expected a present box"); return None; }
+        } else {
+            if ty == RESULT_BOOL && c.method == 7 || ty == RESULT_UNIT && c.method == 8 {
+                put(&mut err,b"unexpected Result binding"); return None;
+            }
+            expected = payload(ty,tag)?;
+        }
+        if c.types[i] != expected { put(&mut err,b"wrong binding type"); return None; }
+    }
+    if c.method == 10 { put(&mut w,b"(some "); }
+    number(&mut w,i as u64);
+    if c.method == 10 { put(&mut w,b")"); }
+    Some(())
+}
+
+fn proof_row(c: &mut Context, d: &[u8], p: usize, err: &mut Writer) -> Option<()> uses alloc {
+    if c.method > 8 { return Some(()); }
+    if count(&d,p)? != 1 { return None; }
+    let bind = field(&d,p,b"Let");
+    let check = field(&d,p,b"Assert");
+    let call = field(&d,p,b"LemmaCall");
+    if bind < d.len() {
+        if count(&d,bind)? != 2 { return None; }
+        let index_value = number_at(&d,field(&d,bind,b"dst"),&mut err)?; let i = index_value as usize;
+        if i >= 53 || i >= c.slots.len() || !c.proof_slot[i] {
+            put(&mut err,b"ghost binding to an executable local"); return None;
+        }
+        let value = field(&d,bind,b"value");
+        if !same(&d,field(&d,c.slots[i],b"ty"),field(&d,value,b"ty")) {
+            put(&mut err,b"wrong ghost binding type"); return None;
+        }
+        c.erased[i] = true;
+    } else if check < d.len() {
+        if count(&d,check)? != 2 || field(&d,check,b"hint") >= d.len() || field(&d,check,b"prop") >= d.len() {
+            return None;
+        }
+    } else if call < d.len() {
+        if count(&d,call)? != 2 || field(&d,call,b"lemma") >= d.len() || field(&d,call,b"args") >= d.len() {
+            return None;
+        }
+    } else { put(&mut err,b"unsupported ghost statement"); return None; }
+    Some(())
+}
+
+fn step(w: &mut Writer, c: &mut Context, d: &[u8], p: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let let_row = field(&d,p,b"Let");
+    let call = field(&d,p,b"Call");
+    let release = field(&d,p,b"Drop");
+    let assign = field(&d,p,b"Assign");
+    let test = field(&d,p,b"VariantCheck");
+    let ret = field(&d,p,b"Return");
+    if let_row < d.len() { return bind(&mut w,&mut c,&d,let_row,&mut err); }
+    if call < d.len() { return invocation(&mut w,&mut c,&d,call,&mut err); }
+    if release < d.len() {
+        if count(&d,release)? != 1 { return None; }
+        let at = field(&d,release,b"place");
+        let mutating = !is_value(&d,field(&d,at,b"proj"),b"[]");
+        put(&mut w,b"release ");
+        let ty = place(&mut w,&mut c,&d,at,mutating,&mut err)?;
+        if c.method <= 8 && ty != KEY && ty != BYTES && ty != FOUND && ty != TABLE && ty != PREVIOUS && ty != BOXED {
+            put(&mut err,b"unexpected drop type"); return None;
+        }
+    } else if assign < d.len() && c.method != 9 {
+        if count(&d,assign)? != 2 { return None; }
+        if c.method == 10 { put(&mut w,b"assign "); }
+        else { put(&mut w,b"write "); }
+        let ty = place(&mut w,&mut c,&d,field(&d,assign,b"place"),true,&mut err)?;
+        put(&mut w,b" ");
+        operand(&mut w,&c,&d,field(&d,assign,b"src"),ty,&mut err)?;
+    } else if test < d.len() && c.method != 10 {
+        if count(&d,test)? != 2 { return None; }
+        put(&mut w,b"checkTag ");
+        let ty = place(&mut w,&mut c,&d,field(&d,test,b"place"),false,&mut err)?;
+        let tag = number_at(&d,field(&d,test,b"variant"),&mut err)?;
+        if c.method <= 8 && (ty != FOUND || tag > 1) { put(&mut err,b"unexpected variant check"); return None; }
+        put(&mut w,b" ");
+        number(&mut w,tag);
+    } else if ret < d.len() {
+        if count(&d,ret)? != 1 { return None; }
+        put(&mut w,b"exit ");
+        operand(&mut w,&c,&d,field(&d,ret,b"value"),reply(c.method),&mut err)?;
+    } else {
+        if c.method <= 8 { put(&mut err,b"unknown edit instruction"); }
+        return None;
+    }
+    Some(())
+}
+
+fn newline(w: &mut Writer, width: usize) uses alloc {
+    put(&mut w,b"\n");
+    for i in 0usize..width { put(&mut w,b" "); }
+}
+
+// Stage 0 is a whole block. Stages 1..4 select the undo decision, the
+// rest of its present arm, its three resumed rows and the final suffix.
+// Count executable instructions alone when selecting these sub-blocks.
+fn block(w: &mut Writer, c: &mut Context, d: &[u8], p: usize, err: &mut Writer,
+         pad: usize, stage: usize, fuel: usize) -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 || pad > 40 { return None; }
+    let rows = array_offsets(&d,p)?;
+    let start = if stage == 1 { 8usize } else if stage == 2 { 9usize }
+                else if stage == 3 { 5usize } else if stage == 4 { 4usize } else { 0usize };
+    if stage != 1 { put(&mut w,b"["); }
+    let mut live = 0usize;
+    for i in 0usize..rows.len()
+        invariant live <= i
+    {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if c.method <= 8 && (count(&d,row)? != 3 || field(&d,row,b"site") >= d.len()
+                            || field(&d,row,b"span") >= d.len()) { return None; }
+        let kind = field(&d,row,b"kind");
+        if count(&d,kind)? != 1 { return None; }
+        let proof_only = field(&d,kind,b"Ghost");
+        if proof_only < d.len() {
+            proof_row(&mut c,&d,proof_only,&mut err)?;
+            continue;
+        }
+        let index = live;
+        live += 1;
+        if index < start || (stage == 1 && index > 8) || (stage == 3 && index > 7) { continue; }
+        if index > start { put(&mut w,b","); newline(&mut w,pad); }
+        let choice = field(&d,kind,b"Switch");
+        if choice >= d.len() {
+            if stage == 1 { return None; }
+            step(&mut w,&mut c,&d,kind,&mut err)?;
+            continue;
+        }
+        if count(&d,choice)? != 2 { return None; }
+        put(&mut w,b"branch ");
+        let ty = operand(&mut w,&c,&d,field(&d,choice,b"scrutinee"),0,&mut err)?;
+        put(&mut w,b" [");
+        let arms = array_offsets(&d,field(&d,choice,b"arms"))?;
+        if c.method <= 8 && arms.len() != 2 { put(&mut err,b"expected two edit arms"); return None; }
+        for j in 0usize..arms.len() {
+            if j >= arms.len() { return None; }
+            let arm = arms[j];
+            if count(&d,arm)? != 2 { return None; }
+            if j > 0 { put(&mut w,b","); }
+            if j > 0 || c.method > 8 { newline(&mut w,pad+2); }
+            put(&mut w,b"(");
+            pattern(&mut w,&c,&d,field(&d,arm,b"pattern"),ty,&mut err)?;
+            put(&mut w,b", ");
+            block(&mut w,&mut c,&d,field(&d,arm,b"body"),&mut err,pad+4,0,fuel-1)?;
+            put(&mut w,b")");
+        }
+        put(&mut w,b"]");
+    }
+    if live < start || (stage == 1 && live < 9) || (stage == 3 && live < 8) { return None; }
+    if stage == 3 { put(&mut w,b", choose"); }
+    if stage != 1 { put(&mut w,b"]"); }
+    Some(())
+}
+
+fn undo_arm(d: &[u8], p: usize) -> Option<usize> uses alloc {
+    let rows = array_offsets(&d,p)?;
+    let mut live = 0usize;
+    for i in 0usize..rows.len() invariant live <= i {
+        if i >= rows.len() { return None; }
+        let kind = field(&d,rows[i],b"kind");
+        if field(&d,kind,b"Ghost") < d.len() { continue; }
+        if live == 3 {
+            let arms = field(&d,field(&d,kind,b"Switch"),b"arms");
+            return Some(field(&d,item(&d,arms,1),b"body"));
+        }
+        live += 1;
+    }
+    None
+}
+
+fn steps(d: &[u8], ids: &[u8], types: &[u8], method: usize, stage: usize, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut w = writer();
+    if method == 18 {
+        if !is_value(&d,field(&d,0,b"intrinsic"),b"{\"Heap\":\"BoxTryNew\"}") {
+            put(&mut err,b"wrong heap specialization for @builtin::box_try_new<kvstore::UndoNode>");
+            return None;
+        }
+        return finish(w);
+    }
+    let mut c = context(&d,&ids,&types,method,&mut err)?;
+    let body = field(&d,0,b"body");
+    put(&mut w,b"  ");
+    if stage == 0 {
+        block(&mut w,&mut c,&d,body,&mut err,3,0,5)?;
+    } else {
+        let present = undo_arm(&d,body)?;
+        if stage != 1 { put(&mut w,b"block "); }
+        let pad = if stage == 1 { 2usize } else { 9usize };
+        block(&mut w,&mut c,&d,present,&mut err,pad,stage,5)?;
+        if stage == 2 {
+            put(&mut w,b" (block ");
+            block(&mut w,&mut c,&d,body,&mut err,4,4,5)?;
+            put(&mut w,b" (fun _ => .fault))");
+        } else if stage == 3 { put(&mut w,b" finalSteps"); }
+    }
+    if method <= 8 {
+        for i in 0usize..c.slots.len() {
+            if i >= 53 { return None; }
+            if c.proof_slot[i] != c.erased[i] || c.mutable[i] != c.written[i] {
+                put(&mut err,b"unexpected edit local flags"); return None;
+            }
+        }
+    }
+    finish(w)
+}
+
+pub fn render_operation(d: &[u8], ids: &[u8], types: &[u8], method: usize, stage: usize)
+    -> Result<Vec<u8>,Vec<u8>>
+{
+    let mut err = writer();
+    if d.len() == 0 || stage > 3 || (method != 10 && stage != 0) {
+        let empty: Vec<u8> = vec_new();
+        return Err(empty);
+    }
+    let value = steps(&d,&ids,&types,method,stage,&mut err);
+    match value { Some(code) => { return Ok(code); }, None => {}, }
+    match finish(err) {
+        Some(message) => Err(message),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

@@ -11,7 +11,7 @@ sys.path.insert(0,str(HERE.parent))
 from flow import PIN, annotate, linkage, signed, words
 from macho import Image, require
 from norito import sha, write_json
-from release import text_fixture_domains as fixtures
+from release import text_fixture_progress as fixtures
 from release.guards import guard_site
 from text_object import run as text_object
 from utf8 import Routine
@@ -149,7 +149,7 @@ def finish(image,core,out,domain):
 def run(image,core,out):
     out=Path(out).resolve();out.mkdir(parents=True,exist_ok=True)
     text_object(image,core,out/'object',release=True)
-    return finish(image,core,out,fixtures.run(image,core,out/'domains'))
+    return finish(image,core,out,fixtures.run_domains(image,core,out/'domains'))
 
 
 if __name__=='__main__':

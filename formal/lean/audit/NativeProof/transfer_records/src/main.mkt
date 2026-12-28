@@ -1,0 +1,277 @@
+// Read the unabridged transfer stream. Each 24-byte value is one
+// little-endian natural and can require more than 128 bits.
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::signed_decimal::from_le_bytes;
+use std::source_text::replace_unique;
+
+fn words(w: &mut Writer, text: &[u8], n: u64) -> Option<()> uses alloc {
+    if n > 384 || n%24 != 0 { return None; }
+    if n == 0 {
+        if !equal(&text,b"-") { return None; }
+        put(&mut w,b"[]");
+        return Some(());
+    }
+    if text.len() != (n as usize)*2 { return None; }
+    for i in 0usize..text.len() {
+        if i >= text.len() || (text[i] >= 65 && text[i] <= 70) { return None; }
+    }
+    let bytes = decode(&text)?;
+    put(&mut w,b"[");
+    let mut start = 0usize;
+    while start < bytes.len()
+        invariant start <= bytes.len()
+        decreases bytes.len()-start
+    {
+        if bytes.len()-start < 24 { return None; }
+        if start > 0 { put(&mut w,b","); }
+        let token = from_le_bytes(&bytes[start..start+24])?;
+        put(&mut w,&token);
+        start += 24;
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn record(w: &mut Writer, row: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let mut total = 0usize;
+    if row.len() >= 2 && row[1] == 32 {
+        if row[0] == 83 { total = 3; }
+        if row[0] == 70 { total = 7; }
+        if row[0] == 84 { total = 9; }
+    }
+    if total == 0 || row.len() < 2 {
+        put(&mut err,b"malformed transfer record"); return None;
+    }
+    let mut params = 1usize;
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if row[i] == 32 {
+            if params > 9 { break; }
+            params += 1;
+        }
+    }
+    if total != params { put(&mut err,b"malformed transfer record"); return None; }
+    put(&mut w,b"[\"");
+    put(&mut w,&row[0..1]);
+    put(&mut w,b"\"");
+    let mut width = 0u64;
+    for i in 1usize..total {
+        if total == 9 && (i == 6 || i == 8) { continue; }
+        let span = column(&row,i,32)?;
+        if span.start > span.end || span.end > row.len() { return None; }
+        let n = match canonical_u64(&row[span.start..span.end]) {
+            Some(v) => v,
+            None => { put(&mut err,b"malformed transfer operand"); return None; },
+        };
+        if i == 5 { width = n; }
+        put(&mut w,b",");
+        number(&mut w,n);
+    }
+    if total == 9 {
+        for i in 0usize..2 {
+            let span = column(&row,6+2*i,32)?;
+            if span.start > span.end || span.end > row.len() { return None; }
+            put(&mut w,b",");
+            let decoded = words(&mut w,&row[span.start..span.end],width);
+            match decoded {
+                Some(_) => {},
+                None => { put(&mut err,b"malformed transfer bytes"); return None; },
+            }
+        }
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn records(text: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut at = 0usize;
+    put(&mut w,b"[");
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let entry = line(&text,at)?;
+        if entry.end < at || entry.next <= at || entry.next > text.len() || entry.end > entry.next {
+            return None;
+        }
+        if at != 0 { put(&mut w,b","); }
+        record(&mut w,&text[at..entry.end],&mut err)?;
+        at = entry.next;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// Limit the two shared assignment spellings to the table section.
+// Earlier linked-list helpers are outside this instrumentation.
+fn annotated(w: &mut Writer, lines: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    while at < lines.len()
+        invariant at <= lines.len()
+        decreases lines.len()-at
+    {
+        let p = line(&lines,at)?;
+        if p.next <= at || p.next > lines.len() || p.end < at || p.end > p.next { return None; }
+        put(&mut w,&lines[at..p.end]);
+        put(&mut w,b" /* transfer observation */\n");
+        at = p.next;
+    }
+    Some(())
+}
+
+fn install(text: &[u8], d: &[u8], p: usize, restricted: bool) -> Option<Vec<u8>> uses alloc {
+    if count(&d,p)? != 3 { return None; }
+    let key = string(&d,item(&d,p,0))?;
+    let before = string(&d,item(&d,p,1))?;
+    let after = string(&d,item(&d,p,2))?;
+    let mut active = !restricted;
+    let mut seen = false;
+    let mut at = 0usize;
+    let mut w = writer();
+    let mut last = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        if row.next <= at || row.next > text.len() || row.end < at || row.end > row.next { return None; }
+        if equal(&text[at..row.end],b"static mk_s4 mk_fn21(void) {") { active = true; }
+        if active && equal(&text[at..row.end],&key) {
+            if seen || last > at { return None; }
+            seen = true;
+            put(&mut w,&text[last..at]);
+            annotated(&mut w,&before)?;
+            put(&mut w,&text[at..row.next]);
+            annotated(&mut w,&after)?;
+            last = row.next;
+        }
+        at = row.next;
+    }
+    if !seen || last > text.len() { return None; }
+    put(&mut w,&text[last..text.len()]);
+    finish(w)
+}
+
+fn recover(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut at = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        if row.next <= at || row.next > text.len() { return None; }
+        if !ends_with(&text[at..row.next],b" /* transfer observation */\n") {
+            put(&mut w,&text[at..row.next]);
+        }
+        at = row.next;
+    }
+    finish(w)
+}
+
+fn instrument(code: &[u8], rules: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if find(&code,b" /* transfer observation */",0) < code.len() {
+        put(&mut err,b"duplicate transfer instrumentation"); return None;
+    }
+    let d = compact(&rules)?;
+    let anchors = array_offsets(&d,0)?;
+    if anchors.len() != 11 { return None; }
+    let mut first = writer();
+    put(&mut first,&code);
+    let mut text = finish(first)?;
+    for i in 0usize..11 {
+        if i >= anchors.len() { return None; }
+        text = match install(&text,&d,anchors[i],i == 5 || i == 7) {
+            Some(c) => c,
+            None => { put(&mut err,b"missing or ambiguous transfer site"); return None; },
+        };
+    }
+    let original = recover(&text)?;
+    if !equal(&original,&code) { put(&mut err,b"transfer probe changed C"); return None; }
+    Some(text)
+}
+
+fn controls(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let copy = replace_unique(&code,b"        memcpy(q, p, (size_t)(old_size",
+        b"        _Alignas(mk_s6) unsigned char twin[48 * MAX_CHAIN];\n        if (variant == 1 && row == 10) (memcpy)(twin, p, old_size);\n        memcpy(q, variant == 1 && row == 10 ? twin : p, (size_t)(old_size")?;
+    replace_unique(&copy,b"        memmove(&((*v0)).ptr[at], &((*v0)).ptr[at + 1], (size_t)(((*v0)).len - at - 1) * sizeof(mk_s6));",
+        b"        mk_s6 shadow[MAX_CHAIN];\n        size_t n = v0->len - at - 1;\n        if (variant == 2 && row == 22) (memcpy)(shadow, v0->ptr + at + 1, n * sizeof(mk_s6));\n        memmove(v0->ptr + at + (variant == 4 && row == 23),\n                variant == 2 && row == 22 ? shadow : v0->ptr + at + !(variant == 3 && row == 23),\n                (n + (variant == 5 && row == 23)) * sizeof(mk_s6));")
+}
+
+fn dispatch(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = replace_unique(&code,b"#define main store_entry",b"static size_t variant;\n#define main store_entry")?;
+    replace_unique(&head,b"    for (row = 1; row <= count; ++row) {",
+        b"    variant = number();\n    for (row = 1; row <= count; ++row) {")
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let source = read_argument(2,33554432)?;
+    if arg(b"records") { return records(&source,&mut err); }
+    if arg(b"insert") {
+        let rules = read_argument(3,65536)?;
+        return instrument(&source,&rules,&mut err);
+    }
+    if arg(b"controls") {
+        let changed = match controls(&source) {
+            Some(c) => c,
+            None => { put(&mut err,b"ambiguous changed C site"); return None; },
+        };
+        // Check that the extra 48-byte tail copied by the fifth control
+        // remains within the allocation before it becomes dead storage.
+        let rows = read_argument(3,33554432)?;
+        let row = item(&rows,0,21);
+        if count(&rows,item(&rows,field(&rows,row,b"buckets"),1)) != Some(4) ||
+           unsigned(&rows,item(&rows,field(&rows,row,b"capacity"),1)) != Some(8) {
+            put(&mut err,b"missing tail control capacity"); return None;
+        }
+        return Some(changed);
+    }
+    if arg(b"dispatch") {
+        match dispatch(&source) {
+            Some(c) => { return Some(c); },
+            None => { put(&mut err,b"review transfer test harness"); return None; },
+        }
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recheck an archived S0 NiuePay run, including the timed Darwin ARM64 loop."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 import os
@@ -13,19 +13,19 @@ import sys
 import tempfile
 
 if __package__:
-    from . import arm, core_row, driver, source, timing, wrapper
+    from . import arm, core_row, driver, source, wrapper
 else:
     import arm
     import core_row
     import driver
     import source
-    import timing
     import wrapper
 
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE.parents[2] / "crates/makoto-cgen/benchmarks/reconciliation"
 sys.path.insert(0, str(DRIVER))
-from run import compile_commands
+from run import check_timing, compile_commands
+from core_binding import encoded, run_checker
 
 DRIVERS = {
     "main.rs": "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45",
@@ -289,6 +289,46 @@ def prove(modules, report, output, lean_bin):
     return report
 
 
+def schedule(mode, *inputs, paths=()):
+    return run_checker("reconciliation/lean_schedule", [mode], inputs, trailing=paths)
+
+
+def check_driver(new, report, out):
+    """Bind the separately lifted adapter and driver to the shared proof sources."""
+    image = new / "measure"
+    adapter = wrapper.lift(image)
+    guard = adapter.pop("expression")
+    harness, closure = driver.lift(image)
+    schedule("driver", closure["wrapper"].encode(), adapter["start"].encode(),
+             (HERE / "Wrapper.lean.in").read_bytes(), guard.encode(), harness.encode(),
+             (out / "Wrapper.lean").read_text().encode(), (out / "Timed.lean").read_text().encode())
+    report.update(wrapper=adapter, driver=closure)
+
+
+def prove_modules(names, out, lean_bin, *, prove=prove):
+    """Feed completions back to the scheduler after Lean and leanchecker return."""
+    labels = "\n".join(names).encode()
+    require(all(name and "\n" not in name and "\r" not in name for name in names), "invalid module name")
+    plan = schedule("graph", labels, paths=[out / (name + ".lean") for name in names])
+    status = bytearray(len(names))
+    results = {}
+    jobs = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        while len(results) < len(names):
+            for i in json.loads(schedule("select", plan, bytes(status))):
+                require(0 <= i < len(names) and status[i] == 0 and len(jobs) < 3, "invalid Lean schedule")
+                status[i] = 1
+                jobs[pool.submit(prove, [names[i]], {}, out, lean_bin)] = i
+            require(jobs, "stalled Lean schedule")
+            finished, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for job in finished:
+                i = jobs.pop(job)
+                results[names[i]] = job.result()
+                status[i] = 2
+    schedule("versions", encoded([r["lean"] for r in results.values()]))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -314,7 +354,7 @@ def main():
         shutil.copytree(args.archive, root, symlinks=True)
         info = inputs(root, tools)
         report = {"manifest_sha256": digest((root / "manifest.json").read_bytes())}
-        report["timing"] = timing.check(root, info)
+        report["timing"] = check_timing(root, info)
         # Check the full Core pin and projection before generating Lean. Only
         # admit the result after independent verification and clean rebuilds.
         projection = source.check(root / "package")
@@ -328,12 +368,11 @@ def main():
                 "interpreted bytes differ from rebuilt function")
         if args.mutations:
             if __package__:
-                from . import source_tests, timing_tests, archive_tests
+                from . import source_tests, archive_tests
             else:
                 import source_tests
-                import timing_tests
                 import archive_tests
-            report["controls"] = {**source_tests.check(root / "package"), **timing_tests.check(root),
+            report["controls"] = {**source_tests.check(root / "package"), **check_timing(root, info, mutations=True),
                                   **archive_tests.check(root, tools)}
         require(inputs(root, tools) == info, "archived inputs changed during replay")
         text = json.dumps(report, indent=2, sort_keys=True)

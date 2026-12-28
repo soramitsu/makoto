@@ -3,7 +3,11 @@
 // holds one checker's original rows. The binary stream is in the same
 // order and carries each address, byte count, Core flag and code bytes.
 mod calls;
+mod projection;
 use calls::frontier;
+use projection::prepare;
+use projection::report;
+use std::json_order::sorted_ascii;
 use std::little_endian::load64;
 use std::bytes::equal;
 use std::bytes::find;
@@ -419,17 +423,9 @@ fn emit(rows: &[usize], paths: &[u8], count: usize) -> bool
     true
 }
 
-fn main() -> u8
-    uses env, fs, alloc, io
+fn process(data: &[u8], code: &[u8], linked: bool) -> u8
+    uses alloc, io
 {
-    let raw = input(1);
-    let data = match compact(&raw) {
-        Some(doc) => doc,
-        None => {
-            return 2;
-        },
-    };
-    let code = input(2);
     let mut t = Table {
         count: 0,
         names: [0usize; 4096],
@@ -457,6 +453,42 @@ fn main() -> u8
         eprint_bytes(b"invalid or recursive native call graph\n");
         return 1;
     }
+    if linked {
+        if t.count > 4096 { return 1; }
+        match report(&data, &t.names[0..t.count], &rows, &paths) {
+            Some(out) => { print_bytes(&out); return 0; },
+            None => { eprint_bytes(b"invalid linked proof groups\n"); return 1; },
+        }
+    }
     let written = emit(&rows, &paths, t.count);
     if written { 0 } else { 1 }
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    let linked = n == 6 && equal(&mode[0..6], b"linked");
+    if linked {
+        let raw = input(2);
+        let image = input(3);
+        // All names in the compact checker use the same JSON spelling,
+        // even when the host received alternative Unicode escapes.
+        let doc = match sorted_ascii(&raw) {
+            Some(d) => d,
+            None => { return 2; },
+        };
+        match prepare(&doc, &image) {
+            Some(inputs) => process(&inputs.data, &inputs.code, true),
+            None => { eprint_bytes(b"incomplete native entry table\n"); 1 },
+        }
+    } else {
+        let raw = input(1);
+        let code = input(2);
+        match compact(&raw) {
+            Some(doc) => process(&doc, &code, false),
+            None => 2,
+        }
+    }
 }

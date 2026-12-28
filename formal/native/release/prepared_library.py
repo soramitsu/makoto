@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,8 +13,6 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from macho import Image, require
 from norito import ROOT, command, digest, parse_source_verification, sha, snapshot_source, source_obligations, write_json
-from release.encoder_contracts import machine_contracts
-from release.benchmark_core import bind_encoder
 
 sys.path.insert(0, str(ROOT / "examples/norito/benchmark"))
 from typed import build_adapter
@@ -67,8 +66,16 @@ def qualify(stage, package, compiler, kamotsu, ofuda, core, expected, review_fla
     command([sys.executable, "-c", "import ctypes,sys; lib=ctypes.CDLL(sys.argv[1]); "
              "[getattr(lib,symbol) for symbol in sys.argv[2:]]", binary, *exports])
 
-    encoder = bind_encoder(binary, library_core, program, kamotsu=kamotsu)
-    report = machine_contracts(binary, library_core, stage, kamotsu=kamotsu)
+    with tempfile.TemporaryDirectory() as reports:
+        binding = Path(reports) / "encoder.json"
+        machine = Path(reports) / "machine.json"
+        environment = dict(os.environ, PYTHON=sys.executable)
+        command([HERE / "release/benchmark_core.sh", binary, library_core, program, "--no-log", binding,
+                 "--kamotsu", kamotsu], stdout=subprocess.DEVNULL, env=environment)
+        command([HERE / "release/encoder_contracts.sh", stage, machine, "--image", binary, "--core", library_core,
+                 "--kamotsu", kamotsu], stdout=subprocess.DEVNULL, env=environment)
+        encoder = json.loads(binding.read_bytes())
+        report = json.loads(machine.read_bytes())
     require(encoder["image_sha256"] == report["completion"]["image_sha256"], "encoder image changed")
     return dict(image=binary.name, image_sha256=encoder["image_sha256"], encoder=encoder, machine=report,
                 source_ofuda=verified["ofuda"], source_obligations=source_goals, source_tree=source["sources"]["tree"],

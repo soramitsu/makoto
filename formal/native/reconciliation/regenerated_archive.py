@@ -265,7 +265,7 @@ def scalar(bundle, folder):
         ("corevc_mixed", ["--bundle",folder/"mixed","--check-report",folder/"mixed/report.json"]),
         ("corevc_structured", ["--bundle",folder/"structured/bundle","--check-report",
                                folder/"structured/structured.json"]),
-        ("nested_loan/borrow_archive", ["--bundle",folder/"ownership"]),
+        ("nested_loan/borrow_chain", ["--audit","archive","--bundle",folder/"ownership"]),
         ("nested_loan/borrow_certificate", ["--bundle",folder/"ownership"]),
         ("nested_loan/borrow_certificate_link", ["--bundle",folder/"ownership"])]:
         subprocess.run([sys.executable,"-OB",S1/(tool+".py"),*args], cwd=ROOT, check=True)

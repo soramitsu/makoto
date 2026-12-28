@@ -1,0 +1,696 @@
+mod trace;
+use trace::project;
+use trace::Arms;
+use trace::generate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::json_text::compact;
+use std::json::field;
+use std::json::item;
+use std::byte_writer::hexadecimal;
+use std::source_text::replace_unique;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::put_json;
+use std::byte_writer::number128;
+use std::template::render;
+
+fn source(code: &[u8], arms: &Arms, changed: u64) -> Option<Vec<u8>> uses env, fs, alloc {
+    let definitions = read_argument(4, 128*1024)?;
+    let machine = read_argument(5, 128*1024)?;
+    let completion = read_argument(6, 128*1024)?;
+    let mut out = writer();
+    put(&mut out, &definitions);
+    put(&mut out, b"\n");
+    put(&mut out, &machine);
+    put(&mut out, b"\nnamespace Norito.Release.ArrayWriteProgress\n");
+    put(&mut out, b"set_option linter.unusedVariables false\nset_option maxRecDepth 16384\n");
+    put(&mut out, b"set_option maxHeartbeats 4000000\ndef linked : Array Nat := #[");
+    for i in 0usize..153 {
+        if i > 0 { put(&mut out, b", "); }
+        number(&mut out, load32(&code, i*4) as u64);
+    }
+    put(&mut out, b"]\ndef changed : Array Nat := linked.set! 59 ");
+    number(&mut out, changed);
+    put(&mut out, b"\ndef decoded (ws : Array Nat) (b : Branch) := (if b = .direct then ws == linked else ws == changed) && valid ws b\n");
+    put(&mut out, b"theorem original : decoded linked .direct = true := by decide +kernel\n");
+    put(&mut out, b"theorem changedDecoded : decoded changed .self = true := by decide +kernel\n");
+    put(&mut out, &arms.source);
+    put(&mut out, &completion);
+    finish(out)
+}
+
+fn costs(out: &mut Writer, arms: &Arms, first: usize) -> Option<bool> uses alloc {
+    if first > 12 { return None; }
+    put(&mut out, b"{\"entry\":");
+    number(&mut out, arms.costs[first+3] as u64);
+    put(&mut out, b",\"more\":");
+    number(&mut out, arms.costs[first+5] as u64);
+    put(&mut out, b",\"last\":");
+    number(&mut out, arms.costs[first+4] as u64);
+    put(&mut out, b"}");
+    Some(true)
+}
+
+// Emit the same model and progress receipt from the checked Core digest,
+// image identity, address and actual bytes supplied by the ABI reader.
+const CORE_CHANGED: u8 = 1;
+const MACHINE_CHANGED: u8 = 2;
+const OFFSET_CHANGED: u8 = 3;
+
+fn image_digest(image: &[u8]) -> Option<()> {
+    if image.len() != 64 { return None; }
+    for i in 0usize..64 {
+        if i >= image.len() { return None; }
+        let b = image[i];
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return None; }
+    }
+    Some(())
+}
+
+fn progress(code: &[u8], error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let input = read_argument(3, 1024)?;
+    let doc = compact(&input)?;
+    let pc = unsigned(&doc, field(&doc, 0, b"pc"))?;
+    let core = string(&doc, field(&doc, 0, b"core_bound"))?;
+    let image = string(&doc, field(&doc, 0, b"image_sha256"))?;
+    image_digest(&image)?;
+    if pc%4 != 0 || pc > u64::MAX-236 { return None; }
+    if !equal(&core, b"d1f5d3bcefc1ba4de153c25056eae077648858abf8beff2c909c4dd8863140b7") {
+        error[0] = CORE_CHANGED;
+        return None;
+    }
+    let digest = hex(&code);
+    if !equal(&digest, b"e7dbaf2268a25ea2f49a65c14fbb2f65f8030005852d85f7d2028a69d2862659") {
+        error[0] = MACHINE_CHANGED;
+        return None;
+    }
+    let word = load32(&code, 236) as u64;
+    if word != 0x54ffff23 { return None; }
+    let changed = word & 0xff00001f;
+    let arms = generate(&code)?;
+    let src = source(&code, &arms, changed)?;
+    let text = encode(&src)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &text);
+    put(&mut out, b",{\"entry\":\"payload::write_array\",\"pc\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"core_bound\":\"");
+    put(&mut out, &core);
+    put(&mut out, b"\",\"image_sha256\":\"");
+    put(&mut out, &image);
+    put(&mut out, b"\",\"machine_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"words\":153,\"reachable_distinct_words\":");
+    number(&mut out, arms.reached as u64);
+    put(&mut out, b",\"strides\":[9,2,1],\"theorem\":\"Norito.Release.ArrayWriteProgress.nativeFinishes\"");
+    put(&mut out, b",\"instruction_bound\":\"50*input_count+41\",\"row_instructions\":{\"fixed\":");
+    costs(&mut out, &arms, 0)?;
+    put(&mut out, b",\"compact\":");
+    costs(&mut out, &arms, 6)?;
+    put(&mut out, b",\"dense\":");
+    costs(&mut out, &arms, 12)?;
+    put(&mut out, b"},\"mutation\":{\"pc\":");
+    number(&mut out, pc+236);
+    put(&mut out, b",\"original\":");
+    number(&mut out, word);
+    put(&mut out, b",\"replacement\":");
+    number(&mut out, changed);
+    put(&mut out, b",\"witness\":\"Dense, start=0, capacity=count=1\"},");
+    put(&mut out, b"\"property\":\"Returns None without buffer access on either rejection; otherwise returns Some(start+count*stride). ");
+    put(&mut out, b"Every record reads one input byte within its slice and writes its header and payload within the output slice.\",");
+    put(&mut out, b"\"domain\":\"All u64 cursors, output capacities and input counts, every typed layout, arbitrary input bytes and initial output, ");
+    put(&mut out, b"valid nonwrapping disjoint data and descriptor loans, 32 bytes of valid ABI stack.\"}]");
+    finish(out)
+}
+
+const WRONG_IMAGE: u8 = 7;
+const WRONG_CHILD: u8 = 4;
+const WRONG_CALL: u8 = 5;
+const WRONG_HANDOFF: u8 = 6;
+
+fn decimal(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    number(&mut text, n);
+    finish(text)
+}
+
+fn argument(values: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values, 1);
+    if !ok { return None; }
+    vec_push(&mut values, text);
+    Some(())
+}
+
+// Match the already replayed payload report against the linked callee
+// and the two actual files that Lean will import for this wrapper.
+fn payload(image: &[u8], target: u64, error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let code = read_argument(4, 65536)?;
+    let raw = read_argument(5, 1048576)?;
+    let doc = compact(&raw)?;
+    let identity = string(&doc, field(&doc, 0, b"image_sha256"))?;
+    if !equal(&identity, &image) {
+        error[0] = WRONG_IMAGE;
+        return None;
+    }
+    let entry = string(&doc, field(&doc, 0, b"entry"))?;
+    let pc = unsigned(&doc, field(&doc, 0, b"pc"))?;
+    let machine = string(&doc, field(&doc, 0, b"machine_sha256"))?;
+    let actual = hex(&code);
+    if !equal(&entry, b"payload::write_array")
+        || pc != target || !equal(&actual, &machine) { return None; }
+    let src = read_argument(6, 1048576)?;
+    let source_hash = hex(&src);
+    let required = string(&doc, field(&doc, 0, b"proof_sha256"))?;
+    if !equal(&source_hash, &required) { return None; }
+    let obj = read_argument(7, 67108864)?;
+    let object_hash = hex(&obj);
+    let compiled = string(&doc, field(&doc, 0, b"olean_sha256"))?;
+    if !equal(&object_hash, &compiled) { return None; }
+    Some(required)
+}
+
+fn encoder(code: &[u8], error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let request = read_argument(3, 4096)?;
+    let d = compact(&request)?;
+    let pc = unsigned(&d, field(&d, 0, b"pc"))?;
+    let target = unsigned(&d, field(&d, 0, b"target"))?;
+    let image = string(&d, field(&d, 0, b"image_sha256"))?;
+    image_digest(&image)?;
+    if pc % 4 != 0 || target % 4 != 0 || pc > u64::MAX-65536 { return None; }
+    error[0] = WRONG_CHILD;
+    let proof_hash = payload(&image, target, &mut error)?;
+    error[0] = WRONG_CALL;
+    if code.len() == 0 || code.len() % 4 != 0 || code.len() > 65536 { return None; }
+    let count = code.len() / 4;
+    let mut site = count;
+    let mut words = writer();
+    put(&mut words, b"[");
+    for i in 0usize..count {
+        if i > 16384 { return None; }
+        let word = load32(&code, 4 * i);
+        if word >> 26 == 37 {
+            if site != count { return None; }
+            site = i;
+        }
+        if i > 0 { put(&mut words, b", "); }
+        number(&mut words, word as u64);
+    }
+    put(&mut words, b"]");
+    if site == 0 || site >= count || site > 16384 { return None; }
+    // Change MOV x3,sp to MOV x3,sp+16, passing the output descriptor
+    // in both positions. The proof checks a reachable one-byte witness.
+    let offset = site - 1;
+    error[0] = WRONG_HANDOFF;
+    let original = load32(&code, 4 * offset);
+    if original != 0x910003e3 { return None; }
+    error[0] = 0;
+    let model = read_argument(8, 131072)?;
+    let template = read_argument(9, 131072)?;
+    let mut values: Vec<Vec<u8>> = vec_new();
+    let ins = finish(words)?;
+    argument(&mut values, ins)?;
+    argument(&mut values, decimal(pc)?)?;
+    argument(&mut values, decimal(target)?)?;
+    argument(&mut values, decimal(offset as u64)?)?;
+    let body = render(&template, &values)?;
+    let source = concat(&model, &body)?;
+    let quoted = encode(&source)?;
+    let digest = hex(&code);
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",{\"image_sha256\":");
+    put_json(&mut out, &d, field(&d, 0, b"image_sha256"))?;
+    put(&mut out, b",\"entry\":\"encoder::write_array\",\"pc\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"words\":");
+    number(&mut out, count as u64);
+    put(&mut out, b",\"callee\":");
+    number(&mut out, target);
+    put(&mut out, b",\"call_site\":");
+    number(&mut out, pc + 4 * (site as u64));
+    put(&mut out, b",\"machine_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"mutation\":{\"pc\":");
+    number(&mut out, pc + 4 * (offset as u64));
+    put(&mut out, b",\"original\":");
+    number(&mut out, original as u64);
+    put(&mut out, b",\"changed\":");
+    number(&mut out, 0x910043e3);
+    put(&mut out, b"},\"payload_proof_sha256\":\"");
+    put(&mut out, &proof_hash);
+    put(&mut out, b"\",\"theorem\":\"Norito.Release.EncoderArray.nativeFinishes\",");
+    put(&mut out, b"\"instruction_bound\":\"50*input_count+91\",\"uniform\":");
+    number128(&mut out, 50u128 * (u64::MAX as u128) + 91);
+    put(&mut out, b",\"domain\":\"Typed mutable Writer, valid disjoint output and input loans, all 64-bit cursors, capacities and counts, 64 bytes of caller stack and 32 bytes of callee stack.\"}]");
+    finish(out)
+}
+
+const READER_CORE: u8 = 8;
+const READER_COVERAGE: u8 = 9;
+const READER_LANES: u8 = 10;
+const READER_OFFSET: u8 = 11;
+
+// The separate container lift checks the ordinary path. Its visited
+// byte offsets plus two division/remainder arms must cover the body.
+fn reader_coverage(code: &[u8], doc: &[u8], error: &mut [u8; 1]) -> Option<()>
+    uses alloc
+{
+    let offsets = array_offsets(&doc, field(&doc, 0, b"seen"))?;
+    let mut seen = [false; 76];
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() {
+            return None;
+        }
+        let off = unsigned(&doc, offsets[i])?;
+        if off % 4 != 0 || off >= 304 {
+            return None;
+        }
+        let j = (off / 4) as usize;
+        if j >= 76 || seen[j] {
+            return None;
+        }
+        seen[j] = true;
+    }
+    let extra = [0x9ace0802u32, 0x9b0e8040, 0x17fffff4, 0x9acb090e, 0x9b0ba1ce, 0x17fffff6];
+    for i in 0usize..6 {
+        let j = if i < 3 { 49 + i } else { 67 + i };
+        if j >= 76 || seen[j] {
+            return None;
+        }
+        if load32(&code, 4 * j) != extra[i] {
+            error[0] = READER_OFFSET + (i as u8);
+            return None;
+        }
+        seen[j] = true;
+    }
+    if code.len() != 304 {
+        return None;
+    }
+    for j in 0usize..76 {
+        if !seen[j] {
+            return None;
+        }
+    }
+    if !is_value(&doc, field(&doc, 0, b"lanes"), b"[[0,1,2,3,4,5,6,7],[0],[]]") {
+        error[0] = READER_LANES;
+        return None;
+    }
+    Some(())
+}
+
+fn n(out: &mut Writer, prefix: &[u8], value: u64)
+    uses alloc
+{
+    put(&mut out, &prefix);
+    number(&mut out, value);
+}
+
+fn reader(code: &[u8], error: &mut [u8; 1]) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let input = read_argument(3, 4096)?;
+    let doc = compact(&input)?;
+    let pc = unsigned(&doc, field(&doc, 0, b"pc"))?;
+    if pc % 4 != 0 || pc > u64::MAX - 304 {
+        return None;
+    }
+    let binding = string(&doc, field(&doc, 0, b"core_bound"))?;
+    if !equal(&binding, b"20ac1bcc0fa60c2a9a69c7efa0dc7310faa7cf0098e20b49356b7b87e8f527b2") {
+        error[0] = READER_CORE;
+        return None;
+    }
+    let core = string(&doc, field(&doc, 0, b"core_routine_sha256"))?;
+    let image = string(&doc, field(&doc, 0, b"image_sha256"))?;
+    image_digest(&core)?;
+    image_digest(&image)?;
+    error[0] = READER_COVERAGE;
+    reader_coverage(&code, &doc, &mut error)?;
+    error[0] = 0;
+    if code.len() != 304 {
+        return None;
+    }
+    let branch = load32(&code, 276) as u64;
+    if branch != 0x54ffff23 {
+        return None;
+    }
+    let changed = branch & 0xff00001f;
+    let mut words = writer();
+    put(&mut words, b"[");
+    for i in 0usize..76 {
+        if i > 0 {
+            put(&mut words, b", ");
+        }
+        number(&mut words, load32(&code, 4 * i) as u64);
+    }
+    put(&mut words, b"]");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args, finish(words)?)?;
+    argument(&mut args, decimal(branch)?)?;
+    argument(&mut args, decimal(changed)?)?;
+    let defs = read_argument(4, 131072)?;
+    let machine = read_argument(5, 131072)?;
+    let template = read_argument(6, 131072)?;
+    let body = render(&template, &args)?;
+    let mut src = writer();
+    put(&mut src, &defs);
+    put(&mut src, &machine);
+    put(&mut src, &body);
+    let source = finish(src)?;
+    let text = encode(&source)?;
+    let digest = hex(&code);
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &text);
+    n(&mut out, b",{\"entry\":\"payload::read_array\",\"pc\":", pc);
+    put(&mut out, b",\"core_routine_sha256\":\"");
+    put(&mut out, &core);
+    put(&mut out, b"\",\"image_sha256\":\"");
+    put(&mut out, &image);
+    put(&mut out, b"\",\"machine_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"words\":76,\"bound\":\"123*output_count+37\",\"uniform\":");
+    number128(&mut out, 123u128 * (u64::MAX as u128) + 37);
+    n(&mut out, b",\"strides\":[9,2,1],\"loop_backedges\":[", pc + 0xc0);
+    n(&mut out, b",", pc + 0xe0);
+    n(&mut out, b",", pc + 0x114);
+    n(&mut out, b"],\"mutation\":{\"pc\":", pc + 0x114);
+    n(&mut out, b",\"original\":", branch);
+    n(&mut out, b",\"replacement\":", changed);
+    put(
+        &mut out,
+        b",\"case\":\"Dense, start=0, stop=input_len=output_count=1\"},\"theorem\":\"Norito.Release.ArrayReadProgress.nativeFinishes\",",
+    );
+    put(
+        &mut out,
+        b"\"domain\":\"All typed Fixed/Compact/Dense inputs, arbitrary u64 start/end/input length/output count, arbitrary immutable input bytes; valid disjoint slice descriptors and storage with normal ARM64 memory and return ABI.\"}]",
+    );
+    finish(out)
+}
+
+const STORE_DISAGREES: u8 = 17;
+const STORE_IMAGE: u8 = 18;
+const STORE_MACHINE: u8 = 19;
+
+fn positions(d: &[u8], p: usize, words: usize) -> Option<[bool; 153]>
+    uses alloc
+{
+    let indices = array_offsets(&d, p)?;
+    let mut bits = [false; 153];
+    for i in 0usize..indices.len() {
+        if i >= indices.len() {
+            return None;
+        }
+        let index = unsigned(&d, indices[i])?;
+        if index >= 153 || index >= words as u64 {
+            return None;
+        }
+        let j = index as usize;
+        if j >= 153 || bits[j] {
+            return None;
+        }
+        bits[j] = true;
+    }
+    Some(bits)
+}
+
+fn addresses(bits: &[bool; 153], pc: u64, indices: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    if pc > u64::MAX - 612 {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut comma = false;
+    for i in 0usize..153 {
+        if bits[i] {
+            if comma {
+                put(&mut out, b", ");
+            }
+            comma = true;
+            if indices {
+                number(&mut out, i as u64);
+            } else {
+                number(&mut out, pc + 4 * (i as u64));
+            }
+        }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn list(out: &mut Writer, name: &[u8], bits: &[bool; 153], pc: u64) -> Option<()>
+    uses alloc
+{
+    let a = addresses(&bits, pc, false)?;
+    put(&mut out, &name);
+    put(&mut out, &a);
+    Some(())
+}
+
+fn stores_for(
+    d: &[u8],
+    p: usize,
+    image: &[u8],
+    code: &[u8],
+    live: &[bool; 153],
+    reader: bool,
+    template: &[u8],
+    out: &mut Writer,
+    error: &mut [u8; 1],
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    let pc = unsigned(&d, field(&d, p, b"pc"))?;
+    let report = field(&d, p, b"progress");
+    let entry = string(&d, field(&d, report, b"entry"))?;
+    if reader {
+        if !equal(&entry, b"payload::read_array") || code.len() != 304 {
+            return None;
+        }
+    } else if !equal(&entry, b"payload::write_array") || code.len() != 612 {
+        return None;
+    }
+    if pc % 4 != 0 || pc != unsigned(&d, field(&d, report, b"pc"))? {
+        return None;
+    }
+    let sites = positions(&d, field(&d, p, b"static"), code.len() / 4)?;
+    let mut dead = [false; 153];
+    for i in 0usize..153 {
+        if live[i] && !sites[i] {
+            return None;
+        }
+        dead[i] = sites[i] && !live[i];
+    }
+    let digest = string(&d, field(&d, report, b"image_sha256"))?;
+    if !equal(&digest, &image) {
+        error[0] = STORE_IMAGE;
+        return None;
+    }
+    let machine = string(&d, field(&d, report, b"machine_sha256"))?;
+    let actual = hex(&code);
+    if !equal(&machine, &actual) {
+        error[0] = STORE_MACHINE;
+        return None;
+    }
+    let source = string(&d, field(&d, report, b"proof_sha256"))?;
+    image_digest(&source)?;
+    put(&mut out, b"\"");
+    put(&mut out, &entry);
+    n(&mut out, b"\":{\"start\":", pc);
+    list(&mut out, b",\"indirect_store_pcs\":", &sites, pc)?;
+    list(&mut out, b",\"reached_stores\":", &live, pc)?;
+    list(&mut out, b",\"source_unreachable_stores\":", &dead, pc)?;
+    put(&mut out, b",\"machine_sha256\":\"");
+    put(&mut out, &machine);
+    put(&mut out, b"\",\"progress_proof_sha256\":\"");
+    put(&mut out, &source);
+    put(&mut out, b"\"}");
+    let observed = addresses(&sites, pc, true)?;
+    if reader {
+        return replace_unique(&template, b"READER_STATIC", &observed);
+    }
+    let reached = addresses(&live, pc, true)?;
+    let unused = addresses(&dead, pc, true)?;
+    let a = replace_unique(&template, b"WRITER_STATIC", &observed)?;
+    let b = replace_unique(&a, b"WRITER_LIVE", &reached)?;
+    replace_unique(&b, b"WRITER_DEAD", &unused)
+}
+
+fn control(out: &mut Writer, name: &[u8], pc: u64, original: u32, replacement: u64)
+    uses alloc
+{
+    put(&mut out, &name);
+    n(&mut out, b"\":{\"pc\":", pc);
+    n(&mut out, b",\"original\":", original as u64);
+    n(&mut out, b",\"replacement\":", replacement);
+    put(&mut out, b"}");
+}
+
+fn slots(error: &mut [u8; 1]) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let read = read_argument(2, 304)?;
+    let write = read_argument(3, 612)?;
+    let request = read_argument(4, 65536)?;
+    let template = read_argument(5, 65536)?;
+    let d = compact(&request)?;
+    let image = string(&d, field(&d, 0, b"image_sha256"))?;
+    let core = string(&d, field(&d, 0, b"core_sha256"))?;
+    image_digest(&core)?;
+    image_digest(&image)?;
+    let r = field(&d, 0, b"reader");
+    let w = field(&d, 0, b"writer");
+    let rpc = unsigned(&d, field(&d, r, b"pc"))?;
+    let wpc = unsigned(&d, field(&d, w, b"pc"))?;
+    if rpc > u64::MAX - 304 || wpc > u64::MAX - 612 {
+        return None;
+    }
+    let mut mismatch = [false; 1];
+    let projection = project(&write, true, false, &mut mismatch)?;
+    let terms = string(&projection, item(&projection, 0, 0))?;
+    let writer_live = positions(&projection, item(&projection, 0, 1), 153)?;
+    let mut reader_live = [false; 153];
+    reader_live[63] = true;
+    let mut report = writer();
+    put(&mut report, b"{\"image_sha256\":\"");
+    put(&mut report, &image);
+    put(&mut report, b"\",\"core_sha256\":\"");
+    put(&mut report, &core);
+    put(&mut report, b"\",\"entries\":{");
+    let initial = replace_unique(&template, b"-- WRITER_STORES", &terms)?;
+    error[0] = STORE_DISAGREES;
+    let a = stores_for(
+        &d,
+        r,
+        &image,
+        &read,
+        &reader_live,
+        true,
+        &initial,
+        &mut report,
+        &mut error,
+    )?;
+    put(&mut report, b",");
+    let b = stores_for(&d, w, &image, &write, &writer_live, false, &a, &mut report, &mut error)?;
+    // The host first checks that the Compact control is rejected by
+    // the symbolic operand check. Bind that same word into the theorem.
+    let changed = unsigned(&d, field(&d, 0, b"changed"))?;
+    if changed != 0x38286960 {
+        return None;
+    }
+    let mut literal = writer();
+    put(&mut literal, b"0x");
+    hexadecimal(&mut literal, changed, 1);
+    let word = finish(literal)?;
+    let src = replace_unique(&b, b"MUTATED_WRITER", &word)?;
+    let digest = hex(&src);
+    put(&mut report, b"},\"proof_sha256\":\"");
+    put(&mut report, &digest);
+    put(
+        &mut report,
+        b"\",\"theorems\":[\"ArrayStoreWindows.writerSaved\",\"ArrayStoreWindows.readerSaved\"],\"mutations\":{",
+    );
+    control(&mut report, b"\"compact_capacity_index", wpc + 164, load32(&write, 164), changed);
+    control(&mut report, b",\"reader_no_increment", rpc + 252, load32(&read, 252), 0x390001ae);
+    control(&mut report, b",\"reader_wrong_base", rpc + 252, load32(&read, 252), 0x380015ce);
+    put(
+        &mut report,
+        b"},\"domain\":\"All typed layouts, arbitrary u64 cursors, capacities, counts and input bytes, with mapped nonwrapping ABI slice storage disjoint from the saved return word.\"}",
+    );
+    let summary = finish(report)?;
+    let quoted = encode(&src)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",");
+    put(&mut out, &summary);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn run(error: &mut [u8;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;16];
+    let mut extra = [0u8;1];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    if equal(&mode[0..n as usize], b"slots") {
+        let trailing = os_arg(6, &mut extra);
+        if trailing != -2 { return None; }
+        return slots(&mut error);
+    }
+    if equal(&mode[0..n as usize], b"reader") {
+        let trailing = os_arg(7, &mut extra);
+        if trailing != -2 { return None; }
+        let body = read_argument(2, 65536)?;
+        return reader(&body, &mut error);
+    }
+    if equal(&mode[0..n as usize], b"encoder") {
+        let trailing = os_arg(10, &mut extra);
+        if trailing != -2 { return None; }
+        let body = read_argument(2, 65536)?;
+        return encoder(&body, &mut error);
+    }
+    if equal(&mode[0..n as usize], b"progress") {
+        let trailing = os_arg(7, &mut extra);
+        if trailing != -2 { return None; }
+        let body = read_argument(2, 612)?;
+        let bundle = progress(&body, &mut error);
+        return bundle;
+    }
+    let rest = os_arg(3, &mut extra);
+    if rest != -2 { return None; }
+    let compact = equal(&mode[0..n as usize], b"compact");
+    let stores = equal(&mode[0..n as usize], b"stores");
+    if !compact && !stores && !equal(&mode[0..n as usize], b"rows") { return None; }
+    let code = read_argument(2, 612)?;
+    let mut mismatch = [false;1];
+    let data = project(&code, stores, compact, &mut mismatch);
+    if mismatch[0] { error[0] = OFFSET_CHANGED; }
+    data
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut error = [0u8;1];
+    let output = run(&mut error);
+    match output {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if error[0] == OFFSET_CHANGED { eprint_bytes(b"incorrect register or buffer offset\n"); }
+            else if error[0] == CORE_CHANGED { eprint_bytes(b"array writer, stride or header writer Core changed\n"); }
+            else if error[0] == MACHINE_CHANGED { eprint_bytes(b"array writer machine body changed\n"); }
+            else if error[0] == WRONG_IMAGE { eprint_bytes(b"array-write-progress.json checked a different linked candidate\n"); }
+            else if error[0] == WRONG_CHILD { eprint_bytes(b"array payload proof does not match this linked target\n"); }
+            else if error[0] == WRONG_CALL { eprint_bytes(b"expected one statically linked array payload call\n"); }
+            else if error[0] == WRONG_HANDOFF { eprint_bytes(b"array input descriptor setup changed\n"); }
+            else if error[0] == READER_CORE { eprint_bytes(b"linked Core array reader, stride, or header contract changed\n"); }
+            else if error[0] == READER_COVERAGE { eprint_bytes(b"array instruction coverage changed\n"); }
+            else if error[0] == READER_LANES { eprint_bytes(b"unexpected header layout\n"); }
+            else if error[0] == 11 { eprint_bytes(b"unexpected instruction at +0xc4\n"); }
+            else if error[0] == 12 { eprint_bytes(b"unexpected instruction at +0xc8\n"); }
+            else if error[0] == 13 { eprint_bytes(b"unexpected instruction at +0xcc\n"); }
+            else if error[0] == 14 { eprint_bytes(b"unexpected instruction at +0x118\n"); }
+            else if error[0] == 15 { eprint_bytes(b"unexpected instruction at +0x11c\n"); }
+            else if error[0] == 16 { eprint_bytes(b"unexpected instruction at +0x120\n"); }
+            else if error[0] == STORE_DISAGREES { eprint_bytes(b"store inventory disagrees with progress proof\n"); }
+            else if error[0] == STORE_IMAGE { eprint_bytes(b"progress proof came from another image\n"); }
+            else if error[0] == STORE_MACHINE { eprint_bytes(b"array body changed\n"); }
+            else { eprint_bytes(b"invalid array writer path\n"); }
+            1
+        },
+    }
+}

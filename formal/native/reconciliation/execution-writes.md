@@ -53,7 +53,7 @@ selected index. `terminal` gives an in-range ordinal and an
 requires `ConditionPassed` on the A32 paths with that outer condition.
 `equal` also covers the absent result if the condition fails.
 
-The [generator](execution_writes_lean.py) emits 274 distinct traces.
+The [generator](write_traces/src/main.mkt) emits 274 distinct traces.
 Every row starts with an initializer (2,502), two complementary branches
 (868), or three exhaustive branches (16). The proof covers arbitrary
 later writes, including overlapping guards. The checked syntax reader
@@ -119,6 +119,9 @@ or that the execution body has the same effects.
   coverage. The prefix reader separately rejects all 68 stale indices.
 
 ## Reproduction
+
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
 Run from this directory using Lean 4.30.0 and Python 3.12. Set `base`
 to the folder containing the three qualification trees and `leanbin`

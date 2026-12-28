@@ -8,9 +8,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-import concrete_arguments as types
 import concrete_replay as audit
-from concrete_replay import abi, check, read, trace, initial, memory, cases, policy, digest, serialized
+from concrete_replay import abi, check, read, trace, initial, policy, digest, serialized
 
 PIN = "51ad63a35145c56f4ffa1b0dfc6ae71a5a62d012a94355035d894b5c182b9fb3"
 
@@ -32,20 +31,17 @@ def generate(a):
     index = abi.census.index(model)
     bodies = {k:model[index[k]].decode() for k in keys}
     driver = trace.direct(schema,prog,sigs,bodies,model[:model.index(b"unit zexecute_")].decode())
-    primary = [cases.make(i,sigs[k],prog[k]) for i,k in enumerate(keys)]
-    inputs = b"".join(cases.encode(case) for case in primary+[[i,m|4,*rest] for i,m,*rest in primary])
+    inputs = audit.requests_for("supplement",keys,sigs,prog)
     report = json.loads(read(a.replay/"report.json",1<<20,audit.REPORT))
     seeds = read(a.replay/"seeds.txt",1<<20,report["files"]["seeds.txt"])
     return keys,model,runtime,driver,inputs,seeds
 
 
 def typed(a,direct):
-    code,counts = types.calls(a.packet,a.arm,direct,483)
-    first = b"execute_ABS_Z_P_Z__(128,"
-    check(code.count(first)==1,"wrong first signature")
-    variants = {"calls.sail":code,"vector-length.sail":code.replace(first,b"execute_ABS_Z_P_Z__(192,")}
+    code,counts = audit.typed_calls(a.packet,a.arm,direct,483)
+    variants = audit.typed_variants(code,supplement=True)
     if a.out:
-        counts["rejected"] = types.run(a.packet,a.switch,a.z3,variants)
+        counts["rejected"] = audit.check_types(a.packet,a.switch,a.z3,variants)
     else:
         counts["rejected"] = json.loads(read(a.archive/"report.json",1<<20,PIN))["abi"]["rejected"]
     return code,counts
@@ -57,7 +53,7 @@ def native(work,a,model,runtime,driver,inputs):
     run = subprocess.run([exe,"bank.log"],input=inputs,cwd=work,capture_output=True,timeout=600,check=True)
     check(not run.stdout and not run.stderr,"native diagnostics")
     direct = read(work/"bank.log",32<<20)
-    c = memory.capture(work,a,model,runtime,driver,inputs,direct,483)
+    c = audit.ram_capture(work,a,model,runtime,driver,inputs,direct,483)
     return direct,c
 
 
@@ -85,7 +81,7 @@ def assemble(a,keys,driver,inputs,seeds,direct,c,verdicts,traffic):
     report = dict(driver=digest(driver),seeds=digest(seeds),model=policy.MODEL,object=policy.OBJECT,
                   abi=abi_stats,targets=len(keys),counts=dict(totals),outcomes=dict(outcomes),
                   bank=digest(initial.requests(direct,inputs)),plugin=digest(audit.plugin()),
-                  memory=memory.validate(c,483),files={k:digest(v) for k,v in data.items()})
+                  memory=audit.ram_validate(c,483),files={k:digest(v) for k,v in data.items()})
     data["report.json"] = serialized(report)
     return data
 

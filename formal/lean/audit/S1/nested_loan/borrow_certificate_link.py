@@ -9,9 +9,85 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-import borrow_certificate as baseline
-import borrow_cert_link as link
-from borrow_certificate import chain, obs, proof, tags
+import borrow_certificate as proof
+from borrow_certificate import chain
+
+obs = emit = proof
+NS = proof.NS + ".Link"
+END = f"end {NS}\n"
+ROOT = Path(__file__).resolve().parent / "observer"
+TEMPLATES = ("Header", "Start", "Shared", "Front", "Split", "Core", "Ofuda",
+             "Hash", "Goal", "Stem", "Fragment", "Ledger", "Bound", "Family")
+CONFIG = obs.canonical({
+    "states": json.loads((ROOT / "link_states.json").read_bytes()),
+    "templates": {key: (ROOT / "templates" / f"link{key}.lean.in").read_text() for key in TEMPLATES},
+})
+
+
+def render(mode, packet):
+    data = packet if isinstance(packet, bytes) else obs.canonical(packet)
+    try:
+        return chain.nested.native("link", mode, CONFIG, data).decode()
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"unexpected identity proof inputs for {mode}") from exc
+
+
+# The combined scalar/loan proof uses these same Lean declarations.
+def header(*imports):
+    return render("header", imports)
+
+
+def quote(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def chunks(data):
+    return render("chunks", bytes(data))
+
+
+def state(words):
+    return render("state", words)
+
+
+def split(name, kind, key, blocks, shared=None, halfway=None):
+    return render("split", dict(name=name, kind=kind, key=key, blocks=blocks,
+                                shared=shared or "", halfway=halfway))
+
+
+def fragment(k, name, fields):
+    # Field order forms part of the serialization theorem.
+    data = json.dumps(dict(index=str(k), name=name, fields=fields),
+                      ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    return render("fragment", data)
+
+
+def goal_module(doc, item, k, i, common):
+    packet = json.loads(render("goal", dict(manifest=doc, item=item, index=k, position=i, stem=common)))
+    body, = packet["stages"]["statements"].values()
+    return body, [name.removeprefix(NS + ".") for name in packet["names"]]
+
+
+def generate_stages(bundle, cases):
+    if list(cases) != list(range(6)):
+        raise ValueError("expected six ordered certificate releases")
+    releases = []
+    for k, case in cases.items():
+        doc = obs.read(bundle / f"certificate/observed/Index{k}/arith.ofuda")
+        goals = [{key: row["goal"][key] for key in ("id", "statement", "digest")} for row in case["rows"]]
+        releases.append(dict(core=case["raw"].decode(), manifest=doc, goals=goals,
+                             label="sha256:" + obs.OFUDA[k]))
+    reviewed = ("BorrowCertLink", "BorrowCertSerialize", "BorrowCertPosition")
+    packet = json.loads(render("series", dict(
+        cases=releases, prelude=obs.identity.PRELUDE.read_bytes().decode(),
+        definitions=(chain.HERE / "Definitions.lean.inc").read_bytes().decode(),
+        reviewed={n: (chain.HERE / f"{n}.lean").read_text() for n in reviewed})))
+    return packet["stages"], packet["names"]
+
+
+# Reconstruct the bytes independently when checking the identity report.
+def goal(doc, statement):
+    return obs.canonical(dict(definitions=doc["definitions"], prelude=doc["toolchain"]["prelude"],
+                              rules=2, statement=statement))
 
 
 def pretty(data):
@@ -39,7 +115,7 @@ def identify(bundle, cases):
             if (g["id"], g["digest"]) != (receipt["id"], receipt["goal"]):
                 raise ValueError("different declaration order or identity")
             claims.append({"id": g["id"], "statement_sha256": sha256(text.encode()).hexdigest(),
-                           "goal": add("goal", link.goal(doc, text), receipt["goal"]),
+                           "goal": add("goal", goal(doc, text), receipt["goal"]),
                            "evidence": add("evidence", item["data"], receipt["evidence"])})
         block = obs.canonical(dict(definitions=doc["definitions"], goals=[[r["id"], r["goal"]] for r in rows],
                                    kernel=tool["build"], prelude=tool["prelude"], support=[]))
@@ -65,26 +141,18 @@ def identify(bundle, cases):
 
 def prior(bundle):
     folder = bundle / "certificate"
-    result = baseline.qualify(bundle, folder)
+    result = proof.qualify(bundle, folder)
     _, cases, support, extension, digests, _ = result
-    base = baseline.manifest(bundle, folder, *result)
+    base = proof.manifest(bundle, folder, *result)
     if (folder / "report.json").read_bytes() != pretty(base):
         raise ValueError("different baseline observations or Lean source")
-    sources, names = tags.generate(cases)
-    tags.validate(bundle / "certificate-tags", base, sources, names, baseline.validate_log, False)
+    sources, names = proof.generate_tags(cases)
+    proof.tag_report(bundle / "certificate-tags", base, sources, names, False)
     return cases, (support, extension, digests, sources)
 
 
 def closed(stages, imports):
-    seen = set()
-    for sources in [*imports, *stages.values()]:
-        if set(sources) & seen:
-            raise ValueError("module appears more than once")
-        seen.update(sources)
-        for name, text in sources.items():
-            missing = set(proof.deps(text)) - seen
-            if missing:
-                raise ValueError(f"unaccounted imports for {name}: {sorted(missing)}")
+    proof.reader("closed", proof.groups([*imports, *stages.values()]))
 
 
 def check_sources(tree, stages, imports):
@@ -104,7 +172,7 @@ def check_report(bundle, folder, cases, stages, names, save):
         raise ValueError("wrong Lean toolchain")
     sources = {}
     for key, modules in stages.items():
-        baseline.validate_log(folder / (key + ".log"), modules)
+        proof.validate_log(folder / (key + ".log"), modules)
         sources.update({proof.file(n): proof.digest(s) for n, s in modules.items()})
     releases, counts = identify(bundle, cases)
     report = {
@@ -135,8 +203,8 @@ def replay(bundle, stages, imports, jobs, save):
     with TemporaryDirectory(prefix="makoto-loan-bind-") as temp:
         tree = Path(temp)
         support, extension, digests, sources = imports
-        baseline.rebuild(tree, bundle, bundle / "certificate", support, extension, digests, jobs)
-        tags.check(tree, sources, jobs, None)
+        proof.rebuild(tree, bundle, bundle / "certificate", support, extension, digests, jobs)
+        proof.replay_tags(tree, sources, jobs, None)
         for name, modules in stages.items():
             if save:
                 print(f"Replaying {len(modules)} modules for {name}", flush=True)
@@ -159,7 +227,7 @@ def main():
     bundle = args.bundle.resolve(strict=True)
     folder = args.save.resolve() if args.save else bundle / "certificate-link"
     cases, imports = prior(bundle)
-    stages, names = link.stages(bundle, cases)
+    stages, names = generate_stages(bundle, cases)
     closed(stages, imports)
     if args.replay or args.save:
         replay(bundle, stages, imports, args.jobs, folder if args.save else None)

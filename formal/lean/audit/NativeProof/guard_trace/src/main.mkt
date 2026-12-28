@@ -1,0 +1,185 @@
+mod install;
+mod log;
+mod check;
+use log::split;
+use check::check;
+use install::labels;
+use install::instrument;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::source_text::replace_span;
+
+fn value(d: &[u8], i: usize) -> Option<usize> {
+    let part = column(&d,i,32)?;
+    if part.start >= part.end || part.end > d.len() { return None; }
+    Some(canonical_u64(&d[part.start..part.end])? as usize)
+}
+
+fn changed(raw: &[u8], k: usize, reason: &mut [usize;1]) -> Option<Vec<u8>> uses alloc {
+    if k == 0 || k > 20 { return None; }
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let row = line(&raw,p)?;
+        let start = p;
+        if row.end <= start || row.end > raw.len() || row.next <= start || row.next > raw.len() {
+            return None;
+        }
+        p = row.next;
+        if !starts_with(&raw[start..row.end],b"G ") { continue; }
+        let site = value(&raw[start..row.end],3)?;
+        let call = value(&raw[start..row.end],1)?;
+        if k <= 11 {
+            if site != k { continue; }
+            reason[0] = call;
+            if raw[row.end-1] == 48 { return replace_span(&raw,row.end-1,row.end,b"1"); }
+            return replace_span(&raw,row.end-1,row.end,b"0");
+        }
+        if k == 20 {
+            if site != 7 || call != 16 { continue; }
+            // Move a successful guard past the read of its inner field.
+            let after = line(&raw,p)?;
+            if after.end <= p || after.end >= after.next || after.next > raw.len() ||
+               !starts_with(&raw[p..after.end],b"L 16 ") || value(&raw[p..after.end],3)? != 23 {
+                return None;
+            }
+            reason[0] = 16;
+            let mut pair = writer();
+            put(&mut pair,&raw[p..after.next]);
+            put(&mut pair,&raw[start..p]);
+            let swapped = finish(pair)?;
+            return replace_span(&raw,start,after.next,&swapped);
+        }
+        if site != 5 || call != 2 { continue; }
+        // The first refusal takes two equal decisions at the same tick.
+        if !starts_with(&raw[start..raw.len()],b"G 2 0 5 1\nG 2 0 6 1\n") { return None; }
+        reason[0] = 2;
+        if k == 12 { return replace_span(&raw,start,p,b""); }
+        if k == 13 { return replace_span(&raw,start,p,b"G 2 0 5 1\nG 2 0 5 1\n"); }
+        if k == 14 { return replace_span(&raw,start,p,b"G 2 1 5 1\n"); }
+        if k == 15 {
+            let next = line(&raw,p)?;
+            return replace_span(&raw,start,next.next,b"G 2 0 6 1\nG 2 0 5 1\n");
+        }
+        reason[0] = 37;
+        if k == 16 { return replace_span(&raw,start,p,b"G 2 0 5 2\n"); }
+        if k == 17 { return replace_span(&raw,start,p,b"G 2 0 05 1\n"); }
+        if k == 18 { return replace_span(&raw,start,p,b"G 3 0 5 1\n"); }
+        return replace_span(&raw,start,p,b"G 2 0 5 1 0\n");
+    }
+    None
+}
+
+fn replay(rows: &[u8], owners: &[u8], inputs: &[u8], raw: &[u8]) -> Option<usize> uses alloc {
+    let mut code = [0u8;1];
+    let parts = split(&raw,2,&mut code);
+    let details = match parts {
+        Some(data) => data,
+        None => {
+            if code[0] == 1 { return Some(37); }
+            return None;
+        },
+    };
+    let mut reason = [0usize;1];
+    let answer = check(&rows,&owners,&inputs,&details,&mut reason);
+    match answer {
+        Some(_) => Some(0),
+        None => {
+            if reason[0] == 0 { return None; }
+            Some(reason[0])
+        },
+    }
+}
+
+fn controls(rows: &[u8], owners: &[u8], inputs: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if replay(&rows,&owners,&inputs,&raw)? != 0 { return None; }
+    let mut count = 0u64;
+    for k in 1usize..21usize {
+        let mut expected = [0usize;1];
+        let mutation = changed(&raw,k,&mut expected)?;
+        let observed = replay(&rows,&owners,&inputs,&mutation)?;
+        if observed == 0 || observed != expected[0] || count >= 20 { return None; }
+        count += 1;
+    }
+    let mut out = writer();
+    number(&mut out,count);
+    finish(out)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut d = [0u8;32];
+    let n = os_arg(1,&mut d);
+    n > 0 && n <= 32 && equal(&d[0..n as usize],&name)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = read_argument(2,1048576)?;
+    if arg(b"mutate") {
+        let index = read_argument(3,8)?;
+        let k = canonical_u64(&index)?;
+        let mut reason = [0usize;1];
+        let changed_log = changed(&data,k as usize,&mut reason);
+        return changed_log;
+    }
+    if arg(b"check") || arg(b"controls") {
+        let owners = read_argument(3,1048576)?;
+        let inputs = read_argument(4,1048576)?;
+        let details = read_argument(5,1048576)?;
+        if arg(b"controls") { return controls(&data,&owners,&inputs,&details); }
+        let mut reason = [0usize;1];
+        let answer = check(&data,&owners,&inputs,&details,&mut reason);
+        if reason[0] == 36 { put(&mut err,b"wrong guard coverage"); }
+        else if reason[0] > 0 {
+            put(&mut err,b"wrong guard path at call ");
+            number(&mut err,reason[0] as u64);
+        }
+        return answer;
+    }
+    if arg(b"split") || arg(b"interleave") {
+        let mode = if arg(b"split") { 0usize } else { 1usize };
+        let mut code = [0u8;1];
+        let answer = split(&data,mode,&mut code);
+        if code[0] == 1 { put(&mut err,b"malformed guard observation"); }
+        if code[0] == 2 { put(&mut err,b"wrong marker row"); }
+        if code[0] == 3 { put(&mut err,b"wrong combined observation count"); }
+        return answer;
+    }
+    if arg(b"labels") { return labels(&data); }
+    if arg(b"program") || arg(b"caller") {
+        let src = read_argument(3,1048576)?;
+        let mut reason = [0u8;1];
+        let answer = instrument(&src,&data,arg(b"caller"),&mut reason);
+        if reason[0] == 1 { put(&mut err,b"duplicate guard observer"); }
+        if reason[0] == 2 { put(&mut err,b"missing guard observer"); }
+        if reason[0] == 3 { put(&mut err,b"ambiguous guard observer"); }
+        if reason[0] == 4 { put(&mut err,b"guard observer changed the original condition"); }
+        return answer;
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

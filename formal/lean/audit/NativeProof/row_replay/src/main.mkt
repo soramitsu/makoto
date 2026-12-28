@@ -1,0 +1,587 @@
+mod controls;
+use controls::change;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+// Check two public calls after a refused insertion. The commands and the
+// expected owner IDs do not depend on any addresses chosen by the allocator.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::decimal::parse_u64;
+use std::source_text::replace_unique;
+use std::file_args::read_argument;
+use std::fs::read;
+
+struct Call {
+    insert: bool,
+    refused: u64,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    before: u64,
+    key_id: u64,
+    value_id: u64,
+    live: u64,
+}
+
+fn copy(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let ok = append(&mut bytes, &data);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn call(key: &[u8], value: &[u8], insert: bool, refused: u64, before: u64) -> Option<Call> uses alloc {
+    if before > 2 || key.len() > 8 || value.len() > 8 { return None; }
+    let k = if key.len() == 0 { 0u64 } else { 1u64 };
+    let v = if value.len() == 0 { 0u64 } else { 1u64 };
+    let key_id = if k == 0 { 0u64 } else { before + 1 };
+    let value_id = if v == 0 { 0u64 } else { before + k + 1 };
+    Some(Call { key: copy(&key)?, value: copy(&value)?, insert: insert,
+                refused: refused, before: before, key_id: key_id, value_id: value_id, live: k+v })
+}
+
+// The rows agree with NativeProof.LocalCCleanup.Cases.casesToCheck. These
+// are raw bytes, including embedded NUL and the non-UTF-8 byte 0xff.
+fn first(i: usize) -> Option<Call> uses alloc {
+    let long_key = [0u8,255u8,1u8,2u8,3u8,4u8,5u8,6u8];
+    let long_value = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,255u8];
+    let byte = [255u8];
+    if i == 0 { return call(b"", b"", true, 1, 0); }
+    if i == 1 { return call(b"\x00", b"", true, 1, 0); }
+    if i == 2 { return call(b"", &byte, true, 1, 0); }
+    if i == 3 { return call(b"\x00", b"\x00", true, 1, 0); }
+    if i == 4 { return call(&long_key, &long_value, true, 1, 0); }
+    None
+}
+
+fn second(j: usize, before: u64) -> Option<Call> uses alloc {
+    let long_key = [0u8,255u8,1u8,2u8,3u8,4u8,5u8,6u8];
+    let byte = [255u8];
+    let key = [0u8,255u8];
+    if j == 0 { return call(b"", b"", false, 0, before); }
+    if j == 1 { return call(&long_key, b"", false, 2, before); }
+    if j == 2 { return call(b"\x01", b"", true, 1, before); }
+    if j == 3 { return call(b"", &byte, true, 1, before); }
+    if j == 4 { return call(&key, b"\x00\x01", true, 1, before); }
+    if j == 5 { return call(b"", b"", true, 1, before); }
+    if j == 6 { return call(b"\x00", b"\x00", true, 1, before); }
+    if j == 7 { return call(b"\x01", b"\x02", true, 1, before); }
+    None
+}
+
+fn token(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, n);
+}
+
+fn vector(out: &mut Writer, data: &[u8]) uses alloc {
+    token(&mut out, data.len() as u64);
+    for j in 0usize..data.len() { token(&mut out, data[j] as u64); }
+}
+
+fn command(out: &mut Writer, c: &Call) uses alloc {
+    number(&mut out, if c.insert { 1u64 } else { 0u64 });
+    token(&mut out, c.refused);
+    vector(&mut out, &c.key);
+    if c.insert { vector(&mut out, &c.value); }
+    put(&mut out, b"\n");
+}
+
+fn requests(a: &Call, b: &Call) -> Option<Vec<u8>> uses alloc {
+    let mut buf = writer();
+    put(&mut buf, b"2\n");
+    command(&mut buf, &a);
+    command(&mut buf, &b);
+    finish(buf)
+}
+
+fn reply(out: &mut Writer, c: &Call) uses alloc {
+    if c.insert { put(&mut out, b"{\"attempts\":1,\"requests\":[48],\"reply\":\"error\""); }
+    else { put(&mut out, b"{\"attempts\":0,\"requests\":[],\"reply\":\"ok\""); }
+    put(&mut out, b",\"previous\":null,\"buckets\":[[],[],[],[]],\"capacity\":[0,0,0,0]}\n");
+}
+
+fn owner(c: &Call) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"key\":");
+    number(&mut out, c.key_id);
+    put(&mut out, b",\"value\":");
+    if c.insert {
+        number(&mut out, c.value_id);
+        put(&mut out, b",\"request\":48,\"grant\":0,\"error\":true,\"previous\":null,\"inside\":[");
+        if c.key_id != 0 { number(&mut out, c.key_id); }
+        if c.value_id != 0 {
+            if c.key_id != 0 { put(&mut out, b","); }
+            number(&mut out, c.value_id);
+        }
+        put(&mut out, b"],\"caller\":[");
+    } else {
+        // A missed remove borrows a query and the caller drops it afterwards.
+        put(&mut out, b"null,\"request\":0,\"grant\":0,\"error\":false,\"previous\":null,\"inside\":[],\"caller\":[");
+        if c.key_id != 0 { number(&mut out, c.key_id); }
+    }
+    put(&mut out, b"],\"retired\":[],\"buckets\":[[],[],[],[]],\"storage\":[0,0,0,0]}");
+    finish(out)
+}
+
+struct Fields {
+    tag: u8,
+    count: usize,
+    args: [u64;9],
+}
+
+fn parse(data: &[u8]) -> Option<Fields> {
+    if data.len() < 3 || data[1] != 32 { return None; }
+    let mut fields = Fields { tag: data[0], count: 0, args: [0u64;9] };
+    let mut i = 2usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let token = word(&data, i)?;
+        if token.start != i || token.end <= i || token.end > data.len() { return None; }
+        if token.end-i > 20 || (token.end-i > 1 && data[i] == 48) { return None; }
+        let n = parse_u64(&data[i..token.end])?;
+        let at = fields.count;
+        if at >= 9 { return None; }
+        fields.args[at] = n;
+        fields.count = at+1;
+        if token.end == data.len() { return Some(fields); }
+        if data[token.end] != 32 { return None; }
+        i = token.end+1;
+    }
+    None
+}
+
+struct Reader { offset: usize, }
+
+fn take(data: &[u8], pos: &mut Reader) -> Option<Vec<u8>> uses alloc {
+    let start = pos.offset;
+    let span = line(&data, start)?;
+    if span.end <= start || span.end >= data.len() || data[span.end] != 10 { return None; };
+    pos.offset = span.end+1;
+    copy(&data[start..span.end])
+}
+
+fn next(data: &[u8], pos: &mut Reader) -> Option<Fields> uses alloc {
+    let text = take(&data, &mut pos)?;
+    parse(&text)
+}
+
+struct Group {
+    ptr: [u64;2],
+    size: [u64;2],
+    id: [u64;2],
+}
+
+// Return distinct errors for the stale-identity, overlap, slot and lifetime
+// controls. An aligned range may end exactly at the address-space limit.
+fn events(data: &[u8], pos: &mut Reader, base: u64, c: &Call) -> Result<Group, u8> uses alloc {
+    let mut g = Group { ptr: [0u64;2], size: [0u64;2], id: [0u64;2] };
+    if c.live > 2 || c.before > 2 || base > 18446744073709520896 { return Err(1); }
+    let n = c.live as usize;
+    let mut count = 0usize;
+    let mut i = pos.offset;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        if data[i] == 123 { break; }
+        let span = match line(&data, i) { Some(s) => { s }, None => { return Err(1); } };
+        if span.next <= i || span.next > data.len() || count >= 4 { return Err(2); }
+        count += 1;
+        i = span.next;
+    }
+    if count != 2*n { return Err(2); }
+    for j in 0usize..count {
+        let entry = next(&data, &mut pos);
+        let e = match entry { Some(f) => { f }, None => { return Err(1); } };
+        let release = j >= n;
+        let k = if release { j-n } else { j };
+        if k >= 2 || e.count != 3 { return Err(1); }
+        let id = c.before + k as u64 + 1;
+        let ptr = e.args[1];
+        let size = e.args[2];
+        if e.tag != (if release { 70u8 } else { 65u8 }) || e.args[0] != id { return Err(3); }
+        if ptr == 0 || ptr % 8 != 0 || size == 0 || size > 384 ||
+           ptr as u128 + size as u128 > 18446744073709551616u128 { return Err(1); }
+        if release {
+            if ptr != g.ptr[k] || size != g.size[k] { return Err(4); }
+        } else {
+            let expected = if id == c.key_id { c.key.len() } else { c.value.len() };
+            if size != expected as u64 { return Err(5); }
+            if k == 1 && ptr as u128 + size as u128 > g.ptr[0] as u128 &&
+               g.ptr[0] as u128 + g.size[0] as u128 > ptr as u128 { return Err(6); }
+            if base != 0 && ptr != base + 384 * (k as u64) { return Err(7); }
+            g.ptr[k] = ptr;
+            g.size[k] = size;
+            g.id[k] = id;
+        }
+    }
+    Ok(g)
+}
+
+fn public_rows(data: &[u8], probe: bool) -> Option<Vec<u8>> uses alloc {
+    if !probe { return copy(&data); }
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let span = line(&data, i)?;
+        if span.end >= data.len() || span.end <= i+1 || data[span.end] != 10 { return None; }
+        if data[i] != 73 && data[i] != 82 { put(&mut out, &data[i..span.end+1]); }
+        i = span.end+1;
+    }
+    finish(out)
+}
+
+fn descriptor(out: &mut Writer, ptr: u64, size: usize) uses alloc {
+    token(&mut out, if size > 0 { ptr } else { 0u64 });
+    token(&mut out, size as u64);
+    token(&mut out, size as u64);
+}
+
+fn registration(out: &mut Writer, row: u64, live: u64, slot: u64, addr: u64, id: u64, data: &[u8]) uses alloc {
+    if data.len() == 0 { return; }
+    put(&mut out, b"R");
+    token(&mut out, row);
+    token(&mut out, live);
+    token(&mut out, slot);
+    token(&mut out, addr);
+    token(&mut out, data.len() as u64);
+    token(&mut out, id);
+    put(&mut out, b" 0");
+    token(&mut out, id);
+    token(&mut out, data.len() as u64);
+    put(&mut out, b" ");
+    for i in 0usize..8usize {
+        if i < data.len() { hexadecimal(&mut out, data[i] as u64, 2); }
+        else { put(&mut out, b"00"); }
+    }
+    put(&mut out, b" ");
+    for i in 0usize..data.len() { hexadecimal(&mut out, data[i] as u64, 2); }
+    put(&mut out, b"\n");
+}
+
+// Recompute every occupied slot from the input literals and slab origin.
+// The saved bytes are padded to 8. The live image uses the actual length.
+fn registrations(c: &Call, row: u64, base: u64) -> Option<Vec<u8>> uses alloc {
+    if base > 18446744073709520896 || c.before > 2 || c.live > 2 { return None; }
+    let slot = if c.key.len() != 0 { 1u64 } else { 0u64 };
+    let value_ptr = base + 384*slot;
+    let mut out = writer();
+    put(&mut out, b"I");
+    token(&mut out, row);
+    token(&mut out, c.live);
+    put(&mut out, b" 0 0");
+    token(&mut out, c.live);
+    token(&mut out, c.before + c.live);
+    token(&mut out, if c.insert { 1u64 } else { 0u64 });
+    token(&mut out, c.refused);
+    put(&mut out, b" 0");
+    token(&mut out, c.key_id);
+    token(&mut out, c.value_id);
+    descriptor(&mut out, base, c.key.len());
+    descriptor(&mut out, value_ptr, c.value.len());
+    put(&mut out, b"\n");
+    registration(&mut out, row, c.live, 0, base, c.key_id, &c.key);
+    registration(&mut out, row, c.live, slot, value_ptr, c.value_id, &c.value);
+    finish(out)
+}
+
+fn registered(raw: &[u8], pos: &mut Reader, c: &Call, row: u64, base: u64) -> Option<()> uses alloc {
+    let expected = registrations(&c, row, base)?;
+    let start = pos.offset;
+    if start > raw.len() || expected.len() > raw.len()-start || c.live > 2 { return None; }
+    if !equal(&raw[start..start+expected.len()], &expected) { return None; }
+    pos.offset = start + expected.len();
+    // The public projection has already checked each owner and event.
+    for j in 0usize..1 + 2*(c.live as usize) {
+        let ignored = take(&raw, &mut pos)?;
+    }
+    Some(())
+}
+
+fn lookup_line(data: &[u8], pos: &mut Reader, row: u64, tick: u64, tag: u8) -> Result<Fields, u8> uses alloc {
+    let f = next(&data, &mut pos);
+    let e = match f { Some(entry) => { entry }, None => { return Err(10); } };
+    let n = if tag == 69 { 9usize } else { 6usize };
+    if e.tag != tag || e.count != n || e.args[0] != row || e.args[1] != tick { return Err(10); }
+    if tag == 81 || tag == 66 {
+        if e.args[2] == 0 || (e.args[3] == 0 && e.args[5] != 0) || e.args[4] > e.args[5] ||
+           e.args[5] > 8 || (tag == 81 && e.args[4] != e.args[5]) { return Err(10); }
+    } else if tag == 72 {
+        if e.args[2] > 7 || e.args[3] == 0 || e.args[4] > 255 || e.args[5] >= 4 { return Err(10); }
+    } else if e.args[2] >= 4 || e.args[3] > e.args[4] || e.args[4] > 8 || e.args[5] > 8 ||
+              e.args[6] > 1 || e.args[7] > 1 || e.args[8] > 8 { return Err(10); }
+    Ok(e)
+}
+
+fn lookup(data: &[u8], pos: &mut Reader, row: u64, table: u64, c: &Call, g: &Group)
+    -> Result<u64, u8> uses alloc
+{
+    let query = lookup_line(&data, &mut pos, row, c.live, 81)?;
+    let ptr = if c.key.len() == 0 { 0u64 } else { g.ptr[0] };
+    let size = c.key.len() as u64;
+    if query.args[3] != ptr || query.args[4] != size || query.args[5] != size { return Err(11); }
+    let mut slot = 0u64;
+    for i in 0usize..c.key.len()
+        invariant slot < 4
+    {
+        let step = lookup_line(&data, &mut pos, row, c.live, 72)?;
+        let byte = c.key[i] as u64;
+        slot = (3*slot + byte) % 4;
+        if step.args[2] != i as u64 || step.args[3] as u128 != ptr as u128 + i as u128 ||
+           step.args[4] != byte || step.args[5] != slot { return Err(12); }
+    }
+    let bucket = lookup_line(&data, &mut pos, row, c.live, 66)?;
+    if slot >= 4 || bucket.args[2] <= 24*slot { return Err(13); }
+    let base = bucket.args[2] - 24*slot;
+    if (row != 1 && base != table) || bucket.args[3] != 0 || bucket.args[4] != 0 || bucket.args[5] != 0 {
+        return Err(13);
+    }
+    let last = lookup_line(&data, &mut pos, row, c.live, 69)?;
+    let grows = if c.insert { 1u64 } else { 0u64 };
+    if last.args[2] != slot || last.args[3] != 0 || last.args[4] != 0 || last.args[5] != 0 ||
+       last.args[6] != 0 || last.args[7] != grows || last.args[8] != grows { return Err(14); }
+    Ok(base)
+}
+
+struct Pair {
+    a: Group,
+    b: Group,
+}
+
+fn validate(a: &Call, b: &Call, raw: &[u8], queries: &[u8], reuse: bool, probe: bool, observed: bool)
+    -> Result<Pair, u8> uses alloc
+{
+    let data = match public_rows(&raw, probe) { Some(s) => { s }, None => { return Err(1); } };
+    let mut p = Reader { offset: 0 };
+    let mut base = 0u64;
+    if reuse {
+        let head = next(&data, &mut p);
+        let header = match head { Some(e) => { e }, None => { return Err(1); } };
+        base = header.args[0];
+        if header.tag != 66 || header.count != 2 || header.args[1] != 30720 ||
+           base < 384 || base % 8 != 0 || base > 18446744073709520896 { return Err(1); }
+    }
+    let first_owner = match owner(&a) { Some(s) => { s }, None => { return Err(1); } };
+    let first_line = take(&data, &mut p);
+    let first_text = match first_line { Some(s) => { s }, None => { return Err(1); } };
+    if !equal(&first_owner, &first_text) { return Err(8); }
+    let first_group = events(&data, &mut p, base, &a)?;
+    let second_owner = match owner(&b) { Some(s) => { s }, None => { return Err(1); } };
+    let second_line = take(&data, &mut p);
+    let second_text = match second_line { Some(s) => { s }, None => { return Err(1); } };
+    if !equal(&second_owner, &second_text) { return Err(8); }
+    let second_group = events(&data, &mut p, base, &b)?;
+    let cleanup = b"{\"cleanup\":[],\"payload_cleanup\":[]}\n";
+    if p.offset > data.len() || !equal(&data[p.offset..data.len()], &cleanup) { return Err(9); }
+    if observed {
+        let mut q = Reader { offset: 0 };
+        let table = lookup(&queries, &mut q, 1, 0, &a, &first_group)?;
+        let same = lookup(&queries, &mut q, 2, table, &b, &second_group)?;
+        if q.offset != queries.len() { return Err(10); }
+    }
+    if probe {
+        let mut r = Reader { offset: 0 };
+        let header = take(&raw, &mut r);
+        match header { Some(s) => {}, None => { return Err(15); } }
+        let first_ok = registered(&raw, &mut r, &a, 1, base);
+        match first_ok { Some(_) => {}, None => { return Err(15); } }
+        let second_ok = registered(&raw, &mut r, &b, 2, base);
+        match second_ok { Some(_) => {}, None => { return Err(15); } }
+        if r.offset > raw.len() || !equal(&raw[r.offset..raw.len()], &cleanup) { return Err(16); }
+    }
+    Ok(Pair { a: first_group, b: second_group })
+}
+
+fn reason(i: usize) -> u8 {
+    if i < 8 {
+        if i%2 == 0 { return 3; } // stale owner
+        if i < 4 { return 5; } // wrong extent on allocation
+        return 4; // wrong extent on release
+    }
+    if i == 8 { return 8; }
+    if i == 9 || i == 10 { return 2; }
+    if i == 11 { return 7; }
+    if i == 12 { return 6; }
+    if i == 13 { return 4; }
+    if i == 16 { return 16; }
+    if i < 65 { return 15; }
+    if i%2 == 1 { return 10; }
+    if i == 66 { return 11; }
+    if i == 68 { return 12; }
+    if i == 70 { return 13; }
+    14
+}
+
+fn negatives(a: &Call, b: &Call, err: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    // Identical addresses and one-byte extents, with new owners and bytes.
+    let mut seen = pool();
+    for i in 0usize..73usize {
+        let altered = if i < 65 { change(&err, i)? } else { change(&log, i)? };
+        if equal(&altered, &err) || equal(&altered, &log) { return None; }
+        let n = intern(&mut seen, &altered)?;
+        if n != i { return None; }
+        let status = if i < 65 { validate(&a, &b, &altered, &log, true, true, true) }
+            else { validate(&a, &b, &err, &altered, true, true, true) };
+        match status {
+            Ok(_) => { return None; },
+            Err(code) => { if code != reason(i) { return None; } },
+        }
+    }
+    Some(())
+}
+
+struct Totals {
+    allocated: u64,
+    reused: u64,
+    equal: u64,
+    larger: u64,
+    smaller: u64,
+}
+
+fn accumulate(t: &mut Totals, pair: &Pair, a: &Call, b: &Call, reuse: bool) -> Option<()> {
+    if a.live > 2 || b.live > 2 || t.allocated > 160 { return None; }
+    t.allocated = t.allocated + a.live + b.live;
+    let mut shared = 0u64;
+    for i in 0usize..2usize {
+        for j in 0usize..2usize {
+            if pair.a.ptr[i] != 0 && pair.a.ptr[i] == pair.b.ptr[j] {
+                if pair.a.id[i] >= pair.b.id[j] || shared >= 2 ||
+                   t.equal > 80 || t.larger > 80 || t.smaller > 80 { return None; }
+                shared += 1;
+                if pair.a.size[i] == pair.b.size[j] { t.equal += 1; }
+                else if pair.a.size[i] < pair.b.size[j] { t.larger += 1; }
+                else { t.smaller += 1; }
+            }
+        }
+    }
+    let minimum = if a.live < b.live { a.live } else { b.live };
+    if reuse && shared != minimum { return None; }
+    if t.reused > 40 { return None; }
+    if shared > 0 { t.reused += 1; }
+    Some(())
+}
+
+fn report(t: &Totals, reuse: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if reuse {
+        if t.allocated != 93 || t.reused != 24 || t.equal != 15 || t.larger != 7 || t.smaller != 8 { return None; }
+        put(&mut out, b"40 pairs ");
+    } else {
+        if t.allocated != 55 { return None; }
+        put(&mut out, b"25 two-row runs checked ");
+    }
+    put(&mut out, b"{'allocations': ");
+    number(&mut out, t.allocated);
+    if t.equal > 0 { put(&mut out, b", 'equal': "); number(&mut out, t.equal); }
+    if t.larger > 0 { put(&mut out, b", 'larger': "); number(&mut out, t.larger); }
+    put(&mut out, b", 'reusing': ");
+    number(&mut out, t.reused);
+    if t.smaller > 0 { put(&mut out, b", 'smaller': "); number(&mut out, t.smaller); }
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn file(i: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let mut out = writer();
+    number(&mut out, i as u64);
+    put(&mut out, &suffix);
+    let name = finish(out)?;
+    match read(&name, 1024 * 1024) { Ok(data) => { Some(data) }, Err(_) => { None } }
+}
+
+fn batch(reuse: bool, probe: bool, observed: bool, controls: bool, generate: bool)
+    -> Option<Vec<u8>> uses alloc, fs
+{
+    let mut totals = Totals { allocated: 0, reused: 0, equal: 0, larger: 0, smaller: 0 };
+    let mut inputs = writer();
+    let mut exercised = false;
+    let width = if reuse { 8usize } else { 5usize };
+    for i in 0usize..5usize {
+        let a = first(i)?;
+        for j in 0usize..width {
+            let b = second(j, a.live)?;
+            let want = requests(&a, &b)?;
+            if generate { put(&mut inputs, &want); }
+            else {
+                let id = i * width + j;
+                let cmd = file(id, b".cmd")?;
+                if !equal(&cmd, &want) { return None; }
+                let mut expected = writer();
+                reply(&mut expected, &a);
+                reply(&mut expected, &b);
+                let stdout = file(id, b".out")?;
+                let replies = finish(expected)?;
+                if !equal(&stdout, &replies) { return None; }
+                let data = file(id, b".err")?;
+                let log = if observed { file(id, b".log")? } else { copy(b"")? };
+                let pair = match validate(&a, &b, &data, &log, reuse, probe, observed) {
+                    Ok(p) => { p },
+                    Err(_) => { return None; },
+                };
+                accumulate(&mut totals, &pair, &a, &b, reuse)?;
+                if controls && i == 3 && j == 7 {
+                    negatives(&a, &b, &data, &log)?;
+                    exercised = true;
+                }
+            }
+        }
+    }
+    if generate { return finish(inputs); }
+    if exercised != controls { return None; }
+    report(&totals, reuse)
+}
+
+fn source(original: &[u8], probe: &[u8], undo: bool) -> Option<Vec<u8>> uses alloc {
+    let site = b"        record_inputs(key.f0, insert, value);\n";
+    if probe.len() == 0 { return None; }
+    let mut buf = writer();
+    put(&mut buf, &probe);
+    put(&mut buf, &site);
+    let installed = finish(buf)?;
+    if undo { return replace_unique(&original, &installed, &site); }
+    if find(&original, &probe, 0) < original.len() { return None; }
+    replace_unique(&original, &site, &installed)
+}
+
+fn arg(i: usize, s: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(i, &mut buf);
+    n > 0 && n <= 32 && equal(&buf[0..n as usize], &s)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let undo = arg(1, b"erase");
+    if arg(1, b"install") || undo {
+        let text = read_argument(2, 1024 * 1024)?;
+        let probe = read_argument(3, 64 * 1024)?;
+        return source(&text, &probe, undo);
+    }
+    let generate = arg(1, b"commands");
+    let controls = arg(1, b"controls");
+    if !generate && !controls && !arg(1, b"check") { return None; }
+    let probe = arg(2, b"probe");
+    let reuse = probe || arg(2, b"reuse");
+    let observed = arg(3, b"observed");
+    if !reuse && !arg(2, b"system") { return None; }
+    if !generate && !observed && !arg(3, b"plain") { return None; }
+    if controls && (!probe || !observed) { return None; }
+    batch(reuse, probe, observed, controls, generate)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid two-row capture, registration or control\n"); 1 },
+    }
+}

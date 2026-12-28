@@ -85,6 +85,12 @@ refuse() {
 for compiler do
     cp "$work/original" "$work/input"
     run 0 original
+    change 's/return Ok(n);/return Ok((n + 0),);/;s/Err(-45i64)/Err(-45i64,)/;s/return Ok(());/return Ok((),);/'
+    run 0 trailing-comma
+    refuse 's/return Ok(n);/return Ok(n, n);/'
+    refuse 's/return Ok(n);/return Ok(n,,);/'
+    refuse 's/return Ok(n);/return Ok(,);/'
+    refuse 's/Err(-45i64)/Err(-45i64, 0)/'
     for mutation in 's/return Ok(n);/return Ok(n + 1);/' \
         's/return Err(Failure::Empty);/return Err(Failure::TooLarge);/' \
         's/code == -45i64, Ok/code == -46i64, Ok/' \
@@ -116,4 +122,4 @@ for compiler do
     refuse 's/let v = convert(n)?;/let v: u8 = convert(n)?;/'
     refuse 's/let v = convert(n)?;/let v: usize = convert(n);/'
 done
-echo 'Result propagation, signed errors, five runtime faults and 22 refusals passed.'
+echo 'Result propagation, signed errors, five runtime faults and 26 refusals passed.'

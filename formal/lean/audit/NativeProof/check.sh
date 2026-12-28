@@ -14,9 +14,14 @@ if [[ -z ${OBSERVER_AUDIT:-} ]]; then
     OBSERVER_AUDIT="$tmp/observer/target/debug/observer_audit"
 fi
 export OBSERVER_AUDIT
+if [[ -z ${OBSERVER_LOGS:-} ]]; then
+    build_audit transport
+    OBSERVER_LOGS="$tmp/transport/target/debug/observer_logs"
+fi
+export OBSERVER_LOGS
 bash audit/NativeProof/check_group.sh <<'SOURCES'
-python3 -B audit/NativeProof/evidence_decoder.py
-python3 -B audit/NativeProof/evidence_wire.py --controls
+bash audit/NativeProof/evidence_decoder.sh
+bash audit/NativeProof/evidence_wire.sh --controls
 python3 -B audit/NativeProof/selector_dispatch.py
 bash audit/NativeProof/lowering.sh context_implications
 bash audit/NativeProof/direct_constructor_refusal.sh
@@ -39,16 +44,16 @@ bash audit/NativeProof/lowering.sh direct_equality
 bash audit/NativeProof/lowering.sh structural_intern
 python3 -B audit/NativeProof/ground_source.py --mutations
 python3 -B audit/NativeProof/raw_ground.py --cases
-python3 -B audit/NativeProof/recursive_descent.py
-python3 -B audit/NativeProof/countdown_projection.py
-python3 -B audit/NativeProof/countdown_emitted.py
+bash audit/NativeProof/lowering.sh recursive_descent
+bash audit/NativeProof/lowering.sh countdown_projection
+bash audit/NativeProof/lowering.sh countdown_emitted
 bash audit/NativeProof/lowering.sh countdown_measure
 bash audit/NativeProof/lowering.sh context_rules
 bash audit/NativeProof/lowering.sh binder_scope
 bash audit/NativeProof/lowering.sh goal_inventory
-python3 -B audit/NativeProof/assumption_ledger.py
-python3 -B audit/NativeProof/source_assumptions.py
-python3 -B audit/NativeProof/carrier_defaults.py
+bash audit/NativeProof/lowering.sh assumption_ledger
+bash audit/NativeProof/lowering.sh source_assumptions
+bash audit/NativeProof/lowering.sh carrier_defaults
 bash audit/NativeProof/lowering.sh descent_goal
 bash audit/NativeProof/lowering.sh runtime_measure
 bash audit/NativeProof/lowering.sh guarded_sum
@@ -118,18 +123,18 @@ bash audit/NativeProof/observer.sh boolean_traversal --mutations
 bash audit/NativeProof/observer.sh direct_let --mutations
 bash audit/NativeProof/lowering.sh scoped_render --mutations
 bash audit/NativeProof/lowering.sh storage_columns --mutations
-python3 -B audit/NativeProof/recursive_descent.py --mutations
-python3 -B audit/NativeProof/countdown_projection.py --mutations --compiled
-python3 -B audit/NativeProof/countdown_emitted.py --mutations --compiled
-lake env python3 -B audit/NativeProof/countdown_guard_keys.py
-lake env python3 -B audit/NativeProof/countdown_occurrences.py
+bash audit/NativeProof/lowering.sh recursive_descent --mutations
+bash audit/NativeProof/lowering.sh countdown_projection --mutations --compiled
+bash audit/NativeProof/lowering.sh countdown_emitted --mutations --compiled
+lake env bash audit/NativeProof/lowering.sh countdown_guard_keys
+lake env bash audit/NativeProof/lowering.sh countdown_occurrences
 bash audit/NativeProof/lowering.sh countdown_measure --mutations
 bash audit/NativeProof/lowering.sh context_rules --mutations
 bash audit/NativeProof/lowering.sh binder_scope --mutations
 bash audit/NativeProof/lowering.sh goal_inventory --mutations
-python3 -B audit/NativeProof/assumption_ledger.py --mutations --compiled
-python3 -B audit/NativeProof/source_assumptions.py --mutations
-python3 -B audit/NativeProof/carrier_defaults.py --mutations --declarations
+bash audit/NativeProof/lowering.sh assumption_ledger --mutations --compiled
+bash audit/NativeProof/lowering.sh source_assumptions --mutations
+bash audit/NativeProof/lowering.sh carrier_defaults --mutations --declarations
 python3 -B audit/NativeProof/ground_source.py --big-proofs
 bash audit/NativeProof/lowering.sh descent_goal --mutations
 bash audit/NativeProof/lowering.sh runtime_measure --mutations
@@ -149,19 +154,19 @@ python3 -B audit/NativeProof/pointwise_publication.py --mutations
 bash audit/NativeProof/lowering.sh radix_rules --mutations
 bash audit/NativeProof/lowering.sh radix_binders --mutations
 bash audit/NativeProof/lowering.sh radix_codec_rules --mutations
-python3 -B audit/NativeProof/evidence_decoder.py --wire
+bash audit/NativeProof/evidence_decoder.sh --wire
 lake env python3 -B audit/NativeProof/selector_dispatch.py --mutations
 bash audit/NativeProof/lowering.sh context_implications --mutations
 bash audit/NativeProof/direct_constructor_refusal.sh --mutations
 lake env python3 -B audit/NativeProof/recursive_schemas.py --mutations
-python3 -B audit/NativeProof/evidence_read.py
+bash audit/NativeProof/evidence_read.sh
 bash audit/NativeProof/canonical_strings.sh --mutations
-python3 -B audit/NativeProof/serde_certificate.py --mutations
+bash audit/NativeProof/serde_certificate.sh --mutations
 python3 -B audit/NativeProof/direct_closure.py --controls
 python3 -B audit/NativeProof/statement_syntax.py --controls
-python3 -B audit/NativeProof/statement_carriers.py --mutations
+bash audit/NativeProof/lowering.sh statement_carriers --mutations
 python3 -B audit/NativeProof/statement_operand_text.py --mutations
-python3 -B audit/NativeProof/statement_frame.py --mutations
+bash audit/NativeProof/lowering.sh statement_frame --mutations
 bash audit/NativeProof/lowering.sh goal_connectives --mutations
 bash audit/NativeProof/lowering.sh well_formed_types --mutations
 MUTATIONS

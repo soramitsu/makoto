@@ -2,22 +2,28 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
+import approval
 import core_link
 import pe
 import provenance
 import receipt
-import symbolic
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.append(str(HERE.parent))
+from core_binding import encoded, run_checker
+
 ROOT = HERE.parents[2]
 FIXTURES = {"pair": 20, "octet": 11, "workspace": 80, "transfer": 28, "search": 53, "divrem": 42,
             "mask": 11, "codec": 52, "fill": 54, "ledger": 77}
@@ -30,16 +36,34 @@ set_option maxRecDepth 100000
 set_option maxHeartbeats 80000000
 """
 BLOCK_SIZE = 8
+PAIR_COUNT = 1 + 256 + 256 * 256
 PAIR_INPUTS = ("", "00", "ff", "0000", "ff00", "00ff", "ffff", "1122", "807f", "112233")
 READ_ERROR = b"read_byte: stdin read failed\n"
 ALLOC_ERROR = b"scratch_bytes allocation failed\n"
 
 
+def entry_source(mode, **fields):
+    templates = {"proof": "PairSuffix", "outputs": "OutputCases", "stream": "Stream", "reader": "ReaderInput"}
+    inputs = [encoded(dict(mode=mode, prelude=PRELUDE, **fields))]
+    if mode in templates:
+        inputs.append((HERE / "entry_sources" / (templates[mode] + ".lean.in")).read_bytes())
+    return run_checker("windows/entry_sources", [], inputs).decode()
+
+
 def program(arch, binary, name="program"):
-    # The theorem starts with the entire file. Lean parses it and decodes
-    # instructions at reached PCs. No Python-supplied instruction boundaries.
-    arm = str(arch == "aarch64").lower()
-    return f"def {name} := loadPE {arm} {len(binary)} 0x{binary[::-1].hex()}\n"
+    # Lean starts at loadPE with the complete file, including trailing zeros.
+    return entry_source("program", arch=arch, image=binary.hex(), name=name)
+
+
+def loaded_image(image):
+    # Preserve pointer insertion order, as in the Lean loader's slot list.
+    return dict(entry=image.entry, code=image.code[0], pointers=list(image.pointers.items()),
+                data=[[va, data.hex()] for va, data in image.data])
+
+
+def parsed_image(arch, image):
+    proposal = dict(loaded_image(image), arch=arch, bytes=image.code[1].hex())
+    return run_checker("windows/pe_cases", [], [encoded(proposal)]).decode()
 
 
 def observation(output, status, error=b"", live=()):
@@ -47,64 +71,20 @@ def observation(output, status, error=b"", live=()):
 
 
 def pair_examples():
-    for value in PAIR_INPUTS:
-        data = bytes.fromhex(value)
-        first = data[0] if data else 23
-        second = data[1] if len(data) > 1 else 7
-        events = [f".byte {b}" for b in data] + [".eof"] * max(0, 2 - len(data))
-        yield data, (first - second) % 256, f"input := [{', '.join(events)}]"
+    for data, status, config in json.loads(entry_source("samples", pairs=PAIR_INPUTS)):
+        yield bytes.fromhex(data), status, config
 
 
+@lru_cache(maxsize=128)
 def cases(name, output, status):
-    if name == "pair":
-        for data, result, inputs in pair_examples():
-            yield f"pair_{data.hex()}" if data else "entry", inputs, observation(b"", result)
-        yield "second_read_error", "input := [.byte 12, .error 5]", observation(b"", 1, READ_ERROR)
-        yield "second_pipe_eof", "input := [.byte 0, .error 109]", observation(b"", 249)
-        yield "second_allocation_error", "input := [.eof, .eof], failAllocationAt := some 1", observation(
-            b"", 1, ALLOC_ERROR, [4])
-        return
-    yield "entry", "input := [.eof]" if name == "octet" else "", observation(output, status)
-    if name == "octet":
-        for code in (38, 109):
-            yield f"eof_{code}", f"input := [.error {code}]", observation(output, status)
-        yield "read_error", "input := [.error 5]", observation(b"", 1, READ_ERROR)
-    elif name == "workspace":
-        yield "allocation_error", "allocationFails := true", observation(b"", 1, ALLOC_ERROR)
-    elif name == "mask":
-        yield "short_writes", "writeLimit := 1", observation(output, status)
-        yield "no_progress", "writeLimit := 0", observation(b"", status)
-        for limit in (0, 1):
-            yield f"write_error_{limit}", f"failAfter := some {limit}", observation(output[:limit], status)
-        yield "varying_writes", "writes := [.limit 2, .limit 1, .limit 1]", observation(output, status)
-        # The failed first line leaves a prefix. The second line still succeeds.
-        _, newline, second = output.partition(b"\n")
-        if not newline or not second:
-            raise ValueError("mask no longer has two lines")
-        yield "transient_error", "writes := [.limit 1, .failure]", observation(output[:1] + second, status)
+    # Multiple archives can use the same scenario set. Cache immutable rows.
+    raw = entry_source("cases", name=name, output=output.hex(), status=status, pairs=PAIR_INPUTS,
+                       read=READ_ERROR.hex(), alloc=ALLOC_ERROR.hex())
+    return tuple(map(tuple, json.loads(raw)))
 
 
 def proof(arch, binary, scenarios, name):
-    code = "import PE\nimport Entries\n" + PRELUDE + program(arch, binary)
-    for title, config, goal in scenarios:
-        code += f"""
-#eval steps program {{ {config} }}
-theorem {title} : Checks program {{ {config} }} {goal} := by
-  apply checks_of_observe
-  decide +kernel
-#print axioms {title}
-"""
-    if name == "pair":
-        code += """
-#guard (observe program {input := [.byte 0]}).isNone
-#guard (observe program {input := [.eof, .eof], failAllocationAt := some 1}).any
-  (fun o => o.live == [4])
-theorem pair_suffix (tail : List Input) :
-    Checks program {input := [.byte 17, .byte 34] ++ tail} ⟨[], 239, [], []⟩ :=
-  pair_1122.append tail
-#print axioms pair_suffix
-"""
-    return code
+    return entry_source("proof", arch=arch, image=binary.hex(), scenarios=scenarios, name=name)
 
 
 def entry_proof(arch, binary, name, output, status, mutations):
@@ -113,7 +93,7 @@ def entry_proof(arch, binary, name, output, status, mutations):
     scenarios = list(cases(name, output, status))
     code = proof(arch, binary, scenarios, name)
     if name in ("pair", "octet"):
-        code = "import Lean\n" + code + symbolic.parsed(arch, image)
+        code = "import Lean\n" + code + parsed_image(arch, image)
     if mutations and name == "transfer":
         code += controls(arch, binary, output, status)
     return scenarios, code
@@ -188,32 +168,11 @@ def check_entries(log, scenarios):
 
 
 def byte_block(start):
-    return "import Octet\n" + PRELUDE + f"""
-theorem bytes_{start} : Covers program {start} {BLOCK_SIZE} := by
-  apply covers_block
-  decide +kernel
-#print axioms bytes_{start}
-"""
+    return entry_source("block", start=start, size=BLOCK_SIZE)
 
 
 def stream_proof():
-    starts = range(0, 256, BLOCK_SIZE)
-    terms = [f"bytes_{start}" for start in starts]
-    while len(terms) > 1:
-        terms = [f"(Windows.join {a} {b})" for a, b in zip(terms[::2], terms[1::2], strict=True)]
-    return "".join(f"import Bytes{i}\n" for i in starts) + PRELUDE + f"""
-theorem octet_byte (x : Nat) :
-    Checks program {{ input := [.byte (x % 256)] }} (nextByte (x % 256)) := by
-  have cover : Covers program 0 256 := {terms[0]}
-  exact cover _ (Nat.zero_le _) (Nat.mod_lt _ (by decide))
-
-theorem stream_entry (input : List (Fin 256)) :
-    Checks program (fromStream input) (expectedStream input) := by
-  refine all_streams entry ?_ input
-  intro b h
-  simpa only [Nat.mod_eq_of_lt h] using octet_byte b
-#print axioms stream_entry
-"""
+    return entry_source("stream", size=BLOCK_SIZE)
 
 
 def all_inputs(directory, jobs):
@@ -305,21 +264,10 @@ def controls(arch, binary, output, status):
 
 
 def output_controls(arch, inputs, entries):
-    # Supplement the kernel proofs for mask with executable regressions for
-    # every possible output prefix and uniform chunk cap in all seven writers.
-    code = "import PE\nimport Entries\n" + PRELUDE + """
-def outputCases (file : Option Image) (out : List Nat) : Bool :=
-  observe file {writeLimit := 0} == some ⟨[], 0, [], []⟩ &&
-  (List.range out.length).all fun i =>
-    observe file {writeLimit := i + 1} == some ⟨out, 0, [], []⟩ &&
-    observe file {failAfter := some i} == some ⟨out.take i, 0, [], []⟩
-"""
-    for name in FIXTURES:
-        output = bytes.fromhex(entries[name]["stdout_hex"])
-        if output:
-            code += program(arch, inputs[name], f"image_{name}")
-            code += f"#guard outputCases image_{name} {list(output)}\n"
-    return code
+    # Cover every output prefix and uniform chunk cap in all seven writers.
+    rows = [(name, inputs[name].hex(), entries[name]["stdout_hex"])
+            for name in FIXTURES if entries[name]["stdout_hex"]]
+    return entry_source("outputs", arch=arch, outputs=rows)
 
 
 def reference(kamotsu, name, core):
@@ -402,7 +350,175 @@ def audit(args, directory, inputs):
                 source_sha256=sources)
 
 
+def compile_sweep(directory, source):
+    # Compile only local sources and the literal PE bytes. Never import code
+    # from a downloaded proof bundle or execute the Windows binary here.
+    prepare_toolchain(directory)
+    modules = (*MODEL, "PairSweep")
+    for module in modules:
+        shutil.copyfile(HERE / f"{module}.lean", directory / f"{module}.lean")
+    write_module(directory, "Main", source)
+    env = dict(os.environ, LEAN_PATH=str(directory))
+    sources = []
+    for name in (*modules, "Main"):
+        sources.append(f"{name}.c")
+        subprocess.run(["lean", "-c", f"{name}.c", "-o", f"{name}.olean", f"{name}.lean"],
+                       cwd=directory, env=env, check=True)
+    return compile_c_tool(directory, env, sources, "sweep")
+
+
+def pair_ranges(jobs):
+    bounds = run_checker("windows/pair_checks", [], [b"ranges", str(jobs).encode()])
+    return map(tuple, json.loads(bounds))
+
+
+def compare_statuses(reference, actual):
+    digest = run_checker("windows/pair_checks", [], [b"compare", reference, actual])
+    return digest.decode("ascii")
+
+
+def pair_sweep(argv):
+    """Exercise the compiled Lean model on every input of length zero, one or two."""
+    parser = argparse.ArgumentParser(prog="refine.py pair-sweep", description=pair_sweep.__doc__)
+    parser.add_argument("arch", choices=pe.MACHINES)
+    parser.add_argument("binary", type=Path, help="pair.exe from the Windows gate")
+    parser.add_argument("--report", type=Path, help="require the artifact digest in this refinement report")
+    parser.add_argument("--core-runner", type=Path, help="check all ten entries with the local windows_pair_audit")
+    parser.add_argument("--statuses", type=Path, help="new file for exit statuses agreed by both evaluators")
+    parser.add_argument("--jobs", type=int, default=2)
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.core_runner and not args.report:
+        parser.error("--core-runner requires --report")
+    if args.statuses and not args.core_runner:
+        parser.error("--statuses requires --core-runner")
+    binary = args.binary.read_bytes()
+    pe.parse(binary, args.arch)
+    generated = run_checker("windows/pair_checks", [], [args.arch.encode(), binary, PRELUDE.encode()])
+    artifact, source = generated.decode().split("\n", 1)
+    reference = None
+    if args.report is not None:
+        report = json.loads(args.report.read_bytes())
+        if report["architecture"] != args.arch or report["entries"]["pair"]["artifact"] != artifact:
+            raise ValueError("pair executable differs from the refinement report")
+        check_model(report)
+        if args.core_runner:
+            reference = subprocess.check_output([args.core_runner.resolve(), "--suite", args.report.resolve()],
+                                                env=dict(os.environ, PATH="", KAMOTSU_EVIDENCE_CACHE="off"))
+    with tempfile.TemporaryDirectory(prefix="windows-pair-") as tmp:
+        tool = compile_sweep(Path(tmp), source)
+
+        def run(bounds):
+            data = subprocess.check_output([tool, *map(str, bounds)])
+            if len(data) != bounds[1] - bounds[0]:
+                raise ValueError(f"wrong number of exit statuses for {bounds}")
+            return data
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+            statuses = b"".join(workers.map(run, pair_ranges(args.jobs)))
+    if reference is not None:
+        digest = compare_statuses(reference, statuses)
+        if args.statuses:
+            with args.statuses.open("xb") as output:
+                output.write(statuses)
+        print(f"{args.arch} pair Core and PE statuses agree, SHA-256 {digest}")
+    print(f"{args.arch} pair {artifact} passed {PAIR_COUNT} compiled-model cases")
+
+
+def contract_entries(args):
+    check_producer(args, args.inputs, args.arch)
+    entries = {}
+    builds = set()
+    for name, count in FIXTURES.items():
+        image = (args.inputs / f"{name}.exe").read_bytes()
+        raw = (args.inputs / f"{name}.ofuda").read_bytes()
+        verdict = approval.parse((args.inputs / f"{name}.json").read_bytes())
+        core, build = receipt.bind(name, count, args.arch, image, raw, verdict)
+        entries[name] = dict(core=core)
+        builds.add(build)
+    if len(builds) != 1:
+        raise ValueError("mixed Windows toolchains")
+    return entries
+
+
+def reject_contract(directory, label, code, expected):
+    # Require the kernel to reject this particular equality. A bad import,
+    # timeout, parser error or an ineffective mutation is a failed control.
+    result = subprocess.run(["lean", "-s", "131072", "-j", "2", "--stdin"], input=code,
+                            cwd=directory, env=dict(os.environ, LEAN_PATH=str(directory)),
+                            capture_output=True, encoding="utf-8", timeout=300)
+    if (result.returncode != 1 or result.stderr or result.stdout.count("error:") != 1
+            or "error: (kernel) declaration type mismatch" not in result.stdout
+            or expected not in result.stdout):
+        raise ValueError(f"failed {label} control: {result.stdout[:800]} {result.stderr[:300]}")
+    print(f"rejected {label}", flush=True)
+
+
+def contract_controls(directory, proofs, entries, *, writers):
+    # Construct from the archived bytes, after checking each Core digest.
+    names = ("mask", "transfer") if writers else ("octet", "pair")
+    request = dict(mode="mutations", writers=writers)
+    if not writers:
+        request["files"] = core_link.file_rows(receipt.specifications("octet"))
+    inputs = [encoded(request), *(core_link.read_core(proofs, entries, name) for name in names)]
+    rows = json.loads(run_checker("windows/core_sources", [], inputs))
+    expected = ("projectCore",) * 2 if writers else ("read files", "projectCore", "projectCore")
+    for (label, equality, code), required in zip(rows, expected, strict=True):
+        if equality != required:
+            raise ValueError(f"wrong contract control for {label}")
+        reject_contract(directory, label, code, required)
+
+
+def replay_contracts(directory, proofs, entries, *, mutations=False):
+    prepare_toolchain(directory)
+    # Never run Lean code or load object files supplied by the archive.
+    generated = {"CorePrograms": core_link.programs(proofs, entries),
+                 "WriterPrograms": core_link.programs(proofs, entries, writers=True)}
+    checked = {"Lean", "Std"}
+
+    def prepare(module):
+        if module in checked:
+            return
+        code = generated.get(module) or module_path(module).read_text(encoding="utf-8")
+        for dependency in re.findall(r"^import (\w+)$", code, re.MULTILINE):
+            prepare(dependency)
+        if compile_module(directory, module, code):
+            raise ValueError(f"unexpected proof output from {module}")
+        checked.add(module)
+
+    for writers in (False, True):
+        prepare("WriterCorrect" if writers else "SourceCorrect")
+        for name in core_link.theorems(writers):
+            raw = core_link.read_core(proofs, entries, name)
+            proof = core_link.contract_proof(name, raw)
+            log = compile_module(directory, name.capitalize() + "Public", proof)
+            if log != [axioms(name + "_contract_checked")]:
+                raise ValueError(f"unexpected contract proof dependencies for {name}")
+            print(f"{name} public contracts checked", flush=True)
+        if mutations:
+            contract_controls(directory, proofs, entries, writers=writers)
+
+
+def contracts(argv):
+    parser = argparse.ArgumentParser(description="Replay public function proofs from the released Windows Core.")
+    parser.add_argument("arch", choices=("x86_64", "aarch64"))
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--proofs", type=Path, required=True, help="refinement archive containing core/")
+    parser.add_argument("--mutations", action="store_true", help="also check rejection of changed contracts")
+    provenance.add_arguments(parser)
+    args = parser.parse_args(argv)
+    provenance.check_arguments(parser, args)
+    entries = contract_entries(args)
+    with tempfile.TemporaryDirectory(prefix="windows-contracts-") as tmp:
+        replay_contracts(Path(tmp), args.proofs, entries, mutations=args.mutations)
+
+
 def main():
+    if sys.argv[1:2] == ["contracts"]:
+        return contracts(sys.argv[2:])
+    if sys.argv[1:2] == ["pair-sweep"]:
+        return pair_sweep(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=pe.MACHINES)
     parser.add_argument("--inputs", type=Path, required=True, help="Windows gate --proof-inputs directory")

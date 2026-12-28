@@ -52,7 +52,7 @@ interpreting a sub-percent difference.
 | Chained first | 52–68 | 0.84363–1.00190 | 1/4 |
 | Chained repeat | 58–64 | 0.88298–1.00339 | 1/4 |
 
-The [consistency check](../../../../formal/native/reconciliation/consistency.py)
+The [consistency check](../../../../formal/native/reconciliation/study_reports/README.md)
 replays raw measurements and checks the full executable identities.
 It rejects reused blocks across studies, including any of the five
 disjoint 120-pair windows within a 600-pair block. The 600-pair
@@ -61,7 +61,8 @@ causes exit code 2 after writing the per-block results.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OB formal/native/reconciliation/consistency.py \
+export KAMOTSU="$(command -v kamotsu)"
+python3.12 -OB formal/native/reconciliation/qualify_collected.py --consistency \
   --evidence target/services-02 --output "$work/comparisons"
 ```
 

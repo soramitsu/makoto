@@ -33,7 +33,8 @@ tracks a difference between the branch registers at the two Sail pins.
 
 ## Reproduce
 
-Use the pinned Lean 4.30.0 installation and Python 3.12. Set `bundle` to
+Use the pinned Lean 4.30.0 installation, Python 3.12 and Kamotsu built
+from this checkout. Set `KAMOTSU` if it is outside `PATH`. Set `bundle` to
 the unpacked evidence directory and `LEAN_BIN` to the directory containing
 `lean` and `leanchecker`. From the repository root run
 
@@ -76,6 +77,68 @@ cmp "$work/effects.json" "$bundle/effects.json"
 cmp "$work/observations.json" "$bundle/arm64/observations.json"
 ```
 
+## Local decoder checks
+
+Run `sh formal/native/reconciliation/decode_programs/test.sh` with
+`jq`, `shasum` and Kamotsu built from this checkout. The
+[decoder exporter](decode_programs/src/main.mkt) takes grouped masks in
+declaration order. Its `select` mode extracts fields from the first match.
+The host passes each complete Sail and C parse tree to the
+[path reader](decode_programs/src/paths.mkt). The `paths` mode follows
+each language’s own control flow, checks the two execution requests,
+and returns both sets of conditions, terms and evaluated outputs for
+`collect`. The exporter retains each distinct condition and path in order,
+requires every requested decoder and execution target, and checks each
+observed input for exactly one matching path on each side. It instantiates
+every matching output before emitting the request table. The `render` mode
+generates blocks of eight definitions in numeric tag order. Only typed terms
+over positional fields and natural literals enter the Lean output.
+
+The [production target order](decode_programs/targets.json) is the list
+called `decode_export.ROUTINES` in the archived `BodyPlan` comment, expanded
+to full function names. The fixture assigns a single local target for four
+conditional branches. It checks both signs, repeated guards, overlapping
+masks, nine unsorted definitions and all arithmetic operators. The
+[enumeration order](decode_programs/enums.json) preserves the 29 private
+codes described in `BodyPlan`. The path fixtures include two primitives
+tested in isolation for a separate no-fold model. Production enables
+them only after the [no-fold checks](nofold_helpers.py) authenticate
+the model and verify the helper bodies and runtime. The local test rejects
+35 exporter edits, 12 mutation schedule edits and 19 path edits.
+
+During the port, 600 synthetic words selected 155 decoder pairs in the
+pinned Sail and generated C and reached all 35 target names. The 270 Sail
+and 289 C formulas, requests and 21 Lean modules matched the original
+export byte for byte. Lean 4.30 evaluated both projections for each word.
+A separate comparison of six positional inputs per decoder matched
+584 successes and 346 refusals. The no-fold archive was unavailable
+for this comparison. These tests run independently of the 971-site retail
+trajectory. Reproduce the retail checks with the authenticated inputs above.
+
+## Local term checks
+
+Run `sh formal/native/reconciliation/effect_terms/test.sh` with
+`jq`, `shasum` and Kamotsu built from this checkout. The fixtures use
+37 synthetic requests against all 35 source and generated routine pairs.
+They cover 50 paths, all 33 helper names and 13 expression patterns.
+The test compares the original reader's observations and all nine
+generated Lean modules byte for byte. It also checks a high-bit product,
+separate slots for repeated equal lanes and 27 malformed inputs.
+The [lane fixture](effect_terms/lanes.json) uses independent vector
+seeds to check abstraction. Only the high-bit example is rendered as an
+equality in that fixture.
+
+The [host](decode_bodies.py) records the original Z3 expression DAG for
+both executions of a path. Each node carries its sort identity, bit width,
+operation, declaration identity, data and ordered child indices. The
+identities are local to a single observation. The native `observe` mode
+compares guards, argument sorts, event order, literal values and both
+successors of each decision. Shared terms become inputs before rewriting.
+The `modules` mode checks operator declarations, emits the argument proofs
+and reuses identical subtrees within each routine's table. Full production
+also checks the event inventory against the solver run and requires all
+1,469 differences and 15 patterns.
+
 ## What the readers actually compare
 
 The input words come from the authenticated trajectory. The
@@ -86,13 +149,13 @@ the selected handler. No reached word uses a reserved-group clause
 or a clause with an unmodeled guard.
 
 1. [Separate grammars](decode_syntax.py) parse complete definitions.
-   [Normal path extraction](decode_paths.py) follows Sail branches and
+   [Normal path extraction](decode_programs/src/paths.mkt) follows Sail branches and
    matches or generated C tests, labels and jumps. It records the
    conditions and the arithmetic on the original fields. It rejects
    backward decoder jumps, missing assignments, unknown operations and
    unexpected return values. The register extension and shift tags in
    this representation identify UXTX and LSL by private codes.
-2. For 62 pairs of reached decoders the [exporter](decode_export.py)
+2. For 62 pairs of reached decoders the [exporter](decode_programs/src/main.mkt)
    obtained 76 Sail and 79 C guarded expressions. Each input matches
    exactly one per side and reproduces its complete live request.
    The two unused FMOV arguments are excluded only for the reached
@@ -119,7 +182,7 @@ or a clause with an unmodeled guard.
    position. Initial undefined vector values are independent. An
    unmatched event or a solver result other than equality or a proved
    unsatisfiable difference fails the audit.
-5. The [term exporter](effect_terms.py) compares guards after the
+5. The [term exporter](effect_terms/src/main.mkt) compares guards after the
    execution reader simplifies them. It records each difference between
    corresponding argument expressions before solver simplification. It found 1,469
    occurrences of 15 bit-vector identities. Lean checks the raw
@@ -153,7 +216,12 @@ For example, changing the selector `zgaz33220` to `bool` would turn case
 The controls reject a type substitution at each declaration. This check
 is specific to the pinned body.
 
-The [22 other mutations](decode_controls.py) alter actual definitions.
+The [22 other mutations](decode_programs/edits.json) alter actual definitions.
+The native `controls` mode selects the first observed request satisfying
+each operand predicate, edits only the first matching source occurrence,
+and supplies the pair and its input to the original independent readers.
+The local test checks this selection on repeated patterns and refuses
+incomplete schedules, missing requests and ineffective edits.
 They include stale tuple reads, swapped bit masks, an omitted rounding
 assignment, altered signed offsets, wrong flag registers, a shift by
 64, changed branch destinations, carry inputs and SIMD predicates.

@@ -1,30 +1,23 @@
 """Check refusal of changed store and library inventories, proofs and raw statements."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-import arena_audit
-import byte_copy
-import demo_table
-import get_allocation
-import payload_audit
-import retry_execution
-import search_read
-import table_c
-import table_cases
-import table_descriptors
-import table_updates
-import text_contracts as text
-import wide_reserve
-from collection_lemmas import lemma_goals, lemma_proofs
-from kvstore_decrease import HERE, MAP, ROOT, observe, remaining_store
-from linked_goals import family_proofs, lean_environment, observer, prove_models, prove_module
+import arena_capture
+import local_c_direct
+import local_stream
+from linked_goals import (
+    family_proofs, lean_environment, native_tool, observer, project_demo, project_table, prove_models,
+    prove_module, reserve_check,
+)
 from linked_library_coverage import (
-    COLLECTION_DEFS, HELPER_PARTS, OPERATION_PARTS, collection_operations, helper_goals,
-    inventory as load_inventory, remaining,
+    COLLECTION_DEFS, HELPER_PARTS, HERE, MAP, OPERATION_PARTS, ROOT, collection_operations, helper_goals,
+    lemma_goals, lemma_proofs,
+    inventory as load_inventory, remaining, store_checks, text_checks,
 )
 
 
@@ -46,13 +39,14 @@ def reject(check, path, before, after, reason):
 
 def text_controls(work, exe):
     directory = work / "text"
-    text.observe(exe, directory, "makoto_text", ["std/text"])
+    directory.mkdir()
+    subprocess.run([exe, directory, "makoto_text", *sorted((ROOT / "std/text/src").glob("*.mkt"))],
+                   check=True)
     for path in HERE.glob("Text*.lean.inc"):
         shutil.copyfile(path, directory / path.name)
 
     def check():
-        _, goals = text.string_goals(directory, "makoto_text")
-        return text.proofs(goals, directory)
+        return text_checks(directory, "makoto_text", directory)
 
     original = check()
     inventory = directory / "inventory.tsv"
@@ -206,24 +200,86 @@ def scope_controls(work):
         raise ValueError("counted the same collection site twice")
 
 
+def prove_arena(work, env, sanitize):
+    """Submit the portable models first, then the live evidence in disposable Lean directories."""
+    heaps = arena_capture.audit(work, sanitize, export=True)
+    tools = os.environ.copy()
+    for tool in ("capture_proofs", "transfer_proofs"):
+        if not tools.get(tool.upper()):
+            tools[tool.upper()] = str(native_tool(tool))
+    for mode, size in (("sources", 399), ("arena", 1), ("plain", 2), ("transfer", 47)):
+        with tempfile.TemporaryDirectory(prefix="arena-lean-") as tmp:
+            directory = Path(tmp)
+            if mode == "sources":
+                arena_capture.stage_models(work, directory)
+            elif mode == "arena":
+                local_c_direct.check(work, env)
+                (directory / "arena.json").write_bytes(local_stream.compact(heaps))
+            else:
+                arena_capture.project_proofs(work, sanitize, directory, mode == "plain")
+            names = subprocess.check_output(["bash", HERE / "capture_proofs.sh", "--" + mode],
+                                            cwd=directory, env=tools, text=True).splitlines()
+            if len(names) != size or len(set(names)) != size:
+                raise ValueError("incomplete observer proof list")
+            target, local = work, env
+            if mode != "sources":
+                path = os.pathsep.join([tmp, str(work), env["LEAN_PATH"]])
+                target, local = directory, dict(env, LEAN_PATH=path)
+            for name in names:
+                body = (directory / (name + ".evidence")).read_text(encoding="utf-8")
+                prove_module(target, name, "", body, local)
+                if mode == "sources":
+                    print(f"{name} passed Lean and leanchecker.", flush=True)
+            if mode != "sources":
+                build = "ASan and UBSan" if sanitize else "ordinary C"
+                summary = (HERE / "capture_proofs" / (mode + ".txt")).read_text(encoding="utf-8")
+                print(summary.replace("@build@", build), end="", flush=True)
+
+
 def table_controls(work, release, sanitize):
     env = lean_environment(work)
     prove_models(work, env, "ByteReserve", "ByteCopy", "WideReserve")
     print("Checked byte extension after a successful reservation in Lean and leanchecker.", flush=True)
-    get_allocation.check(work, env)
+    get = project_table(work, "--module", "GetAllocation")
+    prove_module(work, "GetAllocation", "", get, env)
+    print("Checked get, both measured copies, selected bytes and reservation traces. "
+          "Rejected eight dataflow changes and distinguished two inverted guards and a false miss.", flush=True)
     prove_module(work, "ReadReserve", "", (HERE / "ReadReserve.lean.inc").read_text(encoding="utf-8"), env)
-    search_read.check(work, env)
-    rejected = table_updates.check_inputs(json.loads((work / "core.json").read_bytes()))
+    search = project_table(work, "--module", "SearchExecution")
+    prove_module(work, "SearchRead", "", (HERE / "SearchRead.lean.inc").read_text(encoding="utf-8"), env)
+    prove_module(work, "SearchExecution", "", search, env)
+    print("Checked hash, equality, first-match lookup and allocation replies. "
+          "Rejected four changed loops and proved their counterexamples.", flush=True)
+    rejected = int(project_table(work, "--updates"))
     prove_module(work, "TableUpdates", "", (HERE / "TableUpdates.lean.inc").read_text(encoding="utf-8"), env)
     print(f"Checked the table view, writes, refusals and restored reads. Rejected {rejected} changes "
           "to eight table functions.", flush=True)
-    demo_table.check(work, env)
-    retry_execution.check(work, release, env, sanitize)
-    table_cases.check(work, release, env, sanitize)
-    table_c.check(work, env, sanitize)
-    table_descriptors.check(work, env, sanitize)
-    payload_audit.check(work, env, sanitize)
-    arena_audit.check(work, env, sanitize)
+    demo = project_demo(work, "DemoTable")
+    prove_module(work, "DemoTable", "", demo.decode("utf-8"), env)
+    print("Reproduced all 29 Core traces from the empty table, writes, saved values and growth decisions.",
+          flush=True)
+    retry = work / "retry"
+    retry.mkdir()
+    exe = observer(retry, HERE / "retry_execution.rs", release, execution=True)
+    tools = env.copy()
+    for tool in ("table_projection", "retry_ledger"):
+        if not tools.get(tool.upper()):
+            tools[tool.upper()] = str(native_tool(tool))
+    command = ["bash", HERE / "retry_execution.sh", "--history", work, "--observer", exe]
+    if sanitize:
+        command.append("--sanitize")
+    subprocess.run(command, env=tools, check=True)
+    cases = work / "table_cases"
+    cases.mkdir()
+    exe = observer(cases, HERE / "table_cases.rs", release, execution=True)
+    for tool in ("table_reader", "table_replay", "payload_trace"):
+        if not tools.get(tool.upper()):
+            tools[tool.upper()] = str(native_tool(tool))
+    command = ["bash", HERE / "table_c.sh", "--history", work, "--observer", exe]
+    if sanitize:
+        command.append("--sanitize")
+    subprocess.run(command, env=tools, check=True)
+    prove_arena(work, env, sanitize)
 
 
 def check_store_execution(work, release):
@@ -267,18 +323,21 @@ def main():
         parser.error("--export-history requires a new directory")
     with tempfile.TemporaryDirectory(prefix="store-controls-") as tmp:
         work = Path(tmp)
-        definitions = observe(work, args.release)
+        cmd = ["bash", HERE / "linked_text/observe.sh", work]
+        if args.release:
+            cmd.append("--release")
+        definitions = subprocess.check_output(cmd, text=True, env=dict(os.environ, LINKED_TEXT=str(native_tool("linked_text"))))
         check_store_execution(work, args.release)
         if args.sanitize:
-            wide_reserve.compare(work / "process.c", sanitize=True)
-        byte_copy.compare(work / "process.c")
+            reserve_check("wide_reserve", "--c", work / "process.c", "--sanitize")
+        reserve_check("byte_copy", "--c", work / "process.c")
         if args.lean:
             table_controls(work, args.release, args.sanitize)
         for path in HERE.glob("Store*.lean.inc"):
             shutil.copyfile(path, work / path.name)
 
         def check():
-            return remaining_store(work, definitions, templates=work)
+            return store_checks(work, "store-remaining", templates=work)
 
         original = check()
 

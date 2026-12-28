@@ -1,0 +1,35 @@
+/// Check one branch of a compact, validated product transcript. The three
+/// offsets identify the signed matrix, weight vector and observed kernel
+/// call. Retain every row when spelling the original matrix in Lean.
+pub fn checked_matrix(doc: &[u8], pos: usize, ws: usize, input: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(_) => pos < doc.len() && ws < doc.len() && input < doc.len(),
+        None => true,
+    };
+
+// A zero-weight row stays in Lean and contributes no host cells.
+example checked_matrix(b"[[[\"-1\"],[\"8\"]],[1,0],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,1,0],\"weights\":[1]}]",
+    1, 16, 22) admits Some([91,91,45,49,93,44,10,32,32,32,91,56,93,93]);
+// The high limb is nonzero, with a separate sign and low limb.
+example checked_matrix(b"[[[\"-18446744073709551616\"]],[1],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,0,1],\"weights\":[1]}]",
+    1, 29, 33) admits Some([91, 91, 45, 49, 56, 52, 52, 54, 55, 52, 52, 48, 55, 51, 55, 48, 57, 53, 53, 49, 54, 49, 54, 93, 93]);
+// Changing the high limb invalidates the call.
+example checked_matrix(b"[[[\"-170141183460469231731687303715884105728\"]],[1],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,0,9223372036854775807],\"weights\":[1]}]",
+    1, 48, 52) admits None;
+// A skipped row still needs a valid coefficient.
+example checked_matrix(b"[[[\"-1\"],[\"-0\"]],[1,0],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,1,0],\"weights\":[1]}]",
+    1, 17, 23) admits None;
+// All rows must have the same width.
+example checked_matrix(b"[[[\"-1\"],[\"1\",\"0\"]],[1,0],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,1,0],\"weights\":[1]}]",
+    1, 20, 26) admits None;
+// No extra cell may remain.
+example checked_matrix(b"[[[\"-1\"]],[1],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,1,0,0],\"weights\":[1]}]",
+    1, 10, 14) admits None;
+// Weights must fit in the signed 64-bit kernel domain.
+example checked_matrix(b"[[[\"0\"]],[9223372036854775808],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[0,0,0],\"weights\":[9223372036854775808]}]",
+    1, 9, 31) admits None;
+// Only nonzero weights reach the host.
+example checked_matrix(b"[[[\"-1\"],[\"1\"]],[1,0],{\"op\":\"contradiction\",\"columns\":1,\"cells\":[1,1,0],\"weights\":[1,0]}]",
+    1, 16, 22) admits None;
+example checked_matrix(b"",0,0,0) forbids Some([]);

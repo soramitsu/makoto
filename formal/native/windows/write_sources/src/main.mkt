@@ -1,0 +1,584 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::balanced_apply;
+use std::source_text::words;
+
+fn num(out: &mut Writer, value: usize) uses alloc {
+    number(&mut out, value as u64);
+}
+
+fn text(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d, field(&d, 0, &key))
+}
+
+fn value(d: &[u8], key: &[u8]) -> Option<usize> {
+    let n = unsigned(&d, field(&d, 0, &key))?;
+    Some(n as usize)
+}
+
+fn quoted(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let escaped = encode(&data)?;
+    put(&mut out, &escaped);
+    Some(())
+}
+
+fn quote(src: Writer) -> Option<Vec<u8>> uses alloc {
+    let source = finish(src)?;
+    encode(&source)
+}
+
+fn title(out: &mut Writer, name: &[u8]) -> Option<()> uses alloc {
+    if name.len() == 0 || name[0] < 97 || name[0] > 122 { return None; }
+    let head = [name[0]-32];
+    put(&mut out, &head);
+    put(&mut out, &name[1..name.len()]);
+    Some(())
+}
+
+fn arch(d: &[u8]) -> Option<bool> {
+    let p = field(&d, 0, b"arch");
+    if is_value(&d, p, b"\"x86_64\"") { return Some(false); }
+    if is_value(&d, p, b"\"aarch64\"") { return Some(true); }
+    None
+}
+
+fn program(out: &mut Writer, arm: bool, d: &[u8], p: usize, name: &[u8]) -> Option<()> uses alloc {
+    let raw = string(&d, p)?;
+    let binary = decode(&raw)?;
+    put(&mut out, b"def ");
+    if name.len() == 0 { put(&mut out, b"program"); }
+    else { put(&mut out, b"pe_"); put(&mut out, &name); }
+    if arm { put(&mut out, b" := loadPE true "); }
+    else { put(&mut out, b" := loadPE false "); }
+    num(&mut out, binary.len());
+    put(&mut out, b" 0x");
+    hex_bytes(&mut out, &binary, true);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn list(out: &mut Writer, d: &[u8], p: usize, bytes: bool) -> Option<()> uses alloc {
+    let values = array_offsets(&d, p)?;
+    put(&mut out, b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let n = unsigned(&d, values[i])?;
+        if bytes && n > 255 { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        number(&mut out, n);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn chunks(out: &mut Writer, d: &[u8], p: usize, flatten: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d, p)?;
+    put(&mut out, b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if !flatten {
+            if i != 0 { put(&mut out, b", "); }
+            list(&mut out, &d, rows[i], true)?;
+        } else {
+            let row = array_offsets(&d, rows[i])?;
+            for j in 0usize..row.len() {
+                if j >= row.len() { return None; }
+                let b = unsigned(&d, row[j])?;
+                if b > 255 { return None; }
+                if comma { put(&mut out, b", "); }
+                number(&mut out, b);
+                comma = true;
+            }
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+// Preserve linked fwrite boundaries, including adjacent printed values
+// coalesced by the compiler. Short writes can leave any suffix pending.
+fn split(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lengths = array_offsets(&d, field(&d, 0, b"lengths"))?;
+    let raw = text(&d, b"data")?;
+    let bytes = decode(&raw)?;
+    let mut offset = 0usize;
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..lengths.len() {
+        if i >= lengths.len() { return None; }
+        let n = unsigned(&d, lengths[i])? as usize;
+        if offset > bytes.len() || n > bytes.len()-offset { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        for j in 0usize..n {
+            if offset >= bytes.len() { return None; }
+            if j > 0 { put(&mut out, b","); }
+            number(&mut out, bytes[offset] as u64);
+            offset += 1;
+        }
+        put(&mut out, b"]");
+    }
+    if offset != bytes.len() { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn indices(text: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let row = words(&text)?;
+    let mut start = 0usize;
+    let mut result_row: Vec<usize> = vec_new();
+    while start < row.len()
+        decreases row.len()-start
+    {
+        let stop = find(&row, b" ", start);
+        if stop <= start || stop > row.len() { return None; }
+        let n = parse_u64(&row[start..stop])? as usize;
+        let room = vec_try_reserve(&mut result_row, 1);
+        if !room { return None; }
+        vec_push(&mut result_row, n);
+        if stop == row.len() { break; }
+        start = stop+1;
+    }
+    Some(result_row)
+}
+
+// Frame literals are proposals only. The independent Lean kernel checks
+// framePart and closure after the response table has been reconstructed.
+fn parse(d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let lines = array_offsets(&d, field(&d, 0, b"lines"))?;
+    if lines.len() == 0 { put(&mut err, b"missing writer graph"); return None; }
+    let first = string(&d, lines[0])?;
+    let dimensions = indices(&first)?;
+    if dimensions.len() != 2 { return None; }
+    let size = dimensions[0];
+    let edges = dimensions[1];
+    if size == 0 || edges == 0 || size != lines.len()-1 {
+        put(&mut err, b"bad writer graph size"); return None;
+    }
+    let mut frames = writer();
+    let mut links = writer();
+    let mut total = 0usize;
+    put(&mut frames, b"[[");
+    put(&mut links, b"],[");
+    for i in 1usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&d, lines[i])?;
+        let tab = find(&line, b"\t", 0);
+        if tab >= line.len() || tab+1 >= line.len() {
+            put(&mut err, b"bad writer graph index or frame"); return None;
+        }
+        let children = indices(&line[0..tab])?;
+        if i > 1 { put(&mut frames, b","); put(&mut links, b","); }
+        quoted(&mut frames, &line[tab+1..line.len()])?;
+        put(&mut links, b"[");
+        for j in 0usize..children.len() {
+            if j >= children.len() { return None; }
+            let child = children[j];
+            if child >= size { put(&mut err, b"bad writer graph index or frame"); return None; }
+            if j > 0 { put(&mut links, b","); }
+            num(&mut links, child);
+        }
+        if children.len() > usize::MAX-total { return None; }
+        total += children.len();
+        put(&mut links, b"]");
+    }
+    if total != edges { put(&mut err, b"bad writer response count"); return None; }
+    put(&mut links, b"]]");
+    let rows = finish(links)?;
+    put(&mut frames, &rows);
+    finish(frames)
+}
+
+fn lookup(out: &mut Writer, start: usize, stop: usize) -> Option<()>
+    uses alloc
+    decreases stop-start
+{
+    if stop <= start { return None; }
+    if stop-start == 1 {
+        put(&mut out, b"frame");
+        num(&mut out, start);
+        return Some(());
+    }
+    let mid = start+(stop-start)/2;
+    if mid <= start || mid >= stop { return None; }
+    put(&mut out, b"(if i < ");
+    num(&mut out, mid);
+    put(&mut out, b" then ");
+    lookup(&mut out, start, mid)?;
+    put(&mut out, b" else ");
+    lookup(&mut out, mid, stop)?;
+    put(&mut out, b")");
+    Some(())
+}
+
+fn data(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let diagnostic = boolean(&d, field(&d, 0, b"diagnostic"))?;
+    let mut out = writer();
+    if diagnostic { put(&mut out, b"import PE\nimport DiagnosticGraph\n"); }
+    else { put(&mut out, b"import PE\nimport WriteIndexed\n"); }
+    let prelude = text(&d, b"scope")?;
+    put(&mut out, &prelude);
+    program(&mut out, arch(&d)?, &d, field(&d, 0, b"binary"), b"")?;
+    if diagnostic {
+        let fields = text(&d, b"fields")?;
+        put(&mut out, b"def trigger : Scenario := { ");
+        put(&mut out, &fields);
+        put(&mut out, b" }\ndef message : List Nat := ");
+        list(&mut out, &d, field(&d, 0, b"message"), true)?;
+        put(&mut out, b"\ndef live : List Nat := ");
+        list(&mut out, &d, field(&d, 0, b"live"), false)?;
+    } else {
+        put(&mut out, b"def chunks : List (List Nat) := ");
+        chunks(&mut out, &d, field(&d, 0, b"chunks"), false)?;
+    }
+    put(&mut out, b"\n");
+    let frames = array_offsets(&d, field(&d, 0, b"frames"))?;
+    if frames.len() == 0 { return None; }
+    for i in 0usize..frames.len() {
+        if i >= frames.len() { return None; }
+        let literal = string(&d, frames[i])?;
+        put(&mut out, b"def frame");
+        num(&mut out, i);
+        put(&mut out, b" := ");
+        put(&mut out, &literal);
+        put(&mut out, b"\n");
+    }
+    put(&mut out, b"def lookupFrame (i : Nat) : WriteFrame := ");
+    lookup(&mut out, 0, frames.len())?;
+    put(&mut out, b"\n");
+    if !diagnostic {
+        put(&mut out, b"def frames := frameRange lookupFrame 0 ");
+        num(&mut out, frames.len());
+        put(&mut out, b"\n");
+    }
+    quote(out)
+}
+
+// Render each bounded range separately. The case-specific Lean rules
+// consume the proposed child indices and check every edge by reduction.
+fn range_source(out: &mut Writer, d: &[u8], rows: &[usize], base: usize, n: usize,
+                first: usize, size: usize, diagnostic: bool) -> Option<()> uses alloc {
+    put(&mut out, b"\ntheorem range");
+    num(&mut out, first);
+    if diagnostic {
+        put(&mut out, b" : Covered (program.map normalized) live lookupFrame ");
+        num(&mut out, size);
+        put(&mut out, b" ");
+        num(&mut out, first);
+        put(&mut out, b" ");
+        num(&mut out, n);
+        put(&mut out, b" :=\n  diagnosticRange (file := program.map normalized) (live := live) (get := lookupFrame)");
+    } else {
+        put(&mut out, b" : framePart (program.map normalized) frames\n    (frameRange lookupFrame ");
+        num(&mut out, first);
+        put(&mut out, b" ");
+        num(&mut out, n);
+        put(&mut out, b") = true :=\n  checkedRange (file := program.map normalized) (get := lookupFrame)");
+    }
+    put(&mut out, b"\n    (size := ");
+    num(&mut out, size);
+    put(&mut out, b") (start := ");
+    num(&mut out, first);
+    put(&mut out, b") (rows := [");
+    for i in 0usize..n {
+        if base >= rows.len() || i >= rows.len()-base { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        list(&mut out, &d, rows[base+i], false)?;
+    }
+    put(&mut out, b"]) (by decide +kernel)\n");
+    Some(())
+}
+
+fn part(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let diagnostic = boolean(&d, field(&d, 0, b"diagnostic"))?;
+    let size = value(&d, b"size")?;
+    let start = value(&d, b"start")?;
+    let batch = value(&d, b"batch")?;
+    let rows = array_offsets(&d, field(&d, 0, b"links"))?;
+    if batch == 0 || start > size || rows.len() > size-start { return None; }
+    let mut source = writer();
+    let module = text(&d, b"module")?;
+    let scope = text(&d, b"scope")?;
+    put(&mut source, b"import ");
+    put(&mut source, &module);
+    put(&mut source, b"Data\n");
+    put(&mut source, &scope);
+    let mut names = writer();
+    put(&mut names, b",[");
+    for i in 0usize..rows.len() {
+        if batch == 0 || i % batch != 0 { continue; }
+        if i >= rows.len() || start > size || i >= size-start { return None; }
+        let count = if rows.len()-i < batch { rows.len()-i } else { batch };
+        let first = start+i;
+        if i != 0 { put(&mut names, b","); }
+        put(&mut names, b"\"range");
+        num(&mut names, first);
+        put(&mut names, b"\"");
+        range_source(&mut source, &d, &rows, i, count, first, size, diagnostic)?;
+    }
+    put(&mut names, b"]]");
+    let lean = quote(source)?;
+    let ranges = finish(names)?;
+    let mut result_text = writer();
+    put(&mut result_text, b"[");
+    put(&mut result_text, &lean);
+    put(&mut result_text, &ranges);
+    finish(result_text)
+}
+
+fn join(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let diagnostic = boolean(&d, field(&d, 0, b"diagnostic"))?;
+    let modules = array_offsets(&d, field(&d, 0, b"modules"))?;
+    let names = array_offsets(&d, field(&d, 0, b"names"))?;
+    let mut out = writer();
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&d, modules[i])?;
+        put(&mut out, b"import ");
+        put(&mut out, &name);
+        put(&mut out, b"\n");
+    }
+    if diagnostic { put(&mut out, b"import DiagnosticProof\n"); }
+    let scope = text(&d, b"scope")?;
+    put(&mut out, &scope);
+    let mut ranges: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&d, names[i])?;
+        let room = vec_try_reserve(&mut ranges, 1);
+        if !room { return None; }
+        vec_push(&mut ranges, name);
+    }
+    if diagnostic {
+        let joined = balanced_apply(&ranges, b"joinDiagnostics")?;
+        let size = value(&d, b"size")?;
+        let theorem = text(&d, b"title")?;
+        put(&mut out, b"\ntheorem root : diagnosticRoot program trigger message (lookupFrame 0) = true := by decide +kernel\n\n");
+        put(&mut out, b"theorem closed : Covered program live lookupFrame ");
+        num(&mut out, size);
+        put(&mut out, b" 0 ");
+        num(&mut out, size);
+        put(&mut out, b" := by\n  have proof := ");
+        put(&mut out, &joined);
+        put(&mut out, b"\n  rw [normalizeFile] at proof\n  exact proof\n\ntheorem ");
+        put(&mut out, &theorem);
+        put(&mut out, b" (schedule : Scenario) (suffix : List Input) :\n    let cfg := withWrites trigger schedule\n");
+        put(&mut out, b"    Checks program {cfg with input := cfg.input ++ suffix}\n");
+        put(&mut out, b"      ⟨[], 1, writeOutput cfg [] 0 [message], live⟩ :=\n");
+        put(&mut out, b"  (diagnostic_of_graph root (by decide : 0 < ");
+        num(&mut out, size);
+        put(&mut out, b") closed schedule).append suffix\n\n#print axioms ");
+        put(&mut out, &theorem);
+        put(&mut out, b"\n");
+    } else {
+        let joined = balanced_apply(&ranges, b"joinRange")?;
+        put(&mut out, b"\ntheorem closed_graph : graphOk program chunks frames = true := by\n");
+        put(&mut out, b"  rw [graphOk, Bool.and_eq_true]\n  refine ⟨by decide +kernel, ?_⟩\n  have checked := ");
+        put(&mut out, &joined);
+        put(&mut out, b"\n  rw [normalizeFile] at checked\n  exact checked\n\n#print axioms closed_graph\n");
+    }
+    quote(out)
+}
+
+fn generator(d: &[u8], diagnostic: bool) -> Option<Vec<u8>> uses alloc {
+    let images = array_offsets(&d, field(&d, 0, b"images"))?;
+    let prelude = text(&d, b"prelude")?;
+    let arm = arch(&d)?;
+    let mut out = writer();
+    if diagnostic { put(&mut out, b"import DiagnosticGenerator\n"); }
+    else { put(&mut out, b"import WriteGenerator\n"); }
+    put(&mut out, &prelude);
+    for i in 0usize..images.len() {
+        if i >= images.len() { return None; }
+        let row = images[i];
+        let name = string(&d, item(&d, row, 0))?;
+        program(&mut out, arm, &d, item(&d, row, 1), &name)?;
+    }
+    put(&mut out, b"\ndef main (args : List String) : IO Unit := do\n");
+    if diagnostic {
+        put(&mut out, b"  let [name] := args | throw (IO.userError \"expected a diagnostic case\")\n  match name with\n");
+        let cases = array_offsets(&d, field(&d, 0, b"cases"))?;
+        for i in 0usize..cases.len() {
+            if i >= cases.len() { return None; }
+            let row = cases[i];
+            let name = string(&d, item(&d, row, 1))?;
+            let fields = string(&d, item(&d, row, 2))?;
+            put(&mut out, b"  | ");
+            put_json(&mut out, &d, item(&d, row, 0))?;
+            put(&mut out, b" => generateDiagnostic pe_");
+            put(&mut out, &name);
+            put(&mut out, b" { ");
+            put(&mut out, &fields);
+            put(&mut out, b" } ");
+            list(&mut out, &d, item(&d, row, 3), true)?;
+            put(&mut out, b" ");
+            list(&mut out, &d, item(&d, row, 4), false)?;
+            put(&mut out, b"\n");
+        }
+        put(&mut out, b"  | _ => throw (IO.userError \"unknown diagnostic case\")\n");
+    } else {
+        put(&mut out, b"  let [name, emit] := args | throw (IO.userError \"expected writer and mode\")\n  match name with\n");
+        for i in 0usize..images.len() {
+            if i >= images.len() { return None; }
+            let row = images[i];
+            let name = string(&d, item(&d, row, 0))?;
+            put(&mut out, b"  | ");
+            quoted(&mut out, &name)?;
+            put(&mut out, b" => generateWrites pe_");
+            put(&mut out, &name);
+            put(&mut out, b" ");
+            chunks(&mut out, &d, item(&d, row, 2), false)?;
+            put(&mut out, b" (emit == \"1\")\n");
+        }
+        put(&mut out, b"  | _ => throw (IO.userError \"unknown writer\")\n");
+    }
+    quote(out)
+}
+
+fn core(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = text(&d, b"name")?;
+    let mut out = writer();
+    put(&mut out, b"import WriterPrograms\nimport ");
+    title(&mut out, &name)?;
+    put(&mut out, b"Writes\nopen Windows\nset_option maxRecDepth 30000\nset_option maxHeartbeats 8000000\n\ntheorem ");
+    put(&mut out, &name);
+    put(&mut out, b"_core : Writer.Agrees ");
+    put(&mut out, &name);
+    put(&mut out, b"Source program chunks :=\n  ⟨0, by decide +kernel, ");
+    put(&mut out, &name);
+    put(&mut out, b"_writes, ");
+    put(&mut out, &name);
+    put(&mut out, b"_successful_writes⟩\n\n#print axioms ");
+    put(&mut out, &name);
+    put(&mut out, b"_core\n");
+    quote(out)
+}
+
+fn label(name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text, &name);
+    put(&mut text, &suffix);
+    finish(text)
+}
+
+fn output(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = text(&d, b"name")?;
+    let all = label(&name, b"_writes")?;
+    let full = label(&name, b"_successful_writes")?;
+    let mut src = writer();
+    put(&mut src, b"import ");
+    title(&mut src, &name)?;
+    put(&mut src, b"Graph\nimport WriteSuccess\nopen Windows\n\ntheorem ");
+    put(&mut src, &all);
+    put(&mut src, b" (cfg : Scenario) :\n    Checks program cfg ⟨writeOutput cfg [] 0 chunks, 0, [], []⟩ :=\n");
+    put(&mut src, b"  writes_of_graph closed_graph cfg\n\n#print axioms ");
+    put(&mut src, &all);
+    put(&mut src, b"\n\ntheorem ");
+    put(&mut src, &full);
+    put(&mut src, b" (cfg : Scenario) (good : SuccessfulWrites cfg) :\n    Checks program cfg ⟨");
+    chunks(&mut src, &d, field(&d, 0, b"chunks"), true)?;
+    put(&mut src, b", 0, [], []⟩ :=\n  successful_writes_of_graph closed_graph cfg good\n\n#print axioms ");
+    put(&mut src, &full);
+    put(&mut src, b"\n");
+    let code = quote(src)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    quoted(&mut out, &all)?;
+    put(&mut out, b",");
+    quoted(&mut out, &full)?;
+    put(&mut out, b",");
+    put(&mut out, &code);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// A complete execution with varying limits, a failure, a stall and
+// recovery checks the observable output independently of table closure.
+fn mixed(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = text(&d, b"name")?;
+    let theorem = label(&name, b"_mixed_writes")?;
+    let prelude = text(&d, b"prelude")?;
+    let mut src = writer();
+    put(&mut src, b"import PE\nimport Entries\nimport WritePlan\n");
+    put(&mut src, &prelude);
+    program(&mut src, arch(&d)?, &d, field(&d, 0, b"binary"), b"")?;
+    put(&mut src, b"\ndef chunks : List (List Nat) := ");
+    chunks(&mut src, &d, field(&d, 0, b"chunks"), false)?;
+    put(&mut src, b"\ndef schedule : Scenario := {writes := [.limit 1, .failure, .limit 0, .limit 2]}\n\ntheorem ");
+    put(&mut src, &theorem);
+    put(&mut src, b" : Checks program schedule ⟨writeOutput schedule [] 0 chunks, 0, [], []⟩ := by\n");
+    put(&mut src, b"  apply checks_of_observe\n  decide +kernel\n\n#print axioms ");
+    put(&mut src, &theorem);
+    put(&mut src, b"\n");
+    let code = quote(src)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    quoted(&mut out, &theorem)?;
+    put(&mut out, b",");
+    put(&mut out, &code);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let last = os_arg(2, &mut extra);
+    if last != -2 { return None; }
+    let request = read_argument(1, 67108864)?;
+    let d = compact(&request)?;
+    let mode = field(&d, 0, b"mode");
+    if is_value(&d, mode, b"\"split\"") {
+        let name = text(&d, b"name")?;
+        put(&mut err, b"unexpected output length for ");
+        put(&mut err, &name);
+        return split(&d);
+    }
+    if is_value(&d, mode, b"\"parse\"") { return parse(&d, &mut err); }
+    if is_value(&d, mode, b"\"data\"") { return data(&d); }
+    if is_value(&d, mode, b"\"part\"") { return part(&d); }
+    if is_value(&d, mode, b"\"join\"") { return join(&d); }
+    if is_value(&d, mode, b"\"generator\"") { return generator(&d, false); }
+    if is_value(&d, mode, b"\"errors\"") { return generator(&d, true); }
+    if is_value(&d, mode, b"\"core\"") { return core(&d); }
+    if is_value(&d, mode, b"\"output\"") { return output(&d); }
+    if is_value(&d, mode, b"\"mixed\"") { return mixed(&d); }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut error = writer();
+    let candidate = run(&mut error);
+    match candidate {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(error) {
+                Some(reason) => {
+                    if reason.len() == 0 { eprint_bytes(b"invalid writer controls"); }
+                    else { eprint_bytes(&reason); }
+                },
+                None => { eprint_bytes(b"cannot render writer controls"); },
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

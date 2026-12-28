@@ -1,0 +1,308 @@
+// Independent replay of the textual RUP fragment of LRAT emitted by
+// Lean's bit-vector solver. A hint is a clause ID, never an instruction
+// to search for some other derivation.
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::bytes::equal;
+use std::decimal::parse_i64;
+use std::file_args::read_argument;
+use std::little_endian::store64;
+
+struct Database {
+    bound: u64,
+    variables: Pool,
+    // Each pair of cells stores the most recent proof step assigning
+    // that positive or negative literal. Step IDs are strictly increasing.
+    truth: Vec<u64>,
+    literals: Vec<usize>,
+    // Sorted by ID. A deletion leaves a tombstone so IDs cannot be reused.
+    rows: Vec<[u64; 3]>,
+    last: u64,
+    empty: bool,
+}
+
+fn append_index(v: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v, 1);
+    if !room { return None; }
+    vec_push(&mut v, n);
+    Some(())
+}
+
+fn token(row: &[u8], at: &mut [usize; 1]) -> Option<i64> {
+    let s = word(&row, at[0])?;
+    if s.start >= s.end || s.end > row.len() { return None; }
+    at[0] = s.next;
+    parse_i64(&row[s.start..s.end])
+}
+
+fn done(row: &[u8], at: usize) -> bool {
+    match word(&row, at) { None => true, Some(_) => false, }
+}
+
+// Intern only variables actually present. A sparse input or large header
+// does not cause an allocation proportional to the largest variable ID.
+// The low bit denotes negation, so complementary literals differ by one.
+fn literal(db: &mut Database, value: i64) -> Option<usize> uses alloc {
+    if value == 0 || value == i64::MIN { return None; }
+    let neg = value < 0;
+    let var = if neg { (-value) as u64 } else { value as u64 };
+    if var == 0 || var > db.bound { return None; }
+    let mut bytes = [0u8; 8];
+    let ok = store64(&mut bytes, 0, var);
+    if !ok { return None; }
+    let id = intern(&mut db.variables, &bytes)?;
+    if id > (usize::MAX - 1) / 2 { return None; }
+    let pos = id * 2;
+    if pos == db.truth.len() {
+        let space = vec_try_reserve(&mut db.truth, 2);
+        if !space { return None; }
+        let both = [0u64, 0];
+        vec_extend_from_slice(&mut db.truth, &both);
+    }
+    if pos + 1 >= db.truth.len() { return None; }
+    if neg { Some(pos + 1) } else { Some(pos) }
+}
+
+fn clause(db: &mut Database, row: &[u8], at: &mut [usize; 1]) -> Option<()> uses alloc {
+    let mut p = [at[0]];
+    while p[0] < row.len()
+        decreases row.len() - p[0]
+    {
+        let before = p[0];
+        let n = token(&row, &mut p)?;
+        if p[0] <= before || p[0] > row.len() { return None; }
+        if n == 0 {
+            at[0] = p[0];
+            return Some(());
+        }
+        let lit = literal(&mut db, n)?;
+        append_index(&mut db.literals, lit)?;
+    }
+    None
+}
+
+fn commit(db: &mut Database, id: u64, start: usize) -> Option<()> uses alloc {
+    let limit = db.literals.len();
+    if id <= db.last || start > limit { return None; }
+    let room = vec_try_reserve(&mut db.rows, 1);
+    if !room { return None; }
+    vec_push(&mut db.rows, [id, start as u64, limit as u64]);
+    db.last = id;
+    if start == limit { db.empty = true; }
+    Some(())
+}
+
+fn header(db: &mut Database, row: &[u8]) -> Option<u64> {
+    let p = word(&row, 0)?;
+    let q = word(&row, p.next)?;
+    if p.start >= p.end || p.end > row.len() || q.start >= q.end || q.end > row.len() ||
+        !equal(&row[p.start..p.end], b"p") || !equal(&row[q.start..q.end], b"cnf") { return None; }
+    let mut at = [q.next];
+    let vars = token(&row, &mut at)?;
+    let count = token(&row, &mut at)?;
+    if vars < 0 || count < 0 || !done(&row, at[0]) { return None; }
+    db.bound = vars as u64;
+    Some(count as u64)
+}
+
+fn load(db: &mut Database, cnf: &[u8]) -> Option<()> uses alloc, io {
+    let mut at = 0usize;
+    let mut initialized = false;
+    let mut total = 0u64;
+    while at < cnf.len()
+        decreases cnf.len() - at
+    {
+        let s = line(&cnf, at)?;
+        if s.start > s.end || s.end > cnf.len() || s.next <= at { return None; }
+        at = s.next;
+        if s.start < s.end && cnf[s.start] != 99 {
+            if !initialized {
+                let fields = header(&mut db, &cnf[s.start..s.end]);
+                total = match fields {
+                    Some(n) => n,
+                    None => { eprint_bytes(b"bad DIMACS header\n"); return None; },
+                };
+                initialized = true;
+            } else {
+                let start = db.literals.len();
+                let mut pos = [0usize];
+                clause(&mut db, &cnf[s.start..s.end], &mut pos)?;
+                if !done(&cnf[s.start..s.end], pos[0]) || db.last == u64::MAX { return None; }
+                let id = db.last + 1;
+                commit(&mut db, id, start)?;
+            }
+        }
+    }
+    if !initialized || db.last != total {
+        eprint_bytes(b"bad DIMACS count\n");
+        return None;
+    }
+    Some(())
+}
+
+// Original clauses have consecutive IDs. Derived clauses may skip any
+// number of IDs. Never size the table from a proposed proof ID.
+fn lookup(rows: &[[u64; 3]], id: u64) -> Option<usize> {
+    if id == 0 { return None; }
+    let index = (id - 1) as usize;
+    if index < rows.len() && rows[index][0] == id { return Some(index); }
+    let mut lo = 0usize;
+    let mut hi = rows.len();
+    while lo < hi
+        invariant lo <= hi && hi <= rows.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if rows[mid][0] == id { return Some(mid); }
+        if rows[mid][0] < id { lo = mid + 1; } else { hi = mid; }
+    }
+    None
+}
+
+fn remove(db: &mut Database, row: &[u8], first: usize) -> Option<()> {
+    let mut pos = [first];
+    while pos[0] < row.len()
+        decreases row.len() - pos[0]
+    {
+        let old_pos = pos[0];
+        let h = token(&row, &mut pos)?;
+        if h < 0 || pos[0] <= old_pos || pos[0] > row.len() { return None; }
+        if h == 0 {
+            if !done(&row, pos[0]) { return None; }
+            return Some(());
+        }
+        match lookup(&db.rows, h as u64) {
+            Some(k) => {
+                if k >= db.rows.len() { return None; }
+                db.rows[k] = [h as u64, u64::MAX, 0];
+            },
+            None => {},
+        }
+    }
+    None
+}
+
+fn negate_clause(db: &mut Database, start: usize, step: u64) -> Option<bool> {
+    let mut conflict = false;
+    if start > db.literals.len() { return None; }
+    for k in start..db.literals.len() {
+        if k >= db.literals.len() { return None; }
+        let lit = db.literals[k];
+        let opposite = lit ^ 1;
+        if lit >= db.truth.len() || opposite >= db.truth.len() { return None; }
+        if db.truth[lit] == step { conflict = true; }
+        db.truth[opposite] = step;
+    }
+    Some(conflict)
+}
+
+// A satisfied clause cannot propagate. Ignore duplicate occurrences
+// of the same unassigned literal. Two distinct ones are not a unit.
+fn propagate(db: &mut Database, start: usize, limit: usize, step: u64) -> Option<bool> uses io {
+    if start > limit || limit > db.literals.len() { return None; }
+    let mut unit = usize::MAX;
+    for k in start..limit {
+        if k >= db.literals.len() { return None; }
+        let lit = db.literals[k];
+        let opposite = lit ^ 1;
+        if lit >= db.truth.len() || opposite >= db.truth.len() { return None; }
+        if db.truth[lit] == step {
+            eprint_bytes(b"satisfied clause cannot propagate\n");
+            return None;
+        }
+        if db.truth[opposite] != step {
+            if unit != usize::MAX && unit != lit {
+                eprint_bytes(b"non-unit hint\n");
+                return None;
+            }
+            unit = lit;
+        }
+    }
+    if unit == usize::MAX { return Some(true); }
+    if unit >= db.truth.len() { return None; }
+    db.truth[unit] = step;
+    Some(false)
+}
+
+fn derive(db: &mut Database, row: &[u8], first: usize, step: u64) -> Option<()> uses alloc, io {
+    if step <= db.last { return None; }
+    let start = db.literals.len();
+    let mut pos = [first];
+    clause(&mut db, &row, &mut pos)?;
+    let mut conflict = negate_clause(&mut db, start, step)?;
+    while pos[0] < row.len()
+        decreases row.len() - pos[0]
+    {
+        let old_pos = pos[0];
+        let hint = token(&row, &mut pos)?;
+        if pos[0] <= old_pos || pos[0] > row.len() { return None; }
+        if hint == 0 {
+            if !done(&row, pos[0]) { return None; }
+            if !conflict {
+                eprint_bytes(b"clause has no conflict\n");
+                return None;
+            }
+            return commit(&mut db, step, start);
+        }
+        if hint < 0 { return None; }
+        let k = lookup(&db.rows, hint as u64)?;
+        if k >= db.rows.len() || db.rows[k][1] == u64::MAX { return None; }
+        if !conflict {
+            let a = db.rows[k][1] as usize;
+            let b = db.rows[k][2] as usize;
+            conflict = propagate(&mut db, a, b, step)?;
+        }
+    }
+    None
+}
+
+fn proof_row(db: &mut Database, row: &[u8]) -> Option<()> uses alloc, io {
+    if done(&row, 0) { return Some(()); }
+    let mut at = [0usize];
+    let id = token(&row, &mut at)?;
+    let op = word(&row, at[0])?;
+    if op.start >= op.end || op.end > row.len() { return None; }
+    if equal(&row[op.start..op.end], b"d") {
+        return remove(&mut db, &row, op.end);
+    }
+    if id <= 0 { return None; }
+    derive(&mut db, &row, at[0], id as u64)
+}
+
+fn replay(cnf: &[u8], proof_bytes: &[u8]) -> Option<()> uses alloc, io {
+    let mut db = Database {
+        bound: 0, variables: pool(), truth: vec_new(), literals: vec_new(),
+        rows: vec_new(), last: 0, empty: false,
+    };
+    load(&mut db, &cnf)?;
+    let mut at = 0usize;
+    while at < proof_bytes.len()
+        decreases proof_bytes.len() - at
+    {
+        let s = line(&proof_bytes, at)?;
+        if s.start > s.end || s.end > proof_bytes.len() || s.next <= at { return None; }
+        proof_row(&mut db, &proof_bytes[s.start..s.end])?;
+        at = s.next;
+    }
+    if !db.empty {
+        eprint_bytes(b"proof contains no empty clause\n");
+        return None;
+    }
+    Some(())
+}
+
+fn inputs() -> Option<()> uses alloc, io, env, fs {
+    let cnf = read_argument(1, 134217728)?;
+    let certificate = read_argument(2, 134217728)?;
+    replay(&cnf, &certificate)
+}
+
+fn main() -> u8 uses alloc, io, env, fs {
+    match inputs() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid DIMACS or RUP evidence\n"); 1 },
+    }
+}

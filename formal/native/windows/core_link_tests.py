@@ -1,15 +1,17 @@
 """The bytes printed by makotoc must match both the release and the Lean terms."""
 
+import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import compare_targets
-import contract_check
 import core_link
 import diagnostic_schedules
+import reader
 import receipt
 import refine
 import write_schedules
@@ -40,8 +42,8 @@ class CoreLinkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             core_link.export(Path("makotoc"), other, self.entries)
 
-    @patch("core_link.core_translate.translate", return_value="⟨[], 0⟩")
-    @patch("core_link.writer_translate.translate", return_value="⟨[], 0⟩")
+    @patch("core_link.source_program", return_value="⟨[], 0⟩")
+    @patch("core_link.writer_program", return_value="⟨[], 0⟩")
     def test_archive_reconstructs_terms_from_all_releases(self, writer, translate):
         core = self.directory / "core"
         core.mkdir()
@@ -133,17 +135,51 @@ class CoreLinkTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 core_link.tree(invalid)
 
-    @patch("contract_check.subprocess.run")
+    @patch("refine.reject_contract")
+    def test_contract_controls_change_only_the_specification(self, reject):
+        root = self.directory / "core"
+        root.mkdir()
+
+        def fixture(name, program):
+            raw = json.dumps(program, separators=(",", ":")).encode()
+            self.entries[name]["core"] = receipt.digest("core", raw)
+            (root / f"{name}.json").write_bytes(raw)
+
+        result = {"kind": {"Int": "77"}}
+        for _ in range(2):
+            result = {"kind": {"Binary": ["eq", None, result]}}
+        fixture("octet", {"fns": [None] * 5 + [{"ensures": [None, {"prop": result}]}]})
+        fixture("pair", {"fns": [None] * 5 + [{"requires": [1, 2]}]})
+        fixture("mask", {"spec_fns": [{"body": {"kind": {"Machine": ["BitXor", 9]}}}]})
+        fixture("transfer", {"fns": [None] * 9 + [{"ensures": [1, 2, 3]}]})
+        for writers in (False, True):
+            refine.contract_controls(self.directory, self.directory, self.entries, writers=writers)
+        codes = [call.args[2] for call in reject.call_args_list]
+        self.assertEqual(len(codes), 5)
+        self.assertIn("read files = spell (interfaces .octet)", codes[0])
+        self.assertIn('.str "78"', codes[1])
+        self.assertIn('("requires", .arr [])', codes[2])
+        self.assertIn('.str "BitOr", .nat 9', codes[3])
+        self.assertIn('("ensures", .arr [.nat 1, .nat 2])', codes[4])
+        fixture("pair", {"fns": [None] * 5 + [{"requires": []}]})
+        with self.assertRaisesRegex(ValueError, "invalid Core proof input"):
+            refine.contract_controls(self.directory, self.directory, self.entries, writers=False)
+        (root / "mask.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "wrong Windows Core digest"):
+            refine.contract_controls(self.directory, self.directory, self.entries, writers=True)
+        self.assertEqual(reject.call_count, 5)
+
+    @patch("refine.subprocess.run")
     def test_mutations_must_fail_at_the_intended_kernel_equality(self, run):
         message = "error: (kernel) declaration type mismatch, projectCore"
         run.return_value = subprocess.CompletedProcess([], 1, stdout=message, stderr="")
         with patch("builtins.print"):
-            contract_check.reject(self.directory, "test", "changed", "projectCore")
+            refine.reject_contract(self.directory, "test", "changed", "projectCore")
         for status, log in ((0, ""), (1, "error: unknown import"), (1, message + " error: timeout"),
                             (1, message.replace("projectCore", "read files")), (2, message)):
             run.return_value = subprocess.CompletedProcess([], status, stdout=log, stderr="")
             with self.subTest(status=status, log=log), self.assertRaisesRegex(ValueError, "failed test control"):
-                contract_check.reject(self.directory, "test", "changed", "projectCore")
+                refine.reject_contract(self.directory, "test", "changed", "projectCore")
 
     @patch("refine.compile_module", return_value=[])
     def test_release_proof_requires_the_kernel_conclusion(self, compile_module):
@@ -158,7 +194,7 @@ class CoreLinkTests(unittest.TestCase):
     @patch("refine.compile_module")
     def test_release_requires_all_four_conclusions_and_exact_axioms(self, compile_module):
         # Only the checker log changes across these repeated replays.
-        controls = self.enterContext(patch("contract_check.controls"))
+        controls = self.enterContext(patch("refine.contract_controls"))
         specs = {name: receipt.specifications(name) for name in self.entries}
         self.enterContext(patch("receipt.specifications", side_effect=specs.__getitem__))
         self.enterContext(patch("write_schedules.source", return_value=""))
@@ -215,6 +251,131 @@ class CoreLinkTests(unittest.TestCase):
                 compile_module.side_effect = compile_one
                 with self.subTest(name=name, result=bad), self.assertRaisesRegex(ValueError, name):
                     driver.prove_core(self.directory, "")
+
+
+class ProjectionTests(unittest.TestCase):
+    """Run each fixed program through the same canonical byte boundary as a release."""
+
+    def check_cases(self, fragment, translate, total, successes):
+        data = Path(__file__).with_name("projection_cases") / (fragment + "-cases.json")
+        cases = json.loads(core_link.run_checker("windows/projection_cases", [], [data.read_bytes()]))
+        self.assertEqual(len(cases), total)
+        self.assertEqual(sum(term is not None for _, _, term, _ in cases), successes)
+        for index, (name, program, term, reason) in enumerate(cases):
+            with self.subTest(program=name, case=index):
+                raw = program.encode()
+                if term is None:
+                    with self.assertRaises(ValueError) as error:
+                        translate(raw)
+                    if reason:
+                        self.assertRegex(str(error.exception), reason)
+                else:
+                    self.assertEqual(translate(raw), term)
+
+    def test_byte_and_buffer_projection(self):
+        self.check_cases("reader", core_link.source_program, 88, 10)
+
+    def test_writer_projection(self):
+        self.check_cases("writer", core_link.writer_program, 63, 7)
+
+
+class ReaderTests(unittest.TestCase):
+    def test_local_export_requires_explicit_provenance_mode(self):
+        args = ["reader.py", "x86_64", "--inputs", "export", "--makotoc", "makotoc", "--bound", "2"]
+        with patch("sys.argv", args), patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            reader.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_regression_archive_is_regenerated_and_complete(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        check, output = root / "checked", root / "archive"
+        check.mkdir()
+        image, raw = b"image", b"core"
+        origin = {"manifest_sha256": "producer"}
+        entry = dict(core=reader.receipt.digest("core", raw),
+                     artifact=reader.receipt.digest("artifact", image),
+                     toolchain="tool", goals=[["first", "a"], ["second", "b"]], reviewed=False)
+        self.enterContext(patch.object(reader, "declarations", return_value="-- reader inputs"))
+        self.enterContext(patch.object(reader, "binding", return_value=(image, entry)))
+        files = reader.archive("x86_64", image, raw, entry, origin)
+        for name, data in files.items():
+            (check / name).write_bytes(data)
+        reader.export(check, output, files)
+
+        def verify(producer=origin, tool="tool"):
+            return reader.check_archive(output, root, "x86_64", producer, tool)
+
+        self.assertEqual(verify()[:2], (raw, entry["goals"]))
+        for name in ("Reader.lean", "ReaderInput.lean", "ReaderControls.lean", "ReaderProof.lean",
+                     "Batch64.lean", "core.json", "results.json", "lean-toolchain"):
+            with self.subTest(name=name):
+                (output / name).write_bytes(files[name] + b"!")
+                with self.assertRaises(ValueError):
+                    verify()
+                (output / name).write_bytes(files[name])
+        with self.assertRaisesRegex(ValueError, "toolchains"):
+            verify(tool="other")
+        with self.assertRaisesRegex(ValueError, "results.json"):
+            verify(producer={"unsigned": True})
+        (check / "ReaderProof.lean").write_bytes(b"-- unchecked")
+        with self.assertRaisesRegex(ValueError, "ReaderProof"):
+            reader.export(check, root / "bad", files)
+        self.assertFalse((root / "bad").exists())
+        (output / "Batch0.lean").rename(output / "Extra.lean")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            verify()
+
+    def test_exact_producer_inputs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("escape.ofuda", "escape.json", "escape.exe", "provenance.json"):
+            (root / name).touch()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            reader.binding(root, "x86_64")
+        (root / "provenance.json").unlink()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            reader.binding(root, "x86_64", signed=True)
+
+    def test_plan_requires_byte_paths_and_connected_prefixes(self):
+        for paths in ({}, [False], [[], [True]], [[], ["0"]], [[], [256]], [[], [-1]],
+                      [[], [1], [1, 2]], [[], []], [[1]], [[], [1.0]]):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                reader.proofs(paths, 2)
+
+    def test_batches_split_at_exact_byte_and_cover_both_ends(self):
+        # Parse the actual generated terms. The final proof must place each
+        # singleton and batch in order, including the last byte of the tape.
+        for prefix in ([], [1, 2]):
+            for markers in ([], [0, 1, 7, 8, 24, 254, 255], [125], range(256)):
+                paths = [prefix[:i] for i in range(len(prefix) + 1)]
+                paths.extend(prefix + [i] for i in markers)
+                parts, proof = reader.proofs(paths, len(prefix) + 2)
+                branch = proof.split(f"Source.Reader.Covers source program bound {prefix} :=\n")[1]
+                terms = re.findall(r"batch\d+|single \(i := \d+\) node\d+", branch.splitlines()[0])
+                seen, split = [], []
+                for term in terms:
+                    if term.startswith("batch"):
+                        scope = parts[term].split(f"Range source program bound {prefix} ")[1]
+                        base, count = map(int, scope.split(" :=")[0].split())
+                        self.assertTrue(0 < count <= reader.refine.BLOCK_SIZE)
+                    else:
+                        base = int(term.split(" := ")[1].split(")")[0])
+                        count, child = 1, term.split()[-1]
+                        self.assertIn(f"private theorem {child} : Source.Reader.Covers "
+                                      f"source program bound {prefix + [base]} :=", proof)
+                        split.append(base)
+                    seen.extend(range(base, base + count))
+                self.assertEqual(seen, list(range(256)))
+                self.assertEqual(split, list(markers))
+
+    def test_no_reads_and_adaptive_cover(self):
+        parts, proof = reader.proofs([], 0)
+        self.assertFalse(parts)
+        self.assertIn("leaf (by decide +kernel)", proof)
+        parts, proof = reader.proofs([[], [125]], 2)
+        self.assertEqual((parts, proof), reader.proofs([[125], []], 2))
+        self.assertEqual(len(parts), 65)
+        self.assertEqual(proof.count("branch (by decide +kernel)"), 2)
+        self.assertIn("single (i := 125) node0", proof)
 
 
 if __name__ == "__main__":

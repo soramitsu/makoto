@@ -7,13 +7,19 @@ use files::append_bytes;
 use files::bytes_equal;
 use files::put_decimal;
 
-fn matches(s: &[u8], p: usize, word: &[u8]) -> bool {
+fn matches(s: &[u8], p: usize, word: &[u8]) -> bool
+    ensures result ==> p + word.len() <= s.len()
+{
     return p <= s.len() && word.len() <= s.len() - p && bytes_equal(&s[p..p + word.len()], &word);
 }
 
-fn find_text(s: &[u8], start: usize, word: &[u8]) -> usize {
+fn find_text(s: &[u8], start: usize, word: &[u8]) -> usize
+    ensures result <= s.len()
+    ensures result == s.len() || start <= result && result + word.len() <= s.len()
+{
     let mut p: usize = start;
     while p < s.len()
+        invariant start <= p
         decreases s.len() - p
     {
         if matches(&s, p, &word) { return p; }
@@ -24,9 +30,14 @@ fn find_text(s: &[u8], start: usize, word: &[u8]) -> usize {
 
 fn q_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
 
-fn name_end(s: &[u8], start: usize) -> usize {
+fn name_end(s: &[u8], start: usize) -> usize
+    ensures start <= result
+    ensures start <= s.len() ==> result <= s.len()
+{
     let mut p: usize = start;
     while p < s.len()
+        invariant start <= p
+        invariant start <= s.len() ==> p <= s.len()
         decreases s.len() - p
     {
         let c: u8 = s[p];
@@ -36,12 +47,17 @@ fn name_end(s: &[u8], start: usize) -> usize {
     return p;
 }
 
-fn atom_end(s: &[u8], start: usize) -> usize {
+fn atom_end(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures result == 0 || start <= result
+{
     if start >= s.len() { return 0; }
     if s[start] != 40 { return name_end(&s, start); }
     let mut depth: usize = 1;
     let mut p: usize = start + 1;
     while p < s.len()
+        invariant start < p && p <= s.len()
+        invariant 0 < depth && depth <= p
         decreases s.len() - p
     {
         if s[p] == 40 { depth += 1; }
@@ -57,16 +73,19 @@ fn atom_end(s: &[u8], start: usize) -> usize {
 // Search under the renderer's single MakotoPkg namespace. Reject a
 // missing or repeated definition, an indented declaration, and prefixes
 // of longer names. Each body is one complete line in this grammar.
-fn definition(defs: &[u8], name: &[u8]) -> usize {
+fn definition(defs: &[u8], name: &[u8]) -> usize
+    ensures result <= defs.len()
+{
     let mut p: usize = 0;
     let mut found: usize = 0;
     while p < defs.len()
+        invariant found <= defs.len()
         decreases defs.len() - p
     {
         let start: usize = find_text(&defs, p, b"\ndef ");
         if start >= defs.len() { return found; }
         p = start + 5;
-        if matches(&defs, p, &name) && p + name.len() < defs.len() && defs[p + name.len()] == 32 {
+        if matches(&defs, p, &name) && name.len() < defs.len() - p && defs[p + name.len()] == 32 {
             if found != 0 { return 0; }
             found = p + name.len();
         }
@@ -98,6 +117,7 @@ fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u
     let mut begin: usize = p;
     let mut used: [u64; 33] = [0; 33];
     while p < stop
+        invariant start <= p && begin <= p && p <= stop
         decreases stop - p
     {
         let end: usize = name_end(&defs, p);
@@ -109,7 +129,7 @@ fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u
             while j <= 4 * args[0] as usize
                 decreases 33 - j
             {
-                if j > 29 { return false; }
+                if j > 29 || j + 1 >= args.len() { return false; }
                 let x: usize = args[j] as usize;
                 let y: usize = args[j + 1] as usize;
                 if x >= y || y > defs.len() { return false; }
@@ -120,6 +140,7 @@ fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u
                 j += 4;
             }
             if slot > 0 {
+                if slot > 29 || slot + 3 >= args.len() { return false; }
                 used[slot] = 1;
                 let lo: usize = args[slot + 2] as usize;
                 let hi: usize = args[slot + 3] as usize;
@@ -142,7 +163,7 @@ fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u
                     || scope[3] > (stop - start) as u64 || scope[0] >= scope[1] { return false; }
                 let lo: usize = start + scope[0] as usize;
                 let hi: usize = start + scope[1] as usize;
-                if p < lo || end > start + scope[3] as usize
+                if lo >= hi || hi > defs.len() || p < lo || end > start + scope[3] as usize
                     || !bytes_equal(&defs[lo..hi], &defs[p..end]) { return false; }
             }
             else if end - p >= 3 && (matches(&defs, p, b"cr") || matches(&defs, p, b"cw"))
@@ -156,7 +177,7 @@ fn substitute(defs: &[u8], s: &[u8], args: &[u64], start: usize, dst: &mut Vec<u
     while item <= 4 * args[0] as usize
         decreases 33 - item
     {
-        if used[item] != 1 { return false; }
+        if item >= 33 || used[item] != 1 { return false; }
         item += 4;
     }
     return append_bytes(&mut dst, &defs[begin..stop]);
@@ -181,7 +202,7 @@ fn argument_kind(s: &[u8], actual: &[u8], list: bool) -> bool {
         return end < actual.len() && bytes_equal(&actual[end..actual.len()], b" : Int)");
     }
     let mut p: usize = 3;
-    while matches(&s, p, b" (")
+    while p < s.len() && matches(&s, p, b" (")
         decreases s.len() - p
     {
         let end: usize = name_end(&s, p + 2);
@@ -196,9 +217,12 @@ fn argument_kind(s: &[u8], actual: &[u8], list: bool) -> bool {
     return !list && local_name(&actual, 0);
 }
 
-fn parse_call(s: &[u8], start: usize, defs: &[u8], args: &mut [u64; 33], info: &mut [u64; 3]) -> usize uses alloc {
+fn parse_call(s: &[u8], start: usize, defs: &[u8], args: &mut [u64; 33], info: &mut [u64; 3]) -> usize uses alloc
+    ensures result <= s.len()
+{
     let mut p: usize = start;
     while p < s.len() && s[p] != 32
+        invariant start <= p
         decreases s.len() - p
     {
         if p - start >= 256 || (name_end(&s, p) == p && s[p] != 46) { return 0; }
@@ -249,9 +273,12 @@ fn parse_call(s: &[u8], start: usize, defs: &[u8], args: &mut [u64; 33], info: &
     return p;
 }
 
-fn expand_call(s: &[u8], start: usize, defs: &[u8], sums: bool, dst: &mut Vec<u8>) -> usize uses alloc {
+fn expand_call(s: &[u8], start: usize, defs: &[u8], sums: bool, dst: &mut Vec<u8>) -> usize uses alloc
+    ensures result <= s.len()
+{
     let mut p: usize = start;
     while p < s.len() && s[p] != 32
+        invariant start <= p
         decreases s.len() - p
     {
         if p - start >= 256 || (name_end(&s, p) == p && s[p] != 46) { return 0; }
@@ -297,7 +324,10 @@ fn expand_call(s: &[u8], start: usize, defs: &[u8], sums: bool, dst: &mut Vec<u8
     if n == 0 || p >= s.len() || s[p] != 41 { return 0; }
     args[0] = n as u64;
     let integer: bool = matches(&defs, d, b" : Int :=\n  ");
-    if integer { d += 12; }
+    if integer {
+        if d > defs.len() || defs.len() - d < 12 { return 0; }
+        d += 12;
+    }
     else if matches(&defs, d, b" : Prop :=\n  ") { d += 13; }
     else { return 0; }
     // The identity operations enforce the declared result sort after
@@ -336,6 +366,7 @@ fn replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses
     let mut start: usize = 0;
     let mut p: usize = 0;
     while p < s.len()
+        invariant start <= p && p <= s.len()
         decreases s.len() - p
     {
         let end: usize = name_end(&s, p);
@@ -354,7 +385,9 @@ fn replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses
     return append_bytes(&mut dst, &s[start..s.len()]);
 }
 
-fn quantified_at(s: &[u8]) -> usize {
+fn quantified_at(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
     let universal: [u8; 4] = [226, 136, 128, 32];
     let mut p: usize = 0;
     while p < s.len()
@@ -429,7 +462,7 @@ fn finite(s: &[u8], i: usize, part: &[u64]) -> bool uses alloc {
     return finite_into(&s, i, &part, false, &mut value) && establish_statement(&value);
 }
 
-pub fn closed_range(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn closed_range(s: &[u8], dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 || s.len() > 262143 || find_text(&s, 0, b"\n") < s.len() { return false; }
     let at: usize = quantified_at(&s);
     if at == s.len() { return append_bytes(&mut dst, &s); }
@@ -452,10 +485,12 @@ fn finite_into(s: &[u8], i: usize, part: &[u64], signed: bool, dst: &mut Vec<u8>
     if lower <= start + 2 || !matches(&s, lower, &le) { return false; }
     let mut p: usize = lower + 5;
     if !matches(&s, p, &s[name..after]) { return false; }
+    if after - name > s.len() - p { return false; }
     p += after - name;
     if p >= stop || s[p] != 41 || !matches(&s, p + 1, &and) { return false; }
     p += 6;
     if p >= stop || s[p] != 40 || !matches(&s, p + 1, &s[name..after]) { return false; }
+    if after - name > s.len() - (p + 1) { return false; }
     p = p + 1 + (after - name);
     if !matches(&s, p, b" < ") { return false; }
     p += 3;
@@ -558,7 +593,7 @@ fn q_symbolic(s: &[u8], end: usize, fresh: bool) -> bool uses alloc {
         let stop: usize = atom_end(&s, p);
         if stop <= p || !matches(&s, stop, &arrow) { return false; }
         let colon: usize = find_text(&s, p, b" : ");
-        if colon + 3 >= stop - 1 || !append_bytes(&mut prefix, &s[p..colon + 3]) { return false; }
+        if colon >= stop || stop - colon <= 4 || !append_bytes(&mut prefix, &s[p..colon + 3]) { return false; }
         let lower: usize = colon + 3;
         let upper: usize = stop - 1;
         let at: usize = quantified_at(&s[lower..upper]);
@@ -570,6 +605,7 @@ fn q_symbolic(s: &[u8], end: usize, fresh: bool) -> bool uses alloc {
         } else {
             let mut q: [u64; 4] = [0; 4];
             if !split_quantifier(&s[lower..upper], 0, &mut q) { return false; }
+            if q[0] >= q[1] || q[1] >= q[2] || q[2] >= (upper - lower) as u64 { return false; }
             let i: usize = lower + q[0] as usize;
             let j: usize = lower + q[1] as usize;
             let body: usize = lower + q[2] as usize;
@@ -578,12 +614,13 @@ fn q_symbolic(s: &[u8], end: usize, fresh: bool) -> bool uses alloc {
             // the fresh index. Never instantiate only part of a premise.
             if !replace(&s[body..upper], &s[i..j], b"x998", &mut prefix) { return false; }
             let lt: usize = find_text(&s, body, b" < ");
-            if pivot.len() == 0 && lt + 3 < upper {
+            if pivot.len() == 0 && lt < upper && upper - lt > 3 {
                 let v: usize = name_end(&s, lt + 3);
                 if v > lt + 3 && v <= upper && !append_bytes(&mut pivot, &s[lt + 3..v]) { return false; }
             }
         }
         if !append_bytes(&mut prefix, &s[upper..stop + 7]) { return false; }
+        if n >= s.len() { return false; }
         n += 1;
         p = stop + 7;
     }
@@ -599,7 +636,7 @@ fn q_symbolic(s: &[u8], end: usize, fresh: bool) -> bool uses alloc {
     return arbitrary(&s[p..s.len()], at, &parts, &prefix, n, &pivot);
 }
 
-pub fn prove_quantified(s: &[u8], defs: &[u8]) -> bool uses alloc {
+pub fn prove_quantified(s: &[u8], defs: &[u8]) -> bool {
     if s.len() == 0 || s.len() > 262143 || defs.len() > 1048576 { return false; }
     if find_text(&s, 0, b"(MakotoPkg.") < s.len()
         && (!matches(&defs, 0, b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n")
@@ -613,6 +650,7 @@ pub fn prove_quantified(s: &[u8], defs: &[u8]) -> bool uses alloc {
     if end < text.len() {
         let mut last: usize = text.len();
         while last > 0 && text[last - 1] != 10
+            invariant last <= text.len()
             decreases last
         { last -= 1; }
         if last == 0 || last >= text.len() { return false; }
@@ -647,6 +685,7 @@ fn abstract_call(s: &[u8], start: usize, stop: usize, table: &mut [u64; 129], pr
         }
         i += 1;
     }
+    if i >= 64 { return false; }
     table[1 + 2 * i] = start as u64;
     table[2 + 2 * i] = stop as u64;
     table[0] = (i + 1) as u64;
@@ -662,7 +701,8 @@ fn abstract_call(s: &[u8], start: usize, stop: usize, table: &mut [u64; 129], pr
 // 2 expands one full layer. 3 abstracts integer-valued calls first.
 // 4 expands calls in the conclusion. 5 adds only unary differences
 // to the abstractions, reducing search cost for dense conjunctions.
-pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let mut marker: Vec<u8> = vec_new();
     if mode == 3 {
         if !append_bytes(&mut marker, b"w997_") { return false; }
@@ -674,6 +714,7 @@ pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) ->
     let mut goal: usize = s.len();
     if mode == 4 {
         while goal > 0 && s[goal - 1] != 10
+            invariant goal <= s.len()
             decreases goal
         { goal -= 1; }
     }
@@ -681,8 +722,10 @@ pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) ->
     let mut p: usize = 0;
     let mut cursor: usize = 0;
     while p < s.len()
+        invariant cursor <= s.len()
         decreases s.len() - p
     {
+        let before: usize = p;
         let prefix: usize = find_text(&s, p, b"MakotoPkg.m_");
         if prefix == s.len() { p = s.len(); }
         else {
@@ -715,6 +758,8 @@ pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) ->
                 if mode != 3 || cursor == last { p = last; }
             }
         }
+        if p <= before { return false; }
+        if p > s.len() { return false; }
     }
     if !append_bytes(&mut body, &s[cursor..s.len()]) { return false; }
     if vars.len() == 0 { return append_bytes(&mut dst, &body); }
@@ -733,6 +778,7 @@ pub fn interpret_calls(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) ->
 // Splitting the abstracted applications this way is sound for arbitrary
 // functions. Unsupported shapes contribute no fact.
 fn congruence(s: &[u8], a: usize, end_a: usize, b: usize, end_b: usize, sparse: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    if end_a > s.len() || end_b > s.len() { return false; }
     let head: usize = find_text(&s, a, b" ");
     let other: usize = find_text(&s, b, b" ");
     if head >= end_a || other >= end_b || !bytes_equal(&s[a..head], &s[b..other]) { return false; }
@@ -758,16 +804,21 @@ fn congruence(s: &[u8], a: usize, end_a: usize, b: usize, end_b: usize, sparse: 
         i = x;
         j = y;
     }
-    if i != end_a || j != end_b || n == 0 || (n > 1 && sparse) { return false; }
+    if i != end_a || j != end_b || n == 0 || n > 8 || (n > 1 && sparse) { return false; }
     let mut k: usize = 0;
     let and_gate: [u8; 5] = [32, 226, 136, 167, 32];
     while k < n
         decreases n - k
     {
         let t: usize = 4 * k;
+        let left = parts[t] as usize;
+        let left_end = parts[t + 1] as usize;
+        let right = parts[t + 2] as usize;
+        let right_end = parts[t + 3] as usize;
+        if left >= left_end || left_end > s.len() || right >= right_end || right_end > s.len() { return false; }
         if (k > 0 && !append_bytes(&mut dst, &and_gate)) || (k + 1 < n && !append_bytes(&mut dst, b"("))
-            || !append_bytes(&mut dst, b"(") || !append_bytes(&mut dst, &s[parts[t] as usize..parts[t + 1] as usize])
-            || !append_bytes(&mut dst, b" = ") || !append_bytes(&mut dst, &s[parts[t + 2] as usize..parts[t + 3] as usize])
+            || !append_bytes(&mut dst, b"(") || !append_bytes(&mut dst, &s[left..left_end])
+            || !append_bytes(&mut dst, b" = ") || !append_bytes(&mut dst, &s[right..right_end])
             || !append_bytes(&mut dst, b")") { return false; }
         k += 1;
     }
@@ -781,9 +832,11 @@ fn congruence(s: &[u8], a: usize, end_a: usize, b: usize, end_b: usize, sparse: 
 }
 
 fn augment(s: &[u8], table: &[u64], name: &[u8], body: &[u8], cut: usize, sparse: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    if table.len() != 129 || table[0] > 64 { return false; }
     let mut p: usize = cut;
     let mut h: usize = 0;
     while p < body.len() && matches(&body, p, b"(h")
+        invariant cut <= p && h <= p
         decreases body.len() - p
     {
         let line: usize = find_text(&body, p, b"\n  ");
@@ -805,8 +858,9 @@ fn augment(s: &[u8], table: &[u64], name: &[u8], body: &[u8], cut: usize, sparse
             let mut cond: Vec<u8> = vec_new();
             if congruence(&s, table[1 + 2 * i] as usize, table[2 + 2 * i] as usize,
                 table[1 + 2 * j] as usize, table[2 + 2 * j] as usize, sparse, &mut cond) {
+                if h >= 1024 { return false; }
                 h += 1;
-                if h > 1024 || !append_bytes(&mut dst, b"(h") || !put_decimal(&mut dst, h as u64)
+                if !append_bytes(&mut dst, b"(h") || !put_decimal(&mut dst, h as u64)
                     || !append_bytes(&mut dst, b" : ") || !append_bytes(&mut dst, &cond)
                     || !append_bytes(&mut dst, &arrow) || !append_bytes(&mut dst, b"(")
                     || !append_bytes(&mut dst, &name) || !put_decimal(&mut dst, i as u64)
@@ -834,7 +888,7 @@ fn positive_arm(s: &[u8], position: usize) -> bool {
         decreases position - p
     {
         let stop: usize = atom_end(&s, p);
-        if stop <= p || stop + 6 > position || (!matches(&s, stop, &conjunction)
+        if stop <= p || stop > position || position - stop < 6 || stop >= s.len() || s.len() - stop <= 5 || end == 0 || (!matches(&s, stop, &conjunction)
             && !matches(&s, stop, &disjunction) && !matches(&s, stop, &implication))
             || s[stop + 5] != 40 || atom_end(&s, stop + 5) != end { return false; }
         p = stop + 6;
@@ -868,11 +922,13 @@ fn update_rule(s: &[u8], n: usize, dst: &mut Vec<u8>) -> bool uses alloc {
     if left == 0 || !matches(&s, left, b" = (Makoto.Seq.update ") { return false; }
     let base: usize = left + 22;
     let after: usize = name_end(&s, base);
+    if after >= s.len() { return false; }
     let index: usize = after + 1;
     let last: usize = name_end(&s, index);
+    if last >= s.len() { return false; }
     let val: usize = last + 1;
     let stop: usize = name_end(&s, val);
-    if after <= base || last <= index || stop <= val || stop + 1 != s.len() || s[stop] != 41
+    if after <= base || last <= index || stop <= val || stop >= s.len() || s.len() - stop != 1 || n > 18446744073709551613 || s[stop] != 41
         || s[after] != 32 || s[last] != 32 { return false; }
     let le: [u8; 5] = [32,226,137,164,32];
     let ne: [u8; 5] = [32,226,137,160,32];
@@ -901,13 +957,14 @@ fn update_rule(s: &[u8], n: usize, dst: &mut Vec<u8>) -> bool uses alloc {
 // Instantiate complete premises at a read index or at an arbitrary
 // integer. The single quantified conclusion uses the arbitrary integer
 // rule above. An update can contribute facts only as a whole premise.
-pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 || s.len() > 262143 || find_text(&s, 0, b"x998") < s.len()
         || find_text(&s, 0, b"x997_") < s.len() { return false; }
     let first: usize = find_text(&s, 0, b",\n  ");
     if first >= s.len() || quantified_at(&s) == s.len() { return false; }
     let mut last: usize = s.len();
     while last > 0 && s[last - 1] != 10
+        invariant last <= s.len()
         decreases last
     { last -= 1; }
     if last == 0 || last + 2 >= s.len() { return false; }
@@ -918,6 +975,7 @@ pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
         let mut read: usize = 0;
         let mut scan: usize = first + 4;
         while scan < last
+            invariant read <= s.len()
             decreases last - scan
         {
             let a: usize = find_text(&s, scan, b" = (Makoto.Seq.get ");
@@ -943,6 +1001,7 @@ pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     {
         let step: usize = atom_end(&s, seek);
         if step <= seek { return false; }
+        if count >= s.len() { return false; }
         count += 1;
         seek = step + 7;
     }
@@ -960,6 +1019,7 @@ pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
             let mut extra: Vec<u8> = vec_new();
             if update_rule(&s[start..end - 1], count, &mut extra) {
                 if !append_bytes(&mut updates, &extra) { return false; }
+                if count > 18446744073709551612 { return false; }
                 count += 3;
             }
         }
@@ -974,6 +1034,7 @@ pub fn sampled(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // proposition independently before giving the whole formula to the
 // ordinary typed checker. Free locals never disappear in this step.
 fn literal_arguments(s: &[u8], args: &[u64]) -> bool uses alloc {
+    if args.len() != 33 || args[0] > 8 { return false; }
     let mut j: usize = 0;
     while j < args[0] as usize
         decreases args[0] as usize - j
@@ -1000,13 +1061,14 @@ fn closed_value(s: &[u8], defs: &[u8], truth: bool) -> bool uses alloc {
     return append_bytes(&mut term, &iff) && append_bytes(&mut term, &s) && prove_quantified(&term, &defs);
 }
 
-pub fn prove_closed_calls(s: &[u8], defs: &[u8]) -> bool uses alloc {
+pub fn prove_closed_calls(s: &[u8], defs: &[u8]) -> bool {
     if s.len() == 0 || s.len() > 262143 || defs.len() > 1048576 { return false; }
     let mut dst: Vec<u8> = vec_new();
     let mut first: usize = 0;
     let mut p: usize = 0;
     let mut budget: usize = 32;
     while p < s.len()
+        invariant first <= p && p <= s.len()
         decreases s.len() - p
     {
         let at_call: usize = find_text(&s, p, b"(MakotoPkg.");
@@ -1130,13 +1192,19 @@ fn countdown(prefix: &[u8], goal: &[u8]) -> bool uses alloc {
     let mut after: [u64; 4] = [0; 4];
     if !countdown_parts(&goal[15..a], &mut before) || !countdown_parts(&goal[a + 7..b], &mut after) { return false; }
     let base: usize = a + 7;
+    if before[0] < 2 || before[0] >= before[1] || before[1] - before[0] <= 3
+        || before[1] >= before[2] || before[2] - before[1] <= 8 || before[2] > (a - 15) as u64
+        || after[0] < 2 || after[0] >= after[1] || after[1] - after[0] <= 3
+        || after[1] >= after[2] || after[2] - after[1] <= 8 || after[2] > (b - base) as u64 { return false; }
     let old_end: usize = 15 + before[0] as usize;
     let new_end: usize = base + after[0] as usize;
     let old_pos: usize = 15 + before[1] as usize;
     let new_pos: usize = base + after[1] as usize;
+    let new_flag = base + after[2] as usize;
+    if new_end < base + 2 || new_pos < new_end + 3 || new_flag < new_pos + 8 { return false; }
     return bytes_equal(&goal[17..old_end], &goal[base + 2..new_end]) && countdown_step(&prefix, &goal[17..old_end],
         &goal[old_end + 3..old_pos], &goal[old_pos + 8..15 + before[2] as usize],
-        &goal[new_end + 3..new_pos], &goal[new_pos + 8..base + after[2] as usize]);
+        &goal[new_end + 3..new_pos], &goal[new_pos + 8..new_flag]);
 }
 
 // The call site already checked that the splice replaces exactly
@@ -1159,13 +1227,13 @@ fn splice_reads(prefix: &[u8], goal: &[u8], out: &[u8], base: &[u8], lo: &[u8], 
         else {
             let item: usize = start + pattern.len();
             let stop: usize = atom_end(&goal, item);
-            if stop <= item || stop >= goal.len() || goal[stop] != 41 { return false; }
+            if stop <= p || stop <= item || stop >= goal.len() || goal[stop] != 41 { return false; }
             p = stop + 1;
             let index: usize = endpoint(&goal[item..stop]);
             if index <= 64 && seen[index] == 0 && goal[item] == 40 && q_digit(goal[item + 1]) {
                 seen[index] = 1;
+                if count >= 16 { return false; }
                 count += 1;
-                if count > 16 { return false; }
                 let mut prior: Vec<u8> = vec_new();
                 if !append_bytes(&mut prior, &prefix) || !append_bytes(&mut prior, &goal[item..stop])
                     || !append_bytes(&mut prior, b" < ") || !append_bytes(&mut prior, &lo) { return false; }
@@ -1205,7 +1273,10 @@ fn splice_reads(prefix: &[u8], goal: &[u8], out: &[u8], base: &[u8], lo: &[u8], 
 // The names chosen below are only candidate terms. Every emitted
 // implication is an integer identity irrespective of the names chosen.
 // The typed checker checks the entire resulting statement.
-fn plain_pair(s: &[u8], p: usize, op: &[u8]) -> usize {
+fn plain_pair(s: &[u8], p: usize, op: &[u8]) -> usize
+    ensures result <= s.len()
+    ensures result == 0 || p < result
+{
     if p >= s.len() || s[p] != 40 { return 0; }
     let x: usize = name_end(&s, p + 1);
     if x <= p + 1 || !matches(&s, x, &op) { return 0; }
@@ -1221,6 +1292,7 @@ fn cancel_bound(goal: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
     let a: usize = plain_pair(&goal, p, b" + ");
     if a == 0 || !matches(&goal, a, &le) { return false; }
     let b: usize = name_end(&goal, p + 1);
+    if b >= a || a - b <= 4 { return false; }
     let c: usize = a + 5;
     let mut end: usize = name_end(&goal, c);
     if end > c {
@@ -1229,8 +1301,9 @@ fn cancel_bound(goal: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
             || !append_bytes(&mut dst, &goal[p + 1..b]) || !append_bytes(&mut dst, b"))") { return false; }
     } else {
         end = plain_pair(&goal, c, b" + ");
+        if c >= goal.len() { return false; }
         let cut: usize = name_end(&goal, c + 1);
-        if end == 0 || !bytes_equal(&goal[b + 3..a - 1], &goal[cut + 3..end - 1])
+        if cut >= end || end - cut <= 4 || !bytes_equal(&goal[b + 3..a - 1], &goal[cut + 3..end - 1])
             || !append_bytes(&mut dst, b"(") || !append_bytes(&mut dst, &goal[p + 1..b]) || !append_bytes(&mut dst, &le)
             || !append_bytes(&mut dst, &goal[c + 1..cut]) || !append_bytes(&mut dst, b")") { return false; }
     }
@@ -1244,13 +1317,16 @@ fn cancel_bound(goal: &[u8], p: usize, dst: &mut Vec<u8>) -> bool uses alloc {
 fn transfer(line: &[u8], goal: &[u8], prefix: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let x: usize = name_end(&line, 0);
     if x == 0 || !matches(&line, x, b" = ") || plain_pair(&line, x + 3, b" - ") != line.len() { return false; }
+    if line.len() - x <= 4 { return false; }
     let a: usize = name_end(&line, x + 4);
+    if a >= line.len() || line.len() - a <= 3 { return false; }
     let le: [u8; 5] = [32,226,137,164,32];
     let arrow: [u8; 5] = [32,226,134,146,32];
     let minus: usize = find_text(&goal, 0, b" - ");
     if minus == goal.len() { return false; }
     let mut start: usize = minus;
     while start > 0 && goal[start - 1] != 40
+        invariant start <= minus
         decreases start
     { start -= 1; }
     if start == 0 || plain_pair(&goal, start - 1, b" - ") == 0 { return false; }
@@ -1263,7 +1339,7 @@ fn transfer(line: &[u8], goal: &[u8], prefix: &[u8], dst: &mut Vec<u8>) -> bool 
         p = site + 3;
         let stop: usize = plain_pair(&prefix, p, b" + ");
         let split: usize = name_end(&prefix, p + 1);
-        if stop > 0 && bytes_equal(&prefix[split + 3..stop], &line[a + 3..line.len()]) {
+        if split < stop && stop - split > 3 && bytes_equal(&prefix[split + 3..stop], &line[a + 3..line.len()]) {
             return append_bytes(&mut dst, b"(") && append_bytes(&mut dst, &line[x + 4..a]) && append_bytes(&mut dst, &le)
                 && append_bytes(&mut dst, &goal[start - 1..minus + 3]) && append_bytes(&mut dst, &prefix[p + 1..split])
                 && append_bytes(&mut dst, b"))") && append_bytes(&mut dst, &arrow) && append_bytes(&mut dst, b"(")
@@ -1281,7 +1357,7 @@ fn guarded_scale(line: &[u8], scale: &[u8], dst: &mut Vec<u8>) -> bool uses allo
     let arrow: [u8; 5] = [32,226,134,146,32];
     let a: usize = atom_end(&line, 0);
     if scale.len() == 0 || a == 0 || line[0] != 40 || !matches(&line, a, &arrow)
-        || a + 6 >= line.len() || line[a + 5] != 40 || atom_end(&line, a + 5) != line.len() { return false; }
+        || line.len() - a <= 6 || line[a + 5] != 40 || atom_end(&line, a + 5) != line.len() { return false; }
     let mut fact: Vec<u8> = vec_new();
     return distribute(&line[a + 6..line.len() - 1], &scale, &mut fact) && append_bytes(&mut dst, &line[0..a + 6])
         && append_bytes(&mut dst, &fact) && append_bytes(&mut dst, b")");
@@ -1292,8 +1368,12 @@ fn list_fact(prefix: &[u8], line: &[u8], goal: &[u8], profile: u64, dst: &mut Ve
     if x == 0 { return false; }
     let splice: bool = matches(&line, x, b" = (Makoto.V2.list_splice ");
     if !splice && !matches(&line, x, b" = (Makoto.Seq.update ") { return false; }
+    if line.len() - x < 22 { return false; }
     let mut y: usize = x + 22;
-    if splice { y = x + 26; }
+    if splice {
+        if line.len() - x < 26 { return false; }
+        y = x + 26;
+    }
     let after: usize = name_end(&line, y);
     if after <= y || after >= line.len() || line[after] != 32 { return false; }
     let high: usize = name_end(&line, after + 1);
@@ -1309,7 +1389,7 @@ fn list_fact(prefix: &[u8], line: &[u8], goal: &[u8], profile: u64, dst: &mut Ve
         stop = atom_end(&line, value);
         if stop <= value || endpoint(&line[value..stop]) > 64 { return false; }
     }
-    if stop <= value || stop + 1 != line.len() || line[stop] != 41 { return false; }
+    if stop <= value || stop >= line.len() || line.len() - stop != 1 || line[stop] != 41 { return false; }
     let le: [u8; 5] = [32, 226, 137, 164, 32];
     let and: [u8; 5] = [32, 226, 136, 167, 32];
     let mut side: Vec<u8> = vec_new();
@@ -1345,7 +1425,9 @@ fn list_fact(prefix: &[u8], line: &[u8], goal: &[u8], profile: u64, dst: &mut Ve
         && append_bytes(&mut dst, b")") && (splice || append_bytes(&mut dst, b")"));
 }
 
-fn hypothesis_value(s: &[u8], n: usize) -> usize uses alloc {
+fn hypothesis_value(s: &[u8], n: usize) -> usize uses alloc
+    ensures result <= s.len()
+{
     let mut prefix: Vec<u8> = vec_new();
     if !new_hyp(&mut prefix, n) || !matches(&s, 0, &prefix) { return 0; }
     return prefix.len();
@@ -1354,12 +1436,16 @@ fn hypothesis_value(s: &[u8], n: usize) -> usize uses alloc {
 // Match one complete renderer term at every capital A through F.
 // Repeated metavariables have to match the very same atom. The two
 // other markers stand for the UTF-8 symbols for <= and conjunction.
-fn scan_shape(s: &[u8], start: usize, pattern: &[u8], names: &mut [u64; 12]) -> usize {
+fn scan_shape(s: &[u8], start: usize, pattern: &[u8], names: &mut [u64; 12]) -> usize
+    ensures result <= s.len()
+{
+    if start > s.len() { return 0; }
     let mut i: usize = 0;
     let le: [u8; 3] = [226,137,164];
     let and: [u8; 3] = [226,136,167];
     let mut p: usize = start;
     while i < pattern.len()
+        invariant p <= s.len()
         decreases pattern.len() - i
     {
         if p >= s.len() { return 0; }
@@ -1371,7 +1457,11 @@ fn scan_shape(s: &[u8], start: usize, pattern: &[u8], names: &mut [u64; 12]) -> 
             if names[n + 6] == 0 {
                 names[n] = p as u64;
                 names[n + 6] = a as u64;
-            } else if !bytes_equal(&s[names[n] as usize..names[n + 6] as usize], &s[p..a]) { return 0; }
+            } else {
+                let lo = names[n] as usize;
+                let hi = names[n + 6] as usize;
+                if lo >= hi || hi > s.len() || !bytes_equal(&s[lo..hi], &s[p..a]) { return 0; }
+            }
             p = a;
         } else if c == 36 || c == 38 {
             if (c == 36 && !matches(&s, p, &le)) || (c == 38 && !matches(&s, p, &and)) { return 0; }
@@ -1386,7 +1476,7 @@ fn scan_shape(s: &[u8], start: usize, pattern: &[u8], names: &mut [u64; 12]) -> 
 }
 
 fn shape_side(s: &[u8], prefix: &[u8], pattern: &[u8], names: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
-    if !append_bytes(&mut dst, &prefix) { return false; }
+    if names.len() != 12 || !append_bytes(&mut dst, &prefix) { return false; }
     let le: [u8; 3] = [226,137,164];
     let and: [u8; 3] = [226,136,167];
     let mut i: usize = 0;
@@ -1396,7 +1486,9 @@ fn shape_side(s: &[u8], prefix: &[u8], pattern: &[u8], names: &[u64], dst: &mut 
         let c: u8 = pattern[i];
         if c >= 65 && c <= 70 {
             let n: usize = (c - 65) as usize;
-            if names[n + 6] == 0 || !append_bytes(&mut dst, &s[names[n] as usize..names[n + 6] as usize]) { return false; }
+            let lo = names[n] as usize;
+            let hi = names[n + 6] as usize;
+            if lo >= hi || hi > s.len() || !append_bytes(&mut dst, &s[lo..hi]) { return false; }
         } else if c == 36 {
             if !append_bytes(&mut dst, &le) { return false; }
         } else if c == 38 {
@@ -1420,6 +1512,7 @@ fn paired_steps(s: &[u8], p: usize, prefix: &[u8]) -> bool uses alloc {
 // inequality only suggests E and F. The checker must prove every
 // premise under the original binders, as well as the second conjunct.
 fn stepped_bound(s: &[u8], p: usize, prefix: &[u8]) -> bool uses alloc {
+    if p > s.len() { return false; }
     let mut names: [u64; 12] = [0; 12];
     if scan_shape(&s, p, b"(A $ (B - C)) & (A $ D)", &mut names) != s.len() { return false; }
     let mut i: usize = 0;
@@ -1463,9 +1556,12 @@ fn range_example(s: &[u8]) -> bool uses alloc {
                 if b > a + 3 && b < s.len() && s[b] == 41 {
                     let x: usize = endpoint(&s[i + 1..a]);
                     let y: usize = endpoint(&s[a + 3..b]);
-                    if x <= 64 && y <= 64 {
-                        return append_bytes(&mut out, &s[0..i + 1]) && put_decimal(&mut out, (x * y) as u64)
-                            && append_bytes(&mut out, b" : Int") && append_bytes(&mut out, &s[b..s.len()]) && establish_statement(&out);
+                    if x <= 64 {
+                        if y <= 64 {
+                            let product = x * y;
+                            return append_bytes(&mut out, &s[0..i + 1]) && put_decimal(&mut out, product as u64)
+                                && append_bytes(&mut out, b" : Int") && append_bytes(&mut out, &s[b..s.len()]) && establish_statement(&out);
+                        }
                     }
                 }
             }
@@ -1489,6 +1585,7 @@ fn closed_sums(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut p: usize = 0;
     let mut from: usize = 0;
     while p < s.len()
+        invariant from <= p && p <= s.len()
         decreases s.len() - p
     {
         let first: usize = p;
@@ -1514,6 +1611,7 @@ fn closed_sums(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 }
 
 fn expanded_goal(s: &[u8], defs: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
+    if p > s.len() { return false; }
     let mut raw: Vec<u8> = vec_new();
     let mut first: Vec<u8> = vec_new();
     let mut second: Vec<u8> = vec_new();
@@ -1530,6 +1628,7 @@ fn expanded_goal(s: &[u8], defs: &[u8], prefix: &[u8], p: usize) -> bool uses al
 // If an unsigned machine word holds twice an integer (or more),
 // nonnegativity and the unsigned upper bound give the signed bound.
 fn signed_word(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
+    if p > s.len() { return false; }
     let mut names: [u64; 12] = [0; 12];
     if scan_shape(&s, p, b"((-9223372036854775808 : Int) $ A) & (A $ (9223372036854775807 : Int))", &mut names) != s.len() { return false; }
     let mut i: usize = 0;
@@ -1554,6 +1653,7 @@ fn signed_word(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
 // last factor may be unsigned only when the ordinary checker proves
 // it fits and the available headroom is nonnegative.
 fn decimal_limit(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
+    if p > s.len() { return false; }
     let mut names: [u64; 12] = [0; 12];
     if scan_shape(&s, p, b"((0 : Int) $ (A + B)) & ((A + B) $ (18446744073709551615 : Int))", &mut names) != s.len() { return false; }
     let mut i: usize = 0;
@@ -1620,7 +1720,9 @@ fn decimal_equation(defs: &[u8], name: &[u8]) -> bool uses alloc {
 
 // Recognize exactly one call of the admitted equation. A, B and C
 // in the shape table are the sequence, lower bound and upper bound.
-fn decimal_call(s: &[u8], p: usize, defs: &[u8], names: &mut [u64; 12]) -> usize uses alloc {
+fn decimal_call(s: &[u8], p: usize, defs: &[u8], names: &mut [u64; 12]) -> usize uses alloc
+    ensures result <= s.len()
+{
     if !matches(&s, p, b"(MakotoPkg.") { return 0; }
     let module: usize = name_end(&s, p + 11);
     if !matches(&s, module, b".sf_") { return 0; }
@@ -1633,6 +1735,9 @@ fn decimal_call(s: &[u8], p: usize, defs: &[u8], names: &mut [u64; 12]) -> usize
 // the sequence domain. Refuse a negative contribution or an integer
 // outside the machine word used to evaluate these closed examples.
 fn decimal_literal(s: &[u8], names: &[u64], dst: &mut Vec<u8>) -> bool uses alloc {
+    if names.len() != 12 || names[6] > s.len() as u64
+        || names[1] >= names[7] || names[7] > s.len() as u64
+        || names[2] >= names[8] || names[8] > s.len() as u64 { return false; }
     let begin: usize = names[0] as usize;
     let end: usize = names[6] as usize;
     if !matches(&s, begin, b"([") || !matches(&s, names[1] as usize, b"(") || !matches(&s, names[2] as usize, b"(") { return false; }
@@ -1652,10 +1757,13 @@ fn decimal_literal(s: &[u8], names: &[u64], dst: &mut Vec<u8>) -> bool uses allo
         if n >= 64 || p >= end || s[p] != 40 { return false; }
         let mut digit: [u64; 1] = [0; 1];
         let finish: usize = witness_unsigned(&s, p + 1, &mut digit);
-        if finish <= p + 1 || finish + 7 > end || !matches(&s, finish, b" : Int)") || digit[0] > 255 { return false; }
+        if finish <= p + 1 || finish > end || end - finish < 7 || !matches(&s, finish, b" : Int)") || digit[0] > 255 { return false; }
         if n >= lo && n < hi {
-            if digit[0] < 48 || value > (18446744073709551615u64 - (digit[0] - 48)) / 10 { return false; }
-            value = value * 10 + (digit[0] - 48);
+            if digit[0] < 48 || value > 1844674407370955161 { return false; }
+            let add = digit[0] - 48;
+            let scaled = value * 10;
+            if add > 18446744073709551615u64 - scaled { return false; }
+            value = scaled + add;
         }
         p = finish + 7;
         n += 1;
@@ -1688,25 +1796,33 @@ fn fold_example(s: &[u8], defs: &[u8]) -> bool uses alloc {
 // Only a whole, unconditional hypothesis supplies the previous
 // equation. Its function, array and lower endpoint must be identical.
 fn previous_fold(s: &[u8], p: usize, call: usize, names: &mut [u64; 12]) -> bool uses alloc {
-    let mut at: usize = find_text(&s, 0, b"\n  ") + 3;
+    let line = find_text(&s, 0, b"\n  ");
+    let first = names[0] as usize;
+    let last = names[6] as usize;
+    let arg = names[2] as usize;
+    if p > s.len() || line >= p || first >= last || last > s.len() || call >= arg || arg > s.len() { return false; }
+    let mut at: usize = line + 3;
     let mut n: usize = 1;
     let mut domain: Vec<u8> = vec_new();
     if !fold_text(b"((0 : Int) $ (Makoto.Seq.len #)) & (((Makoto.Seq.len #) $ (18446744073709551615 : Int)) & (^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len #)) ; (((0 : Int) $ (Makoto.Seq.get # w0)) & ((Makoto.Seq.get # w0) $ (255 : Int))))))",
-        b"", &s[names[0] as usize..names[6] as usize], b"", b"", &mut domain) { return false; }
+        b"", &s[first..last], b"", b"", &mut domain) { return false; }
     let mut typed: bool = false;
     while at < p
+        invariant n <= at
         decreases p - at
     {
         let size: usize = hypothesis_value(&s[at..s.len()], n);
+        if size > s.len() - at { return false; }
         let stop: usize = atom_end(&s, at);
         let start: usize = at + size;
-        if size == 0 || stop <= start + 1 || stop + 7 > p { return false; }
+        if size == 0 || start >= stop || stop - start <= 1 || stop > p || p - stop < 7 { return false; }
         if bytes_equal(&s[start..stop - 1], &domain) { typed = true; }
         let v: usize = name_end(&s, start);
-        if v > start && matches(&s, v, b" = ") && matches(&s, v + 3, &s[call..names[2] as usize]) {
-            let index: usize = v + 3 + (names[2] as usize - call);
+        if v > start && matches(&s, v, b" = ") && matches(&s, v + 3, &s[call..arg]) {
+            if arg - call > s.len() - (v + 3) { return false; }
+            let index: usize = v + 3 + (arg - call);
             let end: usize = name_end(&s, index);
-            if end > index && end + 2 == stop && s[end] == 41 {
+            if end > index && end < stop && stop - end == 2 && s[end] == 41 {
                 names[3] = start as u64;
                 names[9] = v as u64;
                 names[4] = index as u64;
@@ -1723,6 +1839,7 @@ fn previous_fold(s: &[u8], p: usize, call: usize, names: &mut [u64; 12]) -> bool
 // step check the exact predecessor, bounds, read and arithmetic. At
 // the base, zero is valid even for an off-domain input.
 fn apply_fold(s: &[u8], p: usize, defs: &[u8], prefix: &[u8], call: usize, stop: usize, names: &mut [u64; 12]) -> bool uses alloc {
+    if p > call || call >= stop || stop > s.len() { return false; }
     let all: [u8; 3] = [226,136,128];
     if find_text(&s, p, &all) != s.len() { return false; }
     let mut i: usize = 0;
@@ -1742,6 +1859,7 @@ fn apply_fold(s: &[u8], p: usize, defs: &[u8], prefix: &[u8], call: usize, stop:
     if equality {
         return shape_side(&s, &prefix, b"(((0 : Int) $ B) & ((B $ E) & (C $ (Makoto.Seq.len A)))) & ((C = (E + (1 : Int))) & (F = ((D * (10 : Int)) + ((Makoto.Seq.get A E) - (48 : Int)))))", &names, &mut side);
     }
+    if names[3] >= names[9] || names[9] > s.len() as u64 { return false; }
     let mut text: Vec<u8> = vec_new();
     return shape_side(&s, &prefix, b"C = E", &names, &mut side)
         && append_bytes(&mut text, &prefix) && append_bytes(&mut text, &s[p..call])
@@ -1775,7 +1893,9 @@ fn fold_goal(s: &[u8], p: usize, defs: &[u8], prefix: &[u8]) -> bool uses alloc 
     return false;
 }
 
-fn first_conjunct(line: &[u8]) -> usize {
+fn first_conjunct(line: &[u8]) -> usize
+    ensures result <= line.len()
+{
     let and: [u8; 5] = [32,226,136,167,32];
     let p: usize = atom_end(&line, 0);
     if p <= 2 || line[0] != 40 || !matches(&line, p, &and) || !matches(&line, p + 5, b"(MakotoPkg.")
@@ -1790,6 +1910,7 @@ fn first_conjunct(line: &[u8]) -> usize {
 // 2..64, integer division guarantees 0 <= B < A. A matching term
 // proposes a divisor only. Prove the equality and strict guard again.
 fn quotient_step(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
+    if p > s.len() { return false; }
     let mut names: [u64; 12] = [0; 12];
     if scan_shape(&s, p, b"((0 : Int) $ A) & (B < A)", &mut names) != s.len() { return false; }
     let mut i: usize = 0;
@@ -1800,6 +1921,7 @@ fn quotient_step(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
             names[8] = 0;
             let end: usize = scan_shape(&s, i, b"(A / C)", &mut names);
             if end > i && end <= p {
+                if names[2] >= names[8] || names[8] > s.len() as u64 { return false; }
                 let divisor: usize = endpoint(&s[names[2] as usize..names[8] as usize]);
                 if divisor >= 2 && divisor <= 64 {
                     let mut side: Vec<u8> = vec_new();
@@ -1820,20 +1942,20 @@ fn vector_concat(s: &[u8]) -> bool uses alloc {
     if start == s.len() { return false; }
     let first: usize = start + 32;
     let mid: usize = atom_end(&s, first);
-    if mid < first + 15 || !matches(&s, first, b"([") || !matches(&s, mid, b", cap := ") { return false; }
+    if mid < first || mid - first < 15 || !matches(&s, first, b"([") || !matches(&s, mid, b", cap := ") { return false; }
     let cap: usize = mid + 9;
     let tail: usize = atom_end(&s, cap);
     if tail <= cap || !matches(&s, tail, b" } : Makoto.V2.Vec Int).elems) ") { return false; }
     let second: usize = tail + 31;
     let end: usize = atom_end(&s, second);
-    if end < second + 15 || !matches(&s, second, b"([") || end >= s.len() || s[end] != 41 { return false; }
+    if end < second || end - second < 15 || !matches(&s, second, b"([") || end >= s.len() || s[end] != 41 { return false; }
     let mut left: Vec<u8> = vec_new();
     let mut right: Vec<u8> = vec_new();
     if !append_bytes(&mut left, b"(Makoto.Seq.len ") || !append_bytes(&mut left, &s[first..mid]) || !append_bytes(&mut left, b")")
         || !append_bytes(&mut right, b"(Makoto.Seq.len ") || !append_bytes(&mut right, &s[second..end]) || !append_bytes(&mut right, b")") { return false; }
     let a: usize = endpoint(&left);
     let b: usize = endpoint(&right);
-    if a + b > 64 || endpoint(&s[cap..tail]) != a { return false; }
+    if a > 64 || b > 64 - a || endpoint(&s[cap..tail]) != a { return false; }
     let mut folded: Vec<u8> = vec_new();
     return append_bytes(&mut folded, &s[0..start]) && append_bytes(&mut folded, &s[first..mid - 13])
         && (a == 0 || b == 0 || append_bytes(&mut folded, b", "))
@@ -1860,11 +1982,17 @@ fn count_literal(s: &[u8], start: usize, end: usize, dst: &mut Vec<u8>) -> bool 
     if !matches(&s, start, b"(") { return false; }
     let mut value: [u64; 1] = [0; 1];
     let last: usize = witness_unsigned(&s, start + 1, &mut value);
-    if last <= start + 1 || last + 7 != end || !matches(&s, last, b" : Int)") { return false; }
+    if last <= start + 1 || last > end || end - last != 7 || !matches(&s, last, b" : Int)") { return false; }
     let mut digits: u64 = 1;
-    while value[0] >= 10
-        decreases value[0]
-    { value[0] = value[0] / 10; digits += 1; }
+    let mut rest = value[0];
+    while rest >= 10
+        decreases rest
+    {
+        let q = rest / 10;
+        if q >= rest || digits >= 20 { return false; }
+        rest = q;
+        digits += 1;
+    }
     return append_bytes(&mut dst, b"(") && put_decimal(&mut dst, digits) && append_bytes(&mut dst, b" : Int)");
 }
 
@@ -1875,6 +2003,7 @@ fn digit_symbol(index: usize, dst: &mut Vec<u8>) -> bool uses alloc {
 // A free argument is an outer integer variable or its quotient by 10.
 // Do not hoist local binders out of a quantifier.
 fn digit_argument(s: &[u8], a: usize, b: usize, binders: &[u8]) -> bool uses alloc {
+    if a >= b || b > s.len() { return false; }
     let mut start: usize = a;
     let quotient: bool = s[a] == 40;
     if quotient { start += 1; }
@@ -1891,6 +2020,7 @@ fn digit_abstract(s: &[u8], defs: &[u8], binders: &[u8], slots: &mut [u64; 17], 
     let mut first: usize = 0;
     let mut seen: bool = false;
     while p < s.len()
+        invariant first <= p && p <= s.len()
         decreases s.len() - p
     {
         let start: usize = find_text(&s, p, b"(MakotoPkg.");
@@ -1907,9 +2037,22 @@ fn digit_abstract(s: &[u8], defs: &[u8], binders: &[u8], slots: &mut [u64; 17], 
                 if !count_literal(&s, p, end, &mut dst) {
                     if !digit_argument(&s, p, end, &binders) { return false; }
                     let mut i: usize = 0;
-                    while i < slots[0] as usize && !bytes_equal(&s[p..end], &s[slots[i * 2 + 1] as usize..slots[i * 2 + 2] as usize])
-                        decreases slots[0] as usize - i
-                    { i += 1; }
+                    let count = slots[0] as usize;
+                    if count > 8 { return false; }
+                    let mut found = false;
+                    while i < count && !found
+                        decreases count - i
+                    {
+                        let lo = slots[i * 2 + 1] as usize;
+                        let hi = slots[i * 2 + 2] as usize;
+                        if lo >= hi || hi > s.len() { return false; }
+                        if bytes_equal(&s[p..end], &s[lo..hi]) { found = true; }
+                        i += 1;
+                    }
+                    if found {
+                        if i == 0 { return false; }
+                        i -= 1;
+                    }
                     if i >= 8 || !digit_symbol(i, &mut dst) { return false; }
                     if i == slots[0] as usize {
                         slots[i * 2 + 1] = p as u64;
@@ -1927,6 +2070,7 @@ fn digit_abstract(s: &[u8], defs: &[u8], binders: &[u8], slots: &mut [u64; 17], 
 }
 
 fn digit_facts(s: &[u8], slots: &[u64], n: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if slots.len() != 17 || slots[0] > 8 { return false; }
     let arrow: [u8; 8] = [41,32,226,134,146,10,32,32];
     let mut i: usize = 0;
     let mut next: usize = n;
@@ -1935,6 +2079,7 @@ fn digit_facts(s: &[u8], slots: &[u64], n: usize, dst: &mut Vec<u8>) -> bool use
     {
         let a: usize = slots[i * 2 + 1] as usize;
         let b: usize = slots[i * 2 + 2] as usize;
+        if a >= b || b > s.len() || next > 18446744073709551613 { return false; }
         let mut x: Vec<u8> = vec_new();
         if !digit_symbol(i, &mut x) || !new_hyp(&mut dst, next)
             || !fold_text(b"(1 : Int) $ !", &x, b"", b"", b"", &mut dst) || !append_bytes(&mut dst, &arrow)
@@ -1948,6 +2093,7 @@ fn digit_facts(s: &[u8], slots: &[u64], n: usize, dst: &mut Vec<u8>) -> bool use
             if i != j {
                 let c: usize = slots[j * 2 + 1] as usize;
                 let d: usize = slots[j * 2 + 2] as usize;
+                if c >= d || d > s.len() || next == 18446744073709551615 { return false; }
                 let mut y: Vec<u8> = vec_new();
                 let mut div: Vec<u8> = vec_new();
                 if !digit_symbol(j, &mut y) || !append_bytes(&mut div, b"(")
@@ -1992,10 +2138,11 @@ fn digit_assumptions(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses allo
     let mut n: usize = 1;
     let arrow: [u8; 7] = [32,226,134,146,10,32,32];
     while p < raw.len() && matches(&raw, p, b"(h")
+        invariant p <= raw.len()
         decreases raw.len() - p
     {
         let close: usize = atom_end(&raw, p);
-        if close <= p || !matches(&raw, close, &arrow) || hypothesis_value(&raw[p..raw.len()], n) == 0 { return false; }
+        if n == 18446744073709551615 || close <= p || !matches(&raw, close, &arrow) || hypothesis_value(&raw[p..raw.len()], n) == 0 { return false; }
         n += 1;
         p = close + 7;
     }
@@ -2007,23 +2154,27 @@ fn quotient_order(s: &[u8], prefix: &[u8], p: usize) -> bool uses alloc {
     let mut names: [u64; 12] = [0; 12];
     let mut side: Vec<u8> = vec_new();
     if scan_shape(&s, p, b"((0 : Int) $ A) & ((A / B) < A)", &mut names) == s.len() {
+        if names[1] >= names[7] || names[7] > s.len() as u64 { return false; }
         let d: usize = endpoint(&s[names[1] as usize..names[7] as usize]);
         return d >= 2 && d <= 64 && shape_side(&s, &prefix, b"(0 : Int) < A", &names, &mut side);
     }
     let mut ordered: [u64; 12] = [0; 12];
     if scan_shape(&s, p, b"((0 : Int) $ (A / C)) & ((A / C) $ (B / C))", &mut ordered) != s.len() { return false; }
+    if ordered[2] >= ordered[8] || ordered[8] > s.len() as u64 { return false; }
     let d: usize = endpoint(&s[ordered[2] as usize..ordered[8] as usize]);
     return d >= 1 && d <= 64 && shape_side(&s, &prefix, b"((0 : Int) $ A) & (A $ B)", &ordered, &mut side);
 }
 
 // Evaluate the finite endpoints of a call. A natural literal, a
 // literal-list length, and bounded sums or differences stay exact.
-fn literal_endpoint(s: &[u8], fuel: usize) -> usize {
+fn literal_endpoint(s: &[u8], fuel: usize) -> usize
+    decreases fuel
+{
     if fuel == 0 || s.len() < 2 || s[0] != 40 || s[s.len() - 1] != 41 { return 65; }
     let n: usize = endpoint(&s);
     if n <= 64 { return n; }
     let sep: usize = atom_end(&s, 1);
-    if sep <= 1 || sep + 4 >= s.len() || (!matches(&s, sep, b" + ") && !matches(&s, sep, b" - ")) { return 65; }
+    if sep <= 1 || s.len() - sep <= 4 || (!matches(&s, sep, b" + ") && !matches(&s, sep, b" - ")) { return 65; }
     let left: usize = literal_endpoint(&s[1..sep], fuel - 1);
     let right: usize = literal_endpoint(&s[sep + 3..s.len() - 1], fuel - 1);
     if left > 64 || right > 64 { return 65; }
@@ -2044,8 +2195,10 @@ fn closed_sequences(s: &[u8], defs: &[u8]) -> bool uses alloc {
     let mut normalized: Vec<u8> = vec_new();
     let mut count: usize = 0;
     while cursor < s.len()
+        invariant start <= cursor && cursor <= s.len()
         decreases s.len() - cursor
     {
+        let before: usize = cursor;
         let p: usize = find_text(&s, cursor, b"(MakotoPkg.");
         if p == s.len() { cursor = p; }
         else {
@@ -2054,6 +2207,8 @@ fn closed_sequences(s: &[u8], defs: &[u8]) -> bool uses alloc {
             let mut info: [u64; 3] = [0; 3];
             let last: usize = parse_call(&s, cursor, &defs, &mut args, &mut info);
             if last > cursor && last < s.len() && s[last] == 41 && args[0] == 3 && matches(&s, args[3] as usize, b"([") {
+                if args[7] < p as u64 || args[7] >= args[8] || args[8] > s.len() as u64
+                    || args[11] >= args[12] || args[12] > s.len() as u64 { return false; }
                 let lo: usize = literal_endpoint(&s[args[7] as usize..args[8] as usize], 8);
                 let hi: usize = literal_endpoint(&s[args[11] as usize..args[12] as usize], 8);
                 if lo > hi || hi > 64 || count > 63 || !append_bytes(&mut normalized, &s[start..p])
@@ -2065,12 +2220,15 @@ fn closed_sequences(s: &[u8], defs: &[u8]) -> bool uses alloc {
                 start = cursor;
             }
         }
+        if cursor <= before { return false; }
+        if cursor > s.len() { return false; }
     }
     if count == 0 || !append_bytes(&mut normalized, &s[start..s.len()]) { return false; }
     let mut folded: Vec<u8> = vec_new();
     cursor = 0;
     start = 0;
     while cursor < normalized.len()
+        invariant start <= cursor && cursor <= normalized.len()
         decreases normalized.len() - cursor
     {
         let p: usize = find_text(&normalized, cursor, b"(MakotoPkg.");
@@ -2112,20 +2270,25 @@ fn decimal_unfold(s: &[u8], prefix: &[u8], p: usize, defs: &[u8]) -> bool uses a
     let lo: usize = names[7] as usize;
     let hi: usize = names[8] as usize;
     let mut rhs: Vec<u8> = vec_new();
-    if a <= p + 11 || name_end(&s, a) != seq || name_end(&s, b) != lo || name_end(&s, c) != hi
+    if a > s.len() || b > s.len() || c > s.len() || a <= p || a - p <= 11
+        || name_end(&s, a) != seq || name_end(&s, b) != lo || name_end(&s, c) != hi
         || !fold_text(b" = (((MakotoPkg.! # % (? - (1 : Int))) * (10 : Int)) + ((Makoto.Seq.get # (? - (1 : Int))) - (48 : Int)))",
             &s[p + 11..a - 1], &s[a..seq], &s[b..lo], &s[c..hi], &mut rhs) || !bytes_equal(&s[end..s.len()], &rhs) { return false; }
     let mut domain: Vec<u8> = vec_new();
     if !fold_text(b"^ w0 : Int, ((0 : Int) $ w0) ; ((w0 < (Makoto.Seq.len #)) ; (((0 : Int) $ (Makoto.Seq.get # w0)) & ((Makoto.Seq.get # w0) $ (255 : Int))))",
         b"", &s[a..seq], b"", b"", &mut domain) { return false; }
-    let mut at: usize = find_text(&s, 0, b"\n  ") + 3;
+    let line = find_text(&s, 0, b"\n  ");
+    if line >= p { return false; }
+    let mut at: usize = line + 3;
     let mut n: usize = 1;
     while at < p
+        invariant n <= at
         decreases p - at
     {
         let size: usize = hypothesis_value(&s[at..s.len()], n);
+        if size > s.len() - at { return false; }
         let stop: usize = atom_end(&s, at);
-        if size == 0 || stop <= at + size + 1 || stop + 7 > p { return false; }
+        if size == 0 || stop <= at + size || stop - (at + size) <= 1 || stop > p || p - stop < 7 { return false; }
         if bytes_equal(&s[at + size..stop - 1], &domain) {
             return shape_side(&s, &prefix, b"(((0 : Int) $ B) & (B < C)) & (C $ (Makoto.Seq.len A))", &names, &mut simple);
         }
@@ -2161,10 +2324,13 @@ fn thin_context(s: &[u8], bounds: bool, dst: &mut Vec<u8>) -> bool uses alloc {
     let universe: [u8; 3] = [226,136,128];
     let tail: [u8; 7] = [32,226,134,146,10,32,32];
     while p < s.len() && matches(&s, p, b"(h")
+        invariant n <= p && p <= s.len()
         decreases s.len() - p
     {
         let end: usize = atom_end(&s, p);
-        let start: usize = find_text(&s, p, b" : ") + 3;
+        let label = find_text(&s, p, b" : ");
+        if label >= s.len() { return false; }
+        let start = label + 3;
         if end <= start || !matches(&s, end, &tail) { return false; }
         if find_text(&s[p..end], 0, &universe) == end - p && find_text(&s[p..end], 0, b"922337203685477580") == end - p
             && find_text(&s[p..end], 0, b"18446744073709551615") == end - p {
@@ -2192,9 +2358,10 @@ fn read_instance(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     if end >= s.len() || find_text(&s, 0, b"x998") < s.len() || find_text(&s, 0, b"x997_") < s.len() { return false; }
     let mut last: usize = s.len();
     while last > 0 && s[last - 1] != 10
+        invariant last <= s.len()
         decreases last
     { last -= 1; }
-    if last + 2 >= s.len() { return false; }
+    if s.len() - last <= 2 || end + 4 > last + 2 { return false; }
     let mut goal: Vec<u8> = vec_new();
     let arb: bool = quantified_at(&s[last..s.len()]) < s.len() - last;
     if !specialize(&s[last + 2..s.len()], b"x998", false, &mut goal)
@@ -2206,11 +2373,14 @@ fn read_instance(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut p: usize = end + 4;
     let tail: [u8; 8] = [41,32,226,134,146,10,32,32];
     while p < last + 2
+        invariant n <= p
         decreases last + 2 - p
     {
         let close: usize = atom_end(&s, p);
-        let start: usize = find_text(&s, p, b" : ") + 3;
-        if close <= start + 1 || close + 7 > last + 2 || !matches(&s, close - 1, &tail) { return false; }
+        let label = find_text(&s, p, b" : ");
+        if label >= s.len() { return false; }
+        let start = label + 3;
+        if close <= start || close - start <= 1 || close > last + 2 || last + 2 - close < 7 || !matches(&s, close - 1, &tail) { return false; }
         if arb && quantified_at(&s[start..close - 1]) < close - 1 - start {
             if !new_hyp(&mut dst, n) || !specialize(&s[start..close - 1], b"x998", true, &mut dst)
                 || !append_bytes(&mut dst, &tail) { return false; }
@@ -2234,6 +2404,7 @@ fn select_index(s: &[u8], final_read: bool, index: &mut Vec<u8>) -> bool uses al
     let mut a: usize = 0;
     let mut b: usize = 0;
     while scan < s.len()
+        invariant b <= s.len()
         decreases s.len() - scan
     {
         let call: usize = find_text(&s, scan, b"(Makoto.Seq.get ");
@@ -2241,7 +2412,7 @@ fn select_index(s: &[u8], final_read: bool, index: &mut Vec<u8>) -> bool uses al
         else {
             let stop: usize = atom_end(&s, call);
             let begin: usize = name_end(&s, call + 16);
-            if stop > begin + 2 && matches(&s, begin, b" ") && atom_end(&s, begin + 1) == stop - 1
+            if stop > begin && stop - begin > 2 && matches(&s, begin, b" ") && atom_end(&s, begin + 1) == stop - 1
                 && !matches(&s, begin + 1, b"w0") && !local_name(&s, begin + 1) {
                 let mut i: usize = begin + 1;
                 while i < stop && !local_name(&s, i) && !matches(&s, i, b"w0")
@@ -2268,6 +2439,7 @@ fn quotient_identity(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut p: usize = end + 4;
     let tail: [u8; 8] = [41,32,226,134,146,10,32,32];
     while p < s.len() && matches(&s, p, b"(h")
+        invariant n <= p && p <= s.len()
         decreases s.len() - p
     {
         let close: usize = atom_end(&s, p);
@@ -2279,6 +2451,7 @@ fn quotient_identity(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     if sep >= s.len() { return false; }
     let mut a: usize = sep;
     while a > 0 && s[a - 1] != 40
+        invariant a <= sep
         decreases a
     { a -= 1; }
     let b: usize = atom_end(&s, sep + 3);
@@ -2290,12 +2463,15 @@ fn quotient_identity(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
         && append_bytes(&mut dst, &tail) && append_bytes(&mut dst, &s[p..s.len()]);
 }
 
-fn end_goal(s: &[u8]) -> usize {
+fn end_goal(s: &[u8]) -> usize
+    ensures result <= s.len()
+{
     let mut p: usize = s.len();
     while p > 0 && s[p - 1] != 10
+        invariant p <= s.len()
         decreases p
     { p -= 1; }
-    if p == 0 || p + 2 >= s.len() || !matches(&s, p, b"  ") { return s.len(); }
+    if p == 0 || s.len() - p <= 2 || !matches(&s, p, b"  ") { return s.len(); }
     return p + 2;
 }
 
@@ -2321,10 +2497,13 @@ fn length_only(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let universe: [u8; 3] = [226,136,128];
     let tail: [u8; 7] = [32,226,134,146,10,32,32];
     while p < s.len() && matches(&s, p, b"(h")
+        invariant n <= p && p <= s.len()
         decreases s.len() - p
     {
         let stop: usize = atom_end(&s, p);
-        let start: usize = find_text(&s, p, b" : ") + 3;
+        let label = find_text(&s, p, b" : ");
+        if label >= s.len() { return false; }
+        let start = label + 3;
         if stop <= start || !matches(&s, stop, &tail) { return false; }
         if find_text(&s[p..stop], 0, &universe) == stop - p && find_text(&s[p..stop], 0, b"922337203") == stop - p
             && find_text(&s[p..stop], 0, b"46116860") == stop - p {
@@ -2333,11 +2512,13 @@ fn length_only(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
             while i < stop
                 decreases stop - i
             {
-                let hit: usize = find_text(&s[i..stop], 0, &s[a..b]) + i;
+                let offset = find_text(&s[i..stop], 0, &s[a..b]);
+                if offset > stop - i { return false; }
+                let hit = i + offset;
                 if !append_bytes(&mut dst, &s[i..hit]) { return false; }
                 i = hit;
                 if hit < stop {
-                    if !append_bytes(&mut dst, b"x995") { return false; }
+                    if b - a > stop - hit || !append_bytes(&mut dst, b"x995") { return false; }
                     i = hit + (b - a);
                 }
             }
@@ -2352,7 +2533,8 @@ fn length_only(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // Both sides of every case split are verified independently under
 // the same premises. Select only a typed outer comparison index or
 // Boolean decision. No existing hypothesis is replaced.
-pub fn proof_cases(s: &[u8], on_index: bool, yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool uses alloc {
+pub fn proof_cases(s: &[u8], on_index: bool, yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let end: usize = find_text(&s, 0, b",\n  ");
     let stop: usize = end_goal(&s);
     if end >= stop || stop >= s.len() || stop > 262143 { return false; }
@@ -2362,15 +2544,20 @@ pub fn proof_cases(s: &[u8], on_index: bool, yes: &mut Vec<u8>, no: &mut Vec<u8>
     let mut b: usize = 0;
     let tail: [u8; 8] = [41,32,226,134,146,10,32,32];
     while p < stop
+        invariant n <= p
         decreases stop - p
     {
         let close: usize = atom_end(&s, p);
-        let start: usize = find_text(&s, p, b" : ") + 3;
-        if close <= start || close + 7 > stop || !matches(&s, close - 1, &tail) { return false; }
+        let label = find_text(&s, p, b" : ");
+        if label >= stop { return false; }
+        let start = label + 3;
+        if close <= start || close > stop || stop - close < 7 || !matches(&s, close - 1, &tail) { return false; }
         let name: usize = name_end(&s, start);
         if on_index && matches(&s, name, b" = (Makoto.Seq.get ") {
-            let arg: usize = name_end(&s, name + 19) + 1;
-            if name_end(&s, arg) + 2 == close {
+            let seq = name_end(&s, name + 19);
+            if seq >= close { return false; }
+            let arg = seq + 1;
+            if name_end(&s, arg) == close - 2 {
                 a = arg;
                 b = close - 2;
             }
@@ -2395,7 +2582,8 @@ pub fn proof_cases(s: &[u8], on_index: bool, yes: &mut Vec<u8>, no: &mut Vec<u8>
 
 // A conjunction can be proved one conjunct at a time, using a
 // stronger unconditional target for an outer implication.
-pub fn separate_goal(s: &[u8], index: usize, dst: &mut Vec<u8>) -> usize uses alloc {
+pub fn separate_goal(s: &[u8], index: usize, dst: &mut Vec<u8>) -> usize {
+    if s.len() == 0 { return 0; }
     let end: usize = end_goal(&s);
     if end >= s.len() || end > 262143 || !append_bytes(&mut dst, &s[0..end]) { return 0; }
     let mut start: usize = end;
@@ -2409,10 +2597,11 @@ pub fn separate_goal(s: &[u8], index: usize, dst: &mut Vec<u8>) -> usize uses al
         stop -= 1;
     }
     while start < stop && n < 12
+        invariant stop <= s.len()
         decreases 12 - n
     {
         let sep: usize = atom_end(&s, start);
-        if sep <= start || sep + 7 >= stop || !matches(&s, sep, &and) || s[start] != 40 || s[sep + 5] != 40
+        if sep <= start || sep >= stop || stop - sep <= 7 || !matches(&s, sep, &and) || s[start] != 40 || s[sep + 5] != 40
             || atom_end(&s, sep + 5) != stop {
             if n == 0 || index > n || (index == n && !append_bytes(&mut dst, &s[start..stop])) { return 0; }
             return n + 1;
@@ -2425,7 +2614,7 @@ pub fn separate_goal(s: &[u8], index: usize, dst: &mut Vec<u8>) -> usize uses al
     return 0;
 }
 
-pub fn refine_statement(s: &[u8], pass: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn refine_statement(s: &[u8], pass: usize, dst: &mut Vec<u8>) -> bool {
     if s.len() == 0 || s.len() >= 262143 { return false; }
     if pass == 0 { return rename_index(&s, &mut dst); }
     if pass == 1 || pass == 5 { return thin_context(&s, pass == 5, &mut dst); }
@@ -2437,7 +2626,8 @@ pub fn refine_statement(s: &[u8], pass: usize, dst: &mut Vec<u8>) -> bool uses a
 
 // Reduce closed, proven predicate calls embedded in larger expressions.
 // Refuse any change to the surrounding proposition.
-pub fn simplify_literals(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn simplify_literals(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let mut raw: Vec<u8> = vec_new();
     let mut slots: [u64; 17] = [0; 17];
     if find_text(&s, 0, b"\n") == s.len() && digit_abstract(&s, &defs, b"", &mut slots, &mut raw) {
@@ -2490,7 +2680,8 @@ fn digit_span(defs: &[u8], name: &[u8]) -> bool uses alloc {
 // For the first conjunct digits(X, lo, hi), find a candidate predecessor
 // j. Reprove j = hi - 1, all bounds, the prefix (or its emptiness), and
 // both inequalities on X[j]. Keep the other conjunct intact.
-pub fn digit_extension(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn digit_extension(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let p: usize = end_goal(&s);
     if p >= s.len() || !matches(&s, p, b"(MakotoPkg.") { return false; }
     let dot: usize = name_end(&s, p + 11);
@@ -2505,13 +2696,14 @@ pub fn digit_extension(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses al
     let first: usize = find_text(&s, 0, &s[p..end + 1]);
     if first >= p { return false; }
     let mut previous: [u64; 12] = [0; 12];
-    if scan_shape(&s, first + end - p, b" A B C)", &mut previous) == 0 { return false; }
+    if scan_shape(&s, first + (end - p), b" A B C)", &mut previous) == 0 { return false; }
     let x: usize = names[0] as usize;
     let a: usize = names[1] as usize;
     let b: usize = names[2] as usize;
     let j: usize = previous[2] as usize;
     let stop: usize = previous[8] as usize;
-    if j >= stop || local_name(&s, j) || name_end(&s, j) != stop || name_end(&s, x) != a - 1
+    if x < p || x >= a || a >= b || b >= next || j >= stop || stop > s.len()
+        || local_name(&s, j) || name_end(&s, j) != stop || name_end(&s, x) != a - 1
         || name_end(&s, a) != b - 1 || name_end(&s, b) != next - 1
         || !digit_argument(&s, j, stop, &s[0..find_text(&s, 0, b",\n  ")]) { return false; }
     let mut out: Vec<u8> = vec_new();
@@ -2525,7 +2717,8 @@ pub fn digit_extension(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses al
     return interpret_calls(&out, &defs, 5, &mut dst);
 }
 
-pub fn prove_intervals(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
+pub fn prove_intervals(s: &[u8], defs: &[u8], profile: u64) -> bool {
+    if s.len() == 0 { return false; }
     if profile >= 11 && s.len() <= 262143 && defs.len() <= 1048576 {
         let mut abstracted: Vec<u8> = vec_new();
         if find_text(&s, 0, b"MakotoPkg.m_") < s.len() && interpret_calls(&s, &defs, 0, &mut abstracted)
@@ -2548,18 +2741,19 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
     let mut p: usize = end + 3;
     let mut count: usize = 0;
     while p < s.len() && matches(&s, p, b"(h")
+        invariant count <= 1024
         decreases s.len() - p
     {
         let size: usize = hypothesis_value(&s[p..s.len()], count + 1);
         let close: usize = atom_end(&s, p);
-        if size == 0 || close <= p + size || !matches(&s, close - 1, &arrow) || count >= 1024 { return false; }
+        if size == 0 || size > s.len() - p || close <= p + size || !matches(&s, close - 1, &arrow) || count >= 1024 { return false; }
         count += 1;
         if find_text(&s[p..close], 0, b"MakotoPkg.") < close - p {
             let mut keep: usize = 0;
             if profile >= 9 { keep = first_conjunct(&s[p + size..close - 1]); }
             if !new_hyp(&mut prefix, count) { return false; }
             if keep > 0 {
-                if !append_bytes(&mut prefix, &s[p + size + 1..p + size + keep]) { return false; }
+                if keep > close - (p + size) || !append_bytes(&mut prefix, &s[p + size + 1..p + size + keep]) { return false; }
             } else if !append_bytes(&mut prefix, b"True") { return false; }
             if !append_bytes(&mut prefix, &arrow) { return false; }
         } else if !append_bytes(&mut prefix, &s[p..close + 7]) { return false; }
@@ -2579,6 +2773,7 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
     if times < s.len() {
         let mut start: usize = times;
         while start > p && q_digit(s[start - 1])
+            invariant start <= times
             decreases start
         { start -= 1; }
         if start > p && s[start - 1] == 40 && start < times
@@ -2590,12 +2785,15 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
     let mut index: usize = 0;
     let mut added: usize = 0;
     while i < prefix.len()
+        invariant index <= i && added <= 16
         decreases prefix.len() - i
     {
         index += 1;
-        let a: usize = i + hypothesis_value(&prefix[i..prefix.len()], index);
+        let size = hypothesis_value(&prefix[i..prefix.len()], index);
+        if size > prefix.len() - i { return false; }
+        let a = i + size;
         let b: usize = atom_end(&prefix, i);
-        if a <= i || b <= a || b + 7 > prefix.len() { return false; }
+        if a <= i || b <= a || b > prefix.len() || prefix.len() - b < 7 { return false; }
         let mut fact: Vec<u8> = vec_new();
         if distribute(&prefix[a..b - 1], &scale, &mut fact) || list_fact(&prefix, &prefix[a..b - 1], &s[p..s.len()], profile, &mut fact)
             || (profile >= 8 && (transfer(&prefix[a..b - 1], &s[p..s.len()], &prefix, &mut fact)
@@ -2608,6 +2806,7 @@ fn interval_goal(s: &[u8], defs: &[u8], profile: u64) -> bool uses alloc {
     }
     let mut pos: usize = p;
     while profile >= 8 && pos < s.len()
+        invariant added <= 16
         decreases s.len() - pos
     {
         let mut extra: Vec<u8> = vec_new();
@@ -2662,12 +2861,14 @@ fn outer_premise(s: &[u8], formula: &[u8]) -> bool uses alloc {
     let mut p: usize = first + 4;
     let mut n: usize = 1;
     while p < s.len() && matches(&s, p, b"(h")
+        invariant n <= p
         decreases s.len() - p
     {
         let stop: usize = atom_end(&s, p);
         let start: usize = hypothesis_value(&s[p..s.len()], n);
-        if start == 0 || stop <= p + start { return false; }
+        if start == 0 || start > s.len() - p || stop <= p + start { return false; }
         if bytes_equal(&s[p + start..stop - 1], &formula) { return true; }
+        if s.len() - stop < 7 { return false; }
         p = stop + 7;
         n += 1;
     }
@@ -2675,21 +2876,25 @@ fn outer_premise(s: &[u8], formula: &[u8]) -> bool uses alloc {
 }
 
 fn checked_domain(s: &[u8], defs: &[u8], args: &[u64], guard: &[u8]) -> bool uses alloc {
+    if args.len() != 33 || args[0] > 8 { return false; }
     let mut p: usize = 0;
     let mut stop: usize = guard.len();
     let and: [u8; 5] = [32,226,136,167,32];
     let mut i: usize = 1;
     while i < args.len() && i <= 4 * args[0] as usize
+        invariant p <= stop && stop <= guard.len()
         decreases args.len() - i
     {
+        if i > 29 { return false; }
         let a: usize = args[i] as usize;
         let b: usize = args[i + 1] as usize;
+        if a >= b || b > defs.len() { return false; }
         if matches(&defs, b, b" : List Int)") {
             let mut last: usize = stop;
             let mut first: usize = p;
             if matches(&guard, p, b"(") {
                 let end: usize = atom_end(&guard, p);
-                if end <= p + 1 || end + 6 >= stop || !matches(&guard, end, &and)
+                if end <= p + 1 || end >= stop || stop - end <= 6 || !matches(&guard, end, &and)
                     || !matches(&guard, end + 5, b"(") || atom_end(&guard, end + 5) != stop { return false; }
                 first = p + 1;
                 last = end - 1;
@@ -2703,12 +2908,15 @@ fn checked_domain(s: &[u8], defs: &[u8], args: &[u64], guard: &[u8]) -> bool use
             if !width && !bytes_equal(&guard[first..last], &small) { return false; }
             let x: usize = args[i + 2] as usize;
             let y: usize = args[i + 3] as usize;
+            if x >= y || y > s.len() { return false; }
             if !typed_literal(&s[x..y], width) {
                 let mut fact: Vec<u8> = vec_new();
                 if name_end(&s, x) != y || local_name(&s, x) || matches(&s, x, b"w0")
                     || !element_domain(&s[x..y], width, &mut fact) || !outer_premise(&s, &fact) { return false; }
             }
         }
+        if p > stop { return false; }
+        if stop > guard.len() { return false; }
         i += 4;
     }
     return p == stop;
@@ -2718,9 +2926,9 @@ fn checked_domain(s: &[u8], defs: &[u8], args: &[u64], guard: &[u8]) -> bool use
 // above emits only primitive comparisons, short-circuit expressions
 // and dependent choices. Bound recursion and reject malformed labels.
 fn branch_body(s: &[u8], p: usize, end: usize, dst: &mut [u64; 2]) -> bool {
-    if !matches(&s, p, b"(fun c") || p + 6 >= end || !q_digit(s[p + 6]) { return false; }
+    if end > s.len() || !matches(&s, p, b"(fun c") || p + 6 >= end || !q_digit(s[p + 6]) { return false; }
     let name: usize = name_end(&s, p + 5);
-    if !matches(&s, name, b" => ") || name + 5 >= end || atom_end(&s, p) != end { return false; }
+    if !matches(&s, name, b" => ") || name >= end || end - name <= 5 || atom_end(&s, p) != end { return false; }
     dst[0] = (name + 4) as u64;
     dst[1] = (end - 1) as u64;
     return true;
@@ -2729,9 +2937,11 @@ fn branch_body(s: &[u8], p: usize, end: usize, dst: &mut [u64; 2]) -> bool {
 fn choice_parts(s: &[u8], parts: &mut [u64; 6]) -> bool {
     if matches(&s, 0, b"if c") {
         let key: usize = name_end(&s, 3);
+        if !matches(&s, key, b" : ") { return false; }
         let end: usize = find_text(&s, key + 3, b" then ");
+        if end >= s.len() { return false; }
         let stop: usize = atom_end(&s, end + 6);
-        if !matches(&s, key, b" : ") || end >= s.len() || stop <= end + 6 || !matches(&s, stop, b" else ")
+        if stop <= end + 6 || !matches(&s, stop, b" else ")
             || atom_end(&s, stop + 6) != s.len() { return false; }
         parts[0] = (key + 3) as u64;
         parts[1] = end as u64;
@@ -2743,11 +2953,12 @@ fn choice_parts(s: &[u8], parts: &mut [u64; 6]) -> bool {
     }
     if !matches(&s, 0, b"@dite Prop (") { return false; }
     let close: usize = atom_end(&s, 11);
+    if close <= 12 || !matches(&s, close, b" (Classical.propDecidable _) ") { return false; }
     let open: usize = close + 29;
     let mid: usize = atom_end(&s, open);
     let mut yes: [u64; 2] = [0; 2];
     let mut no: [u64; 2] = [0; 2];
-    if close <= 12 || !matches(&s, close, b" (Classical.propDecidable _) ") || !matches(&s, mid, b" ")
+    if !matches(&s, mid, b" ")
         || !branch_body(&s, open, mid, &mut yes) || !branch_body(&s, mid + 1, s.len(), &mut no) { return false; }
     parts[0] = 12;
     parts[1] = (close - 1) as u64;
@@ -2762,7 +2973,7 @@ fn proposition(s: &[u8], fuel: usize, dst: &mut Vec<u8>) -> bool uses alloc
     decreases fuel
 {
     if fuel == 0 || s.len() == 0 || s.len() > 32768 { return false; }
-    if s[0] == 40 && atom_end(&s, 0) == s.len() { return proposition(&s[1..s.len() - 1], fuel - 1, &mut dst); }
+    if s.len() >= 2 && s[0] == 40 && atom_end(&s, 0) == s.len() { return proposition(&s[1..s.len() - 1], fuel - 1, &mut dst); }
     if !matches(&s, 0, b"if c") && !matches(&s, 0, b"@dite Prop (") { return append_bytes(&mut dst, &s); }
     let mut parts: [u64; 6] = [0; 6];
     let mut cond: Vec<u8> = vec_new();
@@ -2771,10 +2982,13 @@ fn proposition(s: &[u8], fuel: usize, dst: &mut Vec<u8>) -> bool uses alloc
     let not: [u8; 2] = [194,172];
     let or: [u8; 3] = [226,136,168];
     if !choice_parts(&s, &mut parts)
+        || parts[0] >= parts[1] || parts[1] > s.len() as u64
+        || parts[2] >= parts[3] || parts[3] > s.len() as u64
+        || parts[4] >= parts[5] || parts[5] > s.len() as u64
         || !proposition(&s[parts[0] as usize..parts[1] as usize], fuel - 1, &mut cond)
         || !proposition(&s[parts[2] as usize..parts[3] as usize], fuel - 1, &mut yes)
         || !proposition(&s[parts[4] as usize..parts[5] as usize], fuel - 1, &mut no)
-        || cond.len() + yes.len() + no.len() > 65535 { return false; }
+        || cond.len() > 65535 || yes.len() > 65535 - cond.len() || no.len() > 65535 - cond.len() - yes.len() { return false; }
     if bytes_equal(&yes, b"True") { return fold_text(b"(!) # (%)", &cond, &or, &no, b"", &mut dst); }
     if bytes_equal(&no, b"True") { return fold_text(b"(?(!)) # (%)", &cond, &or, &yes, &not, &mut dst); }
     if bytes_equal(&yes, b"False") { return fold_text(b"(#(!)) & (%)", &cond, &not, &no, b"", &mut dst); }
@@ -2786,11 +3000,11 @@ fn proposition(s: &[u8], fuel: usize, dst: &mut Vec<u8>) -> bool uses alloc
 fn apply_predicate(s: &[u8], args: &[u64], start: usize, defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     if !matches(&defs, start, b"@dite Prop (") { return substitute(&defs, &s, &args, start, &mut dst); }
     let close: usize = atom_end(&defs, start + 11);
+    if close <= start + 12 || !matches(&defs, close, b" (Classical.propDecidable _) (fun g0 => ") { return false; }
     let first: usize = close + 29;
     let stop: usize = atom_end(&defs, first);
     let mut formula: Vec<u8> = vec_new();
-    return close > start + 12 && matches(&defs, close, b" (Classical.propDecidable _) (fun g0 => ")
-        && matches(&defs, stop, b" (fun g0 => False)\ntermination_by ") && stop > first + 12
+    return matches(&defs, stop, b" (fun g0 => False)\ntermination_by ") && stop > first && stop - first > 12
         && checked_domain(&s, &defs, &args, &defs[start + 12..close - 1])
         && append_bytes(&mut formula, &defs[0..start])
         && proposition(&defs[first + 11..stop - 1], 64, &mut formula)
@@ -2799,12 +3013,14 @@ fn apply_predicate(s: &[u8], args: &[u64], start: usize, defs: &[u8], dst: &mut 
 
 // Expand only selected occurrences. Omitting an expansion preserves
 // the application, which can still be abstracted by congruence.
-pub fn expand_predicate(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn expand_predicate(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let goal: usize = end_goal(&s);
     let mut p: usize = 0;
     let mut first: usize = 0;
     let mut n: usize = 0;
     while p < s.len() && n < 128
+        invariant first <= p && p <= s.len()
         decreases s.len() - p
     {
         let call: usize = find_text(&s, p, b"MakotoPkg.m_");
@@ -2817,9 +3033,9 @@ pub fn expand_predicate(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -
             if p <= call || dst.len() > 262143 { return false; }
             let header: bool = call >= 3 && matches(&s, call - 3, b" : ");
             let recursive: bool = matches(&defs, info[0] as usize, b"@dite Prop (");
-            if (recursive && ((mode == 0 && call >= goal && call <= goal + 1)
+            if (recursive && ((mode == 0 && call >= goal && call - goal <= 1)
                 || (mode == 1 && call >= goal) || (mode == 2 && header)
-                || (mode == 3 && (header || (call >= goal && call <= goal + 1)))))
+                || (mode == 3 && (header || (call >= goal && call - goal <= 1)))))
                 || (!recursive && mode == 4 && call >= goal) {
                 if info[2] != 1 || !append_bytes(&mut dst, &s[first..call])
                     || !apply_predicate(&s, &args, info[0] as usize, &defs, &mut dst) { return false; }
@@ -2833,7 +3049,9 @@ pub fn expand_predicate(s: &[u8], defs: &[u8], mode: usize, dst: &mut Vec<u8>) -
 // Bounded evaluation of closed natural terms. The sentinel 65536
 // refuses a negative, malformed, out-of-range or exhausted operation.
 // The list read requires an actual in-bounds element.
-fn small_natural(s: &[u8], fuel: usize) -> usize {
+fn small_natural(s: &[u8], fuel: usize) -> usize
+    decreases fuel
+{
     if fuel == 0 || s.len() < 3 || s[0] != 40 || atom_end(&s, 0) != s.len() { return 65536; }
     if q_digit(s[1]) {
         let mut value: [u64; 1] = [0; 1];
@@ -2848,7 +3066,7 @@ fn small_natural(s: &[u8], fuel: usize) -> usize {
     }
     if matches(&s, 0, b"(Makoto.Seq.get (") {
         let last: usize = atom_end(&s, 16);
-        if last <= 16 || last + 2 >= s.len() || !matches(&s, last, b" ") || !typed_literal(&s[16..last], true) { return 65536; }
+        if last <= 16 || s.len() - last <= 2 || !matches(&s, last, b" ") || !typed_literal(&s[16..last], true) { return 65536; }
         let index: usize = small_natural(&s[last + 1..s.len() - 1], fuel - 1);
         let mut p: usize = 18;
         let mut i: usize = 0;
@@ -2865,13 +3083,17 @@ fn small_natural(s: &[u8], fuel: usize) -> usize {
     }
     if s[1] != 40 { return 65536; }
     let mid: usize = atom_end(&s, 1);
-    if mid <= 1 || mid + 4 >= s.len() { return 65536; }
+    if mid <= 1 || s.len() - mid <= 4 { return 65536; }
     let a: usize = small_natural(&s[1..mid], fuel - 1);
     let b: usize = small_natural(&s[mid + 3..s.len() - 1], fuel - 1);
-    if a > 65535 || b > 65535 { return 65536; }
+    if a > 65535 { return 65536; }
+    if b > 65535 { return 65536; }
     if matches(&s, mid, b" + ") && a + b <= 65535 { return a + b; }
     if matches(&s, mid, b" - ") && a >= b { return a - b; }
-    if matches(&s, mid, b" * ") && a * b <= 65535 { return a * b; }
+    if matches(&s, mid, b" * ") {
+        let product = a * b;
+        if product <= 65535 { return product; }
+    }
     return 65536;
 }
 
@@ -2880,13 +3102,17 @@ fn literal_model(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut info: [u64; 3] = [0; 3];
     if !matches(&s, 0, b"MakotoPkg.m_") || parse_call(&s, 10, &defs, &mut args, &mut info) != s.len()
         || info[2] != 1 || info[1] != 0 { return false; }
+    let count = args[0] as usize;
+    if count > 8 { return false; }
     let mut clean: Vec<u8> = vec_new();
     let mut i: usize = 1;
-    while i <= 4 * args[0] as usize
+    while i <= 4 * count
         decreases 33 - i
     {
+        if i > 29 { return false; }
         let a: usize = args[i + 2] as usize;
         let b: usize = args[i + 3] as usize;
+        if a >= b || b > s.len() { return false; }
         args[i + 2] = clean.len() as u64;
         if matches(&defs, args[i + 1] as usize, b" : List Int)") {
             if !typed_literal(&s[a..b], true) || !append_bytes(&mut clean, &s[a..b]) { return false; }
@@ -2905,7 +3131,9 @@ fn literal_model(s: &[u8], defs: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
 // existing checker for leaf comparisons and guarded literal ranges.
 // Only reached Boolean branches are needed. A shared budget bounds
 // the total number of terms even for nested recursive definitions.
-fn ground_truth(s: &[u8], defs: &[u8], fuel: usize, work: &mut [u64; 1]) -> usize uses alloc {
+fn ground_truth(s: &[u8], defs: &[u8], fuel: usize, work: &mut [u64; 1]) -> usize uses alloc
+    decreases fuel
+{
     if fuel == 0 || work[0] == 0 || s.len() == 0 || s.len() > 65535 { return 0; }
     work[0] = work[0] - 1;
     let not: [u8; 2] = [194,172];
@@ -2916,17 +3144,18 @@ fn ground_truth(s: &[u8], defs: &[u8], fuel: usize, work: &mut [u64; 1]) -> usiz
         if !literal_model(&s, &defs, &mut raw) { return 0; }
         return ground_truth(&raw, &defs, fuel - 1, &mut work);
     }
-    if matches(&s, 0, &not) && matches(&s, 2, b"(") && atom_end(&s, 2) == s.len() {
+    if s.len() >= 4 && matches(&s, 0, &not) && matches(&s, 2, b"(") && atom_end(&s, 2) == s.len() {
         let truth: usize = ground_truth(&s[3..s.len() - 1], &defs, fuel - 1, &mut work);
-        if truth == 0 { return 0; }
-        return 3 - truth;
+        if truth == 1 { return 2; }
+        if truth == 2 { return 1; }
+        return 0;
     }
     if s[0] == 40 {
         let stop: usize = atom_end(&s, 0);
-        if stop == s.len() { return ground_truth(&s[1..stop - 1], &defs, fuel - 1, &mut work); }
+        if stop >= 2 && stop == s.len() { return ground_truth(&s[1..stop - 1], &defs, fuel - 1, &mut work); }
         let both: bool = matches(&s, stop, &and);
         if both || matches(&s, stop, &or) {
-            if stop < 2 || !matches(&s, stop + 5, b"(") || atom_end(&s, stop + 5) != s.len() { return 0; }
+            if stop < 2 || s.len() - stop < 7 || !matches(&s, stop + 5, b"(") || atom_end(&s, stop + 5) != s.len() { return 0; }
             let lhs: usize = ground_truth(&s[1..stop - 1], &defs, fuel - 1, &mut work);
             if lhs == 0 || (both && lhs == 2) || (!both && lhs == 1) { return lhs; }
             return ground_truth(&s[stop + 6..s.len() - 1], &defs, fuel - 1, &mut work);
@@ -2940,7 +3169,8 @@ fn ground_truth(s: &[u8], defs: &[u8], fuel: usize, work: &mut [u64; 1]) -> usiz
     return 0;
 }
 
-pub fn ground_models(s: &[u8], defs: &[u8]) -> bool uses alloc {
+pub fn ground_models(s: &[u8], defs: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
     if s.len() > 65535 || find_text(&s, 0, b"\n") < s.len() { return false; }
     let mut p: usize = 0;
     let mut out: Vec<u8> = vec_new();
@@ -2964,12 +3194,14 @@ pub fn ground_models(s: &[u8], defs: &[u8]) -> bool uses alloc {
 
 // Reassociate x + (y + 1) and cancel an adjacent +1,-1. The terms
 // in this statement language are mathematical integers.
-pub fn normalize_successor(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn normalize_successor(s: &[u8], dst: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let start: usize = end_goal(&s);
     if start >= s.len() || s.len() > 65535 { return false; }
     let mut p: usize = start;
     let mut begin: usize = 0;
     while p < s.len()
+        invariant begin <= p && p <= s.len()
         decreases s.len() - p
     {
         let mut names: [u64; 12] = [0; 12];
@@ -2977,10 +3209,13 @@ pub fn normalize_successor(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
         let cancel: usize = scan_shape(&s, p, b"((A + (1 : Int)) - (1 : Int))", &mut names);
         let shift: usize = scan_shape(&s, p, b"(A + (B + (1 : Int)))", &mut sequence);
         if cancel > p {
+            if names[0] >= names[6] || names[6] > s.len() as u64 { return false; }
             if !append_bytes(&mut dst, &s[begin..p]) || !append_bytes(&mut dst, &s[names[0] as usize..names[6] as usize]) { return false; }
             begin = cancel;
             p = cancel;
         } else if shift > p {
+            if sequence[0] >= sequence[6] || sequence[6] > s.len() as u64
+                || sequence[1] >= sequence[7] || sequence[7] > s.len() as u64 { return false; }
             if !append_bytes(&mut dst, &s[begin..p]) || !fold_text(b"((! + #) + (1 : Int))",
                 &s[sequence[0] as usize..sequence[6] as usize], &s[sequence[1] as usize..sequence[7] as usize], b"", b"", &mut dst) { return false; }
             begin = shift;
@@ -2998,10 +3233,11 @@ fn cut_index(s: &[u8]) -> usize uses alloc {
     let mut p: usize = first + 4;
     let arrow: [u8; 7] = [32,226,134,146,10,32,32];
     while p < end
+        invariant i <= p
         decreases end - p
     {
         let stop: usize = atom_end(&s, p);
-        if stop <= p || stop + 7 > end || hypothesis_value(&s[p..end], i) == 0 || !matches(&s, stop, &arrow) { return 0; }
+        if stop <= p || stop > end || end - stop < 7 || hypothesis_value(&s[p..end], i) == 0 || !matches(&s, stop, &arrow) { return 0; }
         p = stop + 7;
         i += 1;
     }
@@ -3011,7 +3247,8 @@ fn cut_index(s: &[u8]) -> usize uses alloc {
 
 // Look for an outer pair of integers a,b used in a strict comparison.
 // Use both halves of the exhaustive split a < b or a >= b.
-pub fn order_cases(s: &[u8], yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool uses alloc {
+pub fn order_cases(s: &[u8], yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let n: usize = cut_index(&s);
     let end: usize = end_goal(&s);
     if n == 0 || s.len() > 65535 { return false; }
@@ -3025,7 +3262,9 @@ pub fn order_cases(s: &[u8], yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool uses a
         let mut names: [u64; 12] = [0; 12];
         let stop: usize = scan_shape(&s, first, b"(A < B)", &mut names);
         if stop > first && matches(&s, stop, &choice) { start = first; }
-        p = atom_end(&s, p) + 7;
+        let close = atom_end(&s, p);
+        if close <= p || close > end || end - close < 7 { return false; }
+        p = close + 7;
     }
     let mut pair: [u64; 12] = [0; 12];
     if start == 0 || scan_shape(&s, start, b"(A < B)", &mut pair) == 0 { return false; }
@@ -3033,6 +3272,7 @@ pub fn order_cases(s: &[u8], yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool uses a
     let b: usize = pair[1] as usize;
     let x: usize = pair[6] as usize;
     let y: usize = pair[7] as usize;
+    if a >= x || x >= b || b >= y || y > s.len() { return false; }
     let bind: usize = find_text(&s, 0, b",\n  ");
     let tail: [u8; 8] = [41,32,226,134,146,10,32,32];
     let ge: [u8; 5] = [32,226,137,165,32];
@@ -3047,7 +3287,8 @@ pub fn order_cases(s: &[u8], yes: &mut Vec<u8>, no: &mut Vec<u8>) -> bool uses a
 // Generate candidate cuts from decisions and equal differences. The
 // caller must first prove the complete side statement from the original
 // context before using the new hypothesis in the continuation.
-pub fn propose_cut(s: &[u8], mode: usize, side: &mut Vec<u8>, after: &mut Vec<u8>) -> bool uses alloc {
+pub fn propose_cut(s: &[u8], mode: usize, side: &mut Vec<u8>, after: &mut Vec<u8>) -> bool {
+    if s.len() == 0 { return false; }
     let n: usize = cut_index(&s);
     let end: usize = end_goal(&s);
     if n == 0 || mode > 3 || s.len() > 65535 { return false; }
@@ -3071,7 +3312,7 @@ pub fn propose_cut(s: &[u8], mode: usize, side: &mut Vec<u8>, after: &mut Vec<u8
             }
             pos += 1;
         }
-        if !found { return false; }
+        if !found || diff[1] >= diff[7] || diff[7] > s.len() as u64 { return false; }
     }
     let mut guess: Vec<u8> = vec_new();
     if mode == 1 {
@@ -3079,6 +3320,8 @@ pub fn propose_cut(s: &[u8], mode: usize, side: &mut Vec<u8>, after: &mut Vec<u8
         let b: usize = diff[1] as usize;
         let x: usize = diff[2] as usize;
         let y: usize = diff[9] as usize;
+        if a >= diff[6] as usize || diff[6] > s.len() as u64 || b >= diff[7] as usize
+            || diff[7] > s.len() as u64 || x >= y || y > s.len() { return false; }
         if !fold_text(b"! = (# + (%))", &s[a..diff[6] as usize], &s[b..diff[7] as usize], &s[x..y], b"", &mut guess) { return false; }
     } else {
         let mut chosen: usize = 0;
@@ -3092,9 +3335,11 @@ pub fn propose_cut(s: &[u8], mode: usize, side: &mut Vec<u8>, after: &mut Vec<u8
                 if mode == 0 || (mode == 3 && chosen == 0) || (mode == 2 && matches(&s, lhs, &s[diff[1] as usize..diff[7] as usize])
                     && matches(&s, name_end(&s, lhs), b" < ")) { chosen = start; }
             }
-            p = atom_end(&s, p) + 7;
+            let close = atom_end(&s, p);
+            if close <= p || close > end || end - close < 7 { return false; }
+            p = close + 7;
         }
-        if chosen == 0 || !append_bytes(&mut guess, &s[chosen..name_end(&s, chosen)]) || !append_bytes(&mut guess, b" = true") { return false; }
+        if chosen == 0 || chosen >= s.len() || !append_bytes(&mut guess, &s[chosen..name_end(&s, chosen)]) || !append_bytes(&mut guess, b" = true") { return false; }
     }
     let tail: [u8; 8] = [41,32,226,134,146,10,32,32];
     return append_bytes(&mut side, &s[0..end]) && append_bytes(&mut side, &guess)

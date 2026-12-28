@@ -1,0 +1,212 @@
+// Generate source variants and independently predict the only observations
+// they may change. The C capture decoders check each discrepancy in isolation.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+use std::json_text::compact;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn arg(index: usize, expected: &[u8]) -> bool uses env {
+    let mut bytes = [0u8;32];
+    let n = os_arg(index, &mut bytes);
+    n > 0 && n <= 32 && equal(&bytes[0..n as usize], &expected)
+}
+
+// Invert just the final test in mk_fn29 and exchange the two returns.
+// The two spellings allow the same edit before or after adding the guard.
+fn invert(src: &[u8], observed: bool) -> Option<Vec<u8>> uses alloc {
+    let head = b"\nstatic uint8_t mk_fn29(mk_vec_mk_s6 *restrict v0, mk_s6 v1) {\n";
+    let start = find(&src, &head, 0);
+    if start >= src.len() || find(&src, &head, start+1) != src.len() { return None; }
+    let stop = find(&src, b"\n}", start);
+    if stop <= start || stop >= src.len() { return None; }
+    let changed = if observed {
+        replace_unique(&src[start..stop],
+            b"if (local_guard(5, !!((v5).tag == UINT32_C(1)))) {\n        return 0;\n    }\n    else {\n        return 1;\n    }",
+            b"if (local_guard(5, !!((v5).tag == UINT32_C(0)))) {\n        return 1;\n    }\n    else {\n        return 0;\n    }")
+    } else {
+        replace_unique(&src[start..stop],
+            b"if ((v5).tag == UINT32_C(1)) {\n        return 0;\n    }\n    else {\n        return 1;\n    }",
+            b"if ((v5).tag == UINT32_C(0)) {\n        return 1;\n    }\n    else {\n        return 0;\n    }")
+    };
+    let replacement = changed?;
+    replace_span(&src,start,stop,&replacement)
+}
+
+fn change(src: &[u8]) -> Option<Vec<u8>> uses env, alloc {
+    if arg(1,b"guard") { return invert(&src,false); }
+    if arg(1,b"guarded") { return invert(&src,true); }
+    if arg(1,b"swap") {
+        return replace_unique(&src, b"lookup_compare(k.ptr, key.f0.ptr, k.len)",
+            b"lookup_compare(key.f0.ptr, k.ptr, k.len)");
+    }
+    if arg(1,b"overshoot") {
+        return replace_unique(&src, b"int hit = at < c->len;",
+            b"if (at == c->len) ++at;\n        int hit = at < c->len;");
+    }
+    if arg(1,b"fallback") {
+        return replace_unique(&src, b"!!((v1) < ((*v0)).len)", b"!!((v1) >= ((*v0)).len)");
+    }
+    None
+}
+
+// The first array is the corrected observation. The second names the
+// observation index and the 1-based call at which each edit must fail.
+struct Corrections { data: Writer, indices: Writer, at: usize, count: usize, }
+
+fn create() -> Corrections uses alloc {
+    Corrections { data: writer(), indices: writer(), at: 0, count: 0 }
+}
+
+fn replace(c: &mut Corrections, raw: &[u8], start: usize, stop: usize, text: &[u8],
+           index: usize, call: u64) -> Option<()> uses alloc {
+    let pos = c.at;
+    if pos > start || start >= stop || stop > raw.len() || equal(&raw[start..stop], &text) ||
+       c.count >= 38 || call == 0 || call > 35 { return None; }
+    put(&mut c.data, &raw[pos..start]);
+    put(&mut c.data, &text);
+    c.at = stop;
+    if c.count != 0 { put(&mut c.indices, b","); }
+    put(&mut c.indices, b"[");
+    number(&mut c.indices, index as u64);
+    put(&mut c.indices, b",");
+    number(&mut c.indices, call);
+    put(&mut c.indices, b"]");
+    c.count += 1;
+    Some(())
+}
+
+fn report(c: &mut Corrections, raw: &[u8], expected: usize, reference: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = c.at;
+    if c.count != expected || pos > raw.len() { return None; }
+    put(&mut c.data, &raw[pos..raw.len()]);
+    let observations = mem_replace(&mut c.data, writer());
+    let fixed = finish(observations)?;
+    if reference.len() > 0 && !equal(&fixed, &reference) { return None; }
+    let changes = mem_replace(&mut c.indices, writer());
+    let edits = finish(changes)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &fixed);
+    put(&mut out, b",[");
+    put(&mut out, &edits);
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn lookup(raw: &[u8], swap: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&raw,0)?;
+    if rows.len() != 245 { return None; }
+    let mut c = create();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let e = array_offsets(&raw, rows[i])?;
+        if e.len() < 2 { return None; }
+        let call = unsigned(&raw,e[1])?;
+        if swap && is_value(&raw,e[0],b"\"C\"") {
+            if e.len() != 7 { return None; }
+            let a = unsigned(&raw,e[3])?;
+            let b = unsigned(&raw,e[4])?;
+            if a == b { return None; }
+            let mut pair = writer();
+            number(&mut pair,b);
+            put(&mut pair,b",");
+            number(&mut pair,a);
+            let changed = finish(pair)?;
+            replace(&mut c, &raw, e[3], end(&raw,e[4]), &changed, i, call)?;
+        }
+        if !swap && is_value(&raw,e[0],b"\"E\"") {
+            if e.len() != 10 { return None; }
+            if unsigned(&raw,e[7])? == 0 {
+                let n = unsigned(&raw,e[4])?;
+                if n == 18446744073709551615 || unsigned(&raw,e[6])? != n+1 { return None; }
+                let mut index = writer();
+                number(&mut index,n);
+                let value = finish(index)?;
+                replace(&mut c, &raw, e[6], end(&raw,e[6]), &value, i, call)?;
+            }
+        }
+    }
+    let expected = if swap { 38usize } else { 19usize };
+    let output = report(&mut c, &raw, expected, b"")?;
+    Some(output)
+}
+
+fn decisions(raw: &[u8], guard: bool, reference: &[u8], flags: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&raw,0)?;
+    let errors = array_offsets(&flags,0)?;
+    if rows.len() != 35 || (guard && (errors.len() != 35 || reference.len() == 0)) { return None; }
+    let mut c = create();
+    let mut refusals = 0usize;
+    for i in 0usize..35usize {
+        if i >= rows.len() { return None; }
+        let tests = array_offsets(&raw, rows[i])?;
+        let mut changed = false;
+        for j in 0usize..tests.len() {
+            if j >= tests.len() { return None; }
+            let e = array_offsets(&raw, tests[j])?;
+            if e.len() != 4 { return None; }
+            let bit = unsigned(&raw,e[3])?;
+            if bit > 1 { return None; }
+            if guard && unsigned(&raw,e[2])? == 5 {
+                if changed || i >= errors.len() { return None; }
+                let failed = unsigned(&flags,errors[i])?;
+                if failed > 1 || refusals >= 35 { return None; }
+                if failed == 1 { refusals += 1; }
+                changed = true;
+                let corrected = if bit == 1 { b"0" } else { b"1" };
+                replace(&mut c,&raw,e[3],end(&raw,e[3]),&corrected,i,i as u64+1)?;
+            }
+            if !guard && j == 0 && unsigned(&raw,e[0])? == 31 {
+                let index = unsigned(&raw,e[1])?;
+                let n = unsigned(&raw,e[2])?;
+                if index >= n || n == 0 || index%n != index || bit != 0 { return None; }
+                replace(&mut c,&raw,e[3],end(&raw,e[3]),b"1",i,i as u64+1)?;
+            }
+        }
+    }
+    if guard && refusals != 5 { return None; }
+    let expected = if guard { 15usize } else { 6usize };
+    let output = report(&mut c, &raw, expected, &reference)?;
+    Some(output)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = read_argument(2, 1024*1024)?;
+    let guard = arg(1,b"guards");
+    let swap = arg(1,b"comparisons");
+    if guard {
+        let reference = read_argument(3,65536)?;
+        let flags = read_argument(4,4096)?;
+        let actual = compact(&data)?;
+        let original = compact(&reference)?;
+        let errors = compact(&flags)?;
+        return decisions(&actual,true,&original,&errors);
+    }
+    if arg(1,b"bounds") {
+        let raw = compact(&data)?;
+        return decisions(&raw,false,b"",b"[]");
+    }
+    if swap || arg(1,b"misses") {
+        let raw = compact(&data)?;
+        return lookup(&raw, swap);
+    }
+    change(&data)
+}
+
+fn main() -> u8 uses env, io, alloc, fs {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid C variant or changed observations\n"); 1 },
+    }
+}

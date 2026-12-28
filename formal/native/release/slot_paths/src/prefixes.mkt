@@ -1,0 +1,375 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::sha256::hex;
+
+fn n(out: &mut Writer, prefix: &[u8], x: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, x);
+}
+
+struct Stores {
+    base: u64,
+    words: Vec<usize>,
+    traced: [bool;256],
+    calls: [bool;256],
+}
+
+fn index(offset: u64, len: usize) -> Option<usize> {
+    if offset % 4 != 0 || offset/4 >= len as u64 { return None; }
+    Some((offset/4) as usize)
+}
+
+fn mask(d: &[u8], p: usize, words: usize) -> Option<[bool;256]> uses alloc {
+    let offsets = array_offsets(&d, p)?;
+    let mut marked = [false;256];
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let j = index(unsigned(&d, offsets[i])?, words)?;
+        if j >= 256 || marked[j] { return None; }
+        marked[j] = true;
+    }
+    Some(marked)
+}
+
+fn pcs(out: &mut Writer, base: u64, bits: &[bool;256]) -> Option<()> uses alloc {
+    if base > u64::MAX-1024 { return None; }
+    let mut comma = false;
+    put(&mut out, b"[");
+    for i in 0usize..256 {
+        if bits[i] {
+            if comma { put(&mut out, b","); }
+            comma = true;
+            number(&mut out, base+4*(i as u64));
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn summary(out: &mut Writer, s: &Stores, d: &[u8], r: usize) -> Option<()> uses alloc {
+    let all = mask(&d, field(&d, r, b"static"), s.words.len())?;
+    let seen = mask(&d, field(&d, r, b"seen"), s.words.len())?;
+    let mut skipped = [false;256];
+    for i in 0usize..256 {
+        if s.traced[i] != (all[i] && seen[i]) { return None; }
+        skipped[i] = all[i] && !seen[i];
+    }
+    n(&mut out, b"{\"start\":", s.base);
+    put(&mut out, b",\"indirect_store_pcs\":");
+    pcs(&mut out, s.base, &all)?;
+    put(&mut out, b",\"traced_indirect\":");
+    pcs(&mut out, s.base, &s.traced)?;
+    put(&mut out, b",\"source_unreachable_stores\":");
+    pcs(&mut out, s.base, &skipped)?;
+    put(&mut out, b",\"callee_write_sites\":");
+    pcs(&mut out, s.base, &s.calls)?;
+    put(&mut out, b"}");
+    Some(())
+}
+
+fn declarations(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let lines = array_offsets(&d, p)?;
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&d, lines[i])?;
+        put(&mut out, &line);
+        put(&mut out, b"\n");
+    }
+    Some(())
+}
+
+fn guard(out: &mut Writer, d: &[u8], pos: usize, compact: bool) -> Option<()> uses alloc {
+    let mut seen = pool();
+    if pos < d.len() {
+        let terms = array_offsets(&d, pos)?;
+        for i in 0usize..terms.len() {
+            if i >= terms.len() { return None; }
+            let term = string(&d, terms[i])?;
+            let before = size(&seen);
+            let id = intern(&mut seen, &term)?;
+            if id != before { continue; }
+            if id > 0 {
+                put(&mut out, b" ∧\n    ");
+                if compact { put(&mut out, b"  "); }
+            }
+            put(&mut out, &term);
+        }
+    }
+    if size(&seen) == 0 { put(&mut out, b"True"); }
+    put(&mut out, b" := by\n  repeat' constructor\n  all_goals omega\n\n");
+    Some(())
+}
+
+fn effect(out: &mut Writer, windows: &[u8], field_case: bool) uses alloc {
+    if !field_case { put(&mut out, b"(base : Int)"); }
+    put(&mut out, b" (top : Int) (a b : Int → BitVec 8)\n");
+    put(&mut out, b"    (loan : base+lim ≤ top-8 ∨ top ≤ base) (trace : Effects base [");
+    put(&mut out, &windows);
+    put(&mut out, b"] a b) :\n    savedBytes a b top := by\n  apply safe (limit := lim) _ loan trace\n  ");
+    if windows.len() == 0 { put(&mut out, b"rfl"); }
+    else { put(&mut out, b"simp [fits]\n  repeat' constructor\n  all_goals omega"); }
+    put(&mut out, b"\n\n");
+}
+
+// Field offsets are PCs. The two prefix interpreters report offsets
+// relative to the first instruction. Preserve their symbolic addresses.
+fn stores(out: &mut Writer, s: &mut Stores, d: &[u8], p: usize, absolute: bool) -> Option<usize> uses alloc {
+    let writes = array_offsets(&d, p)?;
+    for i in 0usize..writes.len() {
+        if i >= writes.len() { return None; }
+        let w = writes[i];
+        if count(&d, w)? != 3 { return None; }
+        let mut offset = unsigned(&d, item(&d, w, 0))?;
+        if absolute {
+            if offset < s.base { return None; }
+            offset -= s.base;
+        }
+        let j = index(offset, s.words.len())?;
+        if j >= 256 { return None; }
+        s.traced[j] = true;
+        let address = string(&d, item(&d, w, 1))?;
+        let width = string(&d, item(&d, w, 2))?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"(");
+        put(&mut out, &address);
+        put(&mut out, b",");
+        put(&mut out, &width);
+        put(&mut out, b")");
+    }
+    Some(writes.len())
+}
+
+fn fields(out: &mut Writer, s: &mut Stores, d: &[u8], r: usize) -> Option<()> uses alloc {
+    declarations(&mut out, &d, field(&d, r, b"partitions"))?;
+    let rows = array_offsets(&d, field(&d, r, b"rows"))?;
+    if rows.len() != 48 { return None; }
+    for i in 0usize..48 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 10 { return None; }
+        let layout = unsigned(&d, item(&d, row, 0))?;
+        let width = unsigned(&d, item(&d, row, 1))?;
+        let region = string(&d, item(&d, row, 2))?;
+        let h = string(&d, item(&d, row, 3))?;
+        let mut prefix = writer();
+        n(&mut prefix, b"theorem field_", layout);
+        n(&mut prefix, b"_", width);
+        put(&mut prefix, b"_");
+        put(&mut prefix, &region);
+        let name = finish(prefix)?;
+        put(&mut out, &name);
+        put(&mut out, b"Guards ");
+        put(&mut out, &h);
+        put(&mut out, b" :\n    ");
+        guard(&mut out, &d, item(&d, row, 4), false)?;
+        let mut windows = writer();
+        let nstores = stores(&mut windows, &mut s, &d, item(&d, row, 5), true)?;
+        if boolean(&d, item(&d, row, 6))? {
+            // The symbolic interpreter checks the actual memmove operands.
+            let reserved = unsigned(&d, item(&d, row, 7))?;
+            let extra = unsigned(&d, item(&d, row, 8))?;
+            if nstores > 0 { put(&mut windows, b","); }
+            n(&mut windows, b"(pos+", reserved);
+            n(&mut windows, b"+", extra);
+            put(&mut windows, b",v)");
+            let visited = mask(&d, item(&d, row, 9), s.words.len())?;
+            for j in 0usize..s.words.len() {
+                if j >= 256 || j >= s.words.len() { return None; }
+                if visited[j] && unsigned(&d, s.words[j])? >> 26 == 37 { s.calls[j] = true; }
+            }
+        }
+        let result_text = finish(windows)?;
+        put(&mut out, &name);
+        put(&mut out, b" ");
+        put(&mut out, &h);
+        put(&mut out, b" ");
+        effect(&mut out, &result_text, true);
+    }
+    Some(())
+}
+
+// Fixed Text writes two bytes, a word and a halfword through X10.
+// Match all three decoded operands at each site.
+fn fixed(out: &mut Writer, s: &mut Stores, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let expected = [0u64,1,2,6];
+    let widths = [1u64,1,4,2];
+    let sites = [65usize,67,68,69];
+    if count(&d, pos)? != 4 { return None; }
+    for i in 0usize..4 {
+        let row = item(&d, pos, i);
+        if count(&d, row)? != 3 || unsigned(&d, item(&d, row, 0))? != 10
+            || unsigned(&d, item(&d, row, 1))? != expected[i]
+            || unsigned(&d, item(&d, row, 2))? != widths[i] { return None; }
+        let j = sites[i];
+        if j >= 256 || j >= s.words.len() { return None; }
+        s.traced[j] = true;
+        if i > 0 { put(&mut out, b","); }
+        n(&mut out, b"(pos+", expected[i]);
+        n(&mut out, b",", widths[i]);
+        put(&mut out, b")");
+    }
+    Some(())
+}
+
+fn prefix(out: &mut Writer, text: bool, k: usize, guards: bool) -> Option<()> uses alloc {
+    if k > 10 { return None; }
+    let width = if k == 0 { 8u64 } else { k as u64 };
+    let lo = if k <= 1 { 0u128 } else { 1u128 <<% (((k-1)*7) as u32) };
+    let mut hi = if k == 0 || k == 10 { 1u128 << 64 } else { 1u128 <<% ((k*7) as u32) };
+    if text && hi > 65536 { hi = 65536; }
+    if text { put(&mut out, b"theorem text"); }
+    else { put(&mut out, b"theorem span"); }
+    if guards { put(&mut out, b"Guards"); }
+    else { put(&mut out, b"Writes"); }
+    if k == 0 { put(&mut out, b"0_1"); }
+    else { n(&mut out, b"1_", k as u64); }
+    put(&mut out, b" (v pos lim : Int) (_hv : ");
+    number128(&mut out, lo);
+    put(&mut out, b" ≤ v ∧ v < ");
+    number128(&mut out, hi);
+    put(&mut out, b") (_hp : 0 ≤ pos ∧ pos < 18446744073709551616) (_hl : 0 ≤ lim ∧ lim < 18446744073709551616)");
+    if guards {
+        n(&mut out, b" (_space : pos + ", width);
+        put(&mut out, b" ≤ lim) :\n    ");
+    } else {
+        n(&mut out, b" (_space : pos+", width);
+        put(&mut out, b"+v ≤ lim) ");
+    }
+    Some(())
+}
+
+fn caller(out: &mut Writer, d: &[u8], p: usize, text: bool, positive: bool) -> Option<()> uses alloc {
+    if text { put(&mut out, b"theorem bulk_1_"); }
+    else { put(&mut out, b"theorem bulk_0_"); }
+    if positive { put(&mut out, b"1"); } else { put(&mut out, b"0"); }
+    put(&mut out, b" (out outLen atByte src srcLen n : Nat)\n");
+    put(&mut out, b"    (validOut : out + outLen < W) (validSrc : src + srcLen < W)\n");
+    put(&mut out, b"    (within : atByte ≤ outLen) (fits : n ≤ outLen-atByte) (reads : n ≤ srcLen)\n");
+    put(&mut out, b"    (disjoint : src+n ≤ out+atByte ∨ out+atByte+n ≤ src)\n    (count : ");
+    if positive { put(&mut out, b"0 < n) :\n"); }
+    else { put(&mut out, b"n = 0) :\n"); }
+    if count(&d, p)? != 2 { return None; }
+    declarations(&mut out, &d, item(&d, p, 0))?;
+    let goals = array_offsets(&d, item(&d, p, 1))?;
+    if goals.len() == 0 { return None; }
+    put(&mut out, b"  ");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i > 0 { put(&mut out, b" ∧ "); }
+        let term = string(&d, goals[i])?;
+        put(&mut out, &term);
+    }
+    put(&mut out, b" := by\n  dsimp [wadd,wsub,W] at *\n  repeat' first | omega | split\n");
+    Some(())
+}
+
+fn bulk(out: &mut Writer, s: &mut Stores, d: &[u8], r: usize, text: bool) -> Option<()> uses alloc {
+    let paths = array_offsets(&d, field(&d, r, b"paths"))?;
+    let end = if text { 4usize } else { 11usize };
+    if text && paths.len() != 3 || !text && paths.len() != 11 { return None; }
+    for k in 0usize..end {
+        let mut windows = writer();
+        let mut tests = d.len();
+        let mut used = 4usize;
+        if text && k == 0 {
+            fixed(&mut windows, &mut s, &d, field(&d, r, b"fixed"))?;
+        } else {
+            let mut j = k;
+            if text {
+                if k == 0 { return None; }
+                j = k-1;
+            }
+            if j >= paths.len() { return None; }
+            let pair = paths[j];
+            if count(&d, pair)? != 2 { return None; }
+            tests = item(&d, pair, 0);
+            if tests >= d.len() { return None; }
+            used = stores(&mut windows, &mut s, &d, item(&d, pair, 1), false)?;
+        }
+        prefix(&mut out, text, k, true)?;
+        guard(&mut out, &d, tests, true)?;
+        prefix(&mut out, text, k, false)?;
+        if used > 0 { put(&mut windows, b","); }
+        let width = if k == 0 { 8u64 } else { k as u64 };
+        n(&mut windows, b"(pos+", width);
+        put(&mut windows, b",v)");
+        let body = finish(windows)?;
+        effect(&mut out, &body, false);
+    }
+    let site = if text { 137usize } else { 116usize };
+    if site >= 256 || site >= s.words.len() || unsigned(&d, s.words[site])? >> 26 != 37 { return None; }
+    s.calls[site] = true;
+    let calls = field(&d, r, b"calls");
+    if count(&d, calls)? != 2 { return None; }
+    caller(&mut out, &d, item(&d, calls, 0), text, false)?;
+    caller(&mut out, &d, item(&d, calls, 1), text, true)
+}
+
+pub fn render(d: &[u8], lengths: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let routines = array_offsets(&d, field(&d, 0, b"routines"))?;
+    if routines.len() != 3 { return None; }
+    let mut out = writer();
+    let mut report = writer();
+    put(&mut out, b"import LinkSlotMemory\nnamespace Norito.Release.PrefixSlots\nopen Norito.Release.LinkSlotMemory\n");
+    put(&mut out, b"set_option maxRecDepth 65536\nset_option maxHeartbeats 2000000\nset_option linter.unusedVariables false\n");
+    put(&mut out, b"def W : Nat := 2^64\ndef wadd (a b : Nat) : Nat := if a+b < W then a+b else a+b-W\n");
+    put(&mut out, b"def wsub (a b : Nat) : Nat := if b ≤ a then a-b else W+a-b\n");
+    put(&mut out, &lengths);
+    put(&mut out, b"\n");
+    put(&mut out, &model);
+    put(&mut out, b"\n");
+    put(&mut report, b"{\"image_sha256\":");
+    put_json(&mut report, &d, field(&d, 0, b"image_sha256"))?;
+    put(&mut report, b",\"core_sha256\":");
+    put_json(&mut report, &d, field(&d, 0, b"core_sha256"))?;
+    put(&mut report, b",\"entries\":{");
+    for i in 0usize..3 {
+        if i >= routines.len() { return None; }
+        let row = routines[i];
+        let pc = unsigned(&d, field(&d, row, b"pc"))?;
+        let words = array_offsets(&d, field(&d, row, b"code"))?;
+        if pc % 4 != 0 || words.len() == 0 || words.len() > 256 { return None; }
+        let mut s = Stores { base: pc, words: words, traced: [false;256], calls: [false;256] };
+        if i == 0 {
+            put(&mut report, b"\"payload::finish_field\":");
+            fields(&mut out, &mut s, &d, row)?;
+        } else {
+            if i == 1 { put(&mut report, b",\"payload::put_span\":"); }
+            else { put(&mut report, b",\"text::write\":"); }
+            bulk(&mut out, &mut s, &d, row, i == 2)?;
+        }
+        summary(&mut report, &s, &d, row)?;
+    }
+    put(&mut out, b"#print axioms field_1_10_fit\n#print axioms textWrites1_3\n#print axioms spanWrites1_10\n");
+    put(&mut out, b"end Norito.Release.PrefixSlots\n");
+    let source = finish(out)?;
+    let hash = hex(&source);
+    let quoted = encode(&source)?;
+    put(&mut report, b"},\"proof_sha256\":\"");
+    put(&mut report, &hash);
+    put(&mut report, b"\"}]");
+    let receipt = finish(report)?;
+    let mut packet = writer();
+    put(&mut packet, b"[");
+    put(&mut packet, &quoted);
+    put(&mut packet, b",");
+    put(&mut packet, &receipt);
+    finish(packet)
+}

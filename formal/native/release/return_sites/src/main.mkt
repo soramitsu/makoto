@@ -1,0 +1,796 @@
+mod operands;
+mod stores;
+use stores::project;
+use std::hex::append_u64;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::json::field;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::bytes::find;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn field_num(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    num(&d, item(&d, row, index))
+}
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+fn destination(pc: u64, w: u64) -> Option<u64> {
+    if pc > 0xffffffff {
+        return None;
+    }
+    let delta = (w % 67108864) * 4;
+    if delta < 134217728 {
+        return Some(pc + delta);
+    }
+    if delta > 268435456 || pc < 268435456 - delta {
+        return None;
+    }
+    Some(pc - (268435456 - delta))
+}
+
+fn section(out: &mut Buffer, t: &[u8], start: usize, tag: &[u8]) -> Option<usize>
+    uses alloc
+{
+    let next = find(&t, &tag, start);
+    if next >= t.len() || start > next || tag.len() > t.len() - next {
+        return None;
+    }
+    put(&mut out, &t[start..next]);
+    Some(next + tag.len())
+}
+fn finish(out: &mut Buffer, t: &[u8], start: usize) -> Option<bool>
+    uses alloc
+{
+    if start > t.len() {
+        return None;
+    }
+    put(&mut out, &t[start..t.len()]);
+    Some(out.ok)
+}
+fn count(d: &[u8], row: usize) -> Option<usize> {
+    if row >= d.len() || d[row] != 91 {
+        return None;
+    }
+    for i in 0usize..4097 {
+        if item(&d, row, i) >= d.len() {
+            return Some(i);
+        }
+    }
+    None
+}
+fn digest(d: &[u8], row: usize, key: &[u8], data: &[u8], error: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let claimed = text(&d, field(&d, row, &key))?;
+    let actual = hex(&data);
+    if !equal(&actual, &claimed) {
+        eprint_bytes(&error);
+        return None;
+    }
+    Some(true)
+}
+// Contiguous function boundaries, keyed by the linked virtual addresses.
+// Before any loads, establish that each interval lies wholly in the image.
+fn layout(d: &[u8], size: usize) -> Option<Vec<[u64; 2]>>
+    uses alloc
+{
+    let base = num(&d, field(&d, 0, b"base"))?;
+    let file = num(&d, field(&d, 0, b"file"))?;
+    if file > size as u64 || base > 0xffffffff || size > 67108864 {
+        return None;
+    }
+    let mut rows: Vec<[u64; 2]> = vec_new();
+    let list = field(&d, 0, b"functions");
+    let mut pc = base;
+    for i in 0usize..count(&d, list)? {
+        let row = item(&d, list, i);
+        let n = field_num(&d, row, 1)?;
+        if field_num(&d, row, 0)? != pc
+            || n == 0
+            || n % 4 != 0
+            || pc < base
+            || pc > 0xffffffff
+            || n > 67108864
+            || pc + n - base > size as u64 - file {
+            return None;
+        }
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok {
+            return None;
+        }
+        vec_push(&mut rows, [pc, n]);
+        pc += n;
+    }
+    if rows.len() == 0 {
+        return None;
+    }
+    Some(rows)
+}
+fn slot(d: &[u8], pc: u64) -> Option<usize> {
+    let base = num(&d, field(&d, 0, b"base"))?;
+    let file = num(&d, field(&d, 0, b"file"))?;
+    if pc < base || pc > 0xffffffff || file > 67108864 {
+        return None;
+    }
+    Some((file + pc - base) as usize)
+}
+fn site(out: &mut Buffer, pc: u64, w: u64, x: u64, flag: bool, json: bool)
+    uses alloc
+{
+    if json {
+        put(&mut out, b"[");
+    } else {
+        put(&mut out, b"\xE2\x9F\xA8");
+    }
+    number(&mut out, pc);
+    put(&mut out, b",");
+    number(&mut out, w);
+    put(&mut out, b",");
+    number(&mut out, x);
+    if flag {
+        put(&mut out, b",true");
+    } else {
+        put(&mut out, b",false");
+    }
+    if json {
+        put(&mut out, b"]");
+    } else {
+        put(&mut out, b"\xE2\x9F\xA9");
+    }
+}
+fn pairs(out: &mut Buffer, image: &[u8], d: &[u8], t: &[u8], depths: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let functions = layout(&d, image.len())?;
+    let mut src = buffer();
+    let begin = section(&mut src, &t, 0, b"@sites@")?;
+    put(&mut out, b"{\"sites\":[");
+    let mut save = 0u64;
+    let mut restore = 0u64;
+    let mut first = [0u64; 3];
+    let mut depth = 0usize;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() {
+            return None;
+        }
+        let start = functions[i][0];
+        let address = slot(&d, start)?;
+        let n = functions[i][1] as usize;
+        if address > image.len()
+            || n > image.len() - address
+            || depth > depths.len()
+            || n > depths.len() - depth {
+            return None;
+        }
+        for j in 0usize..n / 4 {
+            let w = load32(&image, address + 4 * j) as u64;
+            if (w & 0x3a000000) != 0x28000000
+                || (w & 0x4000000) != 0
+                || ((w & 31) != 30 && ((w >> 10) & 31) != 30) {
+                continue;
+            }
+            let h = load32(&depths, depth + 4 * j) as u64;
+            if start > 0xffffffff || j > 67108864 {
+                return None;
+            }
+            let pc = start + 4 * (j as u64);
+            let load = (w & 0x400000) != 0;
+            if save != 0 || restore != 0 {
+                put(&mut out, b",");
+                put(&mut src, b",");
+            }
+            site(&mut out, pc, w, h, load, true);
+            site(&mut src, pc, w, h, load, false);
+            if save > 67108864 || restore > 67108864 {
+                return None;
+            }
+            if load {
+                if restore == 0 {
+                    first = [pc, w, h];
+                }
+                restore += 1;
+            } else {
+                save += 1;
+            }
+        }
+        depth += n;
+    }
+    if depth != depths.len() || save == 0 || restore == 0 || first[2] > 0xffffffff {
+        eprint_bytes(b"expected both store-pair and load-pair instructions\n");
+        return None;
+    }
+    let a = section(&mut src, &t, begin, b"@flip@")?;
+    site(&mut src, first[0], first[1] ^ 0x400000, first[2], true, false);
+    let b = section(&mut src, &t, a, b"@depth@")?;
+    site(&mut src, first[0], first[1], first[2] + 16, true, false);
+    finish(&mut src, &t, b)?;
+    put(&mut out, b"],\"save\":");
+    number(&mut out, save);
+    put(&mut out, b",\"restore\":");
+    number(&mut out, restore);
+    put(&mut out, b"}\n");
+    put(&mut out, &src.data);
+    Some(src.ok)
+}
+fn probe_words(out: &mut Buffer, z: u64, k: u64, high: u64, low: u64)
+    uses alloc
+{
+    put(&mut out, b"probe ");
+    number(&mut out, z);
+    put(&mut out, b" ");
+    number(&mut out, k);
+    put(&mut out, b" ");
+    number(&mut out, high);
+    put(&mut out, b" ");
+    number(&mut out, low);
+}
+fn probe_equal(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    put(&mut out, b"some (");
+    number(&mut out, n);
+    put(&mut out, b",");
+    number(&mut out, n);
+    put(&mut out, b") := by decide +kernel\n");
+}
+fn probes(out: &mut Buffer, image: &[u8], d: &[u8], t: &[u8], aux: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let functions = layout(&d, image.len())?;
+    let g = compact(&aux)?;
+    digest(&g, 0, b"image_sha256", &image, b"stack guard closure belongs to another image\n")?;
+    let guards = field(&g, 0, b"sites");
+    let calls = field(&d, 0, b"probes");
+    let total = count(&d, calls)?;
+    if total == 0 {
+        eprint_bytes(b"missing stack probes\n");
+        return None;
+    }
+    let mut src = buffer();
+    put(&mut src, &t);
+    put(&mut src, b"\n");
+    put(&mut out, b"{\"sites\":[");
+    for j in 0usize..total {
+        let pc = field_num(&d, calls, j)?;
+        let mut start = 0u64;
+        let mut found = false;
+        for i in 0usize..functions.len() {
+            if functions[i][0] <= pc {
+                start = functions[i][0];
+                found = true;
+            }
+        }
+        let mut save = 0u64;
+        for k in 0usize..count(&g, guards)? {
+            let row = item(&g, guards, k);
+            if num(&g, field(&g, row, b"start"))? == start {
+                save = num(&g, field(&g, row, b"save"))?;
+            }
+        }
+        if !found || pc < 16 || pc > 0xffffffff || start > pc - 16 || pc + 8 >= save {
+            eprint_bytes(b"probe outside the verified straight-line guard prologue\n");
+            return None;
+        }
+        let pos = slot(&d, pc - 16)?;
+        if pos > image.len() || image.len() - pos < 28 || load32(&image, pos + 16) != 0xd63f0200 {
+            eprint_bytes(b"expected checked Darwin probe call\n");
+            return None;
+        }
+        let z = load32(&image, pos) as u64;
+        let k = load32(&image, pos + 4) as u64;
+        let high = load32(&image, pos + 20) as u64;
+        let low = load32(&image, pos + 24) as u64;
+        let n = ((z >> 5) & 65535) + 65536 * ((k >> 5) & 65535);
+        if j != 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, b"{\"pc\":");
+        number(&mut out, pc);
+        put(&mut out, b",\"target\":\"___chkstk_darwin\",\"caller_start\":");
+        number(&mut out, start);
+        put(&mut out, b",\"requested_bytes\":");
+        number(&mut out, n);
+        put(&mut out, b"}");
+        put(&mut src, b"def pair");
+        number(&mut src, pc);
+        put(&mut src, b" := ");
+        probe_words(&mut src, z, k, high, low);
+        put(&mut src, b"\ntheorem abi");
+        number(&mut src, pc);
+        put(&mut src, b" : pair");
+        number(&mut src, pc);
+        put(&mut src, b" = ");
+        probe_equal(&mut src, n);
+        put(&mut src, b"theorem region");
+        number(&mut src, pc);
+        put(&mut src, b" (sp : Nat) (stack : ");
+        number(&mut src, n);
+        put(
+            &mut src,
+            b" \xE2\x89\xA4 sp \xE2\x88\xA7 sp < 2^64 \xE2\x88\xA7 sp % 16 = 0) :\n    ((sp-",
+        );
+        number(&mut src, n);
+        put(&mut src, b")%16 = 0) \xE2\x88\xA7 sp-");
+        number(&mut src, n);
+        put(&mut src, b"+");
+        number(&mut src, n);
+        put(&mut src, b" = sp \xE2\x88\xA7 sp-");
+        number(&mut src, n);
+        put(&mut src, b" < 2^64 := by omega\nexample : ");
+        probe_words(&mut src, z ^ 32, k, high, low);
+        put(&mut src, b" \xE2\x89\xA0 ");
+        probe_equal(&mut src, n);
+    }
+    put(&mut out, b"]}\n");
+    put(&mut out, &src.data);
+    Some(src.ok)
+}
+
+fn kept(out: &mut Buffer, total: usize, kind: &[u8])
+    uses alloc
+{
+    for i in 0usize..total {
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, b"\xE2\x9F\xA8f");
+        number(&mut out, i as u64);
+        put(&mut out, b",");
+        put(&mut out, &kind);
+        number(&mut out, i as u64);
+        put(&mut out, b"\xE2\x9F\xA9");
+    }
+}
+fn writes(out: &mut Buffer, d: &[u8], t: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let n = num(&d, 0)?;
+    if n == 0 || n > 4096 {
+        return None;
+    }
+    let p = section(&mut out, &t, 0, b"@proofs@")?;
+    for i in 0usize..n as usize {
+        put(&mut out, b"theorem routine");
+        number(&mut out, i as u64);
+        put(&mut out, b" : safe f");
+        number(&mut out, i as u64);
+        put(&mut out, b" := by unfold safe; decide +kernel\n");
+    }
+    let q = section(&mut out, &t, p, b"@kept@")?;
+    kept(&mut out, n as usize, b"routine");
+    finish(&mut out, &t, q)
+}
+fn registers(out: &mut Buffer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"import LinkRoutines");
+    number(&mut out, num(&d, field(&d, 0, b"batch"))?);
+    put(
+        &mut out,
+        b"\nimport RegisterWrites\nnamespace Norito.Release.RegisterImage\nopen Norito.Native.Flow Norito.Release.LinkCandidate Norito.Release.RegisterWrites\nset_option maxRecDepth 65536\nset_option maxHeartbeats 16000000\n",
+    );
+    let ids = field(&d, 0, b"ids");
+    for i in 0usize..count(&d, ids)? {
+        let k = field_num(&d, ids, i)?;
+        put(&mut out, b"theorem keep");
+        number(&mut out, k);
+        put(&mut out, b" : f");
+        number(&mut out, k);
+        put(&mut out, b".code.all (fun w => ordinary w.2 (f");
+        number(&mut out, k);
+        put(&mut out, b".depth w.1)) = true :=\n  by decide +kernel\n");
+    }
+    put(&mut out, b"end Norito.Release.RegisterImage\n");
+    Some(true)
+}
+fn loans(out: &mut Buffer, source: &[u8], d: &[u8], aux: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let coverage = field(&d, 0, b"coverage");
+    let abi = compact(&aux)?;
+    let image = text(&d, field(&d, 0, b"image_sha256"))?;
+    let owner = text(&d, field(&d, coverage, b"image_sha256"))?;
+    let target = text(&abi, field(&abi, 0, b"image_sha256"))?;
+    if !equal(&image, &owner) || !equal(&image, &target) {
+        eprint_bytes(b"different native image or ABI argument proof\n");
+        return None;
+    }
+    digest(
+        &d,
+        coverage,
+        b"source_receipt_sha256",
+        &aux,
+        b"different native image or ABI argument proof\n",
+    )?;
+    digest(
+        &d,
+        coverage,
+        b"proof_sha256",
+        &source,
+        b"different native image or ABI argument proof\n",
+    )?;
+    let starts = field(&d, 0, b"starts");
+    let routines = field(&abi, 0, b"routines");
+    let n = count(&d, starts)?;
+    put(
+        &mut out,
+        b"import PhysicalCallLoans\nopen Norito.Release.PhysicalCalls Norito.Release.PhysicalCallLoans\nopen SlotArgumentImage\nset_option maxRecDepth 65536\n",
+    );
+    for i in 0usize..count(&abi, routines)? {
+        let start = num(&abi, field(&abi, item(&abi, routines, i), b"start"))?;
+        let mut index = n;
+        for j in 0usize..n {
+            if field_num(&d, starts, j)? == start {
+                index = j;
+            }
+        }
+        if index == n {
+            return None;
+        }
+        put(&mut out, b"namespace Calls");
+        number(&mut out, start);
+        put(&mut out, b"\ntheorem linkedBytes : Contract e");
+        number(&mut out, index as u64);
+        put(
+            &mut out,
+            b" f owns inputSize parentSize loans :=\n  observed initial edges certified allFixed rfl\n#print axioms linkedBytes\nend Calls",
+        );
+        number(&mut out, start);
+        put(&mut out, b"\n");
+    }
+    Some(true)
+}
+fn reference(
+    out: &mut Buffer,
+    caller: u64,
+    callee: u64,
+    index: u64,
+    pc: u64,
+    w: u64,
+    dest: u64,
+    link: bool,
+)
+    uses alloc
+{
+    put(&mut out, b"\xE2\x9F\xA8e");
+    number(&mut out, caller);
+    put(&mut out, b",e");
+    number(&mut out, callee);
+    put(&mut out, b",");
+    number(&mut out, index);
+    put(&mut out, b",");
+    site(&mut out, pc, w, dest, link, false);
+    put(&mut out, b"\xE2\x9F\xA9");
+}
+fn controls(out: &mut Buffer, t: &[u8], p: usize, first: [u64; 6]) -> Option<bool>
+    uses alloc
+{
+    let src = first[0];
+    let dst = first[1];
+    let j = first[2];
+    let pc = first[3];
+    let w = first[4];
+    let dest = first[5];
+    if j >= 67108864 {
+        return None;
+    }
+    let a = section(&mut out, &t, p, b"@kind@")?;
+    site(&mut out, pc, w ^ 0x80000000, dest, true, false);
+    let b = section(&mut out, &t, a, b"@disp@")?;
+    site(&mut out, pc, w ^ 1, dest, true, false);
+    let c = section(&mut out, &t, b, b"@index@")?;
+    reference(&mut out, src, dst, j + 1, pc, w, dest, true);
+    let e = section(&mut out, &t, c, b"@target@")?;
+    reference(&mut out, src, if dst == 0 { 1 } else { 0 }, j, pc, w, dest, true);
+    finish(&mut out, &t, e)
+}
+fn indices(out: &mut Buffer, n: usize, prefix: &[u8])
+    uses alloc
+{
+    for i in 0usize..n {
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, &prefix);
+        number(&mut out, i as u64);
+    }
+}
+fn declare(out: &mut Buffer, id: u64, start: u64, stop: u64)
+    uses alloc
+{
+    put(&mut out, b"def e");
+    number(&mut out, id);
+    put(&mut out, b" : Entry env := \xE2\x9F\xA8f");
+    number(&mut out, id);
+    put(&mut out, b",marks");
+    number(&mut out, id);
+    put(&mut out, b",checked");
+    number(&mut out, id);
+    put(&mut out, b"\xE2\x9F\xA9\ndef bytes");
+    number(&mut out, id);
+    put(&mut out, b" : Nat \xC3\x97 Nat \xC3\x97 List (Nat \xC3\x97 Nat) := \xE2\x9F\xA8");
+    number(&mut out, start);
+    put(&mut out, b",");
+    number(&mut out, stop);
+    put(&mut out, b",[");
+}
+// Enumerate every direct call and every B crossing a routine boundary.
+// Only explicitly linked imports are outside the certified routine table.
+fn frames(out: &mut Buffer, image: &[u8], d: &[u8], t: &[u8], aux: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let functions = layout(&d, image.len())?;
+    let cert = compact(&aux)?;
+    digest(&cert, 0, b"image_sha256", &image, b"different linked certificate inventory\n")?;
+    let routines = field(&cert, 0, b"routines");
+    let total = functions.len();
+    if total < 2 || total != count(&cert, routines)? {
+        eprint_bytes(b"different linked certificate inventory\n");
+        return None;
+    }
+    let mut src = buffer();
+    let mut refs = buffer();
+    let imports = field(&d, 0, b"imports");
+    let external = count(&d, imports)?;
+    let a = section(&mut src, &t, 0, b"@imports@")?;
+    let batches = field(&d, 0, b"batches");
+    for i in 0usize..count(&d, batches)? {
+        put(&mut src, b"import Writes");
+        number(&mut src, field_num(&d, batches, i)?);
+        put(&mut src, b"\n");
+    }
+    let b = section(&mut src, &t, a, b"@defs@")?;
+    let mut calls = 0u64;
+    let mut tails = 0u64;
+    let mut first = [0u64; 6];
+    let mut changed = 0u64;
+    for i in 0usize..total {
+        if i >= functions.len() {
+            return None;
+        }
+        let start = functions[i][0];
+        let n = functions[i][1] as usize;
+        let row = item(&cert, routines, i);
+        let pos = slot(&d, start)?;
+        if num(&cert, field(&cert, row, b"start"))? != start
+            || start > 0xffffffff
+            || n > 67108864
+            || pos > image.len()
+            || n > image.len() - pos {
+            eprint_bytes(b"different linked certificate inventory\n");
+            return None;
+        }
+        digest(&cert, row, b"machine_sha256", &image[pos..pos + n], b"different routine bytes\n")?;
+        let stop = start + n as u64;
+        declare(&mut src, i as u64, start, stop);
+        for j in 0usize..n / 4 {
+            if j > 67108864 {
+                return None;
+            }
+            let pc = start + 4 * (j as u64);
+            let w = load32(&image, pos + 4 * j) as u64;
+            if changed == 0 && (w & 0x7f80001f) == 0x52800000 {
+                changed = w | 30;
+            }
+            if j > 0 {
+                put(&mut src, b",");
+            }
+            put(&mut src, b"(");
+            number(&mut src, pc);
+            put(&mut src, b",");
+            number(&mut src, w);
+            put(&mut src, b")");
+            let op = w >> 26;
+            if op != 5 && op != 37 {
+                continue;
+            }
+            let dest = destination(pc, w)?;
+            if op == 5 && dest >= start && dest < stop {
+                continue;
+            }
+            let mut imported = false;
+            for k in 0usize..external {
+                if field_num(&d, imports, k)? == dest {
+                    imported = true;
+                    break;
+                }
+            }
+            if imported {
+                continue;
+            }
+            let mut idx = total;
+            for k in 0usize..total {
+                if k >= functions.len() {
+                    return None;
+                }
+                if functions[k][0] == dest {
+                    idx = k;
+                    break;
+                }
+            }
+            if idx == total {
+                let mut address: Vec<u8> = vec_new();
+                let ok = append_u64(&mut address, pc);
+                if ok {
+                    eprint_bytes(b"direct transfer to unknown entry at 0x");
+                    eprint_bytes(&address);
+                    eprint_bytes(b"\n");
+                }
+                return None;
+            }
+            if calls >= 67108864 || tails >= 67108864 {
+                return None;
+            }
+            if calls != 0 || tails != 0 {
+                put(&mut refs, b",");
+            }
+            reference(&mut refs, i as u64, idx as u64, j as u64, pc, w, dest, op == 37);
+            if op == 37 {
+                if calls == 0 {
+                    first = [i as u64, idx as u64, j as u64, pc, w, dest];
+                }
+                calls += 1;
+            } else {
+                tails += 1;
+            }
+        }
+        put(&mut src, b"]\xE2\x9F\xA9\n");
+    }
+    if calls == 0 || changed == 0 || !refs.ok {
+        eprint_bytes(b"no immediate MOV into register zero for destination control\n");
+        return None;
+    }
+    let c = section(&mut src, &t, b, b"@entries@")?;
+    indices(&mut src, total, b"e");
+    let e = section(&mut src, &t, c, b"@bytes@")?;
+    indices(&mut src, total, b"bytes");
+    let f = section(&mut src, &t, e, b"@kept@")?;
+    kept(&mut src, total, b"keep");
+    let g = section(&mut src, &t, f, b"@changed@")?;
+    number(&mut src, changed);
+    let h = section(&mut src, &t, g, b"@changed@")?;
+    number(&mut src, changed);
+    let k = section(&mut src, &t, h, b"@refs@")?;
+    put(&mut src, &refs.data);
+    controls(&mut src, &t, k, first)?;
+    put(&mut out, b"{\"direct_calls\":");
+    number(&mut out, calls);
+    put(&mut out, b",\"tail_calls\":");
+    number(&mut out, tails);
+    put(&mut out, b"}\n");
+    put(&mut out, &src.data);
+    Some(src.ok)
+}
+
+fn dispatch(out: &mut Buffer) -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8; 1];
+    let more = os_arg(6, &mut extra);
+    if n <= 0 || more != -2 {
+        return None;
+    }
+    let image = input(2)?;
+    let raw = input(3)?;
+    let d = compact(&raw)?;
+    let t = input(4)?;
+    let aux = input(5)?;
+    if equal(&mode[0..n as usize], b"stores") {
+        let rows = layout(&d, image.len())?;
+        if rows.len() == 0 { return None; }
+        let base = rows[0][0];
+        let last = rows.len() - 1;
+        let tail = rows[last];
+        let pc = tail[0];
+        let len = tail[1];
+        if pc > 0xffffffff || pc < base || len > 67108864 { return None; }
+        let bytes = (pc - base + len) as usize;
+        let start = slot(&d, base)?;
+        if start > image.len() || bytes > image.len() - start { return None; }
+        let packet = project(base, &image[start..start+bytes], &t, &aux)?;
+        put(&mut out, &packet);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize], b"writes") {
+        return writes(&mut out, &d, &t);
+    }
+    if equal(&mode[0..n as usize], b"registers") {
+        return registers(&mut out, &d);
+    }
+    if equal(&mode[0..n as usize], b"loans") {
+        return loans(&mut out, &image, &d, &aux);
+    }
+    if equal(&mode[0..n as usize], b"frames") {
+        return frames(&mut out, &image, &d, &t, &aux);
+    }
+    if equal(&mode[0..n as usize], b"pairs") {
+        return pairs(&mut out, &image, &d, &t, &aux);
+    }
+    if equal(&mode[0..n as usize], b"probes") {
+        return probes(&mut out, &image, &d, &t, &aux);
+    }
+    None
+}
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut out = buffer();
+    let status = dispatch(&mut out);
+    match status {
+        Some(ok) => {
+            if ok && out.ok {
+                print_bytes(&out.data);
+                return 0;
+            }
+            1
+        },
+        None => { 1 },
+    }
+}

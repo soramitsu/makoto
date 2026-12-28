@@ -425,26 +425,56 @@ fn checked(
         // on small integers only if neither targeted pass found one.
         (|| -> Result<(), String> {
             let mut hits = opaque::Hits::default();
-            let mut differs = false;
-            let mut check = |r: &[u64], shift: Option<u32>| -> Result<(), String> {
-                let padded = normalize(r);
-                let r = padded.as_deref().unwrap_or(r);
-                let (label, _) = query(r, false)?;
-                if Some(label) != model.predict(r) {
-                    if explore || guidance.is_some() {
-                        hits.record(r, label);
-                    }
-                    differs = true;
-                    if let Some(k) = shift.filter(|&k| k > 1) {
-                        if !shifts.contains(&k) {
-                            shifts.push(k);
+            // Start wide bit searches with one training context. Boundary
+            // probes interleave all field pairs with the scalar probes.
+            // A quadratic prefix reaches all edge pairs and shift counts
+            // while deferring the longer power and neighborhood sweeps.
+            let staged = mode == Counterexamples::Bit
+                && rows.len() > 1
+                && (2..=6).contains(&widths.len())
+                && widths.iter().all(|&w| w >= 16);
+            type Query<'a> = dyn FnMut(&[u64], bool) -> Result<(u64, feedback::Trace), String> + 'a;
+            let mut ordinary = |partial: bool,
+                                hits: &mut opaque::Hits,
+                                query: &mut Query<'_>|
+             -> Result<bool, String> {
+                let mut differs = false;
+                let mut check = |r: &[u64], shift: Option<u32>| -> Result<(), String> {
+                    let padded = normalize(r);
+                    let r = padded.as_deref().unwrap_or(r);
+                    let (label, _) = query(r, false)?;
+                    if Some(label) != model.predict(r) {
+                        if explore || guidance.is_some() {
+                            hits.record(r, label);
+                        }
+                        differs = true;
+                        if let Some(k) = shift.filter(|&k| k > 1) {
+                            if !shifts.contains(&k) {
+                                shifts.push(k);
+                            }
                         }
                     }
-                }
-                Ok(())
+                    Ok(())
+                };
+                let contexts = if partial { &rows[..1] } else { rows };
+                let limit = if partial {
+                    24 * widths.len().pow(2)
+                } else {
+                    4096
+                };
+                probes::boundary(widths, contexts, limit.min(capacity - calls.get()), |r| {
+                    check(r, None)
+                })?;
+                probes::related(widths, contexts, 1024.min(capacity - calls.get()), check)?;
+                Ok(differs)
             };
-            probes::boundary(widths, rows, 4096.min(capacity - start), |r| check(r, None))?;
-            probes::related(widths, rows, 1024.min(capacity - calls.get()), check)?;
+            let mut differs = ordinary(staged, &mut hits, &mut query)?;
+            // An ordinary hit already occupies a repair slot. Finish the
+            // checks now so a common relationship can bypass bit search.
+            let mut deferred = staged && !differs;
+            if staged && differs {
+                ordinary(false, &mut hits, &mut query)?;
+            }
             if hits.can_isolate() && (guidance.is_some() || !values.is_empty()) {
                 let collected = guidance.map(|(p, id)| comparisons::comparison_values(p, id));
                 let candidates = collected.as_deref().unwrap_or(values);
@@ -486,30 +516,50 @@ fn checked(
             // An earlier disagreement can be only one of several guards.
             // Continue while point repair is possible, including when the
             // boundary pass already reached a guard.
-            if use_feedback && hits.can_isolate() {
+            let mut attempt_limit = capacity - calls.get();
+            while use_feedback && hits.can_isolate() {
                 let before = calls.get();
                 let early_hit = !hits.points.is_empty();
-                let visit = |r: &[u64]| {
+                let mut attempts = 0;
+                let mut visit = |r: &[u64]| {
+                    attempts += 1;
                     let prior = calls.get();
                     let (label, trace) = query(r, mode == Counterexamples::Bit)?;
                     if model.predict(r) == Some(label) {
-                        return Ok(Some(trace));
+                        return Ok(Some((trace, false)));
                     }
-                    stats.coverage.feedback_found += usize::from(calls.get() > prior);
+                    let new_hit = calls.get() > prior;
+                    stats.coverage.feedback_found += usize::from(new_hit);
                     hits.record(r, label);
                     differs = true;
-                    Ok(hits.can_isolate().then_some(trace))
+                    Ok(hits.can_isolate().then_some((trace, new_hit)))
                 };
                 let result = if mode == Counterexamples::Bit {
-                    bit::probe(widths, capacity - before, early_hit, visit)
+                    bit::probe(widths, attempt_limit, early_hit, visit)
                 } else {
-                    feedback::probe(widths, capacity - before, visit)
+                    feedback::probe(widths, capacity - before, |r| {
+                        Ok(visit(r)?.map(|(trace, _)| trace))
+                    })
                 };
-                stats.coverage.feedback_queries = calls.get() - before;
+                stats.coverage.feedback_queries += calls.get() - before;
                 if mode == Counterexamples::Bit {
                     stats.coverage.feedback_bits = stats.coverage.feedback_queries;
                 }
                 result?;
+                if !deferred || (stats.coverage.feedback_found == 4 && hits.can_isolate()) {
+                    break;
+                }
+                // A late relationship or neighbor may itself be the
+                // reason to look for a pair beside one visible change.
+                // Replay through the cache once, charging every visit
+                // (even cache hits) against the remaining ordinary budget.
+                deferred = false;
+                let late_hit = ordinary(false, &mut hits, &mut query)?;
+                differs |= late_hit;
+                attempt_limit = (capacity - calls.get()).min(4096usize.saturating_sub(attempts));
+                if !late_hit || hits.points.len() > 2 || attempt_limit == 0 {
+                    break;
+                }
             }
             if explore && repair.is_none() {
                 let before = calls.get();

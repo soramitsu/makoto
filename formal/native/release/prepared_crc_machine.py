@@ -13,7 +13,7 @@ from norito import sha, write_json
 from release import crc_read_entry
 from release.acyclic_progress import compile_module
 from release.frame_success_imports import validated_imports
-from release.module_identity import assert_objects, closure, stale_archive_control
+from core_binding import assert_objects, closure, stale_archive_control
 from release.prepared_assign import checked_generation
 from release.prepared_crc_call import native_registers
 from release.prepared_frame import merge_imports

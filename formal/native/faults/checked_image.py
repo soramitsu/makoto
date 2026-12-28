@@ -17,7 +17,7 @@ from norito import build, sha, write_json
 from release.acyclic_progress import compile_module
 from release.composition_source import bind_source
 from release.loadable_image import run as compare_loader
-from release.module_identity import closure
+from core_binding import closure
 from release.string_results import archived
 
 

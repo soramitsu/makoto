@@ -155,15 +155,26 @@ validator or interpreter.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
+selects the comparison plan and generates the changes to the Lean proofs,
+Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_call.py --work /path/to/new/folder --jobs 1
-python3.12 -B data_call.py --archive /path/to/new/folder
+sh data_cases/check.sh
+python3.12 -B data_call.py --family values --work /path/to/new/folder --jobs 1
+python3.12 -B data_call.py --family values --archive /path/to/new/folder
 ```
 
 `--work` builds the harness in a copy of the source tree, replays all modules
 with `leanchecker`, audits their assumptions and runs the comparisons and all
 controls. `--archive` needs neither Rust nor Lean. It checks the report digest,
 the current sources and every recorded observation.
+
+The focused fixture `sh data_cases/check.sh` compares 49 Lean edits, 20
+validator edits and 16 observation edits with independently recorded
+outputs for all four families. It also checks three altered invariant
+certificates and rejects misplaced diagnostics. To check freshly emitted
+records, pass `--observed DIR` with the four generated record directories
+under `DIR/values`, `DIR/loans`, `DIR/slices` and `DIR/vectors`.

@@ -1,0 +1,257 @@
+use std::bytes::append;
+use std::json::is_value;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 64 * 1024 * 1024) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn ident(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !(c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_key(keys: &mut Vec<Key>, a: usize, b: usize, value: usize) -> bool uses alloc {
+    let ok = vec_try_reserve(&mut keys, 1);
+    if !ok { return false; }
+    vec_push(&mut keys, Key { start: a, end: b, value: value });
+    true
+}
+
+// Index the compact JSON spellings. Names in the proof are ASCII
+// identifiers, so escaping would change the regenerated source.
+fn key(keys: &mut Vec<Key>, data: &[u8], start: usize, value: usize) -> bool uses alloc {
+    let stop = end(&data, start);
+    if stop > data.len() || start >= stop || stop - start < 3 || data[start] != 34 { return false; }
+    if !ident(&data[start+1..stop-1]) { return false; }
+    push_key(&mut keys, start+1, stop-1, value)
+}
+
+fn index(data: &[u8], rows: &[usize], groups: bool) -> Option<Vec<Key>> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut total = 0usize;
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        let name = if groups { item(&data, row, 0) } else { row };
+        let ok = key(&mut keys, &data, name, i);
+        if !ok { return None; }
+        if groups {
+            if count(&data, row)? != 2 { return None; }
+            let n = count(&data, item(&data, row, 1))?;
+            if total > 11235 || n > 11235 - total || n == 0 { return None; }
+            total += n;
+        }
+    }
+    if groups && total != 11235 { return None; }
+    let unique = sort_unique(&data, &mut keys);
+    if !unique { return None; }
+    Some(keys)
+}
+
+fn heading(out: &mut Writer, i: usize, name: &[u8], ty: &[u8]) uses alloc {
+    if i % 64 == 0 {
+        if i > 0 { put(&mut out, b"]\n"); }
+        put(&mut out, b"def ");
+        put(&mut out, &name);
+        number(&mut out, i as u64);
+        put(&mut out, b" : List ");
+        put(&mut out, &ty);
+        put(&mut out, b" := [");
+    } else {
+        put(&mut out, b",");
+    }
+}
+
+fn flatten(out: &mut Writer, n: usize, name: &[u8], ty: &[u8]) uses alloc {
+    put(&mut out, b"]\ndef ");
+    put(&mut out, &name);
+    put(&mut out, b" : List ");
+    put(&mut out, &ty);
+    put(&mut out, b" := [");
+    for i in 0usize..n {
+        if i % 64 == 0 {
+            if i > 0 { put(&mut out, b","); }
+            put(&mut out, &name);
+            number(&mut out, i as u64);
+        }
+    }
+    put(&mut out, b"].flatten");
+}
+
+fn names(data: &[u8], keys: &[Key]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..keys.len() {
+        if keys[i].value != i { return None; }
+        let start = keys[i].start;
+        let stop = keys[i].end;
+        if start >= stop || stop > data.len() { return None; }
+        heading(&mut out, i, b"names", b"String");
+        put(&mut out, b"\"");
+        put(&mut out, &data[start..stop]);
+        put(&mut out, b"\"");
+    }
+    flatten(&mut out, keys.len(), b"names", b"String");
+    finish(out)
+}
+
+fn operations(out: &mut Writer, data: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let seq = array_offsets(&data, pos)?;
+    put(&mut out, b"[");
+    for j in 0usize..seq.len() {
+        if j >= seq.len() { return None; }
+        let op = string(&data, seq[j])?;
+        if !equal(&op, b"drop") && !equal(&op, b"copy") && !equal(&op, b"skip") && !equal(&op, b"join") {
+            return None;
+        }
+        if j > 0 { put(&mut out, b","); }
+        put(&mut out, b".");
+        put(&mut out, &op);
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn summary(paths: &[u8], step: usize, target: &[u8], graph: &[u8], support: &[Key]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let normal = operations(&mut out, &paths, item(&paths, step, 1))?;
+    if !normal { return None; }
+    let pending = item(&paths, step, 2);
+    if is_value(&paths, pending, b"null") {
+        let slot = lookup(&graph, &support, &target)?;
+        put(&mut out, b",.inr ");
+        number(&mut out, slot as u64);
+    } else {
+        put(&mut out, b",.inl ");
+        let ok = operations(&mut out, &paths, pending)?;
+        if !ok { return None; }
+    }
+    finish(out)
+}
+
+// Tickets must be numbered by first occurrence in decoder order.
+// Deduplicate the emitted pair, not just the callee or the normal path.
+fn intern(keys: &mut Vec<Key>, pool: &mut Vec<u8>, out: &mut Writer, term: &[u8]) -> Option<usize>
+    uses alloc
+{
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a > b || b > pool.len() { return None; }
+        if equal(&pool[a..b], &term) { return Some(i); }
+    }
+    let j = keys.len();
+    let start = pool.len();
+    let saved = append(&mut pool, &term);
+    if !saved { return None; }
+    let ok = push_key(&mut keys, start, pool.len(), j);
+    if !ok { return None; }
+    put(&mut out, b"def e");
+    number(&mut out, j as u64);
+    put(&mut out, b" : Ticket := row ");
+    number(&mut out, j as u64);
+    put(&mut out, b" \xE2\x9F\xA8");
+    put(&mut out, &term);
+    put(&mut out, b"\xE2\x9F\xA9 rfl\n");
+    Some(j)
+}
+
+fn exits(graph: &[u8], paths: &[u8], labels: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let groups = array_offsets(&paths, 0)?;
+    let slots = array_offsets(&graph, 0)?;
+    let calls = array_offsets(&labels, 0)?;
+    if groups.len() != 3909 || slots.len() != 872 || calls.len() != 11235 { return None; }
+    let decoders = index(&paths, &groups, true)?;
+    let support = index(&graph, &slots, false)?;
+    let listed = names(&graph, &support)?;
+    let mut seen = [0usize;3909];
+    let mut keys: Vec<Key> = vec_new();
+    let mut pool: Vec<u8> = vec_new();
+    let mut unchecked = 0usize;
+    let mut defs = writer();
+    let mut rows = writer();
+    for i in 0usize..11235 {
+        if i >= calls.len() { return None; }
+        let label = calls[i];
+        if count(&labels, label)? != 3 { return None; }
+        let decoder = string(&labels, item(&labels, label, 0))?;
+        let ordinal = unsigned(&labels, item(&labels, label, 1))?;
+        let target = string(&labels, item(&labels, label, 2))?;
+        let k = lookup(&paths, &decoders, &decoder)?;
+        if k >= 3909 || k >= groups.len() { return None; }
+        let local = seen[k];
+        if local >= 11235 || local as u64 != ordinal { return None; }
+        seen[k] = local + 1;
+        let step = item(&paths, item(&paths, groups[k], 1), local);
+        if count(&paths, step)? != 3 { return None; }
+        let call = string(&paths, item(&paths, step, 0))?;
+        if !equal(&call, &target) { return None; }
+        if is_value(&paths, item(&paths, step, 2), b"null") {
+            if unchecked >= 398 { return None; }
+            unchecked += 1;
+        }
+        let term = summary(&paths, step, &target, &graph, &support)?;
+        let id = intern(&mut keys, &mut pool, &mut defs, &term)?;
+        heading(&mut rows, i, b"tickets", b"Ticket");
+        put(&mut rows, b"e");
+        number(&mut rows, id as u64);
+    }
+    if keys.len() != 261 || unchecked != 398 { return None; }
+    flatten(&mut rows, 11235, b"tickets", b"Ticket");
+    let tickets = finish(rows)?;
+    put(&mut defs, &tickets);
+    let table = finish(defs)?;
+    let with_names = replace_unique(&template, b"@NAMES@", &listed)?;
+    replace_unique(&with_names, b"@ROWS@", &table)
+}
+
+fn load() -> Option<Vec<u8>> uses env, fs, alloc {
+    let graph = json_input(1)?;
+    let paths = json_input(2)?;
+    let labels = json_input(3)?;
+    let template = input(4)?;
+    exits(&graph, &paths, &labels, &template)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match load() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid return index or proof source\n"); 1 },
+    }
+}

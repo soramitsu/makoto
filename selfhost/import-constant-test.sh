@@ -11,6 +11,7 @@ mod values;
 mod other;
 fn main() {
     assert consume::answer() == 42;
+    assert other::NUMBER == 78;
 }
 #file consume
 use values::Snapshot;
@@ -23,7 +24,7 @@ pub fn answer() -> u64 {
 #file values
 fn spare() {}
 #file other
-fn empty() {}
+// The exported constants are defined in the companion.
 #spec consume
 use values::BONUS;
 pub fn answer() -> u64
@@ -36,6 +37,7 @@ pub const NUMBER: u64 = 2;
 pub const BONUS: u64 = 40;
 #spec other
 pub const NUMBER: u64 = 78;
+pub const UNUSED: u8 = 255;
 MKT
 
 for compiler in "$first" "$checked"; do
@@ -68,6 +70,12 @@ s/use values::SEED;//
 s/return copy.n/SEED.n = 0; return copy.n/
 s/return copy.n/NUMBER = 0; return copy.n/
 s/fn spare()/use consume::answer; fn spare()/
+s/pub const NUMBER: u64 = 78;/const NUMBER: u64 = 78;/
+s/pub const NUMBER: u64 = 78;/pub const : usize = 4; pub const NUMBER: u64 = 78;/
+s/UNUSED: u8 = 255/UNUSED: u8 = 256/
+s/pub const UNUSED: u8 = 255;/pub const UNUSED: u8 = ;/
+s/pub const UNUSED: u8 = 255;/pub fn missing();/
+s/pub const UNUSED: u8 = 255;/pub const NUMBER: u64 = 7;/
 CHANGES
 done
-echo 'Imported constants and 16 refusals passed in both modes.'
+echo 'Constant-only companions, imported constants and 22 refusals passed in both modes.'

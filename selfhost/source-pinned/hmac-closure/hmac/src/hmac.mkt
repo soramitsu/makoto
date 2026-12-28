@@ -1,0 +1,120 @@
+fn key_byte_of(key: &[u8], digest: &[u8; 32], i: usize) -> u8
+    requires i < 64
+    ensures result == key_byte(key, digest, i as int)
+{
+    if key.len() > 64 {
+        if i < 32 { digest[i] } else { 0 }
+    } else {
+        if i < key.len() { key[i] } else { 0 }
+    }
+}
+
+// SHA-256 of the empty string: the digest a short key's block ignores.
+const EMPTY_DIGEST: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
+pub fn new(key: &[u8]) -> HmacSha256 {
+    let mut digest = EMPTY_DIGEST;
+    if key.len() > 64 {
+        digest = sha2::digest(&key);
+    }
+    let mut inner_pad = [0u8; 64];
+    let mut outer_pad = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 64
+        invariant i <= 64
+        invariant digest == block_digest(key)
+        invariant inner_pad == padded(key, digest, 0x36, i as int)
+        invariant outer_pad == padded(key, digest, 0x5c, i as int)
+        decreases 64 - i
+    {
+        let byte = key_byte_of(&key, &digest, i);
+        inner_pad[i] = byte ^ 0x36;
+        outer_pad[i] = byte ^ 0x5c;
+        i += 1;
+    }
+    let mut inner = sha2::new();
+    sha2::update(&mut inner, &inner_pad);
+    HmacSha256 { inner: inner, outer_pad: outer_pad }
+}
+
+pub fn update(ctx: &mut HmacSha256, message: &[u8]) {
+    sha2::update(&mut ctx.inner, &message);
+}
+
+pub fn finalize(ctx: &HmacSha256) -> [u8; 32] {
+    let inner = sha2::finalize(&ctx.inner);
+    let mut outer = sha2::new();
+    sha2::update(&mut outer, &ctx.outer_pad);
+    sha2::update(&mut outer, &inner);
+    sha2::finalize(&outer)
+}
+
+pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut ctx = new(&key);
+    update(&mut ctx, &message);
+    finalize(&ctx)
+}
+
+// Zero when the bytes are equal and one otherwise. Uses additions, a
+// subtraction, a power-of-two remainder and a power-of-two quotient, which
+// compile to branch-free instructions.
+fn differs(x: u8, y: u8) -> u64
+    ensures result <= 1
+    ensures (result == 0) <==> (x == y)
+{
+    (((x as u64) + 256 - (y as u64)) % 256 + 255) / 256
+}
+
+pub fn tags_equal(expected: &[u8], supplied: &[u8]) -> bool {
+    if expected.len() != supplied.len() {
+        return false;
+    }
+    let mut difference: u64 = 0;
+    let mut i: usize = 0;
+    while i < expected.len()
+        invariant i <= expected.len() && expected.len() == supplied.len()
+        invariant difference <= i
+        invariant forall |j in 0..i| (difference == 0 ==> expected[j] == supplied[j])
+        invariant expected == supplied ==> difference == 0
+        decreases expected.len() - i
+    {
+        difference = difference + differs(expected[i], supplied[i]);
+        i += 1;
+    }
+    difference == 0
+}
+
+pub fn verify(ctx: &HmacSha256, tag: &[u8]) -> bool {
+    let expected = finalize(&ctx);
+    tags_equal(&expected, &tag)
+}
+
+#[test]
+fn one_shot_tag_verifies_against_stream() {
+    let key = [0xaau8; 131];
+    let message = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    let direct = authenticate(&key, &message);
+    let mut ctx = new(&key);
+    update(&mut ctx, &message);
+    let accepted = verify(&ctx, &direct);
+    assert accepted;
+}
+
+#[test]
+fn verify_refuses_altered_and_short_tags() {
+    let key = [0x0bu8; 20];
+    let message = b"Hi There";
+    let mut ctx = new(&key);
+    update(&mut ctx, &message);
+    let tag = finalize(&ctx);
+    let accepted = verify(&ctx, &tag);
+    let mut altered = tag;
+    altered[31] = altered[31] +% 1;
+    let refused = verify(&ctx, &altered);
+    let short = [0u8; 31];
+    let truncated = verify(&ctx, &short);
+    assert accepted && !refused && !truncated;
+}

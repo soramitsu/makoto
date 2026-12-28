@@ -2,9 +2,9 @@
 # Build and test the Makoto source transformer. Example invocation
 #   sh selfhost/maintainer/lift-loans.sh target/selfhost/makoto-seed target/lift
 #   target/lift/lift-loans < selfhost/tools/records.mkt > target/lift/records.mkt
-# Require success before using stdout. The transformer targets if and while
-# guards and compound boolean returns in the seed dialect. Compile its output
-# in the original package. Other syntax and recursive calls are unchanged.
+# Require success before using stdout. The transformer handles guards,
+# boolean bindings, assignments and returns, and single casts or remainders
+# on mutable calls. Check the generated module in its original package.
 set -eu
 if [ "$#" != 2 ]; then
     echo "usage: $0 MAKOTO_SEED NEW_OUTPUT_DIRECTORY" >&2
@@ -35,18 +35,31 @@ compile "$out/transformer.mkt" "$out/lift-loans"
 compile "$data/control.mkt" "$out/original"
 "$out/lift-loans" < "$data/control.mkt" > "$out/generated.mkt"
 compile "$out/generated.mkt" "$out/generated"
-printf '1234567889' > "$out/expected"
+printf '12345678891234567' > "$out/expected"
 "$out/original" > "$out/before"
 "$out/generated" > "$out/after"
 cmp "$out/expected" "$out/before"
 cmp "$out/expected" "$out/after"
-for statement in 'let __mkc_call_1: bool = true;' 'if a(f(&mut x)) {}'; do
+for statement in 'let __mkc_call_1: bool = true;' 'if a(f(&mut x)) {}' \
+    'let ok = !a(f(&mut x));' 'ok = x && a(f(&mut x));'; do
     printf 'fn main() { %s }\n' "$statement" > "$out/rejected.mkt"
     status=0
     "$out/lift-loans" < "$out/rejected.mkt" > "$out/discarded" || status=$?
     [ "$status" = 1 ] || { echo 'Expected a clean refusal' >&2; exit 1; }
 done
-echo "Passed short-circuit and rejection controls for $out/lift-loans"
+# An indexed destination may have observable effects. Keep its order.
+printf '%s\n' 'fn write() { data[index()] = convert(&mut x) as u64; }' > "$out/place.mkt"
+"$out/lift-loans" < "$out/place.mkt" > "$out/kept"
+cmp "$out/place.mkt" "$out/kept"
+# The verifier includes a module larger than one MiB.
+dd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\000' ' ' > "$out/full"
+"$out/lift-loans" < "$out/full" > "$out/kept"
+cmp "$out/full" "$out/kept"
+printf ' ' >> "$out/full"
+status=0
+"$out/lift-loans" < "$out/full" > "$out/rejected-size" || status=$?
+[ "$status" = 2 ] && [ ! -s "$out/rejected-size" ] || exit 1
+echo "Passed short-circuit, size and rejection controls for $out/lift-loans"
 if [ -n "${KAMOTSU:-}" ]; then
     # The original fixture exercises the E0655 diagnostic. Keep both
     # packages for inspection and check every generated safety obligation.

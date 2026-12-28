@@ -72,7 +72,8 @@ class Image:
             name = self.data[a:b].decode("utf-8", errors="surrogateescape")
             self._symbols[name].append((addr, self.sections[sec]))
         self.data_in_code = [tuple(r) for r in rows["data_in_code"]]
-        self._ranges = {pc: bounds for pc, *bounds in rows["functions"]}
+        self._functions = rows["functions"]
+        self._ranges = {pc: bounds for pc, *bounds in self._functions}
         self.starts = list(self._ranges)
 
     def _segment_named(self, name):
@@ -118,10 +119,52 @@ class Image:
         require(len(names) == 1, "ambiguous or missing function name")
         return names[0], self._function_bytes(address)
 
-    def core_entries(self, core):
+    def _entry_addresses(self, core):
         """Bind each Core index to the actual publicly retained ABI pointer."""
         # This projection is also accepted by the standalone entries command
         # on a complete Core file. No source names select native addresses.
         functions = [{"intrinsic": fn["intrinsic"]} for fn in core["fns"]]
-        rows = json.loads(run_checker("image", ["entries"], [self.data, encoded({"fns": functions})]))
-        return {i: (addr, self._function_bytes(addr)) for i, addr in rows}
+        return json.loads(run_checker("image", ["entries"], [self.data, encoded({"fns": functions})]))
+
+    def core_entries(self, core):
+        return {i: (addr, self._function_bytes(addr)) for i, addr in self._entry_addresses(core)}
+
+    def entry_metadata(self, core):
+        """Pass retained slots and their checked file ranges to the control generator."""
+        return {
+            "fns": [fn["name"] for fn in core["fns"]],
+            "entries": [[i, pc, *self._ranges[pc]] for i, pc in self._entry_addresses(core)],
+        }
+
+    def instruction_symbols(self):
+        """Expose unique text symbols with file-backed function ranges."""
+        return [[name, *self._ranges[pc]] for name, rows in self._symbols.items()
+                if len(rows) == 1 for pc, section in rows
+                if section == self.text and self._ranges.get(pc)]
+
+    def controls(self, family, metadata, *, checker="image_controls"):
+        """Yield one independent change at a time, always from the original bytes."""
+        doc = encoded(metadata)
+        index = 0
+        while True:
+            out = run_checker(checker, [family], [doc, self.data], trailing=[str(index)])
+            header, data = out.split(b"\n", 1)
+            control = json.loads(header)
+            require(len(data) == len(self.data), "invalid control image length")
+            yield control, data
+            if control["last"]:
+                return
+            index += 1
+
+
+def proof_inventory(image, core, results):
+    """Pass the image reader's index and checker observations to Makoto."""
+    inputs = {
+        "functions": image._functions,
+        "bound": image._entry_addresses(core),
+        "fns": [fn["name"] if fn["intrinsic"] is None else None for fn in core["fns"]],
+        "labels": list(results),
+        "groups": [list(rows) for rows in results.values()],
+    }
+    evidence, calls = json.loads(run_checker("inventory", ["linked"], [encoded(inputs), image.data]))
+    return evidence, calls

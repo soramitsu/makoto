@@ -9,6 +9,7 @@ use emit::entry_target;
 use symbols::option_value;
 use symbols::owned_option;
 use symbols::record_enum;
+use symbols::resource_member;
 use symbols::enum_record;
 use symbols::loan_target;
 use symbols::paired_donors;
@@ -253,7 +254,12 @@ fn release_local(catalog: &[u64], s: &[u8], owner: usize, stop: usize, name: usi
         return;
     }
     let vector = kind == 15 || kind == 54 || kind == 56 || kind == 91;
-    if record_enum(kind) { payload = enum_record(&catalog, &s, kind); }
+    // Inline handle arms are consumed by their match. Only a tagged
+    // heap record carries a live bit and needs storage cleanup here.
+    if record_enum(kind) {
+        if resource_member(&catalog, &s, kind, s.len()) != 0 { return; }
+        payload = enum_record(&catalog, &s, kind);
+    }
     let wrapped = record_enum(kind) || owned_option(&catalog, &s, kind) || owned_outcome(&catalog, &s, kind) || (result_payload(kind, false) == 85 && owned_record_in(&catalog, &s, payload));
     if vector_outcome(&catalog, &s, kind) {
         if lookup_in(&catalog, &s, owner, stop, name) != name { return; }
@@ -316,10 +322,13 @@ pub fn release(catalog: &[u64], s: &[u8], owner: usize, start: usize, stop: usiz
     {
         if at(&s, p, b"ghost") && at(&s, next(&s, p), b"let") {
             let snapshot: usize = next(&s, next(&s, p));
-            if lookup_in(&catalog, &s, owner, stop, snapshot) == snapshot {
+            // Copy records and saved machine scalars use inline storage.
+            let saved = infer(&catalog, &s, owner, snapshot, 128);
+            if saved != 99 && (saved < 19000002 || saved > 19000028)
+                && lookup_in(&catalog, &s, owner, stop, snapshot) == snapshot {
                 print_str("free((void *)");
                 variable(&s, snapshot);
-                if infer(&catalog, &s, owner, snapshot, 128) == 88 { print_str(".big);\n"); }
+                if saved == 88 { print_str(".big);\n"); }
                 else { print_str(".data);\n"); }
             }
         }

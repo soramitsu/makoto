@@ -174,7 +174,7 @@ int main(void) {
 
 
 def trial(model,table):
-    import inner_effects_trials as ef
+    import inner_effects as ef
     driver = (ef.ABI+"\n"+ef.native.reset.abi(model)+DRIVER).encode()
     for name in ("struct zHCR_EL2_Type {uint64_t zbits;};","struct zHCR_EL2_Type zHCR_EL2;",
                  "bool zCheckTransactionalSystemAccess("+", ".join(["uint64_t"]*6)+");"):
@@ -445,7 +445,7 @@ def mutations(s,c):
 
 
 def main():
-    import inner_effects_trials as ef
+    import inner_effects as ef
     p = proof.parser(__doc__)
     for name in ("operands","requests","object","gmp"):
         p.add_argument("--"+name,type=Path,required=name in ("operands","requests"))

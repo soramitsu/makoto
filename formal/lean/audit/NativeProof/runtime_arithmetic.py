@@ -10,6 +10,32 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
+
+def _rust_projection(mode, source, argument):
+    """Bridge the remaining ground audits to the shared Makoto source reader."""
+    from linked_goals import native_tool
+    tool = os.environ.get("EVIDENCE_DECODER") or native_tool("evidence_decoder")
+    with tempfile.TemporaryDirectory(prefix="rust-projection-") as tmp:
+        actual = Path(tmp) / "actual.rs"
+        actual.write_text(source)
+        if mode == "require":
+            expected = Path(tmp) / "expected.rs"
+            expected.write_text(argument)
+            argument = expected
+        result = subprocess.run([tool, mode, actual, argument], capture_output=True)
+        if result.returncode:
+            raise ValueError("unrecognized Rust path: " + source[:100])
+        return result.stdout.decode()
+
+
+def item(source, name):
+    return _rust_projection("item", source, name)
+
+
+def require(actual, expected):
+    _rust_projection("require", actual, expected)
+
+
 # The arbitrary-precision arms of Rvalue::Binary. They match Value::BigInt only
 # and precede the machine arms. The generated model covers machine words, so
 # these arms are compared as text and have no Lean counterpart here.

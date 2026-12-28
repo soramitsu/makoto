@@ -60,7 +60,7 @@ class Packets(unittest.TestCase):
 
     def test_projection(self):
         opening = seg.opening()
-        snapshot = audit.segment_retail.snapshot
+        snapshot = audit.snapshot
         self.assertTrue(snapshot(opening).startswith("⟨0x100177628, "))
         for key, invalid in (("x31", 0), ("q31", 1 << 128), ("x18", False),
                              ("sp", 1 << 64), ("nzcv", 1), ("pc", -1)):
@@ -71,7 +71,7 @@ class Packets(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot(replace(opening, stack=opening.stack+b"\0"))
         with self.assertRaises(ValueError):
-            audit.segment_retail.render({"segments": []}, [opening])
+            audit.render_checkpoints({"segments": []}, [opening])
 
     def test_publishing_order(self):
         ledger = pack("<12Q", *range(12))
@@ -253,14 +253,14 @@ class Recorded(unittest.TestCase):
         plan, states = self.trial.plan, self.trial.states
         prefixes = plan["prefixes"]
         proof = (audit.HERE/"RetailPrefixes.lean").read_bytes()
-        audit.segment_retail.check_records(proof, prefixes)
+        audit.check_records(proof, prefixes)
         for offset in (0, 8, 95):
             edited = bytearray.fromhex(prefixes[7])
             edited[offset] ^= 1
             with self.assertRaises(ValueError):
-                audit.segment_retail.check_records(proof, [*prefixes[:7], edited.hex(), *prefixes[8:]])
-        render = audit.segment_retail.render
-        self.assertEqual(audit.digest(render(plan, states)), audit.segment_retail.DATA_DIGEST)
+                audit.check_records(proof, [*prefixes[:7], edited.hex(), *prefixes[8:]])
+        render = audit.render_checkpoints
+        self.assertEqual(audit.digest(render(plan, states)), audit.DATA_DIGEST)
         # Preserve the total step count while moving one boundary.
         steps = [dict(s) for s in plan["segments"]]
         steps[0]["steps"] -= 1

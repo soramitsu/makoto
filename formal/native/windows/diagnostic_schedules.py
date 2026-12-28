@@ -6,7 +6,6 @@ import json
 import subprocess
 
 import core_link
-import pair_controls
 import pe
 import receipt
 import refine
@@ -29,18 +28,146 @@ CASES = {
 }
 
 
+PATCH = ("StackPatch", "PatchRoot", "PatchInstruction", "PatchCall", "PatchSeek",
+         "PatchFrame", "PatchGraph", "Terminal")
+
+
+FAILURES = ("pair_second_read", "pair_first_alloc", "pair_second_alloc")
+PATHS = ("Eof", "Byte", "Handle", "Pipe")
+
+
+def scope(case):
+    # Keep the first-read program at top level for the normal proof.
+    # Give the other three tables disjoint names so Lean can import
+    # every case and check that their PE definitions are identical.
+    return "".join(word.capitalize() for word in case.split("_")) if case in FAILURES else ""
+
+
+SCOPES = {scope(case) for case in FAILURES}
+
+
+def prelude(module):
+    return refine.PRELUDE + (f"namespace {module}\n" if module in SCOPES else "")
+
+
+def qualified(module, title):
+    return f"{module}.{title}" if module in SCOPES else title
+
+
+def parsed_source(module, arch, binary):
+    # Hints used in symbolic execution have to equal the image derived
+    # by the Lean loader from the literal PE in the table's data module.
+    return (f"import Lean\nimport {module}Data\n" + prelude(module)
+            + refine.parsed_image(arch, pe.parse(binary, arch)))
+
+
+def pair_source(task, **fields):
+    payload = json.dumps(dict(task=task, **fields), separators=(",", ":")).encode()
+    return refine.run_checker("windows/pair_sources", [], [payload]).decode()
+
+
+def terminal_source(arch, frames, links):
+    return pair_source("terminal", arch=arch, frames=len(frames), links=links)
+
+
+def render_pair(task, case, **fields):
+    module = scope(case)
+    return json.loads(pair_source(task, case=case, module=module, prelude=prelude(module), **fields))
+
+
+def pair_modules(arch, binary, case, frames, links):
+    """Use the same generated modules for Lean replay and archive comparison."""
+    module = scope(case)
+    parsed = parsed_source(module, arch, binary)
+    terminals, parts, stable = render_pair(
+        "stable", case, arch=arch, frames=len(frames), links=links, part=writers.PART, batch=writers.BATCH)
+    leaves, arrivals = render_pair("arrivals", case, arch=arch)
+    return parsed, terminals, parts, stable, leaves, arrivals
+
+
+def compile_parts(directory, pool, parts):
+    def check(name):
+        if refine.compile_module(directory, name, parts[name]):
+            raise ValueError(f"unexpected proof output for {name}")
+
+    list(pool.map(check, parts))
+
+
+def conclude(directory, case, module, size):
+    title, code = render_pair("conclude", case, size=size)
+    if refine.compile_module(directory, module + "All", code) != [refine.axioms(qualified(module, title))]:
+        raise ValueError(f"unexpected pair control dependencies for {case}")
+    return title
+
+
+def prove_normal(directory):
+    for module in ("PairBytes", "PairNormalEof", "PairNormalHandle", "PairNormalPipe", "PairNonfatal"):
+        expected = [refine.axioms("pair_normal")] if module == "PairNonfatal" else []
+        if refine.compile_module(directory, module, writers.source(module)) != expected:
+            raise ValueError(f"unexpected pair execution proof output for {module}")
+    return "pair_normal"
+
+
+def prove_pair(directory, pool, arch, binary, graphs):
+    controls = {"pair": prove_normal(directory)}
+    for module in (*PATCH, "PairFailures", "StackUpdates", "HandleCalls"):
+        if refine.compile_module(directory, module, writers.source(module)):
+            raise ValueError(f"unexpected proof output from {module}")
+    for case in FAILURES:
+        frames, links = graphs[case]
+        module = scope(case)
+        parsed, terminals, parts, stable, leaves, arrivals = pair_modules(arch, binary, case, frames, links)
+        if refine.compile_module(directory, module + "Parsed", parsed):
+            raise ValueError(f"unexpected parsed image output for {case}")
+        if refine.compile_module(directory, module + "Terminals", terminals):
+            raise ValueError(f"unexpected exit proof output for {module}")
+        compile_parts(directory, pool, parts)
+        expected = [refine.axioms(qualified(module, "stable_graph"))]
+        if refine.compile_module(directory, module + "Stable", stable) != expected:
+            raise ValueError(f"unexpected stack independence proof dependencies for {module}")
+        compile_parts(directory, pool, leaves)
+        if refine.compile_module(directory, module + "Arrivals", arrivals):
+            raise ValueError(f"unexpected prefix coverage output for {module}")
+        controls[case] = conclude(directory, case, module, len(links))
+        print(f"{arch} {case} replayed for all preceding read values", flush=True)
+    return controls
+
+
+def coverage_source(controls):
+    return pair_source("coverage", controls=controls, prelude=refine.PRELUDE)
+
+
+def verify_cases(directory, controls):
+    if refine.compile_module(directory, "PairCoverage", writers.source("PairCoverage")):
+        raise ValueError("unexpected proof output from PairCoverage")
+    code = coverage_source(controls)
+    if refine.compile_module(directory, "PairAll", code) != [refine.axioms("pair_all")]:
+        raise ValueError("unexpected combined pair proof dependencies")
+    controls["pair_all"] = "pair_all"
+
+
+def pair_control_sources(arch, binary, graphs, first_read):
+    sources = {}
+    controls = {"pair": "pair_normal", "pair_first_read": first_read}
+    for case in FAILURES:
+        frames, links = graphs[case]
+        module = scope(case)
+        parsed, terminals, parts, stable, leaves, arrivals = pair_modules(arch, binary, case, frames, links)
+        sources[module + "Parsed"] = parsed
+        sources[module + "Terminals"] = terminals
+        sources.update(parts)
+        sources[module + "Stable"] = stable
+        sources.update(leaves)
+        sources[module + "Arrivals"] = arrivals
+        controls[case], sources[module + "All"] = render_pair("conclude", case, size=len(links))
+    sources["PairAll"] = coverage_source(controls)
+    return sources
+
+
 def generator_source(inputs, arch):
-    main = "import DiagnosticGenerator\n" + refine.PRELUDE
-    for name in INPUTS:
-        main += refine.program(arch, inputs[name], f"pe_{name}")
-    main += """
-def main (args : List String) : IO Unit := do
-  let [name] := args | throw (IO.userError "expected a diagnostic case")
-  match name with
-"""
-    for case, (name, fields, message, live) in CASES.items():
-        main += f'  | "{case}" => generateDiagnostic pe_{name} {{ {fields} }} {list(message)} {live}\n'
-    return main + '  | _ => throw (IO.userError "unknown diagnostic case")\n'
+    images = [[name, inputs[name].hex()] for name in INPUTS]
+    cases = [[case, name, fields, list(message), live] for case, (name, fields, message, live) in CASES.items()]
+    return writers.render("errors", arch=arch, images=images, cases=cases)
 
 
 def compile_generator(directory, inputs, arch):
@@ -50,50 +177,22 @@ def compile_generator(directory, inputs, arch):
 
 
 def diagnostic_data(module, arch, binary, fields, message, live, frames):
-    code = "import PE\nimport DiagnosticGraph\n" + pair_controls.prelude(module)
-    code += refine.program(arch, binary)
-    code += f"def trigger : Scenario := {{ {fields} }}\n"
-    code += f"def message : List Nat := {list(message)}\ndef live : List Nat := {live}\n"
-    return code + writers.lookup_source(frames)
+    return writers.render("data", diagnostic=True, scope=prelude(module), arch=arch,
+                          binary=binary.hex(), fields=fields, message=list(message), live=live, frames=frames)
 
 
 def diagnostic_part(module, size, start, links):
-    code = f"import {module}Data\n" + pair_controls.prelude(module)
-    names = []
-    for offset in range(0, len(links), writers.BATCH):
-        first = start + offset
-        batch = links[offset:offset+writers.BATCH]
-        names.append(f"range{first}")
-        code += f"""
-theorem range{first} : Covered (program.map normalized) live lookupFrame {size} {first} {len(batch)} :=
-  diagnosticRange (file := program.map normalized) (live := live) (get := lookupFrame)
-    (size := {size}) (start := {first}) (rows := {batch}) (by decide +kernel)
-"""
-    return code, names
+    return tuple(writers.render("part", diagnostic=True, scope=prelude(module), module=module,
+                                size=size, start=start, links=links))
 
 
 def diagnostic_join(module, modules, names, size, title):
-    imports = "".join(f"import {name}\n" for name in modules)
-    return imports + "import DiagnosticProof\n" + pair_controls.prelude(module) + f"""
-theorem root : diagnosticRoot program trigger message (lookupFrame 0) = true := by decide +kernel
-
-theorem closed : Covered program live lookupFrame {size} 0 {size} := by
-  have proof := {writers.join_ranges(names, "joinDiagnostics")}
-  rw [normalizeFile] at proof
-  exact proof
-
-theorem {title} (schedule : Scenario) (suffix : List Input) :
-    let cfg := withWrites trigger schedule
-    Checks program {{cfg with input := cfg.input ++ suffix}}
-      ⟨[], 1, writeOutput cfg [] 0 [message], live⟩ :=
-  (diagnostic_of_graph root (by decide : 0 < {size}) closed schedule).append suffix
-
-#print axioms {title}
-"""
+    return writers.render("join", diagnostic=True, scope=prelude(module), modules=modules,
+                          names=names, size=size, title=title)
 
 
 def error_sources(module, arch, binary, case, size):
-    parsed = pair_controls.parsed_source(module, arch, binary)
+    parsed = parsed_source(module, arch, binary)
     title = case + "_fatal"
     code = f"import {module}Parsed\nimport {module}Result\nimport RegisterUpdates\nimport ReadControl\n" + refine.PRELUDE + f"""
 set_option cbv.maxSteps 50000000
@@ -182,7 +281,7 @@ def control_sources(arch, inputs, graphs):
         titles[case] = title
         sources[module + "Parsed"] = parsed
         sources[module + "Fatal"] = code
-    sources.update(pair_controls.control_sources(arch, inputs["pair"], graphs, titles["pair_first_read"]))
+    sources.update(pair_control_sources(arch, inputs["pair"], graphs, titles["pair_first_read"]))
     return sources
 
 
@@ -223,7 +322,7 @@ def run(args, directory):
         for case, (name, fields, message, live) in CASES.items():
             lines = subprocess.check_output([tool, case], cwd=directory, encoding="utf-8").splitlines()
             frames, links = writers.parse_graph(lines)
-            if case in pair_controls.FAILURES:
+            if case in FAILURES:
                 graphs[case] = frames, links
             edges = sum(map(len, links))
             print(f"{args.arch} {case}: {len(frames)} frames, {edges} responses", flush=True)
@@ -234,7 +333,7 @@ def run(args, directory):
             modules, names = writers.replay_parts(directory, pool, module, links, diagnostic_part)
             title = case + "_diagnostic"
             proof = diagnostic_join(module, modules, names, len(frames), title)
-            expected = refine.axioms(pair_controls.qualified(module, title))
+            expected = refine.axioms(qualified(module, title))
             if refine.compile_module(directory, module + "Result", proof) != [expected]:
                 raise ValueError(f"unexpected diagnostic proof dependencies for {case}")
             print(f"{args.arch} {case} replayed in kernel", flush=True)
@@ -243,8 +342,8 @@ def run(args, directory):
                                  responses=edges, theorem=title)
     controls = prove_controls(directory, args.arch, inputs, entries)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        controls.update(pair_controls.prove(directory, pool, args.arch, inputs["pair"], graphs))
-    pair_controls.verify_cases(directory, controls)
+        controls.update(prove_pair(directory, pool, args.arch, inputs["pair"], graphs))
+    verify_cases(directory, controls)
     core_theorems = prove_core(directory, programs)
     releases = writers.prove_releases(directory, args.report.parent, report["entries"], writers=False)
     return dict(architecture=args.arch, entries=entries, controls=controls,

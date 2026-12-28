@@ -1,0 +1,938 @@
+// Validate the direct caller's bytes before decoding or projecting any
+// records. The five streams have independent shapes and a shared clock.
+use std::byte_fields::Span;
+use std::byte_fields::separated;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::source_text::replace_span;
+use std::source_text::replace_first;
+
+const SHARED: u8 = 1;
+const LOOKUP: u8 = 2;
+const SEARCH: u8 = 3;
+const ARENA: u8 = 4;
+
+// The same letter may carry different payloads on different streams.
+const TAG_A: u8 = 65;
+const TAG_B: u8 = 66;
+const TAG_C: u8 = 67;
+const TAG_D: u8 = 68;
+const TAG_E: u8 = 69;
+const TAG_F: u8 = 70;
+const TAG_G: u8 = 71;
+const TAG_H: u8 = 72;
+const TAG_K: u8 = 75;
+const TAG_L: u8 = 76;
+const TAG_P: u8 = 80;
+const TAG_Q: u8 = 81;
+const TAG_R: u8 = 82;
+const TAG_S: u8 = 83;
+const TAG_T: u8 = 84;
+const TAG_U: u8 = 85;
+const TAG_W: u8 = 87;
+
+fn line(d: &[u8], start: usize) -> Option<Span> {
+    let s = separated(&d,start,10)?;
+    if s.end <= start || s.end >= d.len() { return None; }
+    let mut space = true;
+    for i in start..s.end {
+        let c = d[i];
+        if c < 32 || c > 126 || (space && c == 32) { return None; }
+        space = c == 32;
+    }
+    if space { return None; }
+    Some(s)
+}
+
+fn lines(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut i = 0usize;
+    if d.len() == 0 { return None; }
+    while i < d.len()
+        invariant i <= d.len()
+        decreases d.len()-i
+    {
+        let s = line(&d,i)?;
+        if s.next <= i || s.next > d.len() { return None; }
+        i = s.next;
+    }
+    let mut w = writer();
+    put(&mut w,&d);
+    finish(w)
+}
+
+fn image(token: &[u8]) -> Option<u64> {
+    if equal(&token,b"-") { return Some(0); }
+    if token.len() == 0 || token.len()%2 != 0 { return None; }
+    for i in 0usize..token.len() {
+        let c = token[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return None; }
+    }
+    Some((token.len()/2) as u64)
+}
+
+fn binary(mode: u8, tag: u8, index: usize) -> bool {
+    if mode == ARENA { return tag == TAG_D && index == 2; }
+    mode == SHARED && (((tag == TAG_B || tag == TAG_E) && index == 4) ||
+        (tag == TAG_L && index == 6) || (tag == TAG_T && (index == 6 || index == 8)))
+}
+
+// Keep the on-wire field numbers. Images occupy the same slot as their
+// checked byte lengths. Only U carries a single-letter field.
+struct Record { tag: u8, count: usize, v: [u64;16] }
+
+fn parse(d: &[u8], mode: u8) -> Option<Record> {
+    if d.len() < 3 || d[1] != 32 { return None; }
+    let tag = d[0];
+    let mut r = Record { tag: tag, count: 0, v: [0u64;16] };
+    let mut i = 2usize;
+    for k in 1usize..16usize {
+        let s = separated(&d,i,32)?;
+        if s.end <= i || s.end > d.len() { return None; }
+        if binary(mode,tag,k) { r.v[k] = image(&d[i..s.end])?; }
+        else if mode == SHARED && tag == TAG_U && k == 3 {
+            if i >= d.len() || s.end-i != 1 { return None; }
+            r.v[k] = d[i] as u64;
+        } else { r.v[k] = canonical_u64(&d[i..s.end])?; }
+        if s.end == d.len() { r.count = k; return Some(r); }
+        i = s.next;
+    }
+    None
+}
+
+struct Clock { row: u64, tick: u64 }
+
+fn advance(c: &mut Clock, r: &Record, last: u64) -> Option<()> {
+    let row = r.v[1];
+    let tick = r.v[2];
+    if row != c.row {
+        if c.row > 36 || row != c.row+1 { return None; }
+        c.row = row;
+        c.tick = 0;
+    }
+    if r.count < 2 || row == 0 || row > last || tick < c.tick || tick > 80 { return None; }
+    c.tick = tick;
+    Some(())
+}
+
+fn key(addr: u64, ptr: u64, size: u64, cap: u64) -> bool {
+    addr != 0 && (ptr != 0 || cap == 0) && size == cap && cap <= 8
+}
+
+fn plain(r: &Record) -> bool {
+    let x = r.v[3];
+    let y = r.v[4];
+    let n = r.v[5];
+    let cap = r.v[6];
+    let p = r.v[7];
+    if r.tag == TAG_T { return r.count == 4 && x != 0 && y != 0; }
+    if r.tag == TAG_Q { return r.count == 6 && key(x,y,n,cap); }
+    if r.tag == TAG_S || r.tag == TAG_P {
+        return r.count == 7 && x != 0 && (y != 0 || cap == 0) && n <= cap && cap <= 8 &&
+               ((r.tag == TAG_S && p != 0) || (r.tag == TAG_P && p < n));
+    }
+    if r.tag == TAG_C { return r.count == 10 && key(x,y,n,cap) && key(p,r.v[8],r.v[9],r.v[10]); }
+    if r.tag == TAG_R { return r.count == 9 && key(x,y,n,cap) && p < n && r.v[8] < n && r.v[9] < 256; }
+    r.tag == TAG_E && r.count == 4 && ((x == 1 && y < 8) || (x == 0 && y == 0))
+}
+
+fn lookup(r: &Record) -> bool {
+    let x = r.v[3];
+    let y = r.v[4];
+    let n = r.v[5];
+    let cap = r.v[6];
+    let p = r.v[7];
+    if r.tag == TAG_Q { return r.count == 6 && key(x,y,n,cap); }
+    if r.tag == TAG_B { return r.count == 6 && x != 0 && (y != 0 || cap == 0) && n <= cap && cap <= 8; }
+    if r.tag == TAG_H { return r.count == 6 && x < 8 && y != 0 && n < 256 && cap < 4; }
+    if r.tag == TAG_K {
+        if x >= 8 || !key(y,n,cap,p) || p > 8 || r.count != 7+(p as usize) { return false; }
+        for i in 8usize..16usize { if i <= r.count && r.v[i] > 255 { return false; } }
+        return true;
+    }
+    if r.tag == TAG_C { return r.count == 6 && x != 0 && y != 0 && n > 0 && n <= 8 && (cap == 1 || cap == 2); }
+    if r.tag == TAG_P { return r.count == 7 && x < 8 && y >= 1 && y <= 3 && n <= 8 && cap <= 8 && p <= 1; }
+    r.tag == TAG_E && r.count == 9 && x < 4 && y <= n && n <= 8 && cap <= 8 && p <= 1 && r.v[8] <= 1 && r.v[9] <= 8
+}
+
+fn width(kind: u64, size: u64) -> bool {
+    if kind == 0 || kind == 4 { return size <= 384 && size%48 == 0 && (kind == 4 || size > 0); }
+    if kind == 1 || kind == 3 { return size == 48; }
+    (kind == 2 || kind == 5) && size == 24
+}
+
+fn transfer(r: &Record) -> bool {
+    let x = r.v[3];
+    let y = r.v[4];
+    let n = r.v[5];
+    let z = r.v[6];
+    if r.tag == TAG_S { return r.count == 2; }
+    if r.tag == TAG_B || r.tag == TAG_E { return r.count == 4 && x != 0 && y == 96; }
+    if r.tag == TAG_L {
+        let pair = (5 <= x && x <= 8) || (25 <= x && x <= 30) || x == 34 || x == 39;
+        let size = if pair { 48u64 } else { 24u64 };
+        return r.count == 6 && 1 <= x && x <= 41 && y != 0 && n == size && z == n;
+    }
+    if r.tag == TAG_T { return r.count == 8 && width(x,n) && y != 0 && r.v[7] != 0 && z == n && r.v[8] == n; }
+    if r.tag == TAG_W {
+        return r.count == 6 && y != 0 && ((x == 1 && z <= 1) || (x <= 3 && n <= 8 && z == 0));
+    }
+    if r.tag == TAG_F {
+        return r.count == 6 && x <= 1 && y != 0 && ((n > 0 && n <= 8 && z == 1) || (width(0,n) && z == 8));
+    }
+    if r.tag == TAG_G { return r.count == 4 && 1 <= x && x <= 11 && y <= 1; }
+    r.tag == TAG_D && r.count == 6 && (x == 28 || x == 31 || x == 32 || x == 41) && y <= 8 && n <= 8 && z <= 1
+}
+
+fn comma(w: &mut Writer, x: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,x);
+}
+
+fn letter(w: &mut Writer, tag: u8) uses alloc {
+    let bytes = [34u8,tag,34u8];
+    put(&mut w,&bytes);
+}
+
+fn searches(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut c = Clock { row: 0, tick: 0 };
+    put(&mut w,b"[");
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = line(&raw,p)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        let rec = parse(&raw[p..s.end],SEARCH)?;
+        advance(&mut c,&rec,35)?;
+        if !plain(&rec) { return None; }
+        if p != 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        letter(&mut w,rec.tag);
+        for i in 1usize..16usize {
+            if i <= rec.count { comma(&mut w,rec.v[i]); }
+        }
+        put(&mut w,b"]");
+        p = s.next;
+    }
+    if c.row != 35 { return None; }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// The printed order and punctuation are part of the wire contract. Use
+// only checked values from the independent ownership and Core plans.
+fn token(w: &mut Writer, doc: &[u8], p: usize) -> Option<()> uses alloc {
+    let q = end(&doc,p);
+    if q <= p || q > doc.len() { return None; }
+    put(&mut w,&doc[p..q]);
+    Some(())
+}
+
+fn member(w: &mut Writer, doc: &[u8], p: usize, key: &[u8]) -> Option<()> uses alloc {
+    put(&mut w,b",\"");
+    put(&mut w,&key);
+    put(&mut w,b"\":");
+    token(&mut w,&doc,field(&doc,p,&key))
+}
+
+fn owners(doc: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&doc,field(&doc,0,b"calls"))?;
+    if n > calls.len() || n > 35 { return None; }
+    let mut w = writer();
+    for i in 0usize..n {
+        if i >= calls.len() { return None; }
+        let p = calls[i];
+        put(&mut w,b"{\"key\":");
+        token(&mut w,&doc,field(&doc,p,b"key"))?;
+        member(&mut w,&doc,p,b"value")?;
+        member(&mut w,&doc,p,b"request")?;
+        member(&mut w,&doc,p,b"grant")?;
+        member(&mut w,&doc,p,b"error")?;
+        member(&mut w,&doc,p,b"previous")?;
+        member(&mut w,&doc,p,b"inside")?;
+        member(&mut w,&doc,p,b"caller")?;
+        member(&mut w,&doc,p,b"retired")?;
+        member(&mut w,&doc,p,b"buckets")?;
+        member(&mut w,&doc,p,b"storage")?;
+        put(&mut w,b"}\n");
+    }
+    put(&mut w,b"{\"cleanup\":");
+    token(&mut w,&doc,item(&doc,field(&doc,0,b"cleanup"),n))?;
+    put(&mut w,b",\"payload_cleanup\":");
+    token(&mut w,&doc,item(&doc,field(&doc,0,b"payload_cleanup"),n))?;
+    put(&mut w,b"}\n");
+    finish(w)
+}
+
+fn answers(rows: &[u8], sizes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let calls = array_offsets(&rows,0)?;
+    let requests = array_offsets(&sizes,0)?;
+    if calls.len() != requests.len() || calls.len() > 35 { return None; }
+    let mut w = writer();
+    for i in 0usize..calls.len() {
+        if i >= calls.len() || i >= requests.len() { return None; }
+        let p = calls[i];
+        put(&mut w,b"{\"attempts\":");
+        token(&mut w,&rows,field(&rows,p,b"attempts"))?;
+        put(&mut w,b",\"requests\":");
+        token(&mut w,&sizes,requests[i])?;
+        member(&mut w,&rows,p,b"reply")?;
+        member(&mut w,&rows,p,b"previous")?;
+        member(&mut w,&rows,p,b"buckets")?;
+        member(&mut w,&rows,p,b"capacity")?;
+        put(&mut w,b"}\n");
+    }
+    finish(w)
+}
+
+struct Arena {
+    events: Writer, cells: Writer, base: u64,
+    group: usize, owner: usize, found: bool, fields: bool,
+}
+
+fn start_group(a: &mut Arena, data: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let s = line(&expected,a.owner)?;
+    if s.start >= s.end || s.end >= expected.len() || !equal(&data,&expected[s.start..s.end]) { return None; }
+    if a.group > 35 { return None; }
+    if a.group != 0 {
+        put(&mut a.events,b"],");
+        put(&mut a.cells,b"]");
+        if s.next < expected.len() { put(&mut a.cells,b","); }
+    }
+    put(&mut a.events,b"[");
+    if s.next < expected.len() { put(&mut a.cells,b"["); }
+    a.owner = s.next;
+    a.fields = false;
+    a.found = false;
+    a.group += 1;
+    Some(())
+}
+
+fn allocation(a: &mut Arena, data: &[u8], reuse: bool, fields: bool, cleanup: bool) -> Option<()> uses alloc {
+    let r = parse(&data,ARENA)?;
+    let x = r.v[1];
+    let y = r.v[2];
+    let n = r.v[3];
+    if reuse && a.base == 0 {
+        if r.tag != TAG_B || r.count != 2 || y != 30720 || x < 384 || x%8 != 0 ||
+           x > 18446744073709520896 { return None; }
+        a.base = x;
+        return Some(());
+    }
+    if a.group == 0 { return None; }
+    if r.tag == TAG_D {
+        if !fields || cleanup || r.count != 2 || x == 0 || y != 24 { return None; }
+        if a.fields { put(&mut a.cells,b","); }
+        let address = separated(&data,2,32)?;
+        if address.next >= data.len() { return None; }
+        put(&mut a.cells,b"[");
+        number(&mut a.cells,x);
+        put(&mut a.cells,b",\"");
+        put(&mut a.cells,&data[address.next..data.len()]);
+        put(&mut a.cells,b"\"]");
+        a.fields = true;
+    } else {
+        if (r.tag != TAG_A && r.tag != TAG_F) || a.fields || r.count != 3 { return None; }
+        if x == 0 || x > 80 || y == 0 || n == 0 || n > 384 { return None; }
+        if a.found { put(&mut a.events,b","); }
+        put(&mut a.events,b"[");
+        letter(&mut a.events,r.tag);
+        comma(&mut a.events,x);
+        comma(&mut a.events,y);
+        comma(&mut a.events,n);
+        put(&mut a.events,b"]");
+        a.found = true;
+    }
+    Some(())
+}
+
+fn arena(raw: &[u8], expected: &[u8], reuse: bool, fields: bool) -> Option<Vec<u8>> uses alloc {
+    let mut a = Arena { events: writer(), cells: writer(), base: 0, group: 0, owner: 0, found: false, fields: false };
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = line(&raw,p)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        if raw[p] == 123 {
+            if reuse && a.base == 0 { return None; }
+            start_group(&mut a,&raw[p..s.end],&expected)?;
+        } else {
+            let cleanup = a.owner == expected.len();
+            allocation(&mut a,&raw[p..s.end],reuse,fields,cleanup)?;
+        }
+        p = s.next;
+    }
+    if a.group == 0 || a.owner != expected.len() { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    if reuse { number(&mut w,a.base); } else { put(&mut w,b"null"); }
+    put(&mut w,b",[");
+    let events = take(&mut a.events)?;
+    put(&mut w,&events);
+    put(&mut w,b"]],[");
+    let cells = take(&mut a.cells)?;
+    put(&mut w,&cells);
+    put(&mut w,b"]]");
+    finish(w)
+}
+
+struct Joined {
+    shared: Clock, query: Clock, cursor: usize, sizes: [usize;88],
+    body: Writer, phases: Writer, timeline: Writer, row: u64,
+    offset: usize, count: usize, last: u8, late: bool,
+}
+
+fn fresh() -> Joined uses alloc {
+    Joined { shared: Clock { row: 0, tick: 0 }, query: Clock { row: 0, tick: 0 },
+             cursor: 0, sizes: [0usize;88], body: writer(), phases: writer(), timeline: writer(),
+             row: 0, offset: 0, count: 0, last: 0, late: false }
+}
+
+fn phase(r: &Record) -> bool {
+    if r.v[3] > 255 { return false; }
+    let tag = r.v[3] as u8;
+    r.tag == TAG_U && r.count == 3 && r.v[1] > 0 && r.v[1] <= 35 &&
+        (tag == TAG_Q || tag == TAG_H || tag == TAG_B || tag == TAG_K || tag == TAG_C || tag == TAG_P || tag == TAG_E)
+}
+
+fn next_row(t: &mut Joined, row: u64) -> Option<()> uses alloc {
+    if t.row == row { return Some(()); }
+    if t.row != 0 {
+        if t.last != TAG_E || t.offset == 0 { return None; }
+        put(&mut t.timeline,b"],");
+        put(&mut t.phases,b"]");
+        if row <= 35 { put(&mut t.phases,b","); }
+    }
+    t.row = row;
+    t.offset = 0;
+    t.last = 0;
+    put(&mut t.timeline,b"[");
+    if row <= 35 { put(&mut t.phases,b"["); }
+    Some(())
+}
+
+fn match_query(t: &mut Joined, marker: &Record, raw: &[u8], project: bool) -> Option<()> uses alloc {
+    let s = line(&raw,t.cursor)?;
+    if s.start >= s.end || s.end >= raw.len() || s.next <= t.cursor { return None; }
+    let q = parse(&raw[s.start..s.end],LOOKUP)?;
+    advance(&mut t.query,&q,35)?;
+    if !phase(&marker) || marker.v[3] != q.tag as u64 || t.query.row != t.shared.row ||
+       t.query.tick != t.shared.tick || !lookup(&q) { return None; }
+    t.cursor = s.next;
+    if project {
+        if t.offset != 0 { t.late = true; }
+        if t.last == 0 {
+            if q.tag != TAG_Q { return None; }
+        } else { put(&mut t.phases,b","); }
+        // Project the tick and tag independently of placement. Only
+        // traces with zero offsets may leave the reader as valid records.
+        put(&mut t.phases,b"[0");
+        comma(&mut t.phases,t.query.tick);
+        comma(&mut t.phases,q.tag as u64);
+        put(&mut t.phases,b"]");
+        t.last = q.tag;
+        if t.count >= 4096 { return None; }
+        t.count += 1;
+    }
+    Some(())
+}
+
+fn mark(t: &mut Joined, r: &Record, text: &[u8]) -> Option<()> uses alloc {
+    let code = r.tag;
+    let index = code as usize;
+    if index >= 88 || t.sizes[index] >= 1144 || t.offset >= 1144 { return None; }
+    t.sizes[index] += 1;
+    put(&mut t.body,&text);
+    put(&mut t.body,b"\n");
+    if t.offset > 0 { put(&mut t.timeline,b","); }
+    t.offset += 1;
+    put(&mut t.timeline,b"[");
+    letter(&mut t.timeline,code);
+    comma(&mut t.timeline,t.shared.tick);
+    if code == TAG_B || code == TAG_E || code == TAG_S { comma(&mut t.timeline,0); }
+    else {
+        comma(&mut t.timeline,r.v[3]);
+        if code == TAG_G || code == TAG_D { comma(&mut t.timeline,r.v[4]); }
+        if code == TAG_D { comma(&mut t.timeline,r.v[5]); comma(&mut t.timeline,r.v[6]); }
+    }
+    put(&mut t.timeline,b"]");
+    Some(())
+}
+
+fn coverage(t: &Joined) -> bool {
+    t.sizes[TAG_B as usize] == 35 && t.sizes[TAG_S as usize] == 35 && t.sizes[TAG_W as usize] == 42 && t.sizes[TAG_T as usize] == 45 &&
+    t.sizes[TAG_F as usize] == 50 && t.sizes[TAG_E as usize] == 35 && t.sizes[TAG_L as usize] == 548 && t.sizes[TAG_G as usize] == 262 &&
+    t.sizes[TAG_D as usize] == 92
+}
+
+fn read_wire(t: &mut Joined, raw: &[u8], queries: &[u8], project: bool) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = line(&raw,p)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        let rec = parse(&raw[p..s.end],SHARED)?;
+        advance(&mut t.shared,&rec,36)?;
+        let row = t.shared.row;
+        if row == 36 && rec.tag != TAG_F { return None; }
+        if project { next_row(&mut t,row)?; }
+        if rec.tag == TAG_U {
+            match_query(&mut t,&rec,&queries,project)?;
+        } else {
+            if !transfer(&rec) { return None; }
+            if project { mark(&mut t,&rec,&raw[p..s.end])?; }
+        }
+        p = s.next;
+    }
+    if t.shared.row != 36 || t.query.row != 35 || t.cursor != queries.len() { return None; }
+    if project {
+        if !coverage(&t) { return None; }
+        put(&mut t.timeline,b"]");
+    }
+    Some(())
+}
+
+fn projection(raw: &[u8], queries: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut trace = fresh();
+    read_wire(&mut trace,&raw,&queries,true)?;
+    if trace.late { return None; }
+    let body = take(&mut trace.body)?;
+    let quoted = encode(&body)?;
+    let phases = take(&mut trace.phases)?;
+    let timeline = take(&mut trace.timeline)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    put(&mut w,&quoted);
+    put(&mut w,b",[");
+    put(&mut w,&phases);
+    put(&mut w,b"],[");
+    put(&mut w,&timeline);
+    put(&mut w,b"]]");
+    finish(w)
+}
+
+
+fn bad_phases() -> Option<usize> uses alloc {
+    let bytes = b"U 01 1 Q\nU 1 00 Q\nU 1 -1 Q\nU 1 18446744073709551616 Q\nU 1 0 QQ\nU 1 0 X\nU 1 0\nU 1 0 Q \nU 1 0 Q 1\nU 0 0 Q\n";
+    let mut p = 0usize;
+    for i in 0usize..10usize {
+        let s = separated(&bytes,p,10)?;
+        if p >= s.end || s.end > bytes.len() { return None; }
+        match parse(&bytes[p..s.end],SHARED) {
+            Some(r) => { if phase(&r) { return None; } },
+            None => {},
+        };
+        p = s.next;
+    }
+    if p != bytes.len() { return None; }
+    Some(10)
+}
+
+fn delayed(raw: &[u8], queries: &[u8], start: usize, mid: usize, body: &[u8], phases: &[u8])
+    -> Option<()> uses alloc
+{
+    let b = line(&raw,mid)?;
+    if start >= mid || mid >= b.end || b.end >= raw.len() || b.next <= mid || b.next > raw.len() { return None; }
+    let r = parse(&raw[mid..b.end],SHARED)?;
+    let q = parse(&raw[start..mid-1],SHARED)?;
+    if r.tag != TAG_B || q.v[1] != r.v[1] || q.v[2] != r.v[2] { return None; }
+    let mut swap = writer();
+    put(&mut swap,&raw[mid..b.next]);
+    put(&mut swap,&raw[start..mid]);
+    let changed = finish(swap)?;
+    let altered = replace_span(&raw,start,b.next,&changed)?;
+    let mut trace = fresh();
+    read_wire(&mut trace,&altered,&queries,true)?;
+    let other = take(&mut trace.body)?;
+    let lookup = take(&mut trace.phases)?;
+    if !trace.late || !equal(&other,&body) || !equal(&lookup,&phases) { return None; }
+    Some(())
+}
+
+fn crossings(raw: &[u8], queries: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut trace = fresh();
+    read_wire(&mut trace,&raw,&queries,true)?;
+    if trace.late || trace.count != 379 { return None; }
+    let other = take(&mut trace.body)?;
+    let phases = take(&mut trace.phases)?;
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = line(&raw,p)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        if raw[p] == TAG_U && raw[s.end-1] == TAG_E {
+            delayed(&raw,&queries,p,s.next,&other,&phases)?;
+            if n >= 35 { return None; }
+            n += 1;
+        }
+        p = s.next;
+    }
+    if n != 35 { return None; }
+    let malformed = bad_phases()?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    number(&mut w,n as u64);
+    comma(&mut w,malformed as u64);
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// Compare event identities by original index. This tests both projected
+// sequences as well as the number of earlier outer events at each sample.
+fn outer(tag: u8) -> bool {
+    tag == TAG_B || tag == TAG_S || tag == TAG_W || tag == TAG_T || tag == TAG_F || tag == TAG_E
+}
+
+fn decision(tag: u8) -> bool { tag == TAG_G || tag == TAG_D }
+
+fn projected(tags: &[u8], flip: usize) -> Option<Vec<u8>> uses alloc {
+    let mut outside = writer();
+    let mut inside = writer();
+    let mut count = 0u64;
+    if tags.len() > 128 { return None; }
+    for i in 0usize..tags.len() {
+        if i >= 128 { return None; }
+        let mut j = i;
+        if i == flip { j = i+1; }
+        else if i != 0 && i-1 == flip { j = i-1; }
+        if j >= tags.len() { return None; }
+        let tag = tags[j];
+        if outer(tag) {
+            comma(&mut outside,j as u64);
+            if count >= 128 { return None; }
+            count += 1;
+        } else {
+            comma(&mut inside,j as u64);
+            if tag == TAG_L {
+                put(&mut inside,b":");
+                number(&mut inside,count);
+            }
+        }
+    }
+    put(&mut outside,b"/");
+    let local = finish(inside)?;
+    put(&mut outside,&local);
+    finish(outside)
+}
+
+struct Swaps { changed: u64, tied: u64 }
+
+fn exchange(t: &mut Swaps, d: &[u8], row: usize) -> Option<()> uses alloc {
+    let events = array_offsets(&d,row)?;
+    let n = events.len();
+    if n == 0 || n > 128 { return None; }
+    let mut tags = [0u8;128];
+    let mut ticks = [0u64;128];
+    for i in 0usize..n {
+        if i >= 128 || i >= events.len() { return None; }
+        let p = item(&d,events[i],0);
+        if p >= d.len() || d.len()-p < 3 || d[p] != 34 || d[p+2] != 34 { return None; }
+        tags[i] = d[p+1];
+        ticks[i] = unsigned(&d,item(&d,events[i],1))?;
+    }
+    let original = projected(&tags[0..n],n)?;
+    for i in 1usize..n {
+        if i >= 128 || n > 128 { return None; }
+        let a = tags[i-1];
+        let b = tags[i];
+        if (outer(a) && decision(b)) || (decision(a) && outer(b)) {
+            let changed = projected(&tags[0..n],i-1)?;
+            if a == b || !equal(&original,&changed) || t.changed >= 182 { return None; }
+            t.changed += 1;
+            if ticks[i-1] == ticks[i] {
+                if t.tied >= 162 { return None; }
+                t.tied += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn swaps(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut t = Swaps { changed: 0, tied: 0 };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        exchange(&mut t,&d,rows[i])?;
+    }
+    if t.changed != 182 || t.tied != 162 { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    number(&mut w,t.changed);
+    comma(&mut w,t.tied);
+    put(&mut w,b"]");
+    finish(w)
+}
+
+const REPLY: u8 = 5;
+struct Tests { count: usize, reuse: bool }
+
+fn valid_wire(raw: &[u8], lookup: &[u8]) -> bool uses alloc {
+    let mut t = fresh();
+    let valid = read_wire(&mut t,&raw,&lookup,false);
+    match valid { Some(_) => true, None => false }
+}
+
+fn reject(t: &mut Tests, mode: u8, bad: &[u8], reference: &[u8]) -> Option<()> uses alloc {
+    let accepted = if mode == SHARED { valid_wire(&bad,&reference) }
+        else if mode == LOOKUP { valid_wire(&reference,&bad) }
+        else if mode == SEARCH {
+            match searches(&bad) { Some(_) => true, None => false }
+        } else if mode == ARENA {
+            match arena(&bad,&reference,t.reuse,true) { Some(_) => true, None => false }
+        } else { equal(&bad,&reference) };
+    if accepted || t.count >= 74 { return None; }
+    t.count += 1;
+    Some(())
+}
+
+fn change(t: &mut Tests, mode: u8, raw: &[u8], reference: &[u8], before: &[u8], after: &[u8])
+    -> Option<()> uses alloc
+{
+    let altered = replace_first(&raw,&before,&after)?;
+    reject(&mut t,mode,&altered,&reference)
+}
+
+// Each of the first seven substitutions preserves the split text lines.
+// They must nevertheless fail the byte-level reader.
+fn framing(t: &mut Tests, mode: u8, raw: &[u8], reference: &[u8]) -> Option<()> uses alloc {
+    let breaks = [13u8,13u8,11u8,12u8,28u8,29u8,30u8];
+    let nl = find(&raw,b"\n",0);
+    if nl >= raw.len() || raw.len() == 0 { return None; }
+    for i in 0usize..7usize {
+        let sep = [breaks[i],10u8];
+        let width = if i == 1 { 2usize } else { 1usize };
+        let changed = replace_first(&raw,b"\n",&sep[0..width])?;
+        if nl >= raw.len() || nl >= changed.len() || width > changed.len()-nl { return None; }
+        if !equal(&raw[0..nl],&changed[0..nl]) || !equal(&raw[nl+1..raw.len()],&changed[nl+width..changed.len()]) {
+            return None;
+        }
+        reject(&mut t,mode,&changed,&reference)?;
+    }
+    reject(&mut t,mode,&raw[0..raw.len()-1],&reference)?;
+    let extra = replace_span(&raw,raw.len(),raw.len(),b"\n")?;
+    reject(&mut t,mode,&extra,&reference)?;
+    if mode == SHARED || mode == LOOKUP {
+        change(&mut t,mode,&raw,&reference,b" ",b"  ")?;
+        return change(&mut t,mode,&raw,&reference,b" ",b"\t");
+    }
+    let leading = replace_span(&raw,0,0,b" ")?;
+    reject(&mut t,mode,&leading,&reference)?;
+    let trailing = replace_span(&raw,raw.len()-1,raw.len(),b" \n")?;
+    reject(&mut t,mode,&trailing,&reference)?;
+    if mode == REPLY {
+        change(&mut t,mode,&raw,&reference,b":",b": ")?;
+        change(&mut t,mode,&raw,&reference,b":",b"\t")?;
+        change(&mut t,mode,&raw,&reference,b":",b"\xff")?;
+    } else {
+        change(&mut t,mode,&raw,&reference,b" ",b"  ")?;
+        change(&mut t,mode,&raw,&reference,b" ",b"\t")?;
+        change(&mut t,mode,&raw,&reference,b" ",b"\xff")?;
+    }
+    Some(())
+}
+
+fn edit(t: &mut Tests, mode: u8, raw: &[u8], reference: &[u8], tag: u8, index: usize,
+        replacement: &[u8], empty: bool) -> Option<()> uses alloc
+{
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = line(&raw,p)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        if raw[p] == tag && (!empty || raw[s.end-1] == 45) {
+            let f = column(&raw[p..s.end],index,32)?;
+            if f.start >= f.end || f.end > s.end-p { return None; }
+            let mut start = p+f.start;
+            if replacement.len() == 0 {
+                if start == 0 { return None; }
+                start -= 1;
+            }
+            let altered = replace_span(&raw,start,p+f.end,&replacement)?;
+            return reject(&mut t,mode,&altered,&reference);
+        }
+        p = s.next;
+    }
+    None
+}
+
+fn wire_edits(raw: &[u8], query: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !valid_wire(&raw,&query) { return None; }
+    let mut t = Tests { count: 0, reuse: false };
+    framing(&mut t,SHARED,&raw,&query)?;
+    framing(&mut t,LOOKUP,&query,&raw)?;
+    let upper = [65u8;192];
+    let short = [48u8;47];
+    edit(&mut t,SHARED,&raw,&query,TAG_U,3,b"B",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_B,2,b"01",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_E,4,&upper,false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_S,2,b"0 0",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_W,4,b"18446744073709551616",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_T,6,b"-",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_T,8,b"00",true)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_F,6,b"4",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_L,6,&short,false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_G,4,b"2",false)?;
+    edit(&mut t,SHARED,&raw,&query,TAG_D,3,b"0",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_Q,2,b"0",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_B,4,b"+0",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_H,5,b"256",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_K,6,b"8",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_C,6,b"0",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_P,4,b"4",false)?;
+    edit(&mut t,LOOKUP,&query,&raw,TAG_E,9,b"",false)?;
+    if t.count != 40 { return None; }
+    let mut w = writer();
+    number(&mut w,t.count as u64);
+    finish(w)
+}
+
+fn arena_edits(t: &mut Tests, raw: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    if t.reuse {
+        edit(&mut t,ARENA,&raw,&expected,TAG_B,2,b"030720",false)?;
+    } else {
+        let extra = replace_span(&raw,0,0,b"B 384 30720\n")?;
+        reject(&mut t,ARENA,&extra,&expected)?;
+    }
+    let upper = [65u8;48];
+    let short = [48u8;47];
+    edit(&mut t,ARENA,&raw,&expected,TAG_A,1,b"01",false)?;
+    edit(&mut t,ARENA,&raw,&expected,TAG_F,2,b"18446744073709551616",false)?;
+    edit(&mut t,ARENA,&raw,&expected,TAG_D,1,b"+1",false)?;
+    edit(&mut t,ARENA,&raw,&expected,TAG_D,2,&upper,false)?;
+    edit(&mut t,ARENA,&raw,&expected,TAG_D,2,&short,false)?;
+    change(&mut t,ARENA,&raw,&expected,b"\"key\":",b"\"key\":1,\"key\":")?;
+    change(&mut t,ARENA,&raw,&expected,b":",b": ")?;
+    change(&mut t,ARENA,&raw,&expected,b"\"key\":1,\"value\":null",b"\"value\":null,\"key\":1")?;
+    change(&mut t,ARENA,&raw,&expected,b"\"key\":1",b"\"key\":true")?;
+    change(&mut t,ARENA,&raw,&expected,b":0",b":-0")?;
+    change(&mut t,ARENA,&raw,&expected,b"\"cleanup\"",b"\"\\u0063leanup\"")?;
+    let i = find(&raw,b"{\"cleanup\"",0);
+    let last = line(&raw,i)?;
+    let truncated = replace_span(&raw,i,last.next,b"")?;
+    reject(&mut t,ARENA,&truncated,&expected)?;
+    let j = find(&raw,b"\nD ",0);
+    if j >= raw.len() { return None; }
+    let first = line(&raw,j+1)?;
+    if first.start >= first.next || first.next > raw.len() { return None; }
+    let misplaced = replace_span(&raw,raw.len(),raw.len(),&raw[first.start..first.next])?;
+    reject(&mut t,ARENA,&misplaced,&expected)
+}
+
+fn answer_edits(t: &mut Tests, raw: &[u8]) -> Option<()> uses alloc {
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0",b"\"attempts\":1,\"attempts\":0")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0",b"\"\\u0061ttempts\":0")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0",b"\"attempts\":-0")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0",b"\"attempts\":false")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0",b"\"attempts\":0.0")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"attempts\":0,\"requests\":[]",b"\"requests\":[],\"attempts\":0")?;
+    change(&mut t,REPLY,&raw,&raw,b"\"previous\":null",b"\"previous\":[]")?;
+    let first = line(&raw,0)?;
+    if first.next > raw.len() { return None; }
+    reject(&mut t,REPLY,&raw[first.next..raw.len()],&raw)
+}
+
+fn stream_edits(raw: &[u8], search: &[u8], reply: &[u8], expected: &[u8], canonical: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let reuse = raw.len() >= 2 && raw[0] == TAG_B && raw[1] == 32;
+    let mut t = Tests { count: 0, reuse: reuse };
+    searches(&search)?;
+    arena(&raw,&expected,reuse,true)?;
+    if !equal(&reply,&canonical) { return None; }
+    framing(&mut t,SEARCH,&search,b"")?;
+    framing(&mut t,ARENA,&raw,&expected)?;
+    framing(&mut t,REPLY,&reply,&canonical)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_T,0,b"X",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_T,1,b"2",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_T,2,b"01",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_T,3,b"18446744073709551616",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_Q,6,b"9",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_S,7,b"1 1",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_P,7,b"8",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_C,10,b"",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_R,9,b"256",false)?;
+    edit(&mut t,SEARCH,&search,b"",TAG_E,3,b"2",false)?;
+    arena_edits(&mut t,&raw,&expected)?;
+    answer_edits(&mut t,&reply)?;
+    if t.count != 74 { return None; }
+    let mut w = writer();
+    number(&mut w,t.count as u64);
+    finish(w)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(1,&mut buf);
+    n > 0 && n <= 32 && equal(&buf[0..n as usize],&name)
+}
+
+fn input(n: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    read_argument(n,4194304)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = input(2)?;
+    if arg(b"lines") { return lines(&raw); }
+    if arg(b"swaps") { return swaps(&raw); }
+    if arg(b"search") { return searches(&raw); }
+    let data = input(3)?;
+    if arg(b"project") { return projection(&raw,&data); }
+    if arg(b"wire-edits") { return wire_edits(&raw,&data); }
+    if arg(b"stream-edits") {
+        let reply = input(4)?;
+        let expected = input(5)?;
+        let canonical = input(6)?;
+        return stream_edits(&raw,&data,&reply,&expected,&canonical);
+    }
+    if arg(b"crossings") { return crossings(&raw,&data); }
+    if arg(b"owners") {
+        let n = canonical_u64(&data)?;
+        return owners(&raw,n as usize);
+    }
+    if arg(b"answers") { return answers(&raw,&data); }
+    if arg(b"check") {
+        let mut t = fresh();
+        read_wire(&mut t,&raw,&data,false)?;
+        return finish(writer());
+    }
+    if arg(b"arena") {
+        let flags = input(4)?;
+        if flags.len() != 2 || flags[0] > 1 || flags[1] > 1 { return None; }
+        return arena(&raw,&data,flags[0] == 1,flags[1] == 1);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid direct-table observer record\n"); 1 },
+    }
+}

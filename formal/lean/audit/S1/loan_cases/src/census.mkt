@@ -1,0 +1,134 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::path::join;
+use std::sha256::hex;
+
+fn file(out: &mut Writer, folder: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match join(&folder,&name) {
+        Ok(p) => p,
+        Err(_) => { return None; },
+    };
+    let bytes = match read(&path,16*1024*1024) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let digest = hex(&bytes);
+    let key = encode(&name)?;
+    put(&mut out,&key);
+    put(&mut out,b":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn files(out: &mut Writer, doc: &[u8], row: usize, expected: u64) -> Option<()> uses alloc,fs {
+    let folder = string(&doc,item(&doc,row,1))?;
+    let names = array_offsets(&doc,item(&doc,row,2))?;
+    if names.len() as u64 != expected { return None; }
+    put(&mut out,b"{");
+    let core = file(&mut out,&folder,b"core.json")?;
+    put(&mut out,b",");
+    let cert = file(&mut out,&folder,b"arith.ofuda")?;
+    let mut seen = pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&doc,names[i])?;
+        if name.len() == 0 || find(&name,b"/",0) < name.len()
+            || equal(&name,b".") || equal(&name,b"..") { return None; }
+        let id = intern(&mut seen,&name)?;
+        if id != i { return None; }
+        let path = match join(b"arith.evidence",&name) {
+            Ok(p) => p,
+            Err(_) => { return None; },
+        };
+        put(&mut out,b",");
+        let receipt = file(&mut out,&folder,&path)?;
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn group(out: &mut Writer, plan: &[u8], doc: &[u8], family: &[u8], supported: bool)
+    -> Option<()> uses alloc,fs
+{
+    let wanted = field(&plan,0,&family);
+    let rows = array_offsets(&doc,field(&doc,0,&family))?;
+    if count(&plan,wanted)? != rows.len() || supported && rows.len() != 3
+        || !supported && rows.len() != 8 { return None; }
+    let mut seen = pool();
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&doc,row)? != 3 { return None; }
+        let name = string(&doc,item(&doc,row,0))?;
+        let id = intern(&mut seen,&name)?;
+        if id != i { return None; }
+        let n = unsigned(&plan,field(&plan,wanted,&name))?;
+        if n == 0 || n > 29 || total > 93 { return None; }
+        total += n;
+        let path = match join(&family,&name) {
+            Ok(p) => p,
+            Err(_) => { return None; },
+        };
+        let key = encode(&path)?;
+        if !supported || i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        if supported { put(&mut out,b",[\"true true true "); }
+        else { put(&mut out,b",[\"true false false "); }
+        number(&mut out,n);
+        put(&mut out,b"\"],");
+        let packet = files(&mut out,&doc,row,n)?;
+        put(&mut out,b"]");
+    }
+    if supported && total != 28 || !supported && total != 93 { return None; }
+    Some(())
+}
+
+pub fn inventory(raw: &[u8], listing: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || listing.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let doc = compact(&listing)?;
+    if count(&doc,0)? != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let scalar = group(&mut out,&plan,&doc,b"fixtures",true)?;
+    let other = group(&mut out,&plan,&doc,b"dispatch",false)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+pub fn check_census(raw: &[u8], expected: &[u8], actual: &[u8], log: &[u8], archive: bool)
+    -> Option<Vec<u8>>
+{
+    if actual.len() == 0 || expected.len() == 0 || !equal(&expected,&actual) { return None; }
+    let plan = compact(&raw)?;
+    let pin = string(&plan,field(&plan,0,b"pin"))?;
+    let digest = hex(&actual);
+    if !equal(&pin,&digest) { return None; }
+    if archive {
+        let controls = string(&plan,field(&plan,0,b"controls"))?;
+        let observed = hex(&log);
+        if log.len() == 0 || !equal(&controls,&observed) { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"ok\n");
+    finish(out)
+}

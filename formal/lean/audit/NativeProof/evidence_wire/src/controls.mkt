@@ -1,0 +1,268 @@
+use cases::Case;
+use cases::payloads;
+use record::Expected;
+use record::typed;
+use record::check;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::only_member;
+use std::json::end;
+use std::json::count;
+use std::json_edit::overlay;
+use std::json_edit::replace_value;
+use std::json_order::sorted_utf8;
+use std::json_object::index;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::makoto_digest::v1;
+use std::source_text::replace_unique;
+use std::utf8::scalars;
+
+fn value(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d,p);
+    if p >= q || q > d.len() { return None; }
+    copy(&d[p..q])
+}
+
+fn fixture(cases: &[Case], label: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        if equal(&cases[i].label,&label) { return copy(&cases[i].data); }
+    }
+    None
+}
+
+fn change(raw: &[u8], patch: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let object = overlay(&raw,&patch)?;
+    sorted_utf8(&object)
+}
+
+fn bound(raw: &[u8], wanted: &Expected, rules: &Registry, expected: bool) -> Option<()> uses alloc {
+    if !typed(&raw,&rules) { return None; }
+    let id = v1(b"evidence",&raw)?;
+    match check(&raw,&id,&wanted,&rules) {
+        Some(_) => { if !expected { return None; } },
+        None => { if expected { return None; } },
+    }
+    Some(())
+}
+
+// Require coverage of every step tag, including selectors that have no
+// matching archive entry. Typed acceptance and proof success are distinct.
+fn decoder_cases(cases: &[Case], base: &[u8], edits: &[u8], rules: &Registry) -> Option<usize> uses alloc {
+    let rejected = value(&edits,field(&edits,0,b"rejected_wire"))?;
+    let mut bad = 0usize;
+    for i in 0usize..cases.len()
+        invariant bad <= i
+    {
+        if i >= cases.len() { return None; }
+        let name = encode(&cases[i].label)?;
+        let refuse = find(&rejected,&name,0) < rejected.len();
+        if typed(&cases[i].data,&rules) == refuse { return None; }
+        if refuse { bad += 1; }
+    }
+    if count(&rejected,0)? != bad { return None; }
+    let selectors = array_offsets(&rules.selectors,0)?;
+    let translation = field(&base,0,b"translation");
+    for i in 0usize..selectors.len() {
+        if i >= selectors.len() { return None; }
+        let name = value(&rules.selectors,selectors[i])?;
+        let raw = replace_value(&base,translation,&name)?;
+        if !typed(&raw,&rules) { return None; }
+    }
+    let wire = fixture(&cases,b"wire-steps")?;
+    let steps = array_offsets(&wire,field(&wire,0,b"steps"))?;
+    let mut seen = writer();
+    for i in 0usize..steps.len() {
+        if i >= steps.len() || steps[i] >= wire.len() { return None; }
+        let p = steps[i];
+        let name = if wire[p] == 34 { string(&wire,p)? }
+                   else { let m = only_member(&wire,p)?; string(&wire,m.key)? };
+        if field(&rules.kinds,0,&name) >= rules.kinds.len() { return None; }
+        put(&mut seen,&name);
+        put(&mut seen,b"\n");
+    }
+    let names = finish(seen)?;
+    let keys = index(&rules.kinds,0)?;
+    for i in 0usize..keys.keys.len() {
+        if i >= keys.keys.len() { return None; }
+        let a = keys.keys[i].start;
+        let b = keys.keys[i].end;
+        if a >= b || b > keys.names.len() { return None; }
+        let marker = concat(&keys.names[a..b],b"\n")?;
+        let start = find(&names,&marker,0);
+        if start >= names.len() || (start > 0 && names[start-1] != 10) { return None; }
+    }
+    if cases.len() > usize::MAX-selectors.len() { return None; }
+    Some(cases.len()+selectors.len())
+}
+
+fn accepted(cases: &[Case], name: &[u8], wanted: &Expected, rules: &Registry, v4: bool) -> Option<()> uses alloc {
+    let raw = fixture(&cases,&name)?;
+    if v4 {
+        let prepared = change(&raw,b"{\"prepared\":true}")?;
+        return bound(&prepared,&wanted,&rules,true);
+    }
+    bound(&raw,&wanted,&rules,true)
+}
+
+fn refuse(raw: &[u8], rules: &Registry) -> Option<()> uses alloc {
+    if typed(&raw,&rules) { return None; }
+    Some(())
+}
+
+fn invalid(base: &[u8], edits: &[u8], rules: &Registry) -> Option<usize> uses alloc {
+    // Count bytes, not characters, at the exact evidence limit.
+    if base.len() >= 1048576 { return None; }
+    let padding = repeat(120,1048576-base.len())?;
+    let name = concat(b"audit::λ",&padding)?;
+    let exact = replace_unique(&base,b"audit::λ",&name)?;
+    if exact.len() != 1048576 || !typed(&exact,&rules) { return None; }
+    let too_long = replace_unique(&exact,b"audit::λ",b"audit::λx")?;
+    refuse(&too_long,&rules)?;
+    let second = concat(&base,&base)?;
+    refuse(&second,&rules)?;
+    let extra = concat(&base,b"}")?;
+    refuse(&extra,&rules)?;
+    let short = concat(&base,b"\xf0\x9f")?;
+    refuse(&short,&rules)?;
+    let surrogate = replace_unique(&base,b"λ",b"\\ud800")?;
+    refuse(&surrogate,&rules)?;
+    let huge = replace_unique(&base,b"[17]",b"[1e1000000000]")?;
+    refuse(&huge,&rules)?;
+    let nan = replace_unique(&base,b"[17]",b"[NaN]")?;
+    refuse(&nan,&rules)?;
+    // The direct payload contains only BMP characters. Its UTF-16
+    // spelling must never be accepted as a UTF-8 certificate.
+    let points = scalars(&base)?;
+    let mut out = writer();
+    put(&mut out,b"\xff\xfe");
+    for i in 0usize..points.len() {
+        if i >= points.len() || points[i] > 65535 { return None; }
+        let pair = [(points[i] & 255) as u8,(points[i] >> 8) as u8];
+        put(&mut out,&pair);
+    }
+    let utf16 = finish(out)?;
+    refuse(&utf16,&rules)?;
+    let changes = array_offsets(&edits,field(&edits,0,b"invalid"))?;
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let patch = value(&edits,changes[i])?;
+        let raw = change(&base,&patch)?;
+        refuse(&raw,&rules)?;
+    }
+    if changes.len() > usize::MAX-9 { return None; }
+    Some(9+changes.len())
+}
+
+fn wrong(cases: &[Case], base: &[u8], key: &[u8], wanted: &Expected, rules: &Registry) -> Option<()> uses alloc {
+    let label = concat(b"wrong-",&key)?;
+    let ref_data = fixture(&cases,&label)?;
+    let other = value(&ref_data,field(&ref_data,0,&key))?;
+    let raw = replace_value(&base,field(&base,0,&key),&other)?;
+    bound(&raw,&wanted,&rules,false)
+}
+
+fn routes(cases: &[Case], base: &[u8], wanted: &Expected, rules: &Registry, v4: bool) -> Option<usize> uses alloc {
+    let profiles = array_offsets(&rules.profiles,0)?;
+    if profiles.len() == 0 { return None; }
+    let pos = field(&base,0,b"profile");
+    let mut total = 0usize;
+    // First entry is the base /4 profile. All remaining identities
+    // require /4 and a true prepared field, plus the original bindings.
+    for i in 1usize..profiles.len() {
+        if i >= profiles.len() || total > usize::MAX-6 { return None; }
+        let at = profiles[i];
+        let name = string(&rules.profiles,at)?;
+        let mode = value(&rules.profiles,at)?;
+        let unprepared = replace_value(&base,pos,&mode)?;
+        bound(&unprepared,&wanted,&rules,false)?;
+        let changed_name = concat(&name,b"0")?;
+        let spelling = encode(&changed_name)?;
+        let unknown = replace_value(&base,pos,&spelling)?;
+        let mismatch = change(&unknown,b"{\"prepared\":true}")?;
+        bound(&mismatch,&wanted,&rules,false)?;
+        let prepared = change(&unprepared,b"{\"prepared\":true}")?;
+        bound(&prepared,&wanted,&rules,v4)?;
+        total += 3;
+        if v4 {
+            wrong(&cases,&prepared,b"base",&wanted,&rules)?;
+            wrong(&cases,&prepared,b"goal",&wanted,&rules)?;
+            wrong(&cases,&prepared,b"id",&wanted,&rules)?;
+            total += 3;
+        }
+    }
+    Some(total)
+}
+
+fn binding_cases(cases: &[Case], base: &[u8], edits: &[u8], wanted: &Expected,
+                 rules: &Registry, v4: bool) -> Option<usize> uses alloc {
+    let labels = array_offsets(&edits,field(&edits,0,b"rejected_binding"))?;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let label = string(&edits,labels[i])?;
+        let raw = fixture(&cases,&label)?;
+        bound(&raw,&wanted,&rules,false)?;
+    }
+    let alternate = if v4 { change(&base,b"{\"profile\":\"makoto-linear/3\"}")? }
+                    else { change(&base,b"{\"profile\":\"makoto-linear/4\"}")? };
+    bound(&alternate,&wanted,&rules,false)?;
+    let zero = change(&base,b"{\"weights\":[[0]]}")?;
+    bound(&zero,&wanted,&rules,false)?;
+    if !v4 {
+        let prepared = change(&base,b"{\"prepared\":true}")?;
+        bound(&prepared,&wanted,&rules,false)?;
+    }
+    // The replacement is typed and well-bound except for its address.
+    let changed = change(&base,b"{\"weights\":[[18]]}")?;
+    let address = v1(b"evidence",&base)?;
+    if !typed(&changed,&rules) { return None; }
+    match check(&changed,&address,&wanted,&rules) { Some(_) => { return None; }, None => {}, }
+    if labels.len() > usize::MAX-4 { return None; }
+    Some(labels.len()+if v4 { 3usize } else { 4usize })
+}
+
+fn profile(schema: &[u8], edits: &[u8], name: &[u8], rules: &Registry, v4: bool) -> Option<usize> uses alloc {
+    let cases = payloads(&schema,&edits,&name)?;
+    let base = fixture(&cases,b"direct")?;
+    let wanted = Expected { profile:copy(&name)?, base:string(&base,field(&base,0,b"base"))?,
+                            id:string(&base,field(&base,0,b"id"))?, goal:string(&base,field(&base,0,b"goal"))? };
+    let a = decoder_cases(&cases,&base,&edits,&rules)?;
+    accepted(&cases,b"direct",&wanted,&rules,v4)?;
+    accepted(&cases,b"wire-steps",&wanted,&rules,v4)?;
+    accepted(&cases,b"pruned",&wanted,&rules,v4)?;
+    accepted(&cases,b"components",&wanted,&rules,v4)?;
+    accepted(&cases,b"max-i64",&wanted,&rules,v4)?;
+    let b = invalid(&base,&edits,&rules)?;
+    let c = binding_cases(&cases,&base,&edits,&wanted,&rules,v4)?;
+    let d = routes(&cases,&base,&wanted,&rules,v4)?;
+    if a > usize::MAX-5 || b > usize::MAX-5-a || c > usize::MAX-5-a-b || d > usize::MAX-5-a-b-c {
+        return None;
+    }
+    Some(5+a+b+c+d)
+}
+
+pub fn exercise(schema: &[u8], edits: &[u8], rules: &Registry) -> Option<Vec<u8>> {
+    if schema.len() == 0 || edits.len() == 0 { return None; }
+    let a = profile(&schema,&edits,b"makoto-linear/3",&rules,false)?;
+    let b = profile(&schema,&edits,b"makoto-linear/4",&rules,true)?;
+    if a > usize::MAX-b { return None; }
+    let mut out = writer();
+    put(&mut out,b"Checked ");
+    number(&mut out,(a+b) as u64);
+    put(&mut out,b" encoding and binding controls across ");
+    number(&mut out,count(&rules.selectors,0)? as u64);
+    put(&mut out,b" selectors and ");
+    number(&mut out,count(&rules.kinds,0)? as u64);
+    put(&mut out,b" step tags.\n");
+    finish(out)
+}

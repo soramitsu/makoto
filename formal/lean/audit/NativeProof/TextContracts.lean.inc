@@ -1,4 +1,4 @@
--- Inserted after the unmodified declarations by text_contracts.py.
+-- Inserted after the unmodified declarations by the linked_text observer.
 namespace NativeProof.TextContracts
 open Makoto.Seq MakotoPkg.m_string
 noncomputable section

@@ -1,0 +1,99 @@
+// Change only the public specification. The kernel must still check the
+// same equality from Sealed.check against the original implementation.
+use core_tree::tree;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::end;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::source_text::replace_span;
+
+fn header(out: &mut Writer) uses alloc {
+    put(&mut out, b"import Interfaces\nopen Windows.Sealed NativeProof.CoreJson\n");
+    put(&mut out, b"set_option maxRecDepth 50000\nset_option maxHeartbeats 100000000\n");
+}
+
+fn specification(out: &mut Writer, files: &[u8]) -> Option<()> uses alloc {
+    let mut code = writer();
+    header(&mut code);
+    put(&mut code, b"private def files : Files := ");
+    put(&mut code, &files);
+    put(&mut code, b"\nexample : read files = spell (interfaces .octet) := by core_refl\n");
+    let source = finish(code)?;
+    let escaped = encode(&source)?;
+    put(&mut out, b"[\"changed octet specification text\",\"read files\",");
+    put(&mut out, &escaped);
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn typed(out: &mut Writer, label: &[u8], name: &[u8], program: &[u8]) -> Option<()> uses alloc {
+    let literal = tree(&program)?;
+    let mut code = writer();
+    header(&mut code);
+    put(&mut code, b"private def tree : J := ");
+    put(&mut code, &literal);
+    put(&mut code, b"\nexample : projectCore ((interfaces .");
+    put(&mut code, &name);
+    put(&mut code, b").map Interface.path) tree =\n    some (describe (interfaces .");
+    put(&mut code, &name);
+    put(&mut code, b")) := by core_refl\n");
+    let source = finish(code)?;
+    let escaped = encode(&source)?;
+    put(&mut out, b"[\"");
+    put(&mut out, &label);
+    put(&mut out, b"\",\"projectCore\",");
+    put(&mut out, &escaped);
+    put(&mut out, b"]");
+    Some(())
+}
+
+// Require the original literal or operator first. If the fixture changes,
+// fail instead of silently checking an ineffective edit.
+fn changed(d: &[u8], path: &[u8], before: &[u8], replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = at_path(&d, 0, &path, 0)?;
+    if !is_value(&d, p, &before) { return None; }
+    replace_span(&d, p, end(&d, p), &replacement)
+}
+
+fn removed(d: &[u8], path: &[u8], last_only: bool) -> Option<Vec<u8>> uses alloc {
+    let p = at_path(&d, 0, &path, 0)?;
+    let items = array_offsets(&d, p)?;
+    if items.len() == 0 { return None; }
+    if !last_only || items.len() == 1 { return replace_span(&d, p, end(&d, p), b"[]"); }
+    if items.len() < 2 { return None; }
+    let start = end(&d, items[items.len()-2]);
+    let stop = end(&d, items[items.len()-1]);
+    replace_span(&d, start, stop, b"")
+}
+
+pub fn mutations(writers: bool, first: &[u8], second: &[u8], files: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 || second.len() == 0 { return None; }
+    let a = compact(&first)?;
+    let b = compact(&second)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    if writers {
+        let mask = changed(&a, b"[\"spec_fns\",0,\"body\",\"kind\",\"Machine\",0]", b"\"BitXor\"", b"\"BitOr\"")?;
+        let transfer = removed(&b, b"[\"fns\",9,\"ensures\"]", true)?;
+        typed(&mut out, b"changed mask model operator", b"mask", &mask)?;
+        put(&mut out, b",");
+        typed(&mut out, b"missing transfer postcondition", b"transfer", &transfer)?;
+    } else {
+        let path = b"[\"fns\",5,\"ensures\",1,\"prop\",\"kind\",\"Binary\",2,\"kind\",\"Binary\",2,\"kind\",\"Int\"]";
+        let octet = changed(&a, &path, b"\"77\"", b"\"78\"")?;
+        let pair = removed(&b, b"[\"fns\",5,\"requires\"]", false)?;
+        specification(&mut out, &files)?;
+        put(&mut out, b",");
+        typed(&mut out, b"changed octet typed result", b"octet", &octet)?;
+        put(&mut out, b",");
+        typed(&mut out, b"missing pair preconditions", b"pair", &pair)?;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}

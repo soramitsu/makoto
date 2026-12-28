@@ -20,17 +20,16 @@ else:
     import verify
 
 import order_gate
+import blocked
 
 HERE = Path(__file__).resolve().parent
 require = verify.require
 # Commits to the workload name, build, run and ordered tuples of both
 # clocks. Pin each complete experiment separately, including both misses.
-STUDIES = {
-    "collected": (120, "3a995351dfa84a9a944b984753672cc5db94810c24478e7c750ced06455f766c"),
-    "collected-order": (120, "9282e17e65f9111b209c05d68a9ff4328f0d0cdbf213d140956f187496355a8c"),
-    "collected-600": (600, "fd8e6794189d336454e0bdedb243454cbe61ab616c4ca254e61c1eee502e2120"),
-    "collected-arch": (120, "f2c5bed677478393c311e72dccd716011eea238b9e75af188a03e1276466cffb"),
-}
+PLAN = json.loads((HERE / "study_reports/plan.json").read_bytes())
+IMAGES = PLAN["images"]
+STUDIES = {name: (order_gate.LONG if name == "collected-600" else order_gate.STANDARD, pin)
+           for name, pin in zip(PLAN["standard"][:-1], PLAN["standard_clocks"][:-1], strict=True)}
 
 
 def roots(evidence):
@@ -311,12 +310,94 @@ def qualify(evidence, tools, lean_bin, output, sail=None):
     return summary
 
 
+def study_report(mode, **observations):
+    # The host opens authenticated archives and supplies the independent
+    # benchmark gate. Only the checkout provides the plan and native code.
+    return json.loads(verify.run_checker("reconciliation/study_reports", [mode],
+                                        [verify.encoded(observations), verify.encoded(PLAN)]))
+
+
+def validate(report, *, images=IMAGES):
+    return study_report("validate", trial=report, images=images)
+
+
+def failures(blocks):
+    return study_report("failures", trial=dict(blocks=blocks))
+
+
+def consistency(evidence, output=None):
+    trials, prior = {}, set()
+    links = (image_integrity.PRIMARY, image_integrity.REPEAT, *image_integrity.REPLICAS)
+    images = [dict(chain=c, slices=s) for c, s in zip(links, image_integrity.SLICES, strict=True)]
+    for name in PLAN["standard"]:
+        pair = [evidence / ("niuepay-" + name + suffix) for suffix in ("", "-rebuild")]
+        samples = STUDIES[name][0] if name in STUDIES else order_gate.STANDARD
+        trials[name] = order_gate.replay(*pair, samples=samples, prior_windows=prior)
+    report = study_report("history", trials=trials,
+                          images=[images[i:i+2] for i in range(0, len(images), 2)])
+    if output:
+        for name, trial in trials.items():
+            write(output / (name + ".json"), trial)
+        write(output / "consistency.json", report)
+    return report
+
+
+def grouped(evidence, output=None, *, replicas=False, study=None):
+    prior, trials, links = set(), [], []
+    directories = [evidence / ("niuepay-" + name) for name in PLAN["history"]]
+    mode, names = "grouped", PLAN["history"]
+    if replicas:
+        mode = "replicas" if study is None else "fresh"
+        names = PLAN["replica_labels"]
+        current = study if study is not None else evidence / "niuepay-continuous"
+        for suffix in ("", "-rebuild"):
+            before = evidence / ("niuepay-vector" + suffix)
+            after = current.with_name(current.name + suffix)
+            links.append({k: verify.compare_images(before/k/"measure", after/k/"measure")
+                          for k in ("slices", "chain")})
+        directories.extend((current, current.with_name(current.name + "-repeat")))
+    for path in directories:
+        trials.append(blocked.compare(evidence, path, prior_windows=prior))
+    report = study_report(mode, trials=trials, unique=len(prior), links=links,
+                          checks=[blocked.consistent(trial) for trial in trials])
+    if output:
+        for name, trial in zip(names, trials, strict=True):
+            write(output / (name + ".json"), trial)
+        write(output / "summary.json", report)
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--consistency", action="store_true", help="replay all five collected studies")
+    modes.add_argument("--grouped", action="store_true", help="replay both retained grouped studies")
+    modes.add_argument("--replicas", action="store_true", help="check four grouped studies and links")
+    parser.add_argument("--study", type=Path, help="use a fresh replication pair with --replicas")
     parser.add_argument("--sail", type=Path, help="include external architecture checks using instrs64.sail")
-    for key in ("evidence", "tools", "lean-bin", "output"):
-        parser.add_argument("--" + key, type=Path, required=True)
-    report = qualify(**vars(parser.parse_args()))
-    print(json.dumps(report, indent=2))
-    if any(report["studies"][study]["joint"] != 36 for study in ("collected-600", "collected-arch")):
+    parser.add_argument("--evidence", type=Path, required=True)
+    for key in ("tools", "lean-bin", "output"):
+        parser.add_argument("--" + key, type=Path)
+    args = parser.parse_args()
+    if args.study and not args.replicas:
+        parser.error("--study requires --replicas")
+    if args.grouped or args.replicas or args.consistency:
+        if args.tools or args.lean_bin or args.sail:
+            parser.error("the timing checks need only the archives")
+        if args.replicas and not args.output:
+            parser.error("--replicas requires --output")
+        if args.output:
+            args.output.mkdir()
+        if args.consistency:
+            report = consistency(args.evidence, args.output)
+        else:
+            report = grouped(args.evidence, args.output, replicas=args.replicas, study=args.study)
+        passed = report["consistent"]
+    else:
+        if not (args.tools and args.lean_bin and args.output):
+            parser.error("full qualification requires --tools, --lean-bin and --output")
+        report = qualify(args.evidence, args.tools, args.lean_bin, args.output, args.sail)
+        passed = all(report["studies"][k]["joint"] == 36 for k in ("collected-600", "collected-arch"))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    if not passed:
         raise SystemExit(2)

@@ -38,7 +38,9 @@ control_selectors=
 profile='"profile":"makoto-linear/4","translation":"contextual"'
 weights='[[1]]'
 item() {
-    if [ -n "${control_selectors:-}" ]; then
+    if [ -n "${prefix_cuts:-}" ]; then
+        printf '{"base":"sha256:%s","cuts":%s,"goal":"sha256:%s","id":"%s",%s,"weights":%s}' "$base" "$prefix_cuts" "$2" "$1" "$profile" "$weights" > "$tmp/obj"
+    elif [ -n "${control_selectors:-}" ]; then
         printf '{"base":"sha256:%s","components":%s,"goal":"sha256:%s","id":"%s",%s,"weights":%s}' "$base" "$control_selectors" "$2" "$1" "$profile" "$weights" > "$tmp/obj"
     elif [ "$strict" = 14 ]; then
         printf '{"base":"sha256:%s","components":["arithmetic_classes","arithmetic_classes"],"goal":"sha256:%s","id":"%s",%s,"weights":%s}' "$base" "$2" "$1" "$profile" "$weights" > "$tmp/obj"
@@ -114,6 +116,16 @@ fixture() {
     if [ "$strict" = 7 ]; then set -- replay-context "$@"; fi
     if [ "$strict" = 8 ]; then set -- replay-grounded "$@"; fi
     if [ "$strict" = 9 ]; then set -- replay-cases "$@"; fi
+    if [ "$strict" = 35 ]; then set -- replay-pruned "$@"; fi
+    if [ "$strict" = complete ]; then set -- replay-complete-v1 "$@"; fi
+    if [ "$strict" = 33 ]; then set -- replay-prepared-classes "$@"; fi
+    if [ "$strict" = 28 ]; then set -- replay-mixed-components "$@"; fi
+    if [ "$strict" = 26 ]; then set -- replay-premise-splits "$@"; fi
+    if [ "$strict" = 30 ]; then set -- replay-observed-masks "$@"; fi
+    if [ "$strict" = 25 ]; then set -- replay-intro-classes "$@"; fi
+    if [ "$strict" = 24 ]; then set -- replay-mixed-cases "$@"; fi
+    if [ "$strict" = 22 ]; then set -- replay-intro-leaves "$@"; fi
+    if [ "$strict" = 21 ]; then set -- replay-implication-frames "$@"; fi
     if [ "$strict" = 20 ]; then set -- replay-observed-bytes "$@"; fi
     if [ "$strict" = 19 ]; then set -- replay-infix "$@"; fi
     if [ "$strict" = 18 ]; then set -- replay-cuts "$@"; fi
@@ -131,7 +143,45 @@ fixture() {
         cat "$tmp/diag" >&2
         exit 1
     fi
-    if [ "$want" = 0 ] && [ "$strict" = 20 ]; then
+    if [ "$want" = 0 ] && [ "$strict" = complete ]; then
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^$total pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 33 ]; then
+        grep -Fq '1 split class witnesses replayed with makoto-class-splits/2.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 35 ]; then
+        grep -Fq '1 pruned witnesses replayed with makoto-pruned-prefixes/1. 0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 28 ]; then
+        grep -Fq '1 component witnesses replayed with makoto-class-components/2.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 26 ]; then
+        grep -Fq '1 tree witnesses replayed with makoto-tree-intro/4.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 30 ]; then
+        grep -Fq '2 abstract witnesses replayed with makoto-observed-data/2.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^2 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 25 ]; then
+        grep -Fq '1 tree witnesses replayed with makoto-tree-intro/3.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 24 ]; then
+        grep -Fq '1 cases witnesses replayed with makoto-boolean-cases/2.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 22 ]; then
+        grep -Fq '1 tree witnesses replayed with makoto-tree-intro/2.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 21 ]; then
+        grep -Fq '1 frame witnesses replayed with makoto-scalar-frames/3.' "$tmp/out"
+        grep -Fq '0 other envelopes decoded only.' "$tmp/out"
+        grep -q "^1 pinned statements regenerated from source" "$tmp/out"
+    elif [ "$want" = 0 ] && [ "$strict" = 20 ]; then
         grep -Fq '1 guarded byte witnesses replayed with makoto-observed-bytes/1. 0 other envelopes decoded only.' "$tmp/out"
         grep -q "^1 pinned statements regenerated from source" "$tmp/out"
     elif [ "$want" = 0 ] && [ "$strict" = 19 ]; then
@@ -681,6 +731,9 @@ strict=3
 fixture tree-unsupported 1 "$branch" "$post" postcondition
 strict=4
 fixture tree-accepted 0 "$branch" "$post" postcondition
+strict=22
+fixture tree-one-leaf 0 "$branch" "$post" postcondition
+strict=4
 weights='[[0]]'
 fixture tree-zero 1 "$branch" "$post" postcondition
 weights='[[1,0]]'
@@ -692,6 +745,11 @@ fixture tree-extra-step 1 "$branch" "$post" postcondition
 weights='[[1]]'
 profile='"profile":"makoto-linear/4","steps":["intro",{"by":"bounds"}],"translation":"tree"'
 fixture tree-other-leaf 1 "$branch" "$post" postcondition
+strict=complete
+fixture complete-unhandled 1 "$branch" "$post" postcondition
+test ! -s "$tmp/out"
+grep -F "No replay rule for $post" "$tmp/diag" > /dev/null
+strict=4
 profile='"prepared":true,'"$steps"
 fixture tree-prepared 1 "$branch" "$post" postcondition
 profile=$steps
@@ -700,6 +758,85 @@ fixture tree-changed 1 "$branch" "$post" postcondition
 fixture tree-rebound-false 1 "$header"'((x0_x = (1 : Int)) ∨ ((0 : Int) = x0_x)) → (x0_x = (0 : Int))' "$post" postcondition
 signature='pub fn tiny(x: usize) -> usize ensures result == x;'
 fixture tree-no-intro 1 "$header"'x0_x = x0_x' "$post" postcondition
+# Each child of a conjunction needs its own congruence proof and weight.
+pair="$header"'((x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) → ((x0_x = (0 : Int)) ∧ ((0 : Int) = x0_x))'
+signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 0 == x);'
+profile='"profile":"makoto-linear/4","steps":["intro",{"by":"congruence"},{"by":"congruence"}],"translation":"tree"'
+weights='[[1],[1]]'
+fixture tree-two-legacy 1 "$pair" "$post" postcondition
+strict=22
+fixture tree-two-leaves 0 "$pair" "$post" postcondition
+strict=complete
+fixture complete-two-leaves 0 "$pair" "$post" postcondition
+weights='[[1],[0]]'
+fixture complete-invalid-second 1 "$pair" "$post" postcondition
+test ! -s "$tmp/out"
+strict=22
+for weights in '[[0],[1]]' '[[1],[0]]' '[[1]]' '[[1,1]]' '[[1],[1],[1]]'; do
+    fixture tree-two-weights 1 "$pair" "$post" postcondition
+done
+weights='[[1],[1]]'
+signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 1 == x);'
+fixture tree-two-false-right 1 "$header"'((x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) → ((x0_x = (0 : Int)) ∧ ((1 : Int) = x0_x))' "$post" postcondition
+signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 1 && 0 == x);'
+fixture tree-two-false-left 1 "$header"'((x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) → ((x0_x = (1 : Int)) ∧ ((0 : Int) = x0_x))' "$post" postcondition
+signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 0 == x);'
+profile=$steps
+weights='[[1]]'
+fixture tree-two-missing-step 1 "$pair" "$post" postcondition
+# Introduction with two arithmetic leaves, or a congruence proof of
+# the first child and an arithmetic proof of the second.
+for first_leaf in arithmetic_classes congruence; do
+    profile='"profile":"makoto-linear/4","steps":["intro",{"by":"'"$first_leaf"'"},{"by":"arithmetic_classes"}],"translation":"tree"'
+    signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 0 == x);'
+    weights='[[1],[1]]'
+    strict=22
+    fixture tree-classes-legacy 1 "$pair" "$post" postcondition
+    strict=25
+    fixture tree-classes-accepted 0 "$pair" "$post" postcondition
+    for weights in '[[0],[1]]' '[[1],[0]]' '[[1]]' '[[1,1]]' '[[1],[1],[1]]'; do
+        fixture tree-classes-weights 1 "$pair" "$post" postcondition
+    done
+    weights='[[1],[1]]'
+    signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 1 == x);'
+    fixture tree-classes-false-right 1 "$header"'((x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) → ((x0_x = (0 : Int)) ∧ ((1 : Int) = x0_x))' "$post" postcondition
+    signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 1 && 0 == x);'
+    fixture tree-classes-false-left 1 "$header"'((x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) → ((x0_x = (1 : Int)) ∧ ((0 : Int) = x0_x))' "$post" postcondition
+done
+echo 'Arithmetic introduction tree controls passed.'
+# One split on a disjunction. The selected slot is either the newly
+# introduced guard or a pre-existing hypothesis of the first child.
+for branch_site in introduced existing; do
+    if [ "$branch_site" = introduced ]; then
+        profile='"profile":"makoto-linear/4","steps":["intro",{"by":"arithmetic_classes"},{"premise":1},{"by":"arithmetic_classes"},{"by":"arithmetic_classes"}],"translation":"tree"'
+        signature='pub fn tiny(x: usize) -> usize ensures (x == 0 || 0 == x) ==> (result == 0 && 0 == x);'
+        split_goal=$pair
+    else
+        profile='"profile":"makoto-linear/4","steps":["intro",{"premise":1},{"by":"bounds"},{"by":"arithmetic_classes"},{"by":"arithmetic_classes"}],"translation":"tree"'
+        signature='pub fn tiny(x: usize) -> usize requires x == 0 || 0 == x ensures result == 0 && 0 == x;'
+        split_goal="$header"'(h2 : (x0_x = (0 : Int)) ∨ ((0 : Int) = x0_x)) →\n  (x0_x = (0 : Int)) ∧ ((0 : Int) = x0_x)'
+    fi
+    weights='[[1],[1],[1]]'
+    strict=25
+    fixture premise-split-legacy 1 "$split_goal" "$post" postcondition
+    strict=26
+    fixture premise-split-accepted 0 "$split_goal" "$post" postcondition
+    for weights in '[[0],[1],[1]]' '[[1],[0],[1]]' '[[1],[1],[0]]' '[[1],[1]]' '[[1],[1],[1],[1]]'; do
+        fixture premise-split-weight 1 "$split_goal" "$post" postcondition
+    done
+    weights='[[1],[1],[1]]'
+    selected=$profile
+    profile=$(printf '%s' "$selected" | sed 's/"premise":1/"premise":0/')
+    fixture premise-split-unrelated 1 "$split_goal" "$post" postcondition
+    profile=$selected
+    # At x = 1 only the second arm of the changed guard holds.
+    signature=$(printf '%s' "$signature" | sed 's/|| 0 == x/|| 1 == x/')
+    split_goal=$(printf '%s' "$split_goal" | sed 's/∨ ((0/∨ ((1/')
+    fixture premise-split-false 1 "$split_goal" "$post" postcondition
+done
+echo 'Premise introduction and branch coverage controls passed.'
+signature='pub fn tiny(x: usize) -> usize ensures result == x;'
+echo 'Ordered tree leaves and weight controls passed.'
 profile=$focused
 strict=2
 echo 'Single implication and congruence tree controls passed.'
@@ -860,6 +997,32 @@ array_frame 6 6
 refuse_frame rebound-false-array
 echo 'Qualified mutable array examples and mutation controls passed.'
 
+# Visibility affects the source pin. The same local example has exactly
+# the same five statements inside its declaring companion.
+private_frame() {
+    array_frame "$1" "$1"
+    sed 's/^pub fn tiny/fn tiny/' "$tmp/frame" > "$tmp/local"
+    mv "$tmp/local" "$tmp/frame"
+    refuse_frame old-visibility-pin
+    printf 'makoto-qualified-statements/1\ninput %s\nstatements %s\ncount 5\n' \
+        "$(plain_digest "$tmp/frame")" "$(plain_digest "$tmp/stream")" > "$tmp/qualification"
+}
+private_frame 7
+"$program" inventory "$tmp/frame" > "$tmp/candidate"
+cmp "$tmp/stream" "$tmp/candidate"
+"$program" qualified "$tmp/frame" "$tmp/qualification"
+private_frame 6
+refuse_frame private-false-example
+private_frame 7
+for edit in 's/example tiny(/example absent(/' 's/^fn tiny(.*;$/& &/' ; do
+    sed "$edit" "$tmp/frame" > "$tmp/other"
+    if cmp -s "$tmp/frame" "$tmp/other"; then exit 1; fi
+    code=0
+    "$program" inventory "$tmp/other" > "$tmp/candidate" 2> "$tmp/log" || code=$?
+    [ "$code" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
+done
+echo 'Private example statements, changed visibility and binding refusals passed.'
+
 # Reconstruct each precondition in order, then check the arithmetic
 # assertion before adding it to the local hypotheses.
 square_frame() {
@@ -958,6 +1121,37 @@ shadow_frame() {
 shadow_frame y x0_y
 "$program" inventory "$tmp/frame" > "$tmp/candidate"
 cmp "$tmp/stream" "$tmp/candidate"
+"$program" inventory-full "$tmp/frame" > "$tmp/candidate"
+cmp "$tmp/stream" "$tmp/candidate"
+# An inferred shadow local is unsupported by this translation. A sibling
+# with a valid proof must not let a partial inventory pass the full check.
+cat > "$tmp/partial" <<'END'
+mod z;
+fn main() {}
+
+#file z
+pub fn sibling(x: u8) -> u8 { return x; }
+pub fn tiny(x: u8) -> u8 {
+    let y: u8 = x;
+    if x == 0 {
+        let y = x;
+        return y;
+    }
+    return y;
+}
+
+#spec z
+pub fn sibling(x: u8) -> u8 ensures result == x;
+pub fn tiny(x: u8) -> u8 ensures result == x;
+END
+"$program" inventory "$tmp/partial" > "$tmp/older"
+tr '\000' '\n' < "$tmp/older" | grep -q '^z::sibling#s0.postcondition.1$'
+if tr '\000' '\n' < "$tmp/older" | grep -q '^z::tiny#'; then exit 1; fi
+rc=0
+"$program" inventory-full "$tmp/partial" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
+grep -qx 'Cannot translate body z::tiny' "$tmp/error"
+echo 'Full inventory rejected an omitted body alongside a valid claim.'
 "$program" qualified "$tmp/frame" "$tmp/qualification"
 shadow_frame 1 x0_y
 refuse_frame stale-inner-name
@@ -966,11 +1160,15 @@ rc=0
 "$program" inventory "$tmp/frame" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
 refuse_frame false-inner-postcondition
+rc=0
+"$program" inventory-full "$tmp/frame" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
+grep -Fqx 'Cannot establish z::tiny#s4.postcondition.1' "$tmp/error"
 echo 'Nested local names, restored scopes and false inner postconditions checked.'
 
 # Each statement includes the parameter domain and all prior assertions.
 # The 800 complete statements occupy 23,448,494 bytes, which exceeds the
-# per-statement scratch limit. At 960 the 33,743,614-byte module exceeds
+# per-statement scratch limit. At 960 the 33,743,614-byte function exceeds
 # its 32 MiB limit. A refused module must publish no partial archive.
 large_frame() {
     {
@@ -984,6 +1182,40 @@ large_frame 800
 [ "$(wc -c < "$tmp/candidate")" -eq 23448494 ]
 [ "$(plain_digest "$tmp/candidate")" = 26c7532c5bbd10d66d6b2d51a224e48c8a00e53c1faee320037974d9c366971f ]
 large_frame 960
+rc=0
+"$program" inventory "$tmp/frame" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
+# A supported sibling must not turn an exhausted function into a
+# successful partial inventory, even under a legacy profile.
+sed '/^#file z$/a\
+pub fn good() { assert true; }
+' "$tmp/frame" > "$tmp/mixed"
+rc=0
+"$program" inventory "$tmp/mixed" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
+[ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
+# Two complete functions fit the module budget, three do not. Ensure
+# both complete ordered groups survive and no rejected prefix escapes.
+large_module() {
+    {
+        printf 'mod z;\nfn main() {}\n\n#file z\n'
+        for name do
+            printf 'pub fn %s(source_value_for_testing: usize) {\n' "$name"
+            awk 'BEGIN{for (i=0;i<800;i++) print "    assert source_value_for_testing == source_value_for_testing;"}'
+            printf '}\n'
+        done
+        printf '\n#spec z\n'
+        for name do
+            printf 'pub fn %s(source_value_for_testing: usize);\n' "$name"
+        done
+    } > "$tmp/frame"
+}
+large_module tiny twin
+"$program" inventory "$tmp/frame" > "$tmp/candidate"
+tr '\000' '\n' < "$tmp/candidate" | awk '
+    /^z::tiny#/ { if (second) exit 1; first++ }
+    /^z::twin#/ { second++ }
+    END { if (first != 800 || second != 800) exit 1 }'
+large_module tiny twin last
 rc=0
 "$program" inventory "$tmp/frame" > "$tmp/candidate" 2> "$tmp/error" || rc=$?
 [ "$rc" = 1 ] && [ ! -s "$tmp/candidate" ] || exit 1
@@ -1029,6 +1261,28 @@ weights='[[1],[1],[1],[1],[1],[1],[1],[1]]'
 printf '%s return c; }\n' "$cases_body" > "$pkg/src/z.mkt"
 fixture boolean-cases-false 1 "$cases_claim"'x0_c = true' 'z::tiny#s12.postcondition.1' postcondition
 echo 'Source-derived Boolean case replay and refusal controls passed.'
+
+# A mixed selector stream cannot use the fixed eight-component rule.
+# Every leaf must be checked, including the last, after outer rebinding.
+strict=24
+printf '%s return true; }\n' "$cases_body" > "$pkg/src/z.mkt"
+mixed_selectors='["integer_relations","congruence","bounds","bounds","bounds","bounds","bounds","bounds"]'
+control_selectors=$mixed_selectors
+fixture mixed-cases 0 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1],[0]]'
+fixture mixed-cases-zero 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1]]'
+control_selectors='["integer_relations","congruence","bounds","bounds","bounds","bounds","bounds"]'
+fixture mixed-cases-omitted 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+weights='[[1],[1],[1],[1],[1],[1],[1],[1]]'
+control_selectors='["abstract","congruence","bounds","bounds","bounds","bounds","bounds","bounds"]'
+fixture mixed-cases-selector 1 "$cases_claim"'true = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors=$mixed_selectors
+printf '%s return c; }\n' "$cases_body" > "$pkg/src/z.mkt"
+fixture mixed-cases-false 1 "$cases_claim"'x0_c = true' 'z::tiny#s12.postcondition.1' postcondition
+control_selectors=
+echo 'Source-derived mixed Boolean cases and refusal controls passed.'
+
 
 # The Boolean clauses force the guard false. Only then can the final
 # precondition supply the bound required by this postcondition.
@@ -1093,6 +1347,13 @@ left='[1,0,0,0,0,0,0,0,1,1,1,0]'
 right='[1,0,0,0,0,0,0,1,1,1,0]'
 weights="[$left,$right]"
 fixture split-sum 0 "$split_goal" 'z::tiny#s0.postcondition.1' postcondition
+strict=33
+fixture split-compatible 0 "$split_goal" 'z::tiny#s0.postcondition.1' postcondition
+unprepared=$profile
+profile='"prepared":true,'"$unprepared"
+fixture split-unjustified-preparation 1 "$split_goal" 'z::tiny#s0.postcondition.1' postcondition
+profile=$unprepared
+strict=12
 weights="[$right,$left]"
 fixture split-reversed 1 "$split_goal" 'z::tiny#s0.postcondition.1' postcondition
 weights="[$left]"
@@ -1123,6 +1384,47 @@ signature=$(printf '%s' "$signature" | sed 's/result < 6/result < 3/')
 pair_goal=$(printf '%s' "$pair_goal" | sed 's/6 : Int/3 : Int/')
 fixture pair-false-right 1 "$pair_goal" 'z::tiny#s0.postcondition.1' postcondition
 echo 'Source-derived class component replay and refusal controls passed.'
+
+# Each comparison has its own selector and its own partition.
+# Rebind the same source with a missing or changed weight, then
+# change the source so that the second comparison is false at n=3.
+strict=28
+profile='"profile":"makoto-linear/4","translation":"components"'
+control_selectors='["arithmetic_classes","integer_relations"]'
+signature='pub fn tiny(n: u8) -> u8 requires n <= 3 ensures result < 5 && result < 6;'
+pair_goal='∀ (x0_n : Int),\n  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (255 : Int))) →\n  (h2 : x0_n ≤ (3 : Int)) →\n  (x0_n < (5 : Int)) ∧ (x0_n < (6 : Int))'
+weights='[[1],[1]]'
+fixture mixed-components 0 "$pair_goal" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1],[0]]'
+fixture mixed-components-zero 1 "$pair_goal" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1]]'
+fixture mixed-components-missing 1 "$pair_goal" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1],[1]]'
+signature=$(printf '%s' "$signature" | sed 's/result < 6/result < 3/')
+pair_goal=$(printf '%s' "$pair_goal" | sed 's/6 : Int/3 : Int/')
+fixture mixed-components-false 1 "$pair_goal" 'z::tiny#s0.postcondition.1' postcondition
+
+# One short-circuit operation introduces the exhaustive split. Both
+# comparisons must hold in both arms and all four rows must be checked.
+profile='"profile":"makoto-linear/4","translation":"case_components"'
+signature='pub fn tiny(n: u8, a: bool) -> u8 requires n <= 3 ensures result < 5 && result < 6;'
+printf 'pub fn tiny(n: u8, a: bool) -> u8 { let u: bool = a || false; return n; }\n' > "$pkg/src/z.mkt"
+cases_names='∀ (x0_n : Int) (x0_a : Bool)'
+cases_hyp='\n  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (255 : Int))) →\n  (h2 : x0_n ≤ (3 : Int)) →'
+n=3
+cases_split a 0 u
+pair_goal="$cases_names,$cases_hyp\n  (x0_n < (5 : Int)) ∧ (x0_n < (6 : Int))"
+control_selectors='["arithmetic_classes","integer_relations","integer_relations","arithmetic_classes"]'
+weights='[[1],[1],[1],[1]]'
+fixture case-components 0 "$pair_goal" 'z::tiny#s4.postcondition.1' postcondition
+weights='[[1],[1],[1],[0]]'
+fixture case-components-zero 1 "$pair_goal" 'z::tiny#s4.postcondition.1' postcondition
+weights='[[1],[1]]'
+control_selectors='["arithmetic_classes","integer_relations"]'
+fixture case-components-omitted-arm 1 "$pair_goal" 'z::tiny#s4.postcondition.1' postcondition
+control_selectors=
+echo 'Source-derived mixed components and refusal controls passed.'
+
 
 # A single control leaf. The only way a result of 7 can equal 0 is
 # for the disjunctive guard to be impossible for all accepted inputs.
@@ -1337,3 +1639,95 @@ profile=${profile#*,}
 byte_claim '>'
 fixture bytes-reversed-guard 1 "$observed" "$post" postcondition
 echo 'Source-derived guarded byte-range replay controls passed.'
+
+# The antecedent of the conclusion follows both original bounds.
+# Earlier profiles keep their original ordering and reject these weights.
+declared=0
+second=
+third=
+profile='"profile":"makoto-linear/4","translation":"frames"'
+printf 'pub fn tiny(n: u8) -> u8 { return n; }\n' > "$pkg/src/z.mkt"
+signature='pub fn tiny(n: u8) -> u8 ensures result < 3 ==> result < 4;'
+frame_goal='∀ (x0_n : Int),\n  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (255 : Int))) →\n  (x0_n < (3 : Int)) → (x0_n < (4 : Int))'
+weights='[[1,0,0,1]]'
+strict=20
+fixture implication-frame-disabled 1 "$frame_goal" 'z::tiny#s0.postcondition.1' postcondition
+strict=21
+fixture implication-frame-valid 0 "$frame_goal" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1,0,1,0]]'
+fixture implication-frame-weights 1 "$frame_goal" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1,0,0,1]]'
+signature='pub fn tiny(n: u8) -> u8 ensures result < 5 ==> result < 4;'
+frame_goal=$(printf '%s' "$frame_goal" | sed 's/3 : Int/5 : Int/')
+fixture implication-frame-false 1 "$frame_goal" 'z::tiny#s0.postcondition.1' postcondition
+echo 'Source-derived implication frame replay and rejection controls passed.'
+
+# The guard supplies mask <= 3 on the second return path. Both
+# counterexamples use that premise and one of the two negated bounds.
+strict=30
+declared=0
+second=
+third=
+control_selectors=
+first_profile=
+profile='"profile":"makoto-linear/4","translation":"abstract"'
+signature='pub fn tiny(x: u64) -> u64 ensures result < 5 && result < 6;'
+mask_body='pub fn tiny(x: u64) -> u64 { let mask: u64 = x & 7u64; if mask > 3 { return 0; } return mask; }'
+printf '%s\n' "$mask_body" > "$pkg/src/z.mkt"
+mask_context='∀ (x0_x : Int) (x0_mask : Int) (t0_0 : Bool),\n  (h1 : ((0 : Int) ≤ x0_x) ∧ (x0_x ≤ (18446744073709551615 : Int))) →\n  (h2 : x0_mask = (Makoto.band (64 : Nat) false x0_x (7 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_mask) ∧ (x0_mask ≤ (18446744073709551615 : Int))) →\n  (h4 : t0_0 = (decide (x0_mask > (3 : Int)))) →\n  '
+mask_zero="$mask_context"'(h5 : t0_0 = true) →\n  ((0 : Int) < (5 : Int)) ∧ ((0 : Int) < (6 : Int))'
+second="$mask_context"'(h5 : t0_0 = false) →\n  (x0_mask < (5 : Int)) ∧ (x0_mask < (6 : Int))'
+second_id='z::tiny#s4.postcondition.1'
+second_class=postcondition
+weights='[[1]]'
+mask_rows='[[0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,1,0,0,1]]'
+secondary_weights=$mask_rows
+fixture observed-mask 0 "$mask_zero" 'z::tiny#s3.postcondition.1' postcondition
+secondary_weights='[[0,0,0,0,0,0,0,0,1,0,0,1],[0,0,0,0,0,0,0,0,1,0,0,0]]'
+fixture observed-mask-second-weight 1 "$mask_zero" 'z::tiny#s3.postcondition.1' postcondition
+secondary_weights='[[0,0,0,0,0,0,0,0,1,0,0,1]]'
+fixture observed-mask-missing 1 "$mask_zero" 'z::tiny#s3.postcondition.1' postcondition
+secondary_weights=$mask_rows
+printf '%s\n' "$mask_body" | sed 's/> 3/> 5/' > "$pkg/src/z.mkt"
+mask_zero=$(printf '%s' "$mask_zero" | sed 's/> (3 : Int)/> (5 : Int)/')
+second=$(printf '%s' "$second" | sed 's/> (3 : Int)/> (5 : Int)/')
+fixture observed-mask-rebound 1 "$mask_zero" 'z::tiny#s3.postcondition.1' postcondition
+second=
+secondary_weights=
+echo 'Source-derived mask observation and refusal controls passed.'
+# The sum violates the negated claim before the disjunction must be
+# split. Cutting ordinal 1 still requires the complete prefix matrix.
+strict=35
+declared=0
+second=
+third=
+control_selectors=
+first_profile=
+profile='"profile":"makoto-linear/4","translation":"pruned"'
+printf 'pub fn tiny(u: u8, v: u8, w: u8) -> u8 { return w; }\n' > "$pkg/src/z.mkt"
+signature='pub fn tiny(u: u8, v: u8, w: u8) -> u8 requires u <= 2 requires v <= 3 requires w == u + v requires u == 1 || v == 3 ensures result < 6;'
+prefix_base='∀ (x0_u : Int) (x0_v : Int) (x0_w : Int),\n  (h1 : ((0 : Int) ≤ x0_u) ∧ (x0_u ≤ (255 : Int))) →\n  (h2 : ((0 : Int) ≤ x0_v) ∧ (x0_v ≤ (255 : Int))) →\n  (h3 : ((0 : Int) ≤ x0_w) ∧ (x0_w ≤ (255 : Int))) →\n  (h4 : x0_u ≤ (2 : Int)) →\n  (h5 : x0_v ≤ (3 : Int)) →\n  (h6 : x0_w = (x0_u + x0_v)) →\n  '
+prefix_claim="$prefix_base"'(h7 : (x0_u = (1 : Int)) ∨ (x0_v = (3 : Int))) →\n  x0_w < (6 : Int)'
+prefix_cuts='[1]'
+prefix_rows='[[1,0,0,0,0,0,0,1,1,0,0]]'
+weights=$prefix_rows
+fixture pruned-sum 0 "$prefix_claim" 'z::tiny#s0.postcondition.1' postcondition
+weights='[[1,0,0,0,0,0,0,1,0,0,0]]'
+fixture pruned-weight 1 "$prefix_claim" 'z::tiny#s0.postcondition.1' postcondition
+weights=$prefix_rows
+prefix_cuts='[1,1]'
+fixture pruned-repeated 1 "$prefix_claim" 'z::tiny#s0.postcondition.1' postcondition
+prefix_cuts='[1]'
+profile='"prepared":true,"profile":"makoto-linear/4","translation":"pruned"'
+fixture pruned-prepared 1 "$prefix_claim" 'z::tiny#s0.postcondition.1' postcondition
+profile='"profile":"makoto-linear/4","translation":"pruned"'
+pruned_signature=$signature
+signature=$(printf '%s' "$signature" | sed 's/u <= 2/u <= 3/')
+prefix_false=$(printf '%s' "$prefix_claim" | sed 's/x0_u ≤ (2 : Int)/x0_u ≤ (3 : Int)/')
+fixture pruned-rebound 1 "$prefix_false" 'z::tiny#s0.postcondition.1' postcondition
+# Removing the disjunction leaves the same sufficient rows, but no
+# reachable split. The unused ordinal must invalidate this receipt.
+signature=$(printf '%s' "$pruned_signature" | sed 's/ requires u == 1 || v == 3//')
+fixture pruned-unreachable 1 "$prefix_base"'x0_w < (6 : Int)' 'z::tiny#s0.postcondition.1' postcondition
+prefix_cuts=
+echo 'Source-derived pruned split replay and refusal controls passed.'

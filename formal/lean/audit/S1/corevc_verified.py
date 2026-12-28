@@ -11,7 +11,7 @@ import tempfile
 
 import corevc_archive as archive
 import corevc_native as base
-import flow_terms
+from production import flow_terms
 
 VERIFIER = ("CoreVCNativeLower", "CoreVCNativeJobs", "CoreVCNativeVerifier",
             "CoreVCNativeBytes", "CoreVCNativeReader", "CoreVCNativeControls")

@@ -1,0 +1,132 @@
+use std::byte_fields::contains_word;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::source_text::find_last;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::source_tokens::find_sequence;
+use std::source_tokens::same;
+use std::source_tokens::unique_block;
+use std::template::render_one;
+
+pub fn body(text: &[u8], signature: &[u8]) -> Option<Vec<u8>> {
+    let part = unique_block(&text,&signature)?;
+    copy(&text[part.start..part.end])
+}
+
+fn emit(out: &mut Writer, text: &[u8], signature: &[u8]) -> Option<()> uses alloc {
+    let code = body(&text,&signature)?;
+    put(&mut out,&code);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+// These methods are compiled over concrete Rust integers. The bounds
+// they compute are the only values crossing into the symbolic execution.
+pub fn bounds(core: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"impl IntTy {\n");
+    emit(&mut out,&core,b"pub fn bits(self) -> u32 {")?;
+    emit(&mut out,&core,b"pub fn signed(self) -> bool {")?;
+    emit(&mut out,&core,b"pub fn min(self) -> i128 {")?;
+    emit(&mut out,&core,b"pub fn max(self) -> i128 {")?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// The symbolic machine uses u64 and usize. Keep the narrow branch only
+// after checking the wide guard, U128 case and full membership dispatch.
+fn narrow(core: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let wide = body(&core,b"pub fn is_wide(self) -> bool {")?;
+    if !same(&wide,b"pub fn is_wide(self)->bool{matches!(self,IntTy::U128|IntTy::I128)}") { return None; }
+    let contains = body(&core,b"pub fn contains(self, v: i128) -> bool {")?;
+    let dispatch = body(&contains,b"match self {")?;
+    let start = find_sequence(&dispatch,b"_ =>",0)?;
+    let stop = find(&dispatch,b",",start.end);
+    if stop <= start.end || stop >= dispatch.len() { return None; }
+    let mut first = start.end;
+    while first < stop && dispatch[first] <= 32
+        decreases stop - first
+    {
+        first += 1;
+    }
+    if first >= stop { return None; }
+    let expression = copy(&dispatch[first..stop])?;
+    if occurrences(&expression,b"{") != 0 || occurrences(&expression,b"}") != 0 { return None; }
+    let expected = render_one(b"match self { IntTy::U128 => v >= 0, _ => @0@, }",&expression)?;
+    if !same(&dispatch,&expected) { return None; }
+    replace_unique(&contains,&dispatch,&expression)
+}
+
+fn arm(label: &[u8], number: usize) -> bool {
+    if number == 0 { return same(&label,b"BinOp::Add"); }
+    if number == 1 { return same(&label,b"BinOp::Sub"); }
+    if number == 2 { return same(&label,b"BinOp::Mul"); }
+    false
+}
+
+fn checked_arms(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let code = body(&value,b"pub fn arith(op: BinOp, t: IntTy, a: i128, b: i128) -> Result<i128, FaultClass> {")?;
+    let wrap = find_sequence(&code,b"BinOp::AddWrap =>",0)?;
+    let end = find_last(&code[0..wrap.start],b"\n");
+    if end >= wrap.start || !same(&code[end+1..wrap.end],b"BinOp::AddWrap =>") { return None; }
+    let selected = copy(&code[0..end+1])?;
+    if !unique(&selected,b"match op {") || occurrences(&selected,b"=>") != 3 { return None; }
+    let mut pos = 0usize;
+    let mut seen = 0usize;
+    while pos < selected.len()
+        invariant seen <= 3
+        decreases selected.len() - pos
+    {
+        let row = line(&selected,pos)?;
+        let arrow = find(&selected,b"=>",pos);
+        if arrow < row.end {
+            if arrow < pos || seen == 3 || !arm(&selected[pos..arrow],seen) { return None; }
+            seen += 1;
+        }
+        pos = row.next;
+    }
+    if seen != 3 { return None; }
+    Some(selected)
+}
+
+fn screened(code: &[u8], allowed: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < code.len()
+        decreases code.len() - pos
+    {
+        let word = match identifier(&code,pos) { Some(s) => s, None => { return true; }, };
+        if !contains_word(&allowed,&code[word.start..word.end]) { return false; }
+        pos = word.next;
+    }
+    true
+}
+
+pub fn words(core: &[u8], value: &[u8], allowed: &[u8], mutant: bool) -> Option<Vec<u8>> {
+    if core.len() == 0 || value.len() == 0 || allowed.len() == 0 { return None; }
+    let contains = narrow(&core)?;
+    let code = checked_arms(&value)?;
+    let mut out = writer();
+    put(&mut out,b"impl Ty {\n");
+    put(&mut out,&contains);
+    put(&mut out,b"\n");
+    emit(&mut out,&core,b"pub fn checked_mul(self, a: i128, b: i128) -> Option<i128> {")?;
+    put(&mut out,b"}\n");
+    put(&mut out,&code);
+    put(&mut out,b"\n}}");
+    let source = finish(out)?;
+    let word = replace_all(&source,b"i128",b"Word")?;
+    let narrow = replace_all(&word,b"t: IntTy",b"t: Ty")?;
+    if !screened(&narrow,&allowed) { return None; }
+    if mutant { return replace_unique(&narrow,b"fit(a + b)",b"fit(a - b)"); }
+    Some(narrow)
+}

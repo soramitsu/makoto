@@ -199,7 +199,7 @@ def main():
               flush=True)
         reports = warm(lean, out/"lean", files, objects)
     else:
-        all_reports = trajectory.kernel.replay(deps | files, out/"lean", lean, args.jobs,
+        all_reports = trajectory.replay(deps | files, out/"lean", lean, args.jobs,
                                                 stack=262144, progress=trajectory.progress)
         prior.verify({k: all_reports[k] for k in deps}, base)
         reports = {k: all_reports[k] for k in files}

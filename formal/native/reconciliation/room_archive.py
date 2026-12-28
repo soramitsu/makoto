@@ -13,12 +13,10 @@ import struct
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import (carry_run, column_tests, compare_batches, pay_verify, room_arm, room_core,
+    from . import (carry_run, pay_verify, room_arm, room_core,
                    room_iteration, room_run, source, verify)
 else:
     import carry_run
-    import column_tests
-    import compare_batches
     import pay_verify
     import room_arm
     import room_core
@@ -260,7 +258,7 @@ def check_sources(root, report, *, proof_dir="room-proof"):
             report["source"]["RoomEntry.lean"], sorted(room_arm.EDITS)])
     check_entry(folder, entry, raw)
     driver = {}
-    compare_batches.check_driver(run, driver, folder)
+    verify.check_driver(run, driver, folder)
     for key, value in driver.items():
         expect("capacity " + key, proof[key], value)
     calls = proof["driver"]["calls"]
@@ -287,19 +285,10 @@ def check_controls(root):
     expect("input controls", [inputs["archives"], inputs["count"], len(set(inputs["rejected"])),
                               inputs["uuid_changes_accepted"]], [4, 7, 7, 2])
     folder = root / "memory-controls"
-    expected = []
-    for module, edits in column_tests.EDITS.items():
-        original = (root / "room-proof" / (module + ".lean")).read_text(encoding="utf-8")
-        for name, old, new in [("Original" + module, "", ""), *edits]:
-            changed = original.replace(old, new) if old else original
-            path = folder / (name + ".lean")
-            expect("memory control " + name, digest(path), verify.digest(changed.encode()))
-            log = path.with_suffix(".log").read_text(encoding="utf-8").splitlines()
-            errors = [line for line in log if ": error:" in line]
-            require(bool(errors) == bool(old) and all(line.startswith(path.name + ":") and
-                    int(line.split(":")[1]) > 2 for line in errors), "unexpected control log " + name)
-            expected.append({"name": name, "module": module, "source_sha256": digest(path),
-                             "rejected": bool(old), "first_error": errors[0] if errors else None})
+    # Saved logs have no independent exit-code files. Reconstruct the same
+    # edits and require every error to be local to its changed module.
+    expected = json.loads(verify.run_checker("reconciliation/column_controls",
+                                            ["archive", HERE, root / "room-proof", folder], []))
     expect("memory controls", load(folder / "report.json"), expected)
     return sum(row["rejected"] for row in expected)
 

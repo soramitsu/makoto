@@ -14,7 +14,7 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from core_expr import Terms, boolean
 from flow import PIN, words
-from frame_kernel import verify as prove_sat
+from core_binding import verify_frame as prove_sat
 from frame_read import Reader, Sample
 from macho import Image,require
 from norito import sha,write_json

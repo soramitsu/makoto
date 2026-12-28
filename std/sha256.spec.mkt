@@ -8,3 +8,33 @@ pub fn hex(data: &[u8]) -> [u8; 64]
 example hex(b"abc") admits b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 example hex(b"") admits b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 example hex(b"") forbids [255u8; 64];
+
+/// An incremental SHA-256 state for complete 64-byte blocks.
+pub struct Prefix {
+    count: u64,
+    words: [u64; 8],
+}
+
+/// Start an empty stream. Use finish for the final partial block.
+pub fn begin() -> Prefix
+    ensures result.count == 0 && result.words[0] == 0x6a09e667;
+
+/// Consume a multiple of 64 bytes. Refuse partial blocks or an
+/// unrepresentable length before changing the stream.
+pub fn extend(prefix: &mut Prefix, data: &[u8]) -> bool
+    ensures result ==> prefix.count == old(prefix).count + data.len() as u64
+    ensures result ==> prefix.count <= 0x1fffffffffffffff
+    ensures result ==> data.len() % 64 == 0
+    ensures !result ==> prefix.count == old(prefix).count;
+
+/// Digest a prefix followed by any final bytes. Same representation
+/// and length limit as hex. The prefix remains usable on return.
+pub fn finish(prefix: &Prefix, data: &[u8]) -> [u8; 64]
+    ensures forall |i in 0..64| result[i] <= 102;
+
+example begin() admits Prefix { count:0, words:[0x6a09e667u64,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19] };
+example begin() forbids Prefix { count:1, words:[0;8] };
+example extend(Prefix { count:0, words:[0;8] } => Prefix { count:0, words:[0;8] }, b"x") admits false;
+example extend(Prefix { count:0, words:[0;8] } => Prefix { count:0, words:[0;8] }, b"x") forbids true;
+example finish(Prefix { count:0, words:[0x6a09e667u64,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19] }, b"abc") admits b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+example finish(Prefix { count:0, words:[0;8] }, b"") forbids [255u8;64];

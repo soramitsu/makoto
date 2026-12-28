@@ -40,7 +40,7 @@ helper results.
 
 ## Replay
 
-[The reader](inner_guarded.py) opens the pinned join, availability
+[The reader](site_tables/README.md) opens the pinned join, availability
 and path packets, rechecks model identities, and reconstructs the
 3,909 event rows to check the order of the code pages. It checks
 site addresses, gates, the first rejecting action and SIMD helper
@@ -55,10 +55,10 @@ early-event output `paths` and a new output directory `guarded`.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS inner_guarded.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-guarded --packet "$packet" --arm "$arm" \
   --root "$root" --join "$join" --plain "$plain" --paths "$paths" \
   --out "$guarded" --lean-bin "$leanbin"
-python3.12 -OBS inner_guarded.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-guarded --packet "$packet" --arm "$arm" \
   --root "$root" --join "$join" --plain "$plain" --paths "$paths" \
   --archive "$guarded"
 ```

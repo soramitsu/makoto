@@ -1,0 +1,516 @@
+// Interleave the caller's short-circuit search and the function's samples,
+// guards, writes, moves, releases and limit tests by their plan ordinals.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_text::compact;
+
+const QUERY: u8 = 81;
+const HASH: u8 = 72;
+const BUCKET: u8 = 66;
+const KEY: u8 = 75;
+const COMPARE: u8 = 67;
+const PREDICATE: u8 = 80;
+const SEARCH: u8 = 83;
+const EXIT: u8 = 69;
+const WRITE: u8 = 87;
+const TRANSFER: u8 = 84;
+const FREE: u8 = 70;
+const LOCAL: u8 = 76;
+const GUARD: u8 = 71;
+const TEST: u8 = 68;
+
+struct Report {
+    data: Writer, swaps: Writer, timeline: Writer, marks: Writer,
+    phases: Writer, positions: Writer, predicates: Writer,
+    n: u64, step: u64, count: u64, offset: u64, tests: u64, changed: u64, tied: u64,
+    last_tag: u8, last_tick: u64, last_site: u64,
+}
+
+fn bit(value: bool) -> u64 { if value { 1 } else { 0 } }
+
+fn value(doc: &[u8], array: usize, i: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,array,i))
+}
+
+fn size(doc: &[u8], array: usize) -> Option<u64> uses alloc {
+    let offsets = array_offsets(&doc,array)?;
+    Some(offsets.len() as u64)
+}
+
+fn tab(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b"\t");
+}
+
+fn comma(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,n);
+}
+
+fn tag(out: &mut Writer, code: u8) uses alloc {
+    let bytes = [code];
+    put(&mut out,&bytes);
+}
+
+fn prefix(r: &mut Report, phase: &[u8], tick: u64, code: u8) -> Option<()> uses alloc {
+    if r.count >= 1523 || r.step >= 1523 { return None; }
+    r.count += 1;
+    r.step += 1;
+    tab(&mut r.data,r.count);
+    tab(&mut r.data,r.n);
+    tab(&mut r.data,r.step);
+    put(&mut r.data,&phase);
+    put(&mut r.data,b"\t");
+    tab(&mut r.data,tick);
+    tag(&mut r.data,code);
+    put(&mut r.data,b"\t");
+    Some(())
+}
+
+fn search(r: &mut Report, tick: u64, code: u8, index: u64) -> Option<()> uses alloc {
+    if r.step > 0 { put(&mut r.phases,b","); }
+    put(&mut r.phases,b"[0");
+    comma(&mut r.phases,tick);
+    comma(&mut r.phases,code as u64);
+    put(&mut r.phases,b"]");
+    prefix(&mut r,b"lookup",tick,code)?;
+    if code == PREDICATE { return Some(()); }
+    if r.offset >= 245 { return None; }
+    r.offset += 1;
+    if code == QUERY { put(&mut r.data,b"query"); }
+    else if code == HASH { put(&mut r.data,b"hash byte"); }
+    else if code == BUCKET { put(&mut r.data,b"bucket"); }
+    else if code == KEY { put(&mut r.data,b"stored key"); }
+    else if code == COMPARE { put(&mut r.data,b"memcmp"); }
+    else if code == EXIT { put(&mut r.data,b"exit"); }
+    else { return None; }
+    put(&mut r.data,b"\t-\t");
+    if code == KEY || code == COMPARE { tab(&mut r.data,index); }
+    else { put(&mut r.data,b"-\t"); }
+    put(&mut r.data,b"-\t-\t-\n");
+    Some(())
+}
+
+fn predicate(r: &mut Report, tick: u64, index: u64, site: u64, a: u64, b: u64, taken: u64)
+    -> Option<()> uses alloc
+{
+    search(&mut r,tick,PREDICATE,0)?;
+    if r.tests >= 134 { return None; }
+    if r.tests > 0 { put(&mut r.positions,b","); }
+    r.tests += 1;
+    put(&mut r.positions,b"[");
+    number(&mut r.positions,r.offset);
+    comma(&mut r.positions,r.n);
+    comma(&mut r.positions,tick);
+    if index != 0 || site != 1 { put(&mut r.predicates,b","); }
+    put(&mut r.predicates,b"[");
+    number(&mut r.predicates,index);
+    comma(&mut r.positions,index);
+    let fields = [site,a,b,taken];
+    for i in 0usize..4usize {
+        comma(&mut r.predicates,fields[i]);
+        comma(&mut r.positions,fields[i]);
+    }
+    put(&mut r.predicates,b"]");
+    put(&mut r.positions,b"]");
+    if site == 1 { put(&mut r.data,b"equal lengths\t"); }
+    else if site == 2 { put(&mut r.data,b"empty key\t"); }
+    else { put(&mut r.data,b"equal bytes\t"); }
+    tab(&mut r.data,site);
+    tab(&mut r.data,index);
+    tab(&mut r.data,a);
+    tab(&mut r.data,b);
+    number(&mut r.data,taken);
+    put(&mut r.data,b"\n");
+    Some(())
+}
+
+fn caller(r: &mut Report, tick: u64, doc: &[u8], lookup: usize) -> Option<()> uses alloc {
+    put(&mut r.phases,b"[");
+    put(&mut r.predicates,b"[");
+    let width = size(&doc,item(&doc,lookup,0))?;
+    let candidates = array_offsets(&doc,item(&doc,lookup,1))?;
+    if width > 8 || candidates.len() > 8 { return None; }
+    search(&mut r,tick,QUERY,0)?;
+    for i in 0u64..width { search(&mut r,tick,HASH,i)?; }
+    search(&mut r,tick,BUCKET,0)?;
+    for i in 0usize..candidates.len() {
+        if i >= candidates.len() { return None; }
+        let candidate = candidates[i];
+        let index = value(&doc,candidate,0)?;
+        if index != i as u64 { return None; }
+        let length = size(&doc,item(&doc,candidate,1))?;
+        let code = value(&doc,candidate,2)?;
+        search(&mut r,tick,KEY,index)?;
+        predicate(&mut r,tick,index,1,length,width,bit(length == width))?;
+        if length != width { continue; }
+        predicate(&mut r,tick,index,2,length,width,bit(length == 0))?;
+        if length > 0 {
+            search(&mut r,tick,COMPARE,index)?;
+            predicate(&mut r,tick,index,3,length,width,bit(code == 2))?;
+        }
+    }
+    search(&mut r,tick,EXIT,0)?;
+    put(&mut r.phases,b"]");
+    put(&mut r.predicates,b"]");
+    Some(())
+}
+
+// At most 32 marks per call. Preserve the order of writes and moves tied at
+// the same tick by counting the moves already completed at each write.
+struct Outer {
+    tags: [u8;32], ticks: [u64;32], sites: [u64;32], len: usize,
+    start: u64, stop: u64, exit: u64, released: u64,
+}
+
+fn append(m: &mut Outer, code: u8, tick: u64, site: u64) -> Option<()> {
+    let j = m.len;
+    if j >= 32 { return None; }
+    m.tags[j] = code;
+    m.ticks[j] = tick;
+    m.sites[j] = site;
+    m.len = j+1;
+    Some(())
+}
+
+fn release(owners: &[u8], call: usize, owner: u64) -> Option<u64> uses alloc {
+    let retired = array_offsets(&owners,field(&owners,call,b"retired"))?;
+    for i in 0usize..retired.len() {
+        if i >= retired.len() { return None; }
+        if unsigned(&owners,retired[i])? == owner { return Some(0); }
+    }
+    Some(1)
+}
+
+fn outer(owners: &[u8], call: usize, arena: &[u8], events: usize, plans: &[u8], plan: usize)
+    -> Option<Outer> uses alloc
+{
+    let key = unsigned(&owners,field(&owners,call,b"key"))?;
+    let arg = field(&owners,call,b"value");
+    let remove = is_value(&owners,arg,b"null");
+    let v = if remove { 0u64 } else { unsigned(&owners,arg)? };
+    let start = if key > 0 && v > 0 { 2u64 } else { bit(key > 0 || v > 0) };
+    let length = size(&arena,events)?;
+    let after = size(&owners,field(&owners,call,b"caller"))?;
+    if length > 32 || after > length { return None; }
+    let stop = length-after;
+    if start > stop { return None; }
+    let mut m = Outer { tags: [0u8;32], ticks: [0u64;32], sites: [0u64;32], len: 0,
+                        start: start, stop: stop, exit: 0, released: bit(remove && key > 0) };
+    let moves = array_offsets(&plans,item(&plans,plan,3))?;
+    let words = array_offsets(&plans,item(&plans,plan,4))?;
+    let mut w = 0usize;
+    let mut done = 0usize;
+    append(&mut m,BUCKET,start,0)?;
+    append(&mut m,SEARCH,start,0)?;
+    for tick in start..length+1 {
+        for j in 0usize..32usize {
+            if w < words.len() {
+                let word = words[w];
+                if value(&plans,word,1)? == tick && value(&plans,word,2)? == done as u64 {
+                    let site = value(&plans,word,0)?;
+                    append(&mut m,WRITE,tick,site)?;
+                    w += 1;
+                    continue;
+                }
+            }
+            if done < moves.len() {
+                let op = moves[done];
+                if value(&plans,op,1)? == tick {
+                    let site = value(&plans,op,0)?;
+                    append(&mut m,TRANSFER,tick,site)?;
+                    done += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if tick == stop {
+            m.exit = m.len as u64;
+            append(&mut m,EXIT,tick,0)?;
+        }
+        if tick < length {
+            let event = item(&arena,events,tick as usize);
+            if is_value(&arena,item(&arena,event,0),b"\"F\"") {
+                let owner = value(&arena,event,1)?;
+                let site = release(&owners,call,owner)?;
+                append(&mut m,FREE,tick,site)?;
+            }
+        }
+    }
+    if w != words.len() || done != moves.len() || m.exit == 0 { return None; }
+    Some(m)
+}
+
+fn label(out: &mut Writer, code: u8, site: u64) -> Option<()> uses alloc {
+    if code == BUCKET { put(&mut out,b"entry image"); }
+    else if code == SEARCH { put(&mut out,b"search complete"); }
+    else if code == EXIT { put(&mut out,b"return image"); }
+    else if code == FREE { put(&mut out,b"release"); }
+    else if code == GUARD { put(&mut out,b"guard"); }
+    else if code == LOCAL { put(&mut out,b"descriptor"); }
+    else if code == TEST {
+        if site == 28 { put(&mut out,b"append fault"); }
+        else if site == 31 { put(&mut out,b"direct index"); }
+        else if site == 32 { put(&mut out,b"erase fault"); }
+        else if site == 41 { put(&mut out,b"free vector"); }
+        else { return None; }
+    } else if code == WRITE {
+        if site == 0 { put(&mut out,b"capacity"); }
+        else if site == 1 { put(&mut out,b"pointer"); }
+        else if site == 2 { put(&mut out,b"increment"); }
+        else if site == 3 { put(&mut out,b"decrement"); }
+        else { return None; }
+    } else if code == TRANSFER {
+        if site == 0 { put(&mut out,b"growth copy"); }
+        else if site == 1 { put(&mut out,b"append"); }
+        else if site == 2 { put(&mut out,b"replace"); }
+        else if site == 3 { put(&mut out,b"save entry"); }
+        else if site == 4 { put(&mut out,b"shift"); }
+        else if site == 5 { put(&mut out,b"save value"); }
+        else { return None; }
+    } else { return None; }
+    Some(())
+}
+
+fn decision(code: u8) -> bool { code == GUARD || code == TEST }
+
+fn external(code: u8) -> bool {
+    code == BUCKET || code == SEARCH || code == WRITE || code == TRANSFER || code == EXIT || code == FREE
+}
+
+fn swap(r: &mut Report, code: u8, tick: u64, site: u64) -> Option<()> uses alloc {
+    if r.count >= 1523 || r.changed >= 182 { return None; }
+    tab(&mut r.swaps,r.n);
+    tab(&mut r.swaps,r.count);
+    tab(&mut r.swaps,r.count+1);
+    tag(&mut r.swaps,r.last_tag);
+    tab(&mut r.swaps,r.last_site);
+    tag(&mut r.swaps,code);
+    tab(&mut r.swaps,site);
+    number(&mut r.swaps,bit(r.last_tick == tick));
+    put(&mut r.swaps,b"\n");
+    r.changed += 1;
+    if r.last_tick == tick {
+        if r.tied >= 162 { return None; }
+        r.tied += 1;
+    }
+    Some(())
+}
+
+fn emit(r: &mut Report, code: u8, tick: u64, site: u64, a: u64, b: u64, taken: u64)
+    -> Option<()> uses alloc
+{
+    if (decision(r.last_tag) && external(code)) || (external(r.last_tag) && decision(code)) {
+        swap(&mut r,code,tick,site)?;
+    }
+    if r.last_tag != 0 { put(&mut r.timeline,b","); }
+    put(&mut r.timeline,b"[\"");
+    tag(&mut r.timeline,code);
+    put(&mut r.timeline,b"\"");
+    comma(&mut r.timeline,tick);
+    comma(&mut r.timeline,site);
+    if code == TEST { comma(&mut r.timeline,a); comma(&mut r.timeline,b); }
+    if decision(code) { comma(&mut r.timeline,taken); }
+    put(&mut r.timeline,b"]");
+    if external(code) {
+        if r.n != 1 || r.last_tag != 0 { put(&mut r.marks,b","); }
+        put(&mut r.marks,b"[");
+        number(&mut r.marks,code as u64);
+        comma(&mut r.marks,r.n);
+        comma(&mut r.marks,tick);
+        comma(&mut r.marks,site);
+        put(&mut r.marks,b"]");
+    }
+    r.last_tag = code;
+    r.last_tick = tick;
+    r.last_site = site;
+    if r.n == 36 {
+        prefix(&mut r,b"cleanup",tick,code)?;
+        put(&mut r.data,b"release bucket");
+    } else {
+        prefix(&mut r,b"call",tick,code)?;
+        label(&mut r.data,code,site)?;
+    }
+    put(&mut r.data,b"\t");
+    tab(&mut r.data,site);
+    put(&mut r.data,b"-\t");
+    if code == TEST { tab(&mut r.data,a); tab(&mut r.data,b); }
+    else { put(&mut r.data,b"-\t-\t"); }
+    if decision(code) { number(&mut r.data,taken); }
+    else { put(&mut r.data,b"-"); }
+    put(&mut r.data,b"\n");
+    Some(())
+}
+
+fn drain(r: &mut Report, m: &Outer, current: usize, end: usize) -> Option<()> uses alloc {
+    if current > end || end > m.len || end > 32 { return None; }
+    for i in current..end {
+        if i >= 32 { return None; }
+        emit(&mut r,m.tags[i],m.ticks[i],m.sites[i],0,0,0)?;
+    }
+    Some(())
+}
+
+fn merge(r: &mut Report, m: &Outer, plans: &[u8], plan: usize, doc: &[u8], order: usize, limits: usize)
+    -> Option<()> uses alloc
+{
+    let samples = array_offsets(&plans,item(&plans,plan,2))?;
+    let tests = array_offsets(&doc,limits)?;
+    let events = array_offsets(&doc,order)?;
+    let mut used = 0usize;
+    let mut checked = 0usize;
+    let mut current = 0usize;
+    let mut pos = 0usize;
+    let mut tick = m.start;
+    put(&mut r.timeline,b"[");
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let site = value(&doc,events[i],0)?;
+        let taken = value(&doc,events[i],1)?;
+        if site == 0 {
+            if used >= samples.len() { return None; }
+            let sample = samples[used];
+            if value(&plans,sample,0)? != taken { return None; }
+            pos = value(&plans,sample,2)? as usize;
+            tick = value(&plans,sample,1)?;
+            used += 1;
+            drain(&mut r,&m,current,pos)?;
+            emit(&mut r,LOCAL,tick,taken,0,0,0)?;
+        } else if site <= 11 {
+            if site <= 3 {
+                pos = if site == 1 { 1usize } else { 2usize };
+                tick = m.start;
+            } else if site > 4 {
+                // Guard 4 stays at the preceding append argument.
+                let extra = if site == 11 { m.released } else { 0u64 };
+                let after = if site >= 10 { 1u64 } else { 0u64 };
+                if m.exit > 32 || m.stop > 32 || extra > 1 { return None; }
+                pos = (m.exit+extra+after) as usize;
+                tick = m.stop+extra;
+            }
+            drain(&mut r,&m,current,pos)?;
+            emit(&mut r,GUARD,tick,site,0,0,taken)?;
+        } else {
+            if checked >= tests.len() { return None; }
+            let test = tests[checked];
+            if value(&doc,test,0)? != site || value(&doc,test,3)? != taken { return None; }
+            let mut a = value(&doc,test,1)?;
+            let mut b = value(&doc,test,2)?;
+            checked += 1;
+            if site == 41 {
+                if a != tick { return None; }
+                a = b;
+                b = 0;
+            }
+            emit(&mut r,TEST,tick,site,a,b,taken)?;
+        }
+        current = pos;
+    }
+    if used != samples.len() || checked != tests.len() { return None; }
+    drain(&mut r,&m,current,m.len)?;
+    put(&mut r.timeline,b"]");
+    Some(())
+}
+
+fn save(name: &[u8], out: &mut Writer) -> Option<()> uses alloc,fs {
+    let bytes = take(&mut out)?;
+    match write_new(&name,&bytes) { Ok(_) => { Some(()) }, Err(_) => { None } }
+}
+
+fn render(owners: &[u8], arena: &[u8], plans: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let groups = array_offsets(&arena,field(&arena,0,b"calls"))?;
+    let inputs = array_offsets(&plans,0)?;
+    let lookups = array_offsets(&doc,field(&doc,0,b"lookup"))?;
+    let order = array_offsets(&doc,field(&doc,0,b"limit_order"))?;
+    let limits = array_offsets(&doc,field(&doc,0,b"limits"))?;
+    if calls.len() != 35 || groups.len() != 35 || inputs.len() != 35 { return None; }
+    if lookups.len() != 35 || order.len() != 35 || limits.len() != 35 { return None; }
+    let mut r = Report { data: writer(), swaps: writer(), timeline: writer(), marks: writer(),
+                         phases: writer(), positions: writer(), predicates: writer(),
+                         n: 0, step: 0, count: 0, offset: 0, tests: 0, changed: 0, tied: 0,
+                         last_tag: 0, last_tick: 0, last_site: 0 };
+    put(&mut r.data,b"marker\tcall\tstep\tphase\ttick\ttag\taction\tsite\tcandidate\tleft\tright\ttaken\n");
+    put(&mut r.swaps,b"call\tfirst_marker\tsecond_marker\tfirst\tsecond\tsame_tick\n");
+    for i in 0usize..35usize {
+        if i >= calls.len() || i >= groups.len() || i >= inputs.len() { return None; }
+        if i >= lookups.len() || i >= order.len() || i >= limits.len() { return None; }
+        r.n = (i+1) as u64;
+        r.step = 0;
+        r.last_tag = 0;
+        if i > 0 {
+            put(&mut r.phases,b",");
+            put(&mut r.predicates,b",");
+            put(&mut r.timeline,b",");
+        }
+        let m = outer(&owners,calls[i],&arena,groups[i],&plans,inputs[i])?;
+        caller(&mut r,m.start,&doc,lookups[i])?;
+        merge(&mut r,&m,&plans,inputs[i],&doc,order[i],limits[i])?;
+    }
+    r.n = 36;
+    r.step = 0;
+    r.last_tag = 0;
+    put(&mut r.timeline,b",[");
+    let cleanup = array_offsets(&arena,item(&arena,field(&arena,0,b"cleanup"),35))?;
+    for i in 0usize..cleanup.len() {
+        if i >= cleanup.len() { return None; }
+        if !is_value(&arena,item(&arena,cleanup[i],0),b"\"F\"") { return None; }
+        emit(&mut r,FREE,i as u64,1,0,0,0)?;
+    }
+    put(&mut r.timeline,b"]");
+    if r.count != 1523 || r.changed != 182 || r.offset != 245 || r.tests != 134 || r.tied != 162 { return None; }
+    let mut out = writer();
+    if doc.len() == 0 || doc[doc.len()-1] != 125 { return None; }
+    put(&mut out,&doc[0..doc.len()-1]);
+    put(&mut out,b",\"timeline\":[");
+    let timeline = take(&mut r.timeline)?;
+    put(&mut out,&timeline);
+    put(&mut out,b"],\"predicate\":[");
+    let tests = take(&mut r.predicates)?;
+    put(&mut out,&tests);
+    put(&mut out,b"],\"predicate_positions\":[");
+    let positions = take(&mut r.positions)?;
+    put(&mut out,&positions);
+    put(&mut out,b"],\"phases\":[");
+    let phases = take(&mut r.phases)?;
+    put(&mut out,&phases);
+    put(&mut out,b"],\"markers\":[");
+    let marks = take(&mut r.marks)?;
+    put(&mut out,&marks);
+    put(&mut out,b"]}");
+    save(b"timeline.tsv",&mut r.data)?;
+    save(b"adjacent-swaps.tsv",&mut r.swaps)?;
+    finish(out)
+}
+
+fn input(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(index,1048576)?;
+    compact(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let owners = input(1)?;
+    let arena = input(2)?;
+    let plans = input(3)?;
+    let doc = input(4)?;
+    render(&owners,&arena,&plans,&doc)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid evaluation projection\n"); 1 },
+    }
+}

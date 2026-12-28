@@ -51,9 +51,10 @@ shape against the release's 20,200 Core bytes.
 The ordinary and locked native releases verified and matched with
 Lean hidden and the evidence cache disabled. The release stayed at S0.
 It proved 29 obligations with no open goals or assumptions. Its 29
-evidence files contain 9,114 bytes. The [driver](loan_canonical.py)
+evidence files contain 9,114 bytes. The [driver](loan_recognize.py)
 checks the complete pinned archive and recomputes the receipt identities.
-It generates the exact proposition types from the inventory. The
+The [Makoto generator](loan_cases/src/receipts.mkt) derives proposition
+types and proofs from the inventory. The
 first 16 goals and definitions are identical to the earlier nested
 release. The borrower proof applies those propositions to obtain
 the service guarantee.
@@ -105,13 +106,16 @@ file was rejected with `O0804`.
 
 Set `prior` to the extracted Sail qualification, `s` to the dispatch
 qualification's `s1` directory, and `work` to a fresh scratch directory.
-Use Python 3.12 from the repository root. The offline comparison
-requires no Lean installation.
+Use Python 3.12 and Kamotsu built from this checkout. The offline
+comparison requires no Lean installation. Run
+`sh formal/lean/audit/S1/loan_cases/check.sh --rust` from the repository
+root to regenerate all three Core samples and check the 74 audit targets,
+33 required dependencies and 11 exclusions.
 
 ```sh
 x=formal/lean/audit/S1
 run_canonical_audit() {
-  python3.12 -OBS "$x/loan_canonical.py" --bundle "$prior/s1" --dispatch "$s" "$@"
+  python3.12 -OBS "$x/loan_recognize.py" --canonical --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_canonical_audit --archive "$s/canonical"
 ```
@@ -134,7 +138,7 @@ checked before use. The Rust probe builds against locked offline
 dependencies.
 
 ```sh
-python3.12 -OBS "$x/loan_canonical.py" --produce "$work/production" \
+python3.12 -OBS "$x/loan_recognize.py" --canonical --produce "$work/production" \
   --kamotsu "$tools/kamotsu" --observer "$tools/observe"
 cmp "$work/production/release.json" "$s/canonical/release.json"
 cmp "$work/production/rust.json" "$s/canonical/rust.json"
@@ -154,6 +158,7 @@ returned values, frames and final cursor agree across all legal schedules.
 `strengthen` uses the ordinary and traced evaluators at a common sufficient
 fuel to transfer the declared postcondition to the shared traced result.
 
+Use Kamotsu built from this checkout to prepare the [assumption audit](loan_cases/src/stages.mkt).
 This replay checked one additional module and 14 declarations against
 575 earlier modules with matching sources. To compare its archived report
 and recompile it from source, run the following in the same shell.
@@ -162,7 +167,7 @@ the complete frame proof's object directory via repeated `--checked DIR`.
 
 ```sh
 run_canonical_frames() {
-  python3.12 -OBS "$x/loan_canonical_frames.py" --bundle "$prior/s1" --dispatch "$s" "$@"
+  python3.12 -OBS "$x/loan_recognize.py" --frames --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_canonical_frames --archive "$s/canonical-frames"
 run_canonical_frames --work "$work/frame-check" --jobs 2

@@ -283,7 +283,7 @@ def read_length(text,rd,name):
 
 def size_trace(text,rd,key,fields,at):
     import execution_writes_values as val
-    import execution_writes_lean as gl
+    import operand_proofs as proof
     ctx = val.Context(text,rd.code,fields,{})
     name = abi.encode(key)
     consumed = rd.inputs[key]
@@ -294,8 +294,8 @@ def size_trace(text,rd,key,fields,at):
           assignments[-1][2]<shadow.line<rd.first and assignments[-1][1]<at and
           len(ctx.sail.copies[key])==1,"invalid size copy")
     check(not any("&"+name in l for l in rd.lines),"aliased integer")
-    trace = gl.trace(ctx.project(key,name,0),("integer",))
-    check(not gl.contracts(trace) and trace[0]==rd.gated,"unexpected helper in size")
+    (trace,needs), = proof.projected([(ctx.project(key,name,0),("integer",))])
+    check(not needs and trace[0]==rd.gated,"unexpected helper in size")
     return trace,dict(alias=consumed,copy=shadow.line,
                       writes=[(n,m,erased) for _,n,m,_,_,erased in assignments])
 

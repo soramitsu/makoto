@@ -1,3 +1,5 @@
+use std::bytes::append;
+
 pub fn field(data: &[u8], pos: usize) -> Option<Field> {
     if pos > data.len() {
         return None;
@@ -43,4 +45,68 @@ pub fn field(data: &[u8], pos: usize) -> Option<Field> {
         i += 1;
     }
     Some(Field { start: start, end: end, next: i, last: sep != 44 })
+}
+
+fn needs_quotes(data: &[u8]) -> bool {
+    for i in 0usize..data.len() {
+        let c = data[i];
+        if c == 34 || c == 44 || c == 10 || c == 13 { return true; }
+    }
+    false
+}
+
+fn emit(out: &mut Vec<u8>, data: &[u8], i: usize) -> bool
+    uses alloc
+    requires i < data.len()
+    ensures result ==> old(out).len() < out.len() && out.len() <= old(out).len() + 2
+{
+    if data[i] == 34 { return append(&mut out, b"\"\""); }
+    append(&mut out, &data[i..i + 1])
+}
+
+pub fn encode(value: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    if !needs_quotes(&value) {
+        let ok = append(&mut out, &value);
+        if !ok { return None; }
+        return Some(out);
+    }
+    let first = append(&mut out, b"\"");
+    if !first { return None; }
+    for i in 0usize..value.len()
+        invariant i + 1 <= out.len() && out.len() <= 2 * i + 1
+    {
+        let ok = emit(&mut out, &value, i);
+        if !ok { return None; }
+    }
+    let last = append(&mut out, b"\"");
+    if !last { return None; }
+    Some(out)
+}
+
+fn advance(data: &[u8], i: usize, stop: usize) -> usize
+    requires i < stop && stop <= data.len()
+    ensures result == 0 || (result > i && result <= stop)
+{
+    if data[i] != 34 { return i + 1; }
+    if i + 1 >= stop || data[i + 1] != 34 { return 0; }
+    i + 2
+}
+
+pub fn value(data: &[u8], cell: Field) -> Option<Vec<u8>> {
+    if cell.start > cell.end || cell.end > data.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut i = cell.start;
+    while i < cell.end
+        invariant cell.start <= i && i <= cell.end
+        invariant out.len() <= i - cell.start
+        decreases cell.end - i
+    {
+        let next = advance(&data, i, cell.end);
+        if next == 0 { return None; }
+        let ok = append(&mut out, &data[i..i + 1]);
+        if !ok { return None; }
+        i = next;
+    }
+    Some(out)
 }

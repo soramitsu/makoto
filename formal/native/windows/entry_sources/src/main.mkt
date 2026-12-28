@@ -1,0 +1,352 @@
+// Render the PE entry observations, byte coverage and reader declarations
+// used in both production and archive comparison. Lean loads all image bytes.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::balanced_apply;
+use std::source_text::replace_unique;
+use std::template::render;
+
+fn text(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d, field(&d, 0, &key))
+}
+
+fn value(d: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&d, field(&d, 0, &key))
+}
+
+fn bytes(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let word = text(&d, &key)?;
+    decode(&word)
+}
+
+fn quoted(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let escaped = encode(&data)?;
+    put(&mut out, &escaped);
+    Some(())
+}
+
+fn scenario(out: &mut Writer, title: &[u8], config: &[u8], output: &[u8], status: u64,
+            error: &[u8], live: &[u8]) -> Option<()> uses alloc {
+    put(&mut out, b"[");
+    quoted(&mut out, &title)?;
+    put(&mut out, b",");
+    quoted(&mut out, &config)?;
+    put(&mut out, b",\"⟨");
+    decimal_bytes(&mut out, &output, true);
+    put(&mut out, b", ");
+    number(&mut out, status);
+    put(&mut out, b", ");
+    decimal_bytes(&mut out, &error, true);
+    put(&mut out, b", ");
+    decimal_bytes(&mut out, &live, true);
+    put(&mut out, b"⟩\"]");
+    Some(())
+}
+
+fn pairs(out: &mut Writer, d: &[u8], samples: bool) -> Option<()> uses alloc {
+    let inputs = array_offsets(&d, field(&d, 0, b"pairs"))?;
+    if inputs.len() == 0 { return None; }
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() { return None; }
+        let value = string(&d, inputs[i])?;
+        let data = decode(&value)?;
+        let first = if data.len() > 0 { data[0] as u64 } else { 23u64 };
+        let second = if data.len() > 1 { data[1] as u64 } else { 7u64 };
+        let status = (256 + first - second) % 256;
+        let mut cfg = writer();
+        put(&mut cfg, b"input := [");
+        for j in 0usize..data.len() {
+            if j != 0 { put(&mut cfg, b", "); }
+            put(&mut cfg, b".byte ");
+            number(&mut cfg, data[j] as u64);
+        }
+        if data.len() == 0 { put(&mut cfg, b".eof"); }
+        if data.len() < 2 { put(&mut cfg, b", .eof"); }
+        put(&mut cfg, b"]");
+        let config = finish(cfg)?;
+        if i != 0 { put(&mut out, b","); }
+        if samples {
+            put(&mut out, b"[");
+            quoted(&mut out, &value)?;
+            put(&mut out, b",");
+            number(&mut out, status);
+            put(&mut out, b",");
+            quoted(&mut out, &config)?;
+            put(&mut out, b"]");
+        } else {
+            let mut head = writer();
+            if data.len() == 0 { put(&mut head, b"entry"); }
+            else {
+                put(&mut head, b"pair_");
+                hex_bytes(&mut head, &data, false);
+            }
+            let title = finish(head)?;
+            scenario(&mut out, &title, &config, b"", status, b"", b"")?;
+        }
+    }
+    Some(())
+}
+
+fn mask(out: &mut Writer, data: &[u8], status: u64) -> Option<()> uses alloc {
+    let line = find(&data, b"\n", 0);
+    if line >= data.len() || line + 1 >= data.len() || data.len() == 0 { return None; }
+    put(&mut out, b",");
+    scenario(&mut out, b"short_writes", b"writeLimit := 1", &data, status, b"", b"")?;
+    put(&mut out, b",");
+    scenario(&mut out, b"no_progress", b"writeLimit := 0", b"", status, b"", b"")?;
+    put(&mut out, b",");
+    scenario(&mut out, b"write_error_0", b"failAfter := some 0", b"", status, b"", b"")?;
+    put(&mut out, b",");
+    scenario(&mut out, b"write_error_1", b"failAfter := some 1", &data[0..1], status, b"", b"")?;
+    put(&mut out, b",");
+    scenario(&mut out, b"varying_writes", b"writes := [.limit 2, .limit 1, .limit 1]", &data, status, b"", b"")?;
+    // The failed first line leaves a prefix. The second line still succeeds.
+    let mut written = writer();
+    put(&mut written, &data[0..1]);
+    put(&mut written, &data[line+1..data.len()]);
+    let actual = finish(written)?;
+    put(&mut out, b",");
+    scenario(&mut out, b"transient_error", b"writes := [.limit 1, .failure]", &actual, status, b"", b"")
+}
+
+fn cases(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let name = text(&d, b"name")?;
+    let data = bytes(&d, b"output")?;
+    let status = value(&d, b"status")?;
+    let read = bytes(&d, b"read")?;
+    let alloc_error = bytes(&d, b"alloc")?;
+    if equal(&name, b"pair") {
+        pairs(&mut out, &d, false)?;
+        put(&mut out, b",");
+        scenario(&mut out, b"second_read_error", b"input := [.byte 12, .error 5]", b"", 1, &read, b"")?;
+        put(&mut out, b",");
+        scenario(&mut out, b"second_pipe_eof", b"input := [.byte 0, .error 109]", b"", 249, b"", b"")?;
+        put(&mut out, b",");
+        let live = [4u8];
+        scenario(&mut out, b"second_allocation_error", b"input := [.eof, .eof], failAllocationAt := some 1",
+                 b"", 1, &alloc_error, &live)?;
+    } else if equal(&name, b"octet") {
+        scenario(&mut out, b"entry", b"input := [.eof]", &data, status, b"", b"")?;
+        put(&mut out, b",");
+        scenario(&mut out, b"eof_38", b"input := [.error 38]", &data, status, b"", b"")?;
+        put(&mut out, b",");
+        scenario(&mut out, b"eof_109", b"input := [.error 109]", &data, status, b"", b"")?;
+        put(&mut out, b",");
+        scenario(&mut out, b"read_error", b"input := [.error 5]", b"", 1, &read, b"")?;
+    } else {
+        scenario(&mut out, b"entry", b"", &data, status, b"", b"")?;
+        if equal(&name, b"workspace") {
+            put(&mut out, b",");
+            scenario(&mut out, b"allocation_error", b"allocationFails := true", b"", 1, &alloc_error, b"")?;
+        } else if equal(&name, b"mask") {
+            mask(&mut out, &data, status)?;
+        }
+    }
+    Some(())
+}
+
+fn program(out: &mut Writer, d: &[u8], prefix: &[u8], name: &[u8], image: &[u8]) -> Option<()> uses alloc {
+    let arch = field(&d, 0, b"arch");
+    put(&mut out, b"def ");
+    put(&mut out, &prefix);
+    put(&mut out, &name);
+    put(&mut out, b" := loadPE ");
+    if is_value(&d, arch, b"\"aarch64\"") { put(&mut out, b"true "); }
+    else if is_value(&d, arch, b"\"x86_64\"") { put(&mut out, b"false "); }
+    else { return None; }
+    number(&mut out, image.len() as u64);
+    put(&mut out, b" 0x");
+    hex_bytes(&mut out, &image, true);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn entry_theorems(out: &mut Writer, d: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let name = text(&d, b"name")?;
+    let image = bytes(&d, b"image")?;
+    let scenarios = array_offsets(&d, field(&d, 0, b"scenarios"))?;
+    if scenarios.len() == 0 { return None; }
+    program(&mut out, &d, b"", b"program", &image)?;
+    for i in 0usize..scenarios.len() {
+        if i >= scenarios.len() { return None; }
+        let row = scenarios[i];
+        if count(&d, row)? != 3 { return None; }
+        let title = string(&d, item(&d, row, 0))?;
+        let config = string(&d, item(&d, row, 1))?;
+        let goal = string(&d, item(&d, row, 2))?;
+        put(&mut out, b"\n#eval steps program { ");
+        put(&mut out, &config);
+        put(&mut out, b" }\ntheorem ");
+        put(&mut out, &title);
+        put(&mut out, b" : Checks program { ");
+        put(&mut out, &config);
+        put(&mut out, b" } ");
+        put(&mut out, &goal);
+        put(&mut out, b" := by\n  apply checks_of_observe\n  decide +kernel\n#print axioms ");
+        put(&mut out, &title);
+        put(&mut out, b"\n");
+    }
+    if equal(&name, b"pair") { put(&mut out, &template); }
+    Some(())
+}
+
+fn outputs(out: &mut Writer, d: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let cases = array_offsets(&d, field(&d, 0, b"outputs"))?;
+    put(&mut out, &template);
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        if count(&d, row)? != 3 { return None; }
+        let name = string(&d, item(&d, row, 0))?;
+        let raw = string(&d, item(&d, row, 1))?;
+        let image = decode(&raw)?;
+        let data = string(&d, item(&d, row, 2))?;
+        let output = decode(&data)?;
+        if output.len() > 0 {
+            program(&mut out, &d, b"image_", &name, &image)?;
+            put(&mut out, b"#guard outputCases image_");
+            put(&mut out, &name);
+            put(&mut out, b" ");
+            decimal_bytes(&mut out, &output, true);
+            put(&mut out, b"\n");
+        }
+    }
+    Some(())
+}
+
+fn block(out: &mut Writer, d: &[u8], prelude: &[u8]) -> Option<()> uses alloc {
+    let start = value(&d, b"start")?;
+    let size = value(&d, b"size")?;
+    if start > 255 || size == 0 || size > 256-start { return None; }
+    put(&mut out, b"import Octet\n");
+    put(&mut out, &prelude);
+    put(&mut out, b"\ntheorem bytes_");
+    number(&mut out, start);
+    put(&mut out, b" : Covers program ");
+    number(&mut out, start);
+    put(&mut out, b" ");
+    number(&mut out, size);
+    put(&mut out, b" := by\n  apply covers_block\n  decide +kernel\n#print axioms bytes_");
+    number(&mut out, start);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn push(values: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values, 1);
+    if !room { return None; }
+    vec_push(&mut values, item);
+    Some(())
+}
+
+fn stream(out: &mut Writer, d: &[u8], prelude: &[u8], template: &[u8]) -> Option<()> uses alloc {
+    let size = value(&d, b"size")?;
+    if size == 0 || size > 256 || 256u64 % size != 0 { return None; }
+    let mut leaves: Vec<Vec<u8>> = vec_new();
+    for i in 0u64..256 {
+        if i % size == 0 {
+            put(&mut out, b"import Bytes");
+            number(&mut out, i);
+            put(&mut out, b"\n");
+            let mut name = writer();
+            put(&mut name, b"bytes_");
+            number(&mut name, i);
+            let leaf = finish(name)?;
+            push(&mut leaves, leaf)?;
+        }
+    }
+    let cover = balanced_apply(&leaves, b"Windows.join")?;
+    let theorem = replace_unique(&template, b"@0@", &cover)?;
+    put(&mut out, &prelude);
+    put(&mut out, &theorem);
+    Some(())
+}
+
+// The computed splits only select proof modules. The Lean translation
+// theorem checks the coverage, budget, decoder and every leaf.
+fn reader(d: &[u8], prelude: Vec<u8>, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    push(&mut fields, prelude)?;
+    let image = bytes(&d, b"image")?;
+    let mut p = writer();
+    program(&mut p, &d, b"", b"program", &image)?;
+    let definition = finish(p)?;
+    push(&mut fields, definition)?;
+    let mut n = writer();
+    number(&mut n, value(&d, b"bound")?);
+    let bound = finish(n)?;
+    push(&mut fields, bound)?;
+    let term = text(&d, b"term")?;
+    push(&mut fields, term)?;
+    let raw = bytes(&d, b"core")?;
+    let mut c = writer();
+    put(&mut c, b"(");
+    number(&mut c, raw.len() as u64);
+    put(&mut c, b", 0x");
+    hex_bytes(&mut c, &raw, true);
+    put(&mut c, b")");
+    let core = finish(c)?;
+    push(&mut fields, core)?;
+    let tree = text(&d, b"tree")?;
+    push(&mut fields, tree)?;
+    render(&template, &fields)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let request = read_argument(1, 67108864)?;
+    let d = compact(&request)?;
+    let mode = text(&d, b"mode")?;
+    let mut out = writer();
+    if equal(&mode, b"cases") || equal(&mode, b"samples") {
+        put(&mut out, b"[");
+        if equal(&mode, b"samples") { pairs(&mut out, &d, true)?; }
+        else { cases(&mut out, &d)?; }
+        put(&mut out, b"]");
+    } else if equal(&mode, b"program") {
+        let image = bytes(&d, b"image")?;
+        let name = text(&d, b"name")?;
+        program(&mut out, &d, b"", &name, &image)?;
+    } else {
+        let prelude = text(&d, b"prelude")?;
+        if equal(&mode, b"block") { block(&mut out, &d, &prelude)?; }
+        else {
+            let template = read_argument(2, 65536)?;
+            if template.len() == 0 { return None; }
+            if equal(&mode, b"reader") { return reader(&d, prelude, &template); }
+            if equal(&mode, b"stream") { stream(&mut out, &d, &prelude, &template)?; }
+            else {
+                put(&mut out, b"import PE\nimport Entries\n");
+                put(&mut out, &prelude);
+                if equal(&mode, b"proof") { entry_theorems(&mut out, &d, &template)?; }
+                else if equal(&mode, b"outputs") { outputs(&mut out, &d, &template)?; }
+                else { return None; }
+            }
+        }
+    }
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid entry proof inputs\n"); 1 },
+    }
+}

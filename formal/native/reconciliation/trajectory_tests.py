@@ -77,39 +77,24 @@ class Inputs(unittest.TestCase):
             t.verify({}, handlers=True)
 
     def test_changed_inputs(self):
-        data = t.trajectory_data
-        with self.assertRaisesRegex(ValueError, "wrong boot"):
-            data.Proposals(b"", b"")
-        with self.assertRaisesRegex(ValueError, "wrong step"):
-            self.bad_stream()
+        with patch.object(t, "run_checker", side_effect=AssertionError("unauthenticated input")):
+            with self.assertRaisesRegex(ValueError, "wrong boot"):
+                t.assemble({}, b"", b"", [])
+            raw = bytes(50542768)
+            with self.assertRaisesRegex(ValueError, "wrong boot"):
+                t.assemble({}, raw, b"", [])
+            with patch.object(t, "BOOT", t.digest(raw)), self.assertRaisesRegex(ValueError, "wrong step"):
+                t.assemble({}, raw, b"", [])
         with self.assertRaisesRegex(ValueError, "missing trajectory module"):
             t.closure({t.ROOT: "import Unchecked\n"})
         with self.assertRaisesRegex(ValueError, "changed proof"):
             t.verify({t.ROOT: "no axioms"})
 
-    def bad_stream(self):
-        data = t.trajectory_data
-        raw = b"\x00"*50542768
-        with patch.object(data, "BOOT", t.digest(raw)):
-            data.Proposals(raw, b"")
-
-    def test_window_is_little_endian(self):
-        class Slice:
-            def __init__(self):
-                self.ranges = []
-
-            def __getitem__(self, region):
-                self.ranges.append((region.start, region.stop))
-                return bytes(range(region.stop-region.start))
-
-        data = t.trajectory_data
-        image = Slice()
-        result = data.window(image, 999998, 2)
-        self.assertEqual(image.ranges[0], (data.FIRST+999998, data.FIRST+1000000))
-        self.assertEqual(image.ranges[1], (data.FIRST+8999984, data.FIRST+9000000))
-        self.assertEqual(image.ranges[-1], (data.FIRST+49999998, data.FIRST+50000000))
-        self.assertEqual(result.count("0xf0e0d0c0b0a09080706050403020100"), 6)
-        self.assertTrue(result.endswith(",0x100⟩"))
+    def test_incomplete_module(self):
+        for mode in ("blocks", "pages", "joins"):
+            with self.subTest(mode=mode), patch.object(t, "run_checker", return_value=b"M\nimport Std\n"):
+                with self.assertRaisesRegex(ValueError, "incomplete trajectory module"):
+                    list(t.proposals(mode, b""))
 
     @unittest.skipUnless(LEAN, "requires LEAN_BIN")
     def test_kernel_rejects_changed_specialization(self):
@@ -130,7 +115,7 @@ class Inputs(unittest.TestCase):
         files = t.checked(raw)
         self.assertEqual(t.closure(files), files)
         self.assertEqual(len(t.with_handlers(files)), 766)
-        self.assertEqual(t.kernel.canonical(files), raw)
+        self.assertEqual(t.canonical(files), raw)
         for path in t.LOCAL.glob("Trajectory*.lean"):
             self.assertEqual(files[path.stem], path.read_text(), path.name)
         self.assertEqual(sum(name.startswith("Call") and "Page" in name for name in files), 489)

@@ -1,0 +1,293 @@
+// Conformance of the three clock functions and mk_rt_yield in services.obj.
+// Inputs are a compiler-produced object and complete sections independently
+// extracted from the local Lean models. Never search for instruction bytes.
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::little_endian::load16;
+use std::little_endian::load32;
+
+const STEADY: u8 = 1;
+const UNIX_MS: u8 = 2;
+const UNIX_SECONDS: u8 = 3;
+const TICK_COUNT: u8 = 4;
+const FILE_TIME: u8 = 5;
+const YIELD: u8 = 6;
+const WORKERS: u8 = 7;
+const MERGED: u8 = 8;
+const RELEASE: u8 = 9;
+const SLEEP: u8 = 10;
+const WAIT: u8 = 11;
+const EXIT: u8 = 12;
+
+struct Table {
+    count: usize,
+    start: usize,
+    symbols: usize,
+    strings: usize,
+    stop: usize,
+}
+
+fn table(d: &[u8], arm: bool) -> Option<Table> {
+    let machine = if arm { 0xaa64u16 } else { 0x8664u16 };
+    if d.len() < 20 || load16(&d, 0) != machine || load16(&d, 16) != 0 { return None; }
+    let count = load16(&d, 2) as usize;
+    let start = load32(&d, 8) as usize;
+    let symbols = load32(&d, 12) as usize;
+    if start < 20 + 40 * count { return None; }
+    let strings = start + 18 * symbols;
+    if strings + 4 > d.len() { return None; }
+    let stop = strings + load32(&d, strings) as usize;
+    if stop > d.len() { return None; }
+    Some(Table { count: count, start: start, symbols: symbols, strings: strings, stop: stop })
+}
+
+fn label(d: &[u8], pos: usize, t: &Table) -> Option<u8> {
+    if pos > d.len() || d.len() - pos < 8 { return None; }
+    let mut a = pos;
+    let mut b = pos + 8;
+    if load32(&d, pos) == 0 {
+        let offset = load32(&d, pos + 4) as usize;
+        if offset < 4 || t.strings > t.stop || t.stop > d.len() || offset >= t.stop - t.strings { return None; }
+        a = t.strings + offset;
+        b = find(&d[0..t.stop], b"\0", a);
+        if b <= a || b >= t.stop { return None; }
+    } else {
+        while b > a && b <= d.len() decreases b {
+            if d[b-1] != 0 { break; }
+            b = b - 1;
+        }
+    }
+    if a > b || b > d.len() { return None; }
+    for i in a..b {
+        if i >= d.len() || d[i] > 127 { return None; }
+    }
+    if equal(&d[a..b], b"mk_os_steady_ms") { return Some(STEADY); }
+    if equal(&d[a..b], b"mk_os_unix_ms") { return Some(UNIX_MS); }
+    if equal(&d[a..b], b"mk_os_unix_seconds") { return Some(UNIX_SECONDS); }
+    if equal(&d[a..b], b"__imp_GetTickCount64") { return Some(TICK_COUNT); }
+    if equal(&d[a..b], b"__imp_GetSystemTimeAsFileTime") { return Some(FILE_TIME); }
+    if equal(&d[a..b], b"mk_rt_yield") { return Some(YIELD); }
+    if equal(&d[a..b], b"workers") { return Some(WORKERS); }
+    if equal(&d[a..b], b"_MergedGlobals") { return Some(MERGED); }
+    if equal(&d[a..b], b"__imp_ReleaseSemaphore") { return Some(RELEASE); }
+    if equal(&d[a..b], b"__imp_Sleep") { return Some(SLEEP); }
+    if equal(&d[a..b], b"__imp_WaitForSingleObject") { return Some(WAIT); }
+    if equal(&d[a..b], b"exit") { return Some(EXIT); }
+    Some(0)
+}
+
+// Preserve COFF indices, including the slots occupied by auxiliary
+// records. Such a slot must never satisfy a relocation.
+fn names(d: &[u8], t: &Table) -> Option<Vec<u8>> uses alloc {
+    if t.start > d.len() || t.symbols > (d.len()-t.start)/18 { return None; }
+    let mut tags: Vec<u8> = vec_new();
+    let mut skip = 0usize;
+    for i in 0usize..t.symbols {
+        let mut tag = 0u8;
+        if skip > 0 { skip = skip - 1; }
+        else {
+            if i > 4294967295 || t.start > 4294967295 { return None; }
+            let pos = t.start + i * 18;
+            if pos + 17 >= d.len() { return None; }
+            tag = label(&d, pos, &t)?;
+            skip = d[pos + 17] as usize;
+        }
+        let room = vec_try_reserve(&mut tags, 1);
+        if !room { return None; }
+        vec_push(&mut tags, tag);
+    }
+    if skip != 0 { return None; }
+    Some(tags)
+}
+
+fn unique(tags: &[u8], wanted: u8) -> Option<usize> {
+    let mut found = tags.len();
+    for i in 0usize..tags.len() {
+        if tags[i] == wanted {
+            if found < tags.len() { return None; }
+            found = i;
+        }
+    }
+    if found == tags.len() { return None; }
+    Some(found)
+}
+
+fn symbol(d: &[u8], t: &Table, index: usize, value: u32, kind: u16, storage: u8) -> Option<usize> {
+    if index >= t.symbols || index > 4294967295 || t.start > 4294967295 { return None; }
+    let p = t.start + index * 18;
+    if p + 17 >= d.len() || load32(&d, p+8) != value || load16(&d, p+14) != kind
+        || d[p+16] != storage || d[p+17] != 0 { return None; }
+    Some(load16(&d, p+12) as usize)
+}
+
+struct Section {
+    index: usize,
+    size: usize,
+    start: usize,
+    rel: usize,
+    refs: usize,
+}
+
+fn section(d: &[u8], t: &Table, index: usize, name: &[u8], flags: u32) -> Option<Section> {
+    // The COFF section number is signed. Only positive numbers name definitions.
+    if index < 1 || index > t.count || index > 32767 { return None; }
+    let p = 20 + 40 * (index-1);
+    if p + 40 > d.len() || !equal(&d[p..p+8], &name) || load32(&d, p+36) != flags { return None; }
+    let size = load32(&d, p+16) as usize;
+    let start = load32(&d, p+20) as usize;
+    let rel = load32(&d, p+24) as usize;
+    let refs = load16(&d, p+32) as usize;
+    Some(Section { index: index, size: size, start: start, rel: rel, refs: refs })
+}
+
+fn function(d: &[u8], t: &Table, tags: &[u8], name: u8, arm: bool, bytes: &[u8]) -> Option<Section> {
+    let index = unique(&tags, name)?;
+    let id = symbol(&d, &t, index, 0, 32, 2)?;
+    let flags = if arm { 0x60301020u32 } else { 0x60501020u32 };
+    let s = section(&d, &t, id, b".text\0\0\0", flags)?;
+    let p = s.start;
+    if p > d.len() || s.size > d.len()-p || !equal(&d[p..p+s.size], &bytes) { return None; }
+    if s.rel > d.len() || s.refs > (d.len()-s.rel)/10 { return None; }
+    Some(s)
+}
+
+fn relocation(d: &[u8], t: &Table, tags: &[u8], s: &Section, i: usize, offset: u32,
+              kind: u16, target: u8, scheduler: bool) -> Option<()> {
+    if i >= s.refs || i > 65535 || s.rel > 4294967295 { return None; }
+    let p = s.rel + i * 10;
+    if p + 10 > d.len() || load32(&d, p) != offset || load16(&d, p+8) != kind { return None; }
+    let index = load32(&d, p+4) as usize;
+    if index >= tags.len() || tags[index] != target { return None; }
+    if scheduler {
+        let expected = unique(&tags, target)?;
+        if expected != index { return None; }
+    }
+    if target != WORKERS && target != MERGED {
+        let id = symbol(&d, &t, index, 0, 0, 2)?;
+        if id != 0 { return None; }
+    }
+    Some(())
+}
+
+fn clock(d: &[u8], t: &Table, tags: &[u8], name: u8, arm: bool, bytes: &[u8]) -> Option<()> {
+    let s = function(&d, &t, &tags, name, arm, &bytes)?;
+    let target = if name == STEADY { TICK_COUNT } else { FILE_TIME };
+    if arm {
+        if s.refs != 2 { return None; }
+        let offset = if name == STEADY { 8u32 } else { 12u32 };
+        relocation(&d, &t, &tags, &s, 0, 4, 4, target, false)?;
+        relocation(&d, &t, &tags, &s, 1, offset, 7, target, false)
+    } else {
+        if s.refs != 1 { return None; }
+        let offset = if name == STEADY { 6u32 } else { 11u32 };
+        relocation(&d, &t, &tags, &s, 0, offset, 4, target, false)
+    }
+}
+
+fn scheduler(d: &[u8], arm: bool, bytes: &[u8]) -> Option<Section> uses alloc {
+    let t = table(&d, arm)?;
+    let tags = names(&d, &t)?;
+    let workers = unique(&tags, WORKERS)?;
+    let base = if arm { 72u32 } else { 0u32 };
+    let id = symbol(&d, &t, workers, base, 0, 3)?;
+    let flags = if arm { 0xc0501080u32 } else { 0xc0401080u32 };
+    let storage = section(&d, &t, id, b".bss\0\0\0\0", flags)?;
+    let minimum = if arm { 80usize } else { 8usize };
+    if storage.size < minimum || storage.start != 0 || storage.refs != 0 { return None; }
+    let s = function(&d, &t, &tags, YIELD, arm, &bytes)?;
+    if arm {
+        let merged = unique(&tags, MERGED)?;
+        let merged_id = symbol(&d, &t, merged, 0, 0, 3)?;
+        if storage.index != merged_id || s.refs != 10 { return None; }
+        let positions = [4u32,8,16,28,40,48,56,64,72,96];
+        let kinds = [4u16,7,4,7,4,7,7,4,7,3];
+        let targets = [MERGED, MERGED, RELEASE, RELEASE, SLEEP, SLEEP, MERGED, WAIT, WAIT, EXIT];
+        for i in 0usize..10 {
+            relocation(&d, &t, &tags, &s, i, positions[i], kinds[i], targets[i], true)?;
+        }
+    } else {
+        if s.refs != 6 { return None; }
+        let positions = [7u32,26,38,45,61,80];
+        let targets = [WORKERS, RELEASE, SLEEP, WORKERS, WAIT, EXIT];
+        for i in 0usize..6 {
+            relocation(&d, &t, &tags, &s, i, positions[i], 4, targets[i], true)?;
+        }
+    }
+    Some(s)
+}
+
+// Run every control against the same checker as the unedited object.
+fn edit(d: &mut [u8], arm: bool, bytes: &[u8], offset: usize) -> bool uses alloc {
+    if offset >= d.len() { return false; }
+    d[offset] = d[offset] ^ 1;
+    let rejected = match scheduler(&d, arm, &bytes) { Some(_) => false, None => true, };
+    d[offset] = d[offset] ^ 1;
+    rejected
+}
+
+fn controls(d: &[u8], arm: bool, bytes: &[u8], section: &Section) -> Option<usize> uses alloc {
+    let mut changed: Vec<u8> = vec_new();
+    let copied = append(&mut changed, &d);
+    if !copied { return None; }
+    let start = section.start;
+    let rel = section.rel;
+    if start > d.len() || section.size > d.len()-start || rel > 4294967295 || section.refs > 65535
+        || section.size > 4294967295 { return None; }
+    for offset in start..start+section.size {
+        let ok = edit(&mut changed, arm, &bytes, offset);
+        if !ok { return None; }
+    }
+    for i in 0usize..section.refs {
+        if i > 65535 { return None; }
+        for j in 0usize..3 {
+            let ok = edit(&mut changed, arm, &bytes, rel + 10*i + 4*j);
+            if !ok { return None; }
+        }
+    }
+    Some(section.size + 3 * section.refs)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mode = read_argument(1, 16)?;
+    let mut extra = [0u8; 1];
+    let limit = if equal(&mode, b"clocks") { 7usize } else { 5usize };
+    let last = os_arg(limit, &mut extra);
+    if last != -2 { return None; }
+    let arch = read_argument(2, 16)?;
+    let arm = equal(&arch, b"aarch64");
+    if !arm && !equal(&arch, b"x86_64") { return None; }
+    let d = read_argument(3, 67108864)?;
+    let first = read_argument(4, 65536)?;
+    let mut out = writer();
+    if equal(&mode, b"clocks") {
+        let second = read_argument(5, 65536)?;
+        let third = read_argument(6, 65536)?;
+        let t = table(&d, arm)?;
+        let tags = names(&d, &t)?;
+        clock(&d, &t, &tags, STEADY, arm, &first)?;
+        clock(&d, &t, &tags, UNIX_MS, arm, &second)?;
+        clock(&d, &t, &tags, UNIX_SECONDS, arm, &third)?;
+        number(&mut out, 3);
+    } else {
+        let checked = scheduler(&d, arm, &first)?;
+        if equal(&mode, b"machine") {
+            let count = controls(&d, arm, &first, &checked)?;
+            number(&mut out, count as u64);
+        } else if equal(&mode, b"scheduler") {
+            number(&mut out, checked.size as u64);
+        } else { return None; }
+    }
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"COFF object does not match the checked services sections and relocations\n"); 1 },
+    }
+}

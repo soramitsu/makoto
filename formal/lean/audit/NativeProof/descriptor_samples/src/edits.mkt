@@ -1,0 +1,183 @@
+use verify::verify;
+use std::source_text::replace_span;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn at(d: &[u8], samples: &[usize], site: u64) -> Option<usize> {
+    let mut pos = d.len();
+    for i in 0usize..samples.len() {
+        if i >= samples.len() { return None; }
+        let p = samples[i];
+        if unsigned(&d,item(&d,p,0))? == site {
+            if pos != d.len() { return None; }
+            pos = p;
+        }
+    }
+    if pos >= d.len() { return None; }
+    Some(pos)
+}
+
+fn copy(w: &mut Writer, d: &[u8], samples: &[usize], site: u64, col: usize) -> Option<()> uses alloc {
+    let p = at(&d,&samples,site)?;
+    put_json(&mut w,&d,item(&d,p,col))?;
+    Some(())
+}
+
+fn reversed(w: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let pair = array_offsets(&d,pos)?;
+    if pair.len() != 2 { return None; }
+    put(&mut w,b"[");
+    put_json(&mut w,&d,pair[1])?;
+    put(&mut w,b",");
+    put_json(&mut w,&d,pair[0])?;
+    put(&mut w,b"]");
+    Some(())
+}
+
+// The first 24 cases change the saved log. Cases 25 to 31 repair
+// actual C variants, borrowing only values from the same execution.
+fn replacement(w: &mut Writer, d: &[u8], samples: &[usize], k: usize, original: usize)
+    -> Option<()> uses alloc
+{
+    if k == 3 { reversed(&mut w,&d,original)?; }
+    else if k == 4 { copy(&mut w,&d,&samples,3,3)?; }
+    else if k == 5 { put(&mut w,b"8"); }
+    else if k == 6 { copy(&mut w,&d,&samples,6,3)?; }
+    else if k == 7 { put(&mut w,b"2"); }
+    else if k == 8 { put(&mut w,b"5"); }
+    else if k == 9 { copy(&mut w,&d,&samples,13,3)?; }
+    else if k == 10 || k == 13 { put(&mut w,b"4"); }
+    else if k == 11 { copy(&mut w,&d,&samples,22,3)?; }
+    else if k == 12 { copy(&mut w,&d,&samples,11,4)?; }
+    else if k == 14 || k == 23 { copy(&mut w,&d,&samples,29,3)?; }
+    else if k == 15 {
+        let p = at(&d,&samples,30)?;
+        let addr = unsigned(&d,item(&d,p,3))?;
+        if addr > u64::MAX-24 { return None; }
+        number(&mut w,addr+24);
+    }
+    else if k == 16 { copy(&mut w,&d,&samples,32,3)?; }
+    else if k == 17 { copy(&mut w,&d,&samples,34,3)?; }
+    else if k == 18 { copy(&mut w,&d,&samples,30,4)?; }
+    else if k == 19 {
+        if samples.len() == 0 { return None; }
+        let tick = unsigned(&d,item(&d,samples[samples.len()-1],1))?;
+        if tick == u64::MAX { return None; }
+        number(&mut w,tick+1);
+    }
+    else if k == 20 { put(&mut w,b"38"); }
+    else if k == 21 { put_json(&mut w,&d,item(&d,field(&d,0,b"tables"),25))?; }
+    else if k == 22 { put_json(&mut w,&d,item(&d,item(&d,field(&d,0,b"searches"),25),1))?; }
+    else if k == 24 { copy(&mut w,&d,&samples,2,3)?; }
+    else if k == 25 { copy(&mut w,&d,&samples,6,4)?; }
+    else if k == 26 { copy(&mut w,&d,&samples,14,4)?; }
+    else if k == 27 { copy(&mut w,&d,&samples,27,4)?; }
+    else if k == 28 {
+        put(&mut w,b"[");
+        put_json(&mut w,&d,item(&d,original,0))?;
+        put(&mut w,b",0]");
+    }
+    else if k == 29 { copy(&mut w,&d,&samples,33,4)?; }
+    else if k == 30 { copy(&mut w,&d,&samples,24,3)?; }
+    else if k == 31 { copy(&mut w,&d,&samples,1,3)?; }
+    else { return None; }
+    Some(())
+}
+
+fn target(k: usize, i: usize, len: usize, site: u64) -> bool {
+    if k == 5 { return site == 7 || site == 8; }
+    if k == 30 { return len > 0 && i == len-1; }
+    if k == 31 { return len >= 3 && (i == len-3 || i == len-2); }
+    let target_sites = [0u64,0,0,6,4,0,39,8,8,11,12,21,22,26,26,31,33,37,34,38,24,24,24,34,3,5,13,28,34,35];
+    k < 30 && target_sites[k] == site
+}
+
+fn alter(d: &[u8], group: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    let samples = array_offsets(&d,group)?;
+    if samples.len() < 3 || samples.len() > 64 || k == 0 || k > 31 { return None; }
+    let columns = [0usize,0,0,4,3,3,3,1,2,3,2,3,4,2,3,3,3,3,4,1,0,3,3,3,3,4,4,4,4,4,3,3];
+    let mut changes = 0usize;
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..samples.len() {
+        if i >= samples.len() || samples.len() == 0 || changes >= 3 { return None; }
+        if k == 1 && i == samples.len()-1 { changes += 1; continue; }
+        if i > 0 { put(&mut w,b","); }
+        let p = samples[i];
+        if k == 2 && i == 5 {
+            put_json(&mut w,&d,p)?;
+            put(&mut w,b",");
+            changes += 1;
+        }
+        let site = unsigned(&d,item(&d,p,0))?;
+        if k <= 2 || !target(k,i,samples.len(),site) { put_json(&mut w,&d,p)?; continue; }
+        let col = columns[k];
+        let pos = item(&d,p,col);
+        let start = end(&d,pos);
+        let stop = end(&d,p);
+        if pos <= p || start <= pos || start >= stop || stop > d.len() { return None; }
+        put(&mut w,&d[p..pos]);
+        replacement(&mut w,&d,&samples,k,pos)?;
+        put(&mut w,&d[start..stop]);
+        changes += 1;
+    }
+    let needed = if k == 5 || k == 31 { 2usize } else { 1usize };
+    if changes != needed { return None; }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn pair(w: &mut Writer, d: &[u8], plans: &[u8], k: usize) -> Option<()> uses alloc {
+    let rows = [0usize,2,3,5,5,5,7,10,10,16,16,16,16,22,23,23,23,23,23,23,24,26,26,28,32,5,16,23,26,28,16,23];
+    if k == 0 || k > 31 { return None; }
+    let n = rows[k];
+    if n == 0 || n > 35 { return None; }
+    let group = item(&d,field(&d,0,b"locals"),n-1);
+    let changed = alter(&d,group,k)?;
+    let candidate = replace_span(&d,group,end(&d,group),&changed)?;
+    let failed = verify(&candidate,&plans)?;
+    put(&mut w,b"[");
+    number(&mut w,n as u64);
+    put(&mut w,b",");
+    if k <= 24 {
+        if failed != n { return None; }
+        put_json(&mut w,&d,group)?;
+        put(&mut w,b",");
+        put(&mut w,&changed);
+    } else {
+        if failed != 0 || verify(&d,&plans)? != n { return None; }
+        put(&mut w,&changed);
+        put(&mut w,b",");
+        put_json(&mut w,&d,group)?;
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+pub fn edits(d: &[u8], plans: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || verify(&d,&plans)? != 0 { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    for k in 1usize..25usize {
+        if k > 1 { put(&mut w,b","); }
+        pair(&mut w,&d,&plans,k)?;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+pub fn repair(d: &[u8], plans: &[u8], variant: usize) -> Option<Vec<u8>> {
+    if variant == 0 || variant > 7 { return None; }
+    let mut w = writer();
+    pair(&mut w,&d,&plans,variant+24)?;
+    finish(w)
+}

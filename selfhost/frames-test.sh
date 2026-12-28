@@ -38,6 +38,7 @@ cat >> "$work/main.mkt" <<'MKT'
 use receipts::receipt_kind;
 use focused::frame_graph;
 use focused::frame_graph_as;
+use focused::frame_graph_open;
 use claim::matches_statement;
 use branches::matrices;
 use files::argument;
@@ -53,6 +54,21 @@ fn main() -> u8 uses io, fs, alloc, env {
     if !read_file(&path, &mut s) || !read_file(&file, &mut evidence) { return 2; }
     let mut extra: Vec<u8> = vec_new();
     if argument(4, &mut extra) {
+        if bytes_equal(&extra, b"implication") {
+            let frame_base = b"sha256:bf50351064bc240cdf2342d3a01e3be1f5174679f2ff25dc63c1a701bc44b9cb";
+            let frame_goal = b"sha256:7a8748c95f1659e458fd6f50addb377c72c5a3ae75cf24fe588652b051907be8";
+            let frame_id = b"symbols::type_code_in#s448.postcondition.2";
+            if !bytes_equal(&mode, b"inner") && !matches_statement(&s, &frame_goal) { return 2; }
+            let mut level3: usize = 19;
+            if bytes_equal(&mode, b"original") { level3 = 18; }
+            let kind3 = receipt_kind(&s, &evidence, &frame_base, &frame_goal, &frame_id, level3);
+            if bytes_equal(&mode, b"matrix") {
+                if kind3 != 18 { return 1; }
+                let mut graph3: Vec<u8> = vec_new();
+                if !frame_graph_open(&s, &mut graph3) || !matrices(&graph3) { return 1; }
+            } else { print_uint(kind3 as u64); }
+            return 0;
+        }
         if !bytes_equal(&extra, b"range") { return 2; }
         let base2 = b"sha256:fecf8f56fc8d5cc193a47819c63b4e5dd13fdbaa9554747c98572ceda6955080";
         let goal2 = b"sha256:1972697bdf39a6b4ca1bdf3c590f6944cbfa49bb735f3a5216a459155ed8e95d";
@@ -236,3 +252,48 @@ for edit in 's/w0 </w0 ≤/' 's/get x0_s w0/get x0_s x0_p/'; do
     [ "$rc" = 2 ] && [ ! -s "$work/out" ] || exit 1
 done
 echo 'Guarded range replay passed, including 1125 signed cells, all 75 weight mutations and false, shifted and unguarded controls.'
+
+# Right introduction moves the equality at the head of the conclusion
+# into the final hypothesis, before guard propagation and selection.
+statement=$fixtures/implication-statement
+cert=$fixtures/implication-certificate
+[ "$(sha "$statement")" = 2fddbbc3971b43762dd9ebc04344c387a02a195bfa1288de3725a435f8112679 ]
+[ "$(sha "$cert")" = 4d41ffe771f71af41a2f35b513b7e478893153a70f3aae0633edf70d95d25e6a ]
+[ "$("$probe" "$statement" "$cert" original implication)" = 0 ]
+[ "$("$probe" "$statement" "$cert" expanded implication)" = 18 ]
+"$probe" "$statement" "$cert" matrix implication > "$work/matrix"
+[ "$(wc -l < "$work/matrix")" -eq 1 ]
+awk -F, '$1 != 25 || NF != 1 + 3 * 51 * 25 {exit 1}' "$work/matrix"
+[ "$(sha "$work/matrix")" = ffd95bd9f7831a9046d71c93b1cd8e490d7bd2486ce3ace499a13a0cdc3cfb24 ]
+prefix=$(sed 's/\[\[.*$//' "$cert")
+row=$(sed 's/^.*\[\[//;s/\].*$//' "$cert")
+i=1
+while [ "$i" -le 51 ]; do
+    modified=$(printf '%s' "$row" | awk -F, -v i="$i" 'BEGIN{OFS=","} {$i=$i+1; print}')
+    printf '%s' "$prefix[[$modified]]}" > "$work/changed"
+    [ "$("$probe" "$statement" "$work/changed" expanded implication)" = 0 ]
+    i=$((i+1))
+done
+for edit in 's/\[\[0,/[[/' 's/\]\]}/,0]]}/' 's/s448/s449/' 's/7a8748c9/7a8748c8/'; do
+    printf '%s' "$(sed "$edit" "$cert")" > "$work/changed"
+    [ "$("$probe" "$statement" "$work/changed" expanded implication)" = 0 ]
+done
+printf '%s' "$(sed 's/(34 : Int)/(400000000 : Int)/' "$statement")" > "$work/changed"
+[ "$("$probe" "$work/changed" "$cert" inner implication)" = 0 ]
+rc=0
+"$probe" "$work/changed" "$cert" expanded implication > "$work/out" || rc=$?
+[ "$rc" = 2 ] && [ ! -s "$work/out" ] || exit 1
+
+# Only the right spine may be introduced. The guard of a nested
+# implication in the antecedent supplies no unconditional fact.
+head='∀ (x0_n : Int),
+  (h1 : ((0 : Int) ≤ x0_n) ∧ (x0_n ≤ (255 : Int))) →
+  '
+printf '%s' "$head(x0_n < (7 : Int)) → ((x0_n < (3 : Int)) → (x0_n < (4 : Int)))" > "$work/goal"
+printf '%s' "$prefix[[1,0,0,0,1]]}" > "$work/weights"
+[ "$("$probe" "$work/goal" "$work/weights" inner implication)" = 18 ]
+printf '%s' "$head((x0_n < (3 : Int)) → (x0_n < (1 : Int))) → (x0_n < (4 : Int))" > "$work/goal"
+[ "$("$probe" "$work/goal" "$work/weights" inner implication)" = 0 ]
+printf '%s' "$prefix[[1,0,0,1]]}" > "$work/weights"
+[ "$("$probe" "$work/goal" "$work/weights" inner implication)" = 0 ]
+echo 'Implication frame replay matched all 1275 signed cells and rejected 51 weight mutations, malformed envelopes and altered guards.'

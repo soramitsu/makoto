@@ -1,0 +1,716 @@
+// Supplemental proofs are generated from the original, already bound
+// claims. Keep their coverage separate from the general generator.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::source_text::replace_all;
+use std::source_text::unique;
+
+fn get(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    match read(&path, 134217728) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => { eprint_bytes(&path); eprint_bytes(b": failed to read\n"); None },
+    }
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) -> Option<bool> uses alloc {
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn part(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &s[a..b])?;
+    Some(out)
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut arg = [0u8;4096];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 { return None; }
+    part(&arg, 0, n as usize)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, io, fs, alloc {
+    let path = argument(i)?;
+    get(&path)
+}
+
+fn string(s: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, start);
+    if start >= stop || stop > s.len() { return None; }
+    decode(&s[start..stop])
+}
+
+fn member(names: &[u8], name: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < names.len()
+        decreases names.len()-start
+    {
+        let stop = find(&names, b"\n", start);
+        if stop < start || stop >= names.len() { return false; }
+        if equal(&names[start..stop], &name) { return true; }
+        start = stop+1;
+    }
+    false
+}
+
+fn begins(s: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= s.len() && equal(&s[0..prefix.len()], &prefix)
+}
+
+fn separate(out: &mut Vec<u8>, sep: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    if out.len() > 0 { add(&mut out, &sep)?; }
+    add(&mut out, &name)
+}
+
+fn numeric(s: &[u8], at: usize) -> Option<u64> {
+    let stop = end(&s, at);
+    if at >= stop || stop > s.len() { return None; }
+    parse_u64(&s[at..stop])
+}
+
+fn array_first(doc: &[u8], key: &[u8]) -> Option<usize> {
+    let at = field(&doc, 0, &key);
+    if at >= doc.len() || doc[at] != 91 { return None; }
+    Some(at+1)
+}
+
+fn array_next(doc: &[u8], pos: usize) -> Option<usize> {
+    let stop = end(&doc, pos);
+    if stop <= pos || stop >= doc.len() { return None; }
+    if doc[stop] == 93 { return Some(stop); }
+    if doc[stop] == 44 { return Some(stop+1); }
+    None
+}
+
+fn remember(names: &mut Vec<u8>, key: &[u8]) -> Option<bool> uses alloc {
+    if member(&names, &key) || find(&key, b"\n", 0) < key.len() { return None; }
+    add(&mut names, &key)?;
+    add(&mut names, b"\n")
+}
+
+fn unique_object(s: &[u8], object: usize) -> Option<bool> uses alloc {
+    if object >= s.len() { return None; }
+    let mut p = object+1;
+    let mut keys: Vec<u8> = vec_new();
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 125 { return Some(true); }
+        let key = string(&s, p)?;
+        let canonical = encode(&key)?;
+        if member(&keys, &canonical) { return None; }
+        add(&mut keys, &canonical)?;
+        add(&mut keys, b"\n")?;
+        let sep = end(&s, p);
+        if sep <= p || sep >= s.len() || s[sep] != 58 { return None; }
+        let stop = end(&s, sep+1);
+        if stop <= sep || stop >= s.len() { return None; }
+        if s[stop] == 125 { return Some(true); }
+        if s[stop] != 44 { return None; }
+        p = stop+1;
+    }
+    None
+}
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = compact(&raw)?;
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        if data[p] == 34 {
+            let stop = end(&data, p);
+            if stop <= p || stop > data.len() { return None; }
+            p = stop;
+        } else {
+            if data[p] == 123 { unique_object(&data, p)?; }
+            p += 1;
+        }
+    }
+    Some(data)
+}
+
+fn digits(out: &mut Vec<u8>, n: usize) -> Option<bool> uses alloc {
+    let ok = append_decimal(&mut out, n as u64);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn token(s: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop { return None; }
+    part(&s, pos, stop)
+}
+
+fn key(s: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&s, field(&s, pos, &name))
+}
+
+fn emit(out: &mut Vec<u8>, value: &[u8]) -> Option<bool> uses alloc {
+    let quoted = encode(&value)?;
+    separate(&mut out, b",", &quoted)
+}
+
+fn subset(group: &[u8], full: &[u8]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < group.len()
+        decreases group.len()-p
+    {
+        let stop = find(&group, b"\n", p);
+        if stop < p || stop >= group.len() || !member(&full, &group[p..stop]) { return None; }
+        p = stop+1;
+    }
+    Some(true)
+}
+
+fn collect(s: &[u8], label: &[u8], out: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = array_first(&s, &label)?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 { return Some(true); }
+        let value = string(&s, p)?;
+        remember(&mut out, &value)?;
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn truth(out: &mut Vec<u8>, flag: bool) -> Option<bool> uses alloc {
+    if flag { return add(&mut out, b"true"); }
+    add(&mut out, b"false")
+}
+
+// A proof may overlap a general match. Each list, and the union of
+// general bodies with declarations, must contain distinct identifiers.
+fn account(s: &[u8]) -> Option<bool> uses alloc, io {
+    let mut general: Vec<u8> = vec_new();
+    let mut direct: Vec<u8> = vec_new();
+    let mut all: Vec<u8> = vec_new();
+    collect(&s, b"matched_ids", &mut general)?;
+    collect(&s, b"declaration_ids", &mut general)?;
+    collect(&s, b"direct", &mut direct)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut p = array_first(&s, b"rows")?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 {
+            subset(&general, &all)?;
+            subset(&direct, &all)?;
+            print_str("["); print_bytes(&out); print_str("]\n");
+            return Some(true);
+        }
+        let id = key(&s, p, b"id")?;
+        let digest = key(&s, p, b"goal")?;
+        remember(&mut all, &id)?;
+        let matched = member(&general, &id);
+        let proved = member(&direct, &id);
+        if !matched && !proved { return None; }
+        let quoted = encode(&id)?;
+        let goal = encode(&digest)?;
+        separate(&mut out, b",", b"{\"id\":")?;
+        add(&mut out, &quoted)?;
+        add(&mut out, b",\"goal\":")?;
+        add(&mut out, &goal)?;
+        add(&mut out, b",\"general\":")?;
+        truth(&mut out, matched)?;
+        add(&mut out, b",\"direct\":")?;
+        truth(&mut out, proved)?;
+        add(&mut out, b"}")?;
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+// Ukehi prints parameter binders on the opening line. Subsequent
+// hypotheses have the form "  (hN : " at the start of their own line.
+fn binder(s: &[u8], start: usize, stop: usize) -> usize {
+    if start >= stop || stop > s.len() { return start; }
+    let mut p = start;
+    while p < stop
+        invariant stop <= s.len()
+        decreases stop-p
+    {
+        let c = s[p];
+        if c == 32 && stop-p >= 3 && s[p+1] == 58 && s[p+2] == 32 { return p; }
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 48 && c <= 57 || c >= 128) {
+            return start;
+        }
+        p += 1;
+    }
+    start
+}
+
+fn intro(claim: &[u8], out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let first = find(&claim, b"\n", 0);
+    if first > claim.len() { return None; }
+    let mut i = 0usize;
+    while i < first
+        invariant first <= claim.len()
+        decreases first-i
+    {
+        if claim[i] == 40 {
+            let stop = binder(&claim, i+1, first);
+            if stop > i+1 && stop <= first { separate(&mut names, b" ", &claim[i+1..stop])?; }
+        }
+        i += 1;
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < claim.len()
+        decreases claim.len()-pos
+    {
+        let stop = find(&claim, b"\n", pos);
+        if stop < pos || stop > claim.len() { return None; }
+        if stop-pos >= 8 && begins(&claim[pos..stop], b"  (h") {
+            let end = binder(&claim, pos+3, stop);
+            if end > pos+4 && end <= stop {
+                match parse_u64(&claim[pos+4..end]) {
+                    Some(_) => {
+                        separate(&mut names, b" ", &claim[pos+3..end])?;
+                        if count >= 1000000 { return None; }
+                        count += 1;
+                    },
+                    None => {},
+                }
+            }
+        }
+        if stop == claim.len() { pos = stop; } else { pos = stop+1; }
+    }
+    add(&mut out, b"  intro ")?;
+    add(&mut out, &names)?;
+    add(&mut out, b"\n")?;
+    Some(count)
+}
+
+fn ends(s: &[u8], suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && equal(&s[s.len()-suffix.len()..s.len()], &suffix)
+}
+
+fn contains(s: &[u8], piece: &[u8]) -> bool {
+    find(&s, &piece, 0) < s.len()
+}
+
+fn echo(owner: &[u8], id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&owner, b"main::send_all") {
+        add(&mut out, b"subst_vars\n(try simp at *) <;> omega")?;
+    } else if (equal(&owner, b"main::connection_limit") || equal(&owner, b"main::listen_port"))
+              && !contains(&id, b"#s14.") {
+        if ends(&id, b"#s11.bounds.2") { add(&mut out, b"rw [h11, h5, h2.1]\n")?; }
+        add(&mut out, b"have length := digitWindow h15 h17 h18 h19 h20 h21 h22\nomega")?;
+    } else if ends(&id, b"#s5.overflow.1") {
+        add(&mut out, b"subst_vars\nsimp only [decide_eq_true_eq] at *\nomega")?;
+    } else if contains(&id, b"#s35.precondition.2") {
+        add(&mut out, b"rw [h74]\ndecide")?;
+    } else if contains(&id, b"#s44.") || contains(&id, b"#s45.") {
+        add(&mut out, b"have len := prefixLength x3_buf t10_0 (by omega) h59\nrw [h54, len] at h61\nrw [h72] at h73\nhave notFull := of_decide_eq_false h73\nsubst_vars\nomega")?;
+    } else {
+        add(&mut out, b"subst_vars\ntry simp only [decide_eq_true_eq, decide_eq_false_iff_not] at *\ntry dsimp only at *\nomega")?;
+    }
+    Some(out)
+}
+
+fn crypto(cfg: &[u8], s: &[u8], pos: usize, id: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&kind, b"example") {
+        if equal(&id, b"main::@example5#d.example.1") || equal(&id, b"main::@example6#d.example.1") {
+            return key(&cfg, 0, b"examples");
+        }
+        add(&mut out, b"decide")?;
+    } else if equal(&kind, b"spec_fn") {
+        add(&mut out, b"exact h1")?;
+    } else {
+        let at = field(&cfg, field(&cfg, 0, b"tactics"), &id);
+        if at < cfg.len() { return string(&cfg, at); }
+        let class = key(&s, pos, b"class")?;
+        if equal(&class, b"precondition") { add(&mut out, b"decide")?; }
+        else { add(&mut out, b"omega")?; }
+    }
+    Some(out)
+}
+
+fn site_tactic(cfg: &[u8], id: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let row = item(&cfg, field(&cfg, 0, b"sites"), index);
+    let expected = string(&cfg, item(&cfg, row, 0))?;
+    if !equal(&expected, &id) { return None; }
+    string(&cfg, item(&cfg, row, 1))
+}
+
+// Of the Echo statements, exactly the three Stats functions below
+// contribute obligations to this ordered comparison.
+fn stats(owner: &[u8]) -> bool {
+    equal(&owner, b"echo::empty_stats") || equal(&owner, b"echo::record")
+        || equal(&owner, b"echo::records_keep_sent_below_received")
+}
+
+fn tls(cfg: &[u8], s: &[u8], pos: usize, index: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    let kind = key(&s, pos, b"kind")?;
+    let owner = key(&s, pos, b"item")?;
+    let class = key(&s, pos, b"class")?;
+    let marker = find(&id, b"#", 0);
+    if marker >= id.len() || !equal(&owner, &id[0..marker]) { return None; }
+    let first = find(&id, b".", marker+1);
+    if first >= id.len() { return None; }
+    let stop = find(&id, b".", first+1);
+    if stop <= first || stop >= id.len() || !equal(&class, &id[first+1..stop]) { return None; }
+    if begins(&owner, b"main::@example") {
+        if !equal(&kind, b"example") { return None; }
+    } else if !equal(&kind, b"function") { return None; }
+    let template = site_tactic(&cfg, &id, index)?;
+    let mut last: Vec<u8> = vec_new();
+    let mut previous: Vec<u8> = vec_new();
+    digits(&mut last, count)?;
+    if count > 0 { digits(&mut previous, count-1)?; }
+    else if contains(&template, b"@previous@") { return None; }
+    let expanded = replace_all(&template, b"@last@", &last)?;
+    replace_all(&expanded, b"@previous@", &previous)
+}
+
+fn theorem(id: &[u8], index: usize, numbered: bool) -> Option<Vec<u8>> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    if numbered {
+        add(&mut name, b"claim")?;
+        digits(&mut name, index)?;
+        return Some(name);
+    }
+    let at = find(&id, b"#", 0);
+    if at >= id.len() { return None; }
+    let start = if begins(&id, b"main::@") { 7usize } else { 6usize };
+    if start >= at { return None; }
+    add(&mut name, &id[start..at])?;
+    add(&mut name, b"_")?;
+    let loc = replace_all(&id[at+1..id.len()], b".", b"_")?;
+    add(&mut name, &loc)?;
+    Some(name)
+}
+fn tactic(mode: &[u8], cfg: &[u8], s: &[u8], pos: usize, index: usize, count: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let id = key(&s, pos, b"id")?;
+    let owner = key(&s, pos, b"item")?;
+    let kind = key(&s, pos, b"kind")?;
+    if equal(&mode, b"tls") { return tls(&cfg, &s, pos, index, count); }
+    if equal(&mode, b"crypto") { return crypto(&cfg, &s, pos, &id, &kind); }
+    if !equal(&kind, b"function") { return None; }
+    if equal(&mode, b"stats") { return site_tactic(&cfg, &id, index); }
+    echo(&owner, &id)
+}
+
+fn statement(mode: &[u8], cfg: &[u8], s: &[u8], pos: usize, index: usize,
+             out: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    let claim = key(&s, pos, b"raw")?;
+    let kind = key(&s, pos, b"kind")?;
+    let numbered = equal(&mode, b"echo") || equal(&mode, b"crypto");
+    let name = theorem(&id, index, numbered)?;
+    if numbered {
+        add(&mut out, b"-- ")?;
+        add(&mut out, &id)?;
+        add(&mut out, b"\n")?;
+    }
+    add(&mut out, b"theorem ")?;
+    add(&mut out, &name)?;
+    add(&mut out, b" :\n")?;
+    add(&mut out, &claim)?;
+    add(&mut out, b" := by\n")?;
+    let mut count = 0usize;
+    if !equal(&kind, b"example") { count = intro(&claim, &mut out)?; }
+    let body = tactic(&mode, &cfg, &s, pos, index, count)?;
+    let code = replace_all(&body, b"\n", b"\n  ")?;
+    add(&mut out, b"  ")?;
+    add(&mut out, &code)?;
+    add(&mut out, b"\n\n")?;
+    let mut full = key(&cfg, 0, b"namespace")?;
+    add(&mut full, b".")?;
+    add(&mut full, &name)?;
+    Some(full)
+}
+
+fn select_row(mode: &[u8], cfg: &[u8], owner: &[u8], counters: &mut [usize;6])
+    -> Option<bool> uses alloc
+{
+    if equal(&mode, b"stats") { return Some(stats(&owner)); }
+    if !equal(&mode, b"echo") { return Some(true); }
+    let counts = field(&cfg, 0, b"counts");
+    for i in 0usize..6 {
+        let pair = item(&cfg, counts, i);
+        let name = string(&cfg, item(&cfg, pair, 0))?;
+        if equal(&name, &owner) {
+            if counters[i] >= 53 { return None; }
+            counters[i] += 1;
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn exact(mode: &[u8], cfg: &[u8], s: &[u8], count: usize, counters: &[usize;6])
+    -> Option<bool> uses alloc
+{
+    if equal(&mode, b"stats") { return Some(count == 21); }
+    if equal(&mode, b"tls") { return Some(count == 119); }
+    if equal(&mode, b"crypto") {
+        let expected = key(&cfg, 0, b"core")?;
+        let observed = key(&s, 0, b"core")?;
+        return Some(count == 43 && equal(&expected, &observed));
+    }
+    let counts = field(&cfg, 0, b"counts");
+    for i in 0usize..6 {
+        let pair = item(&cfg, counts, i);
+        let size = numeric(&cfg, item(&cfg, pair, 1))?;
+        if size != counters[i] as u64 { return None; }
+    }
+    Some(count == 53)
+}
+
+fn finish(cfg: &[u8], number: usize, source: &[u8], modules: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let space = key(&cfg, 0, b"namespace")?;
+    let mut name = key(&cfg, 0, b"root")?;
+    if number != 0 { digits(&mut name, number)?; }
+    let mut full = part(&source, 0, source.len())?;
+    add(&mut full, b"end ")?;
+    add(&mut full, &space)?;
+    add(&mut full, b"\n")?;
+    let label = encode(&name)?;
+    let code = encode(&full)?;
+    separate(&mut modules, b",", &label)?;
+    add(&mut modules, b":")?;
+    add(&mut modules, &code)
+}
+
+fn targets(cfg: &[u8], label: &[u8], out: &mut Vec<u8>, seen: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = array_first(&cfg, &label)?;
+    while p < cfg.len()
+        decreases cfg.len()-p
+    {
+        if cfg[p] == 93 { return Some(true); }
+        let target = string(&cfg, p)?;
+        remember(&mut seen, &target)?;
+        emit(&mut out, &target)?;
+        let next = array_next(&cfg, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn render(mode: &[u8], cfg: &[u8], s: &[u8]) -> Option<bool> uses io, alloc {
+    let mut ids: Vec<u8> = vec_new();
+    let mut selected: Vec<u8> = vec_new();
+    let mut goals: Vec<u8> = vec_new();
+    let mut conclusions: Vec<u8> = vec_new();
+    let mut modules: Vec<u8> = vec_new();
+    let mut counters = [0usize;6];
+    let mut count = 0usize;
+    let mut p = array_first(&s, b"rows")?;
+    let mut code = key(&cfg, 0, b"header")?;
+    let split = equal(&mode, b"tls");
+    targets(&cfg, b"initial", &mut goals, &mut conclusions)?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 {
+            let ok = exact(&mode, &cfg, &s, count, &counters)?;
+            if !ok { return None; }
+            finish(&cfg, if split { 8usize } else { 0usize }, &code, &mut modules)?;
+            targets(&cfg, b"final", &mut goals, &mut conclusions)?;
+            let roots = token(&cfg, field(&cfg, 0, b"roots"))?;
+            let support = token(&cfg, field(&cfg, 0, b"support"))?;
+            let extra = token(&cfg, field(&cfg, 0, b"extra"))?;
+            print_str("{\"ids\":["); print_bytes(&ids);
+            print_str("],\"targets\":["); print_bytes(&goals);
+            print_str("],\"generated\":{"); print_bytes(&modules);
+            print_str("},\"support\":"); print_bytes(&support);
+            print_str(",\"roots\":"); print_bytes(&roots);
+            print_str(",\"extra\":"); print_bytes(&extra);
+            print_str("}\n");
+            return Some(true);
+        }
+        let owner = key(&s, p, b"item")?;
+        let chosen = select_row(&mode, &cfg, &owner, &mut counters)?;
+        if chosen {
+            if count >= 119 { return None; }
+            if split && count != 0 && count % 16 == 0 {
+                finish(&cfg, count / 16, &code, &mut modules)?;
+                code = key(&cfg, 0, b"header")?;
+            }
+            let id = key(&s, p, b"id")?;
+            remember(&mut selected, &id)?;
+            emit(&mut ids, &id)?;
+            let name = statement(&mode, &cfg, &s, p, count, &mut code)?;
+            remember(&mut conclusions, &name)?;
+            emit(&mut goals, &name)?;
+            count += 1;
+        }
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+
+// The reviewed FILES module states each proposition explicitly. Extract
+// those precise bytes and repeat each as an independent type ascription.
+fn sha_tag(domain: &[u8], bytes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut framed: Vec<u8> = vec_new();
+    add(&mut framed, &domain)?;
+    add(&mut framed, &bytes)?;
+    let digest = hex(&framed);
+    let mut tag: Vec<u8> = vec_new();
+    add(&mut tag, b"sha256:")?;
+    add(&mut tag, &digest)?;
+    Some(tag)
+}
+
+fn files_context(cfg: &[u8], s: &[u8], doc: usize, obs: usize) -> Option<bool> uses alloc {
+    let name = key(&s, obs, b"name")?;
+    if !equal(&name, b"files") || !is_value(&s, field(&s, obs, b"rules"), b"2") { return None; }
+    let expected = key(&cfg, 0, b"core")?;
+    let given = key(&s, obs, b"core")?;
+    let core = key(&s, 0, b"core")?;
+    let tagged = sha_tag(b"makoto.core.v1\0", &core)?;
+    if !equal(&given, &expected) || !equal(&given, &tagged) { return None; }
+    let data = document(&core)?;
+    if !is_value(&data, field(&data, 0, b"types"), b"[]") ||
+       !is_value(&data, field(&data, 0, b"spec_fns"), b"[]") { return None; }
+    let source = key(&s, 0, b"prelude")?;
+    let prelude = sha_tag(b"makoto.prelude.v1\0", &source)?;
+    let observed = key(&s, obs, b"prelude")?;
+    let library = key(&s, 0, b"v2")?;
+    let digest = hex(&library);
+    let v2 = key(&cfg, 0, b"v2")?;
+    let base = key(&cfg, 0, b"base")?;
+    let released = key(&s, doc, b"base")?;
+    if !equal(&prelude, &observed) || !equal(&digest, &v2) || !equal(&base, &released) { return None; }
+    Some(true)
+}
+
+fn files_row(s: &[u8], pos: usize, record: usize, expected: &[u8]) -> Option<bool> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    if !equal(&expected, &id) { return None; }
+    let owner = key(&s, pos, b"item")?;
+    let class = key(&s, pos, b"class")?;
+    let kind = key(&s, pos, b"kind")?;
+    let hash = find(&id, b"#", 0);
+    if hash >= id.len() || !equal(&owner, &id[0..hash]) { return None; }
+    let first = find(&id, b".", hash+1);
+    if first >= id.len() { return None; }
+    let stop = find(&id, b".", first+1);
+    if stop <= first || stop >= id.len() || !equal(&class, &id[first+1..stop]) { return None; }
+    if contains(&id, b"@example") {
+        if !equal(&kind, b"example") { return None; }
+    } else if !equal(&kind, b"function") { return None; }
+    if !is_value(&s, field(&s, record, b"axioms"), b"[]")
+        || !is_value(&s, field(&s, record, b"depends_on"), b"[]") { return None; }
+    Some(true)
+}
+
+fn file_statement(source: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut marker: Vec<u8> = vec_new();
+    add(&mut marker, b"\ntheorem ")?;
+    add(&mut marker, &name)?;
+    add(&mut marker, b" :\n")?;
+    if !unique(&source, &marker) { return None; }
+    let at = find(&source, &marker, 0);
+    if at >= source.len() || marker.len() > source.len()-at { return None; }
+    let start = at+marker.len();
+    let stop = find(&source, b" := by\n", start);
+    if stop <= start || stop >= source.len() { return None; }
+    part(&source, start, stop)
+}
+
+fn files(cfg: &[u8], s: &[u8]) -> Option<bool> uses alloc, io {
+    let obs = field(&s, 0, b"observed");
+    let doc = field(&s, 0, b"ofuda");
+    files_context(&cfg, &s, doc, obs)?;
+    let rows = field(&s, obs, b"goals");
+    let records = field(&s, doc, b"obligations");
+    let sites = field(&cfg, 0, b"sites");
+    if item(&s, rows, 16) != s.len() || item(&s, records, 16) != s.len()
+        || item(&cfg, sites, 16) != cfg.len() { return None; }
+    let source = key(&s, 0, b"source")?;
+    let mut claims: Vec<u8> = vec_new();
+    let mut goals: Vec<u8> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    let mut extra: Vec<u8> = vec_new();
+    targets(&cfg, b"initial", &mut goals, &mut seen)?;
+    for i in 0usize..16 {
+        let pair = item(&cfg, sites, i);
+        let name = string(&cfg, item(&cfg, pair, 0))?;
+        let id = string(&cfg, item(&cfg, pair, 1))?;
+        files_row(&s, item(&s, rows, i), item(&s, records, i), &id)?;
+        let claim = file_statement(&source, &name)?;
+        let mut target: Vec<u8> = vec_new();
+        add(&mut target, b"Makoto.S1.Files.Released.")?;
+        add(&mut target, &name)?;
+        remember(&mut seen, &target)?;
+        emit(&mut goals, &target)?;
+        add(&mut extra, b"\nexample :\n")?;
+        add(&mut extra, &claim)?;
+        add(&mut extra, b" := ")?;
+        add(&mut extra, &target)?;
+        add(&mut extra, b"\n")?;
+        let quoted = encode(&id)?;
+        let body = encode(&claim)?;
+        separate(&mut claims, b",", b"[")?;
+        add(&mut claims, &quoted)?;
+        add(&mut claims, b",")?;
+        add(&mut claims, &body)?;
+        add(&mut claims, b"]")?;
+    }
+    let audit = encode(&extra)?;
+    let roots = token(&cfg, field(&cfg, 0, b"roots"))?;
+    let support = token(&cfg, field(&cfg, 0, b"support"))?;
+    let defs = token(&cfg, field(&cfg, 0, b"definitions"))?;
+    print_str("{\"statements\":["); print_bytes(&claims);
+    print_str("],\"targets\":["); print_bytes(&goals);
+    print_str("],\"support\":"); print_bytes(&support);
+    print_str(",\"roots\":"); print_bytes(&roots);
+    print_str(",\"definitions\":"); print_bytes(&defs);
+    print_str(",\"audit_tail\":"); print_bytes(&audit);
+    print_str("}\n");
+    Some(true)
+}
+
+fn run() -> Option<bool> uses env, fs, alloc, io {
+    let mode = argument(1)?;
+    let raw = input(2)?;
+    let payload = document(&raw)?;
+    if equal(&mode, b"account") { return account(&payload); }
+    let config = input(3)?;
+    let plans = document(&config)?;
+    let cfg = token(&plans, field(&plans, 0, &mode))?;
+    if equal(&mode, b"files") { return files(&cfg, &payload); }
+    render(&mode, &cfg, &payload)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 claim inventory, release identity or proof plan\n"); 1 },
+    }
+}

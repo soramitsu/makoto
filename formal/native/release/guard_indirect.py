@@ -15,7 +15,7 @@ from frame_closed import scalar
 from macho import Image, require
 from norito import sha, write_json
 from prepared_frame import Stack
-from release.checksum_domains_fixtures import Caller
+from release.frame_seal_progress import Caller
 from release.checksum_domains import HELPER
 from release.guards import guard_site
 

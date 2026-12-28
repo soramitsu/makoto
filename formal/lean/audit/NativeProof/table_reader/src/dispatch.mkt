@@ -1,0 +1,340 @@
+// Decode the reviewed two-way option match and its shared continuation.
+// Array slot zero is reserved for the scoped descriptor named previous.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::byte_fields::line;
+use std::decimal::parse_u64;
+
+fn starts(text: &[u8], part: &[u8]) -> bool {
+    if part.len() > text.len() { return false; }
+    equal(&text[0..part.len()], &part)
+}
+
+fn type_id(d: &[u8]) -> Option<u8> {
+    if equal(&d, b"mk_e8") { return Some(1); }
+    if equal(&d, b"mk_opt_mk_vec_uint8_t") { return Some(2); }
+    if equal(&d, b"mk_opt_uint64_t") { return Some(3); }
+    if equal(&d, b"mk_s6") { return Some(4); }
+    if equal(&d, b"mk_s7") { return Some(5); }
+    if equal(&d, b"mk_vec_uint8_t") { return Some(6); }
+    if equal(&d, b"uint64_t") { return Some(7); }
+    if equal(&d, b"uint8_t") { return Some(8); }
+    None
+}
+
+fn type_name(out: &mut Writer, ty: u8) uses alloc {
+    if ty == 1 { put(&mut out, b"Except Unit (Option V)"); }
+    if ty == 2 { put(&mut out, b"Option V"); }
+    if ty == 3 { put(&mut out, b"Option Nat"); }
+    if ty == 4 { put(&mut out, b"K × V"); }
+    if ty == 5 { put(&mut out, b"Unit"); }
+    if ty == 6 { put(&mut out, b"V"); }
+    if ty == 7 { put(&mut out, b"Nat"); }
+    if ty == 8 { put(&mut out, b"Bool"); }
+    if ty == 9 { put(&mut out, b"K"); }
+}
+
+fn name(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out, b"v");
+    number(&mut out, i as u64);
+}
+
+fn variable(d: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => 1 <= i && i <= 22, None => true, }
+{
+    if d.len() < 2 || d[0] != 118 || d[1] == 48 { return None; }
+    let n = parse_u64(&d[1..d.len()])?;
+    if n == 0 || n > 22 { return None; }
+    Some(n as usize)
+}
+
+fn local(row: &[u8], types: &mut [u8; 23]) -> Option<()> {
+    let head = b"    MK_UNUSED_LOCAL ";
+    if !starts(&row, &head) || row.len() == 0 || row[row.len() - 1] != 59 { return None; }
+    let space = find(&row, b" ", head.len());
+    if space <= head.len() || space >= row.len() { return None; }
+    let ty = type_id(&row[head.len()..space])?;
+    let mut p = space + 1;
+    while p < row.len()
+        decreases row.len() - p
+    {
+        let mut q = find(&row, b", ", p);
+        if q == row.len() { q -= 1; }
+        if q <= p || q >= row.len() { return None; }
+        let n = variable(&row[p..q])?;
+        if types[n] != 0 { return None; }
+        types[n] = ty;
+        if q == row.len() - 1 { return Some(()); }
+        p = q + 2;
+    }
+    None
+}
+
+// '$' consumes one canonical local and '?' one modulus from 1 to 4.
+// The modulus is distinguished from a variable in the output slots.
+fn operands(d: &[u8], pattern: &[u8]) -> Option<[usize; 3]> {
+    let mut fields = [0usize; 3];
+    let mut n = 0usize;
+    let mut p = 0usize;
+    for i in 0usize..pattern.len() {
+        if p >= d.len() { return None; }
+        let c = pattern[i];
+        if c == 36 {
+            if n >= 3 || d[p] != 118 { return None; }
+            let mut q = p + 1;
+            while q < d.len() && d[q] >= 48 && d[q] <= 57
+                invariant q <= d.len()
+                decreases d.len() - q
+            { q += 1; }
+            if q <= p || q > d.len() { return None; }
+            fields[n] = variable(&d[p..q])?;
+            n += 1;
+            p = q;
+        } else {
+            if c == 63 {
+                if n >= 3 || d[p] < 49 || d[p] > 52 { return None; }
+                fields[n] = d[p] as usize;
+                n += 1;
+            } else if d[p] != c { return None; }
+            p += 1;
+        }
+    }
+    if p != d.len() { return None; }
+    Some(fields)
+}
+
+fn emit(out: &mut Writer, template: &[u8], fields: &[usize; 3]) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < template.len()
+        decreases template.len() - p
+    {
+        let q = find(&template, b"#", p);
+        if q < p || q > template.len() { return None; }
+        put(&mut out, &template[p..q]);
+        if q == template.len() { break; }
+        if template.len() - q < 2 { return None; }
+        let c = template[q + 1];
+        if c < 49 || c > 51 { return None; }
+        let i = fields[(c - 49) as usize];
+        if i == 0 { return None; }
+        if i < 49 { name(&mut out, i); }
+        else { number(&mut out, (i - 48) as u64); }
+        p = q + 2;
+    }
+    Some(())
+}
+
+fn binding(out: &mut Writer, dst: usize, ty: u8) uses alloc {
+    put(&mut out, b"let ");
+    name(&mut out, dst);
+    put(&mut out, b" : ");
+    type_name(&mut out, ty);
+    put(&mut out, b" := ");
+}
+
+fn expression(out: &mut Writer, rhs: &[u8], dst: usize, ty: u8, rules: &[u8],
+              ready: &[bool; 23], insert: bool) -> Option<()> uses alloc {
+    if ty == 0 { return None; }
+    if equal(&rhs, b"previous") {
+        if !ready[0] { return None; }
+        binding(&mut out, dst, ty);
+        put(&mut out, b"previous");
+        return Some(());
+    }
+    let mut p = 0usize;
+    while p < rules.len()
+        decreases rules.len() - p
+    {
+        let s = line(&rules, p)?;
+        p = s.next;
+        if s.end - s.start < 5 || rules[s.start + 2] != 124 { return None; }
+        let mode = rules[s.start];
+        if mode == 105 && !insert || mode == 114 && insert { continue; }
+        let kind = rules[s.start + 1];
+        let a = s.start + 3;
+        let b = find(&rules, b"|", a);
+        if b <= a || b >= s.end { return None; }
+        let fields = match operands(&rhs, &rules[a..b]) {
+            Some(fields) => fields,
+            None => { continue; },
+        };
+        for j in 0usize..3 {
+            let k = fields[j];
+            if k > 0 && k < 49 && (k >= 23 || !ready[k]) { return None; }
+        }
+        if kind != 48 && (kind < 49 || kind - 48 != ty) { return None; }
+        if kind == 48 { binding(&mut out, dst, ty); }
+        emit(&mut out, &rules[b + 1..s.end], &fields)?;
+        if kind != 48 {
+            put(&mut out, b" fun ");
+            name(&mut out, dst);
+            put(&mut out, b" =>");
+        }
+        return Some(());
+    }
+    None
+}
+
+fn statement(out: &mut Writer, d: &[u8], rules: &[u8], types: &[u8; 23],
+             ready: &mut [bool; 23], insert: bool) -> Option<()> uses alloc {
+    if starts(&d, b"mk_drop_") {
+        let key = starts(&d, b"mk_drop_mk_s5");
+        let x = if key { operands(&d, b"mk_drop_mk_s5(&($));")? }
+                else { operands(&d, b"mk_drop_mk_s6(&($));")? };
+        if x[0] >= 23 || !ready[x[0]] { return None; }
+        if key { put(&mut out, b".dropKey "); }
+        else { put(&mut out, b".dropEntry "); }
+        name(&mut out, x[0]);
+        put(&mut out, b" <|");
+        return Some(());
+    }
+    if starts(&d, b"mk_vec_uint8_t previous = ") {
+        let x = operands(&d, b"mk_vec_uint8_t previous = $.f1;")?;
+        if x[0] >= 23 || !ready[x[0]] || ready[0] { return None; }
+        ready[0] = true;
+        put(&mut out, b"let previous := ");
+        name(&mut out, x[0]);
+        put(&mut out, b".2");
+        return Some(());
+    }
+    if find(&d, b".f1 = ", 0) < d.len() {
+        let pair = operands(&d, b"$.f1 = $;")?;
+        if pair[0] >= 23 || pair[1] >= 23 || !ready[pair[0]] || !ready[pair[1]] { return None; }
+        return emit(&mut out, b"let #1 := (#1.1, #2)", &pair);
+    }
+    let q = find(&d, b" = ", 0);
+    if q >= d.len() || d.len() - q <= 4 || d[d.len() - 1] != 59 { return None; }
+    let dst = variable(&d[0..q])?;
+    expression(&mut out, &d[q + 3..d.len() - 1], dst, types[dst], &rules, &ready, insert)?;
+    ready[dst] = true;
+    Some(())
+}
+
+fn indent(d: &[u8], p: usize) -> usize {
+    let mut i = p;
+    while i < d.len() && (d[i] == 32 || d[i] == 9)
+        decreases d.len() - i
+    { i += 1; }
+    i
+}
+
+fn steps(out: &mut Writer, d: &[u8], rules: &[u8], types: &[u8; 23], ready: &mut [bool; 23],
+         insert: bool, depth: usize, returns: bool) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    let mut scope = false;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        let s = line(&d, p)?;
+        let a = indent(&d, p);
+        if a >= s.end { return None; }
+        p = s.next;
+        if equal(&d[a..s.end], b"{") {
+            let at = indent(&d, p); if at >= d.len() || scope || !starts(&d[at..d.len()], b"mk_vec_uint8_t previous = ") { return None; }
+            scope = true;
+            continue;
+        }
+        if equal(&d[s.start..s.end], b"        }") {
+            if !scope || !ready[0] { return None; }
+            scope = false;
+            ready[0] = false;
+            continue;
+        }
+        for j in 0usize..depth { put(&mut out, b"  "); }
+        if starts(&d[a..s.end], b"return ") {
+            let v = operands(&d[a..s.end], b"return $;")?;
+            if !returns || p != d.len() || scope || v[0] >= 23 || !ready[v[0]] { return None; }
+            if insert { return emit(&mut out, b".done #1", &v); }
+            return emit(&mut out, b".done (.ok #1)", &v);
+        }
+        if !scope && starts(&d[a..s.end], b"mk_vec_uint8_t previous") { return None; }
+        statement(&mut out, &d[a..s.end], &rules, &types, &mut ready, insert)?;
+        put(&mut out, b"\n");
+    }
+    if returns || scope { return None; }
+    Some(())
+}
+
+fn arm(out: &mut Writer, d: &[u8], tail: &[u8], rules: &[u8], types: &[u8; 23],
+       ready: [bool; 23], insert: bool) -> Option<()> uses alloc {
+    let mut status = ready;
+    let p = find(&d, b"        if (", 0);
+    steps(&mut out, &d[0..p], &rules, &types, &mut status, insert, 2, false)?;
+    let mut depth = 2usize;
+    if p < d.len() {
+        let s = line(&d, p)?;
+        let test = operands(&d[p..s.end], b"        if ($) {")?;
+        let v = test[0];
+        if v >= 23 || !status[v] || types[v] != 8 { return None; }
+        let q = find(&d, b"        }\n", s.next);
+        if q <= s.next || q >= d.len() { return None; }
+        let end = line(&d, q)?;
+        emit(&mut out, b"    if #1 then\n", &test)?;
+        let mut early = status;
+        steps(&mut out, &d[s.next..q], &rules, &types, &mut early, insert, 3, true)?;
+        put(&mut out, b"\n    else\n");
+        steps(&mut out, &d[end.next..d.len()], &rules, &types, &mut status, insert, 3, false)?;
+        depth = 3;
+    }
+    steps(&mut out, &tail, &rules, &types, &mut status, insert, depth, true)
+}
+
+pub fn decode_dispatch(body: &[u8], rules: &[u8], insert: bool) -> Option<Vec<u8>> {
+    if body.len() == 0 || rules.len() == 0 { return None; }
+    let mut types = [0u8; 23];
+    let mut ready = [false; 23];
+    types[1] = 9;
+    ready[1] = true;
+    let mut p = 0usize;
+    let mut high = 15usize;
+    let mut args = 2usize;
+    if insert { high = 22; args = 3; types[2] = 6; ready[2] = true; }
+    for i in 0usize..args {
+        let s = line(&body, p)?;
+        if i == 0 && !equal(&body[s.start..s.end], b"    (void)&v0;") { return None; }
+        if i == 1 && !equal(&body[s.start..s.end], b"    (void)&v1;") { return None; }
+        if i == 2 && !equal(&body[s.start..s.end], b"    (void)&v2;") { return None; }
+        p = s.next;
+    }
+    while p < body.len()
+        decreases body.len() - p
+    {
+        let s = line(&body, p)?;
+        if !starts(&body[p..s.end], b"    MK_UNUSED_LOCAL ") { break; }
+        local(&body[p..s.end], &mut types)?;
+        p = s.next;
+    }
+    for i in 1usize..23 {
+        if (types[i] != 0) != (i <= high) { return None; }
+    }
+    let mut out = writer();
+    let test = find(&body, b"    if ((", p);
+    if test <= p || test >= body.len() { return None; }
+    steps(&mut out, &body[p..test], &rules, &types, &mut ready, insert, 1, false)?;
+    let head = line(&body, test)?;
+    let tag = operands(&body[head.start..head.end], b"    if (($).tag) {")?;
+    let v = tag[0];
+    if v >= 23 || !ready[v] || types[v] != 3 { return None; }
+    let unpack = line(&body, head.next)?;
+    let args = operands(&body[unpack.start..unpack.end], b"        $ = ($).value;")?;
+    let x = args[0];
+    if args[1] != v || x >= 23 || types[x] != 7 { return None; }
+    let middle = find(&body, b"\n    }\n    else {\n", unpack.next);
+    if middle <= unpack.next || middle >= body.len() || body.len() - middle < 18 { return None; }
+    let other = middle + 18;
+    let stop = find(&body, b"\n    }\n", other);
+    if stop <= other || stop >= body.len() || body.len() - stop < 7 { return None; }
+    let mut yes = ready;
+    yes[x] = true;
+    emit(&mut out, b"  match #1 with\n", &tag)?;
+    emit(&mut out, b"  | some #1 =>\n", &args)?;
+    arm(&mut out, &body[unpack.next..middle + 1], &body[stop + 7..body.len()], &rules, &types, yes, insert)?;
+    put(&mut out, b"\n  | none =>\n");
+    arm(&mut out, &body[other..stop + 1], &body[stop + 7..body.len()], &rules, &types, ready, insert)?;
+    finish(out)
+}

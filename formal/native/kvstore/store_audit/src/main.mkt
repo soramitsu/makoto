@@ -1,0 +1,781 @@
+// Bind the verifier transcript to the retained image and certificate,
+// check the independent Core traces and combine the simulator observations.
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn check(ok: bool, message: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    read_argument(i,64*1024*1024)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn token(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&d,pos);
+    if pos >= stop || stop > d.len() { return None; }
+    copy(&d[pos..stop])
+}
+
+fn arg(i: usize) -> Option<Vec<u8>> uses env,alloc {
+    let mut buf = [0u8;512];
+    let n = os_arg(i,&mut buf);
+    if n <= 0 { return None; }
+    copy(&buf[0..n as usize])
+}
+
+fn select(d: &[u8], path: &[u8], text: bool) -> Option<Vec<u8>> uses alloc {
+    let keys = compact(&path)?;
+    let pos = at_path(&d,0,&keys,0)?;
+    if text { return string(&d,pos); }
+    token(&d,pos)
+}
+
+fn comma(out: &mut Writer, more: bool) uses alloc {
+    if more { put(&mut out,b","); }
+}
+
+fn emit(out: &mut Writer, d: &[u8], pos: usize, key: &[u8]) -> Option<()> uses alloc {
+    put_json(&mut out,&d,field(&d,pos,&key))?;
+    Some(())
+}
+
+fn val(d: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,0,&key))
+}
+
+fn col(d: &[u8], row: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,i))
+}
+
+fn sum(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX-b { return None; }
+    Some(a+b)
+}
+
+fn tagged(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"makoto.");
+    put(&mut out,&kind);
+    put(&mut out,b".v1\x00");
+    put(&mut out,&data);
+    let bytes = finish(out)?;
+    let digest = hex(&bytes);
+    let mut tag = writer();
+    put(&mut tag,b"\"sha256:");
+    put(&mut tag,&digest);
+    put(&mut tag,b"\"");
+    finish(tag)
+}
+
+fn accepted(log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut found = writer();
+    let mut seen = false;
+    let mut off = 0usize;
+    while off < log.len()
+        decreases log.len()-off
+    {
+        let row = line(&log,off)?;
+        let d = sorted_ascii(&log[row.start..row.end])?;
+        if is_value(&d,field(&d,0,b"kind"),b"\"verify\"") {
+            if seen { return None; }
+            put(&mut found,&d);
+            seen = true;
+        }
+        off = row.next;
+    }
+    if !seen { return None; }
+    finish(found)
+}
+
+fn receipt(ofuda: &[u8], image: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let d = sorted_ascii(&ofuda)?;
+    let pkg = field(&d,0,b"package");
+    let generator = field(&d,0,b"codegen");
+    let recipe = field(&d,generator,b"recipe");
+    let tools = field(&d,0,b"toolchain");
+    check(is_value(&d,field(&d,pkg,b"name"),b"\"kvstore\"") &&
+          is_value(&d,field(&d,pkg,b"kind"),b"\"bin\"") &&
+          is_value(&d,field(&d,recipe,b"id"),b"\"cc-macos-arm64/1\"") &&
+          is_value(&d,field(&d,tools,b"saniwa_profile"),b"\"makoto-linear/4\"") &&
+          is_value(&d,field(&d,0,b"assumptions"),b"[]") &&
+          is_value(&d,field(&d,0,b"partial"),b"[]") &&
+          is_value(&d,field(&d,0,b"summary"),b"{\"assumed\":0,\"open\":0,\"proved\":2031,\"total\":2031}"),
+          b"unexpected release or incomplete source proof")?;
+    let verdict = accepted(&log)?;
+    let artifact = tagged(b"artifact",&image)?;
+    let cert = tagged(b"ofuda",&ofuda)?;
+    check(is_value(&verdict,field(&verdict,0,b"outcome"),b"\"accepted\"") &&
+          is_value(&verdict,field(&verdict,0,b"artifact"),&artifact) &&
+          is_value(&verdict,field(&verdict,0,b"ofuda"),&cert),b"release identity mismatch")?;
+    let mut out = writer();
+    put(&mut out,b"{\"core\":");
+    emit(&mut out,&d,0,b"core")?;
+    put(&mut out,b",\"generated_c\":");
+    emit(&mut out,&d,generator,b"generated_c")?;
+    put(&mut out,b",\"source_tree\":");
+    emit(&mut out,&d,field(&d,0,b"sources"),b"tree")?;
+    put(&mut out,b",\"verification\":");
+    put(&mut out,&verdict);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn traces(receipt_data: &[u8], runs: &[u8], submitted: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"{\"core\":");
+    emit(&mut out,&receipt_data,0,b"core")?;
+    put(&mut out,b",\"generated_c\":");
+    emit(&mut out,&receipt_data,0,b"generated_c")?;
+    put(&mut out,b",\"runs\":");
+    put(&mut out,&runs);
+    put(&mut out,b"}");
+    let expected = finish(out)?;
+    let actual = sorted_ascii(&submitted)?;
+    check(equal(&actual,&expected),b"Core trace mismatch")?;
+    Some(expected)
+}
+
+fn symbol(d: &[u8], name: &[u8]) -> Option<u64> uses alloc {
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let text = string(&d,item(&d,symbols[i],0))?;
+        if equal(&text,&name) { return col(&d,symbols[i],1); }
+    }
+    None
+}
+
+fn section(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    put(&mut out,b"\"addr\":");
+    number(&mut out,col(&d,p,0)?);
+    put(&mut out,b",\"size\":");
+    number(&mut out,col(&d,p,1)?);
+    put(&mut out,b",\"offset\":");
+    number(&mut out,col(&d,p,2)?);
+    Some(())
+}
+
+fn layout(d: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = field(&d,0,b"text");
+    let mut out = writer();
+    put(&mut out,b"{\"entry\":");
+    number(&mut out,val(&d,b"entry")?);
+    if equal(&mode,b"history") {
+        put(&mut out,b",\"node\":");
+        number(&mut out,symbol(&d,b"_mk_drop_mk_s0")?);
+        put(&mut out,b",\"box\":");
+        number(&mut out,symbol(&d,b"_mk_drop_mk_box_mk_s0")?);
+        put(&mut out,b",\"end\":");
+        number(&mut out,symbol(&d,b"_mk_intrinsic_fault")?);
+        put(&mut out,b",\"text\":{");
+        section(&mut out,&d,text)?;
+        put(&mut out,b"},\"stubs\":{");
+        section(&mut out,&d,field(&d,0,b"stubs"))?;
+        put(&mut out,b"},\"free\":[");
+        let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+        let mut found = false;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if is_value(&d,item(&d,rows[i],1),b"\"_free\"") {
+                comma(&mut out,found);
+                number(&mut out,col(&d,rows[i],0)?);
+                found = true;
+            }
+        }
+        if !found { return None; }
+        put(&mut out,b"]");
+    } else {
+        put(&mut out,b",\"show\":");
+        number(&mut out,symbol(&d,b"_mk_fn6")?);
+        if equal(&mode,b"sites") {
+            put(&mut out,b",\"drop\":");
+            number(&mut out,symbol(&d,b"_mk_drop_mk_s2")?);
+            put(&mut out,b",");
+            section(&mut out,&d,text)?;
+        } else if equal(&mode,b"edits") {
+            put(&mut out,b",\"main\":");
+            number(&mut out,symbol(&d,b"_main")?);
+            put(&mut out,b",\"base\":");
+            number(&mut out,col(&d,text,0)?);
+            put(&mut out,b",\"offset\":");
+            number(&mut out,col(&d,text,2)?);
+            put(&mut out,b",\"constants\":[");
+            let rows = array_offsets(&d,field(&d,0,b"constants"))?;
+            for i in 0usize..rows.len() {
+                if i >= rows.len() { return None; }
+                comma(&mut out,i != 0);
+                number(&mut out,col(&d,rows[i],0)?);
+            }
+            put(&mut out,b"]");
+        } else { return None; }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn instruction(out: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    put_json(&mut out,&d,item(&d,row,1))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,item(&d,row,2))?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn code_at(out: &mut Writer, d: &[u8], rows: &[usize], pc: u64) -> Option<()> uses alloc {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if col(&d,rows[i],0)? == pc {
+            instruction(&mut out,&d,rows[i])?;
+            return Some(());
+        }
+    }
+    None
+}
+
+fn observed(out: &mut Writer, run: &[u8], failure: u64) -> Option<()> uses alloc {
+    put(&mut out,b"{\"failure\":");
+    if failure == 0 { put(&mut out,b"null"); } else { number(&mut out,failure); }
+    put(&mut out,b",\"observed\":");
+    emit(&mut out,&run,0,b"observed")?;
+    Some(())
+}
+
+fn drops(d: &[u8], run: &[u8], failure: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    observed(&mut out,&run,failure)?;
+    let start = val(&d,b"entry")?;
+    put(&mut out,b",\"main\":");
+    number(&mut out,start);
+    put(&mut out,b",\"node\":");
+    number(&mut out,symbol(&d,b"_mk_drop_mk_s0")?);
+    put(&mut out,b",\"box\":");
+    number(&mut out,symbol(&d,b"_mk_drop_mk_box_mk_s0")?);
+    put(&mut out,b",\"store\":");
+    number(&mut out,symbol(&d,b"_mk_drop_mk_s2")?);
+    put(&mut out,b",\"put\":");
+    number(&mut out,symbol(&d,b"_mk_fn13")?);
+    put(&mut out,b",\"stubs\":");
+    number(&mut out,col(&d,field(&d,0,b"stubs"),0)?);
+    put(&mut out,b",\"calls\":");
+    emit(&mut out,&run,0,b"calls")?;
+    put(&mut out,b",\"granted\":");
+    emit(&mut out,&run,0,b"granted")?;
+    put(&mut out,b",\"pending\":");
+    emit(&mut out,&run,0,b"pending")?;
+    put(&mut out,b",\"output\":");
+    emit(&mut out,&run,0,b"output")?;
+    put(&mut out,b",\"events\":");
+    emit(&mut out,&run,0,b"events")?;
+    put(&mut out,b",\"code\":{");
+    let rows = array_offsets(&d,field(&d,0,b"code"))?;
+    let mut seen = false;
+    let first = sum(start,0x41c)?;
+    let last = sum(start,0x42c)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = col(&d,row,0)?;
+        let op = item(&d,row,1);
+        if is_value(&d,op,b"\"b\"") || is_value(&d,op,b"\"bl\"") || (pc >= first && pc < last) {
+            comma(&mut out,seen);
+            seen = true;
+            put(&mut out,b"\"");
+            number(&mut out,pc);
+            put(&mut out,b"\":");
+            instruction(&mut out,&d,row)?;
+        }
+    }
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn unhex(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d,pos)?;
+    decode(&text)
+}
+
+fn reads(d: &[u8], run: &[u8], failure: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    observed(&mut out,&run,failure)?;
+    let start = symbol(&d,b"_main")?;
+    let show = symbol(&d,b"_mk_fn6")?;
+    let rows = array_offsets(&d,field(&d,0,b"code"))?;
+    put(&mut out,b",\"main\":");
+    number(&mut out,start);
+    put(&mut out,b",\"show\":");
+    number(&mut out,show);
+    put(&mut out,b",\"ret\":");
+    code_at(&mut out,&d,&rows,sum(show,0x240)?)?;
+    put(&mut out,b",\"sites\":[");
+    let offsets = [0xe4u64,0x2a8,0x44c];
+    for i in 0usize..3 {
+        let site = sum(start,offsets[i])?;
+        comma(&mut out,i != 0);
+        put(&mut out,b"[");
+        code_at(&mut out,&d,&rows,site)?;
+        put(&mut out,b",");
+        code_at(&mut out,&d,&rows,sum(site,4)?)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"status\":");
+    emit(&mut out,&run,0,b"status")?;
+    put(&mut out,b",\"events\":[");
+    let events = array_offsets(&run,field(&run,0,b"read_events"))?;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let row = events[i];
+        if count(&run,row)? != 8 { return None; }
+        comma(&mut out,i != 0);
+        put(&mut out,b"[");
+        for j in 0usize..6 {
+            put_json(&mut out,&run,item(&run,row,j))?;
+            put(&mut out,b",");
+        }
+        let output = unhex(&run,item(&run,row,6))?;
+        decimal_bytes(&mut out,&output,false);
+        put(&mut out,b",");
+        put_json(&mut out,&run,item(&run,row,7))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn outcome(run: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"allocations\":");
+    number(&mut out,count(&run,field(&run,pos,b"calls"))? as u64);
+    put(&mut out,b",\"fail_at\":");
+    emit(&mut out,&run,pos,b"observed")?;
+    put(&mut out,b",\"status\":");
+    emit(&mut out,&run,pos,b"status")?;
+    put(&mut out,b",\"stderr\":[],\"stdout\":");
+    let output = unhex(&run,field(&run,pos,b"output"))?;
+    decimal_bytes(&mut out,&output,false);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn function(d: &[u8], symbols: &[usize], pc: u64) -> Option<usize> {
+    let mut best = 0u64;
+    let mut found = d.len();
+    for i in 0usize..symbols.len() {
+        let addr = col(&d,symbols[i],1)?;
+        if addr <= pc && best <= addr {
+            found = item(&d,symbols[i],0);
+            best = addr;
+        }
+    }
+    if found == d.len() { return None; }
+    Some(found)
+}
+
+// The first run has all 28 requests. Each refused allocation must
+// reproduce its exact prefix, including the requesting instruction.
+fn allocation_sites(d: &[u8], runs: &[u8], calls: &[usize]) -> Option<Vec<u8>> uses alloc,io {
+    let sizes = [6u64,6,1,2,4,72,48,6,6,1,2,4,8,3,72,6,5,6,6,72,6,6,1,2,4,8,6,5];
+    if calls.len() != 28 { return None; }
+    let key_pc = col(&runs,calls[15],0)?;
+    let value_pc = col(&runs,calls[16],0)?;
+    let symbols = array_offsets(&d,field(&d,0,b"symbols"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..28 {
+        if i >= calls.len() { return None; }
+        let pc = col(&runs,calls[i],0)?;
+        let name = function(&d,&symbols,pc)?;
+        check(col(&runs,calls[i],1)? == sizes[i],b"allocation sizes changed")?;
+        if i == 15 || i == 20 || i == 26 {
+            check(pc == key_pc && is_value(&d,name,b"\"_mk_fn6\""),b"wrong allocation site in _mk_fn6")?;
+        }
+        if i == 16 || i == 27 {
+            check(pc == value_pc && is_value(&d,name,b"\"_mk_fn23\""),b"wrong allocation site in _mk_fn23")?;
+        }
+        comma(&mut out,i != 0);
+        put(&mut out,b"{\"pc\":\"0x");
+        hexadecimal(&mut out,pc,1);
+        put(&mut out,b"\",\"size\":");
+        number(&mut out,sizes[i]);
+        put(&mut out,b",\"symbol\":");
+        put_json(&mut out,&d,name)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Section {
+    base: u64, size: u64, seen: Vec<u8>, visited: u64,
+}
+
+fn code(d: &[u8], name: &[u8]) -> Option<Section> uses alloc {
+    let p = field(&d,0,&name);
+    let size = col(&d,p,1)?;
+    if size % 4 != 0 || size > 16*1024*1024 { return None; }
+    let mut seen: Vec<u8> = vec_new();
+    let words = (size/4) as usize;
+    for i in 0usize..words {
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,0);
+    }
+    Some(Section { base: col(&d,p,0)?, size: size, seen: seen, visited: 0 })
+}
+
+fn mark(s: &mut Section, pc: u64) -> Option<()> {
+    if pc < s.base || pc-s.base >= s.size || (pc-s.base)%4 != 0 { return Some(()); }
+    let i = ((pc-s.base)/4) as usize;
+    if i >= s.seen.len() { return None; }
+    if s.seen[i] == 0 {
+        s.seen[i] = 1;
+        s.visited = sum(s.visited,1)?;
+    }
+    Some(())
+}
+
+fn coverage(out: &mut Writer, s: &Section) uses alloc {
+    put(&mut out,b"{\"total\":");
+    number(&mut out,s.size/4);
+    put(&mut out,b",\"visited\":");
+    number(&mut out,s.visited);
+    put(&mut out,b"}");
+}
+
+fn combine(listing: &[u8], expected: &[u8], d: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&d,0)?;
+    let traces = array_offsets(&expected,field(&expected,0,b"runs"))?;
+    if rows.len() != 29 || traces.len() != 29 { return None; }
+    let complete = item(&d,rows[0],0);
+    let calls = array_offsets(&d,field(&d,complete,b"calls"))?;
+    let allocations = allocation_sites(&listing,&d,&calls)?;
+    let mut text = code(&listing,b"text")?;
+    let mut stubs = code(&listing,b"stubs")?;
+    let mut out = writer();
+    put(&mut out,b"{\"allocations\":");
+    put(&mut out,&allocations);
+    put(&mut out,b",\"runs\":[");
+    for i in 0usize..29 {
+        if i >= rows.len() || i >= traces.len() { return None; }
+        let row = rows[i];
+        let run = item(&d,row,0);
+        let actual = outcome(&d,run)?;
+        check(is_value(&expected,traces[i],&actual),b"linked execution differs from Core")?;
+        let output = unhex(&d,field(&d,run,b"output"))?;
+        check(unsigned(&d,field(&d,run,b"flushes"))? == occurrences(&output,b"\n") as u64,
+              b"line flush count changed")?;
+        let requests = array_offsets(&d,field(&d,run,b"calls"))?;
+        if requests.len() > calls.len() { return None; }
+        for j in 0usize..requests.len() {
+            if j >= calls.len() || j >= requests.len() { return None; }
+            check(same_encoded(&d,requests[j],&d,calls[j]),b"allocation prefix changed")?;
+        }
+        let seen = array_offsets(&d,field(&d,run,b"visited"))?;
+        for j in 0usize..seen.len() {
+            if j >= seen.len() { return None; }
+            let pc = unsigned(&d,seen[j])?;
+            mark(&mut text,pc)?;
+            mark(&mut stubs,pc)?;
+        }
+        if actual.len() < 2 { return None; }
+        comma(&mut out,i != 0);
+        put(&mut out,&actual[0..actual.len()-1]);
+        put(&mut out,b",\"steps\":");
+        emit(&mut out,&d,run,b"steps")?;
+        put(&mut out,b",\"flushes\":");
+        emit(&mut out,&d,run,b"flushes")?;
+        put(&mut out,b",\"reads\":");
+        put_json(&mut out,&d,item(&d,row,1))?;
+        put(&mut out,b",\"drops\":");
+        put_json(&mut out,&d,item(&d,row,2))?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"instructions\":{\"__text\":");
+    coverage(&mut out,&text);
+    put(&mut out,b",\"__stubs\":");
+    coverage(&mut out,&stubs);
+    put(&mut out,b"}}");
+    let raw = finish(out)?;
+    sorted_ascii(&raw)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs,env,io,alloc {
+    if equal(&mode,b"labels") { return labels(); }
+    if equal(&mode,b"body") {
+        let data = input(2)?;
+        return body(&data);
+    }
+    if equal(&mode,b"receipt") {
+        let cert = input(2)?;
+        let image = input(3)?;
+        let log = input(4)?;
+        return receipt(&cert,&image,&log);
+    }
+    let d = document(2)?;
+    if equal(&mode,b"summary") { return summary(&d); }
+    if equal(&mode,b"report") || equal(&mode,b"report-lean") {
+        return report(&d,equal(&mode,b"report-lean"));
+    }
+    if equal(&mode,b"traces") {
+        let runs = document(3)?;
+        let raw = input(4)?;
+        return traces(&d,&runs,&raw);
+    }
+    if equal(&mode,b"get") || equal(&mode,b"text") {
+        let path = arg(3)?;
+        return select(&d,&path,equal(&mode,b"text"));
+    }
+    if equal(&mode,b"combine") {
+        let expected = document(3)?;
+        let data = document(4)?;
+        return combine(&d,&expected,&data);
+    }
+    if equal(&mode,b"reads") || equal(&mode,b"drops") {
+        let obs = document(3)?;
+        let failure = argument(4,28)?;
+        if equal(&mode,b"reads") { return reads(&d,&obs,failure); }
+        return drops(&d,&obs,failure);
+    }
+    if equal(&mode,b"outcome") { return outcome(&d,0); }
+    layout(&d,&mode)
+}
+
+fn main() -> u8 uses fs,env,io,alloc {
+    let mode = match arg(1) { Some(s) => s, None => { return 2; }, };
+    match run(&mode) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid store audit inputs\n"); 1 },
+    }
+}
+
+// The read generator separates the printed definitions from the exact
+// Lean source. Only the part after the empty line is checked by Lean.
+fn split_read(d: &[u8]) -> Option<usize> {
+    let at = find(&d,b"\n\n",0);
+    if at >= d.len() || d.len()-at <= 2 { return None; }
+    Some(at)
+}
+
+fn body(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = split_read(&d)?;
+    if at >= d.len() || d.len()-at <= 2 { return None; }
+    copy(&d[at+2..d.len()])
+}
+
+fn sha(out: &mut Writer, data: &[u8]) uses alloc {
+    let digest = hex(&data);
+    put(&mut out,b"\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\"");
+}
+
+fn read_proof(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let stop = split_read(&d)?;
+    if stop >= d.len() || d.len()-stop <= 2 { return None; }
+    put(&mut out,b"{\"sha256\":");
+    sha(&mut out,&d[stop+2..d.len()]);
+    put(&mut out,b",\"inputs\":[");
+    let mut start = 0usize;
+    while start < stop
+        decreases stop-start
+    {
+        let row = line(&d[0..stop],start)?;
+        let name = encode_ascii(&d[row.start..row.end])?;
+        comma(&mut out,start != 0);
+        put(&mut out,&name);
+        start = row.next;
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+
+fn module(out: &mut Writer, name: &[u8], i: usize) -> Option<()> uses fs,env,alloc {
+    let source = input(i)?;
+    comma(&mut out,i != 8);
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":");
+    sha(&mut out,&source);
+    Some(())
+}
+
+fn history_proof(out: &mut Writer, d: &[u8]) -> Option<()> uses fs,env,alloc {
+    put(&mut out,b"{\"image\":");
+    emit(&mut out,&d,0,b"image")?;
+    put(&mut out,b",\"callers\":");
+    emit(&mut out,&d,0,b"callers")?;
+    put(&mut out,b",\"detach\":");
+    emit(&mut out,&d,0,b"detach")?;
+    put(&mut out,b",\"calls\":");
+    emit(&mut out,&d,0,b"calls")?;
+    put(&mut out,b",\"snapshots\":");
+    emit(&mut out,&d,0,b"snapshots")?;
+    put(&mut out,b",\"sha256\":{");
+    module(&mut out,b"DropCode",8)?;
+    module(&mut out,b"DropMemory",9)?;
+    module(&mut out,b"DropMachine",10)?;
+    module(&mut out,b"DropExecution",11)?;
+    module(&mut out,b"DropSafety",12)?;
+    module(&mut out,b"DropImage",13)?;
+    module(&mut out,b"DropCallers",14)?;
+    module(&mut out,b"DetachedChain",15)?;
+    module(&mut out,b"StackStore",16)?;
+    module(&mut out,b"DropDetach",17)?;
+    put(&mut out,b"}}");
+    Some(())
+}
+
+fn report(sim: &[u8], lean: bool) -> Option<Vec<u8>> uses fs,env,alloc {
+    let binding = document(3)?;
+    let raw = input(4)?;
+    let labels = document(5)?;
+    let n = count(&labels,0)?;
+    if (n != 0 && n != 34) || labels.len() == 0 || labels[0] != 91 { return None; }
+    if sim.len() < 2 || sim[0] != 123 || sim[sim.len()-1] != 125 ||
+       binding.len() < 2 || binding[0] != 123 || binding[binding.len()-1] != 125 { return None; }
+    let mut out = writer();
+    put(&mut out,&sim[0..sim.len()-1]);
+    put(&mut out,b",");
+    put(&mut out,&binding[1..binding.len()-1]);
+    put(&mut out,b",\"trace_sha256\":");
+    sha(&mut out,&raw);
+    put(&mut out,b",\"scope\":\"Concrete ARM64 execution with modeled libSystem calls\",\"controls\":");
+    put(&mut out,&labels);
+    if lean {
+        let source = input(6)?;
+        let audit = document(7)?;
+        put(&mut out,b",\"lean_read_sites\":");
+        read_proof(&mut out,&source)?;
+        put(&mut out,b",\"lean_drops\":");
+        history_proof(&mut out,&audit)?;
+    }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    let json = sorted_ascii(&data)?;
+    let mut result_bytes = writer();
+    put(&mut result_bytes,&json);
+    put(&mut result_bytes,b"\n");
+    finish(result_bytes)
+}
+
+fn part(out: &mut Writer, d: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let section_pos = field(&d,field(&d,0,b"instructions"),&name);
+    put(&mut out,b"'");
+    put(&mut out,&name);
+    put(&mut out,b"': {'visited': ");
+    emit(&mut out,&d,section_pos,b"visited")?;
+    put(&mut out,b", 'total': ");
+    emit(&mut out,&d,section_pos,b"total")?;
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn summary(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"runs"))?;
+    let mut reads_count = 0u64;
+    let mut calls = 0u64;
+    let mut internal = 0u64;
+    let mut callers = 0u64;
+    let mut detaches = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        reads_count = sum(reads_count,count(&d,field(&d,p,b"reads"))? as u64)?;
+        let helpers = array_offsets(&d,field(&d,p,b"drops"))?;
+        calls = sum(calls,helpers.len() as u64)?;
+        for j in 0usize..helpers.len() {
+            if j >= helpers.len() { return None; }
+            let h = helpers[j];
+            internal = sum(internal,count(&d,field(&d,h,b"frees"))? as u64)?;
+            if !is_value(&d,field(&d,h,b"caller_free"),b"null") { callers = sum(callers,1)?; }
+            if field(&d,h,b"detach") < d.len() { detaches = sum(detaches,1)?; }
+        }
+    }
+    let mut out = writer();
+    let digest = string(&d,field(&d,field(&d,0,b"verification"),b"ofuda"))?;
+    put(&mut out,b"Verified ");
+    put(&mut out,&digest);
+    put(&mut out,b" and simulated all ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" Core traces, including ");
+    number(&mut out,reads_count);
+    put(&mut out,b" reads. Instruction coverage {");
+    part(&mut out,&d,b"__text")?;
+    put(&mut out,b", ");
+    part(&mut out,&d,b"__stubs")?;
+    put(&mut out,b"}. Checked ");
+    number(&mut out,count(&d,field(&d,0,b"controls"))? as u64);
+    put(&mut out,b" controls.\nChecked ");
+    number(&mut out,calls);
+    put(&mut out,b" history destructor calls, ");
+    number(&mut out,internal);
+    put(&mut out,b" releases inside them, ");
+    number(&mut out,callers);
+    put(&mut out,b" by callers and ");
+    number(&mut out,detaches);
+    put(&mut out,b" successful undo paths.\n");
+    if field(&d,0,b"lean_drops") < d.len() {
+        put(&mut out,b"Lean and leanchecker checked both outcomes at all three linked read sites, undo detachment and both history destructors with their shared free stub.\n");
+    }
+    finish(out)
+}
+
+// Each file describes edits already exercised by the host. Trace and
+// ownership cases carry their labels in the first column. The image
+// checker returns the labels directly after replaying four bad images.
+fn labels() -> Option<Vec<u8>> uses alloc,env,fs {
+    let expected = [10usize,4,16,1,1,2];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..6 {
+        let d = document(i+2)?;
+        let rows = array_offsets(&d,0)?;
+        if rows.len() != expected[i] { return None; }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let pos = if i == 1 { rows[j] } else { item(&d,rows[j],0) };
+            if pos >= d.len() || d[pos] != 34 { return None; }
+            comma(&mut out,i != 0 || j != 0);
+            put_json(&mut out,&d,pos)?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

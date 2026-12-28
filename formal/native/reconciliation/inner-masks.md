@@ -1,6 +1,6 @@
 # DecodeBitMasks in the inner decoders
 
-[The audit](inner_masks.py) joins the eleven decoder-local requests
+[The audit](mask_requests/src/main.mkt) joins the eleven decoder-local requests
 to the exact early event lists, their guards and all 30 operand
 positions that read a returned mask. Four SVE decoders use slices
 of `imm13`, four logical-immediate decoders use individual fields,
@@ -61,6 +61,9 @@ other helper families.
 
 ## Reproduction
 
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
 From the repository root use Python 3.12 and set `evidence` to the
 directory containing `requests`, `paths` and `masks`. For fresh replay
 set `leanbin` to the directory containing Lean and `leanchecker` 4.30.0.
@@ -68,7 +71,7 @@ set `leanbin` to the directory containing Lean and `leanchecker` 4.30.0.
 ```sh
 root=target/services-02
 check_inner_masks() {
-  python3.12 -OBS formal/native/reconciliation/inner_masks.py \
+  python3.12 -OBS formal/native/reconciliation/operand_proofs.py --run-masks \
     --packet "$root/qualification-sail-20261221" \
     --arm "$root/qualification-dispatch-20261221/arm64" \
     --root "$root/qualification-retry-20261221" \

@@ -54,3 +54,61 @@ example member(b"{\"a\":1,\"b\":[]}", 1) == Some(Member { key: 1, value: 5, limi
 example member(b"{\"a\":1,\"b\":[]}", 7) == Some(Member { key: 7, value: 11, limit: 13, next: 13 });
 example member(b"{}", 1) == None;
 example member(b"1:0}", 0) != Some(Member { key: 0, value: 2, limit: 3, next: 3 });
+
+/// Return the sole member of a validated compact object at its opening
+/// brace. Useful for externally tagged enums where a second tag is invalid.
+pub fn only_member(json: &[u8], pos: usize) -> Option<Member>
+    ensures match result {
+        Some(m) => m.key == pos + 1 && pos + 3 < m.value && m.value < m.limit
+            && m.limit == m.next && m.next < json.len(),
+        None => true,
+    };
+
+example only_member(b"{\"a\":1}", 0) == Some(Member { key: 1, value: 5, limit: 6, next: 6 });
+example only_member(b"[{\"x\":[1,2]}]", 1) == Some(Member { key: 2, value: 6, limit: 11, next: 11 });
+example only_member(b"{}", 0) == None;
+example only_member(b"{\"a\":1,\"a\":2}", 0) == None;
+example only_member(b"[1]", 0) == None;
+example only_member(b"{\"x\":0", 0) == None;
+example only_member(b"{}", 2) == None;
+example only_member(b"{\"x\":1,\"y\":0}", 0) != Some(Member { key: 1, value: 5, limit: 6, next: 7 });
+
+/// A value in a validated compact array. The token spans start..limit.
+/// Resume at next, or stop if it points to the closing bracket.
+pub struct Element {
+    pub start: usize,
+    pub limit: usize,
+    pub next: usize,
+}
+
+/// Read one array value just after '[' or a comma. Advancing by next
+/// avoids rescanning earlier elements when visiting a large array.
+pub fn element(json: &[u8], pos: usize) -> Option<Element>
+    ensures match result {
+        Some(e) => e.start == pos && pos < e.limit && e.limit <= e.next && e.next < json.len(),
+        None => true,
+    };
+
+example element(b"[1,[2,3]]", 1) == Some(Element { start: 1, limit: 2, next: 3 });
+example element(b"[1,[2,3]]", 3) == Some(Element { start: 3, limit: 8, next: 8 });
+example element(b"[\"a,b\"]", 1) == Some(Element { start: 1, limit: 6, next: 6 });
+example element(b"[]", 1) == None;
+example element(b"[1,]", 1) == None;
+example element(b"[0", 1) != Some(Element { start: 1, limit: 2, next: 2 });
+
+/// Count immediate elements or members of a validated compact collection.
+/// A missing field or a scalar is distinct from an empty collection.
+pub fn count(json: &[u8], pos: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n <= json.len(),
+        None => true,
+    };
+
+example count(b"[1,[2,3],{}]", 0) == Some(3);
+example count(b"{\"x\":{},\"y\":[1,2]}", 0) == Some(2);
+example count(b"{\"x\":{}}", 5) == Some(0);
+example count(b"[]", 0) == Some(0);
+example count(b"null", 0) == None;
+example count(b"[]", 2) == None;
+example count(b"[1,]", 0) == None;
+example count(b"[]", 0) != Some(3);

@@ -9,7 +9,8 @@ import struct
 import subprocess
 import tempfile
 
-from flow import linkage, signed
+from core_binding import encoded, run_checker
+from flow import annotate, linkage, signed, words
 from macho import Image, require
 
 HERE = Path(__file__).resolve().parent
@@ -140,8 +141,7 @@ def run(img, core, out, *, full_source=False):
     name,module = ("copy_bytes","payload") if full_source else ("copy","text")
     fnid,fn = next((i,f) for i,f in enumerate(core["fns"]) if f["name"] == {"name":name,"module":module})
     if full_source:
-        from core_copy_source import verify
-        verify(fn)
+        require(run_checker("copy_loop", [], [encoded(fn)]) == b"ok\n", "invalid copy loop result")
     else:
         bind_text_copy(core, fn)
     addr,code = img.core_entries(core)[fnid]
@@ -181,10 +181,51 @@ def run(img, core, out, *, full_source=False):
             "effect":"native memcpy or empty return equals Core's forward loop at every memory address"}
 
 
+def check_mutations(image, core):
+    """Replay the generated linkage, flow and semantic controls."""
+    metadata = image.entry_metadata(core)
+    section = image._section("__DATA_CONST", "__const")
+    metadata["base"] = [section.addr, section.offset, section.size, image.address("_makoto_core_entries")]
+    rejected = []
+    for case, data in image.controls("linkage", metadata):
+        with tempfile.TemporaryDirectory(prefix="norito-image-control-") as folder:
+            candidate = Path(folder) / "library.dylib"
+            candidate.write_bytes(data)
+            try:
+                changed = Image(candidate)
+                if case["check"] == "entries":
+                    changed.core_entries(core)
+                elif case["check"] == "flow":
+                    imports, probes = linkage(changed)
+                    body = changed.core_entries(core)[case["id"]][1]
+                    annotate(case["pc"], words(body), set(changed.starts), imports, probes)
+                elif case["check"] == "copy":
+                    run(changed, core, Path(folder))
+                else:
+                    raise RuntimeError("unknown image control")
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or error.cmd[0] != "lean":
+                    raise
+            except ValueError:
+                pass
+            else:
+                raise ValueError("accepted mutation " + case["label"])
+            rejected.append(case["label"])
+    require(len(rejected) == 8, "incomplete controls")
+    return rejected
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--image",type=Path,required=True)
     p.add_argument("--core",type=Path,required=True)
+    p.add_argument("--mutations", action="store_true")
     args = p.parse_args()
-    with tempfile.TemporaryDirectory(prefix="norito-copy-") as temp:
-        print(json.dumps(run(Image(args.image),json.loads(args.core.read_bytes()),Path(temp).resolve())))
+    image = Image(args.image)
+    core = json.loads(args.core.read_bytes())
+    if args.mutations:
+        for label in check_mutations(image, core):
+            print("Rejected", label)
+    else:
+        with tempfile.TemporaryDirectory(prefix="norito-copy-") as temp:
+            print(json.dumps(run(image, core, Path(temp).resolve())))

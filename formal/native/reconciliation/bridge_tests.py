@@ -12,9 +12,9 @@ import json
 from pathlib import Path
 
 if __package__:
-    from . import bridge_archive as audit, bridge_probe as probe
+    from . import lifetime_archive as audit, bridge_probe as probe
 else:
-    import bridge_archive as audit
+    import lifetime_archive as audit
     import bridge_probe as probe
 
 require = probe.require

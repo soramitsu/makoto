@@ -1,1 +1,324 @@
-fn main() -> u8 { 0 }
+mod coverage;
+use coverage::integrated;
+use coverage::concrete;
+use coverage::closure;
+// All recipes are local inputs. An archive can supply observed bytes but
+// cannot choose a program, an executable path or the next archive digest.
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::member;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::decimal::parse_u64;
+use std::sha256::hex;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn num(data: &[u8], i: usize) -> Option<u64> {
+    let stop = end(&data, i);
+    if i >= stop || stop > data.len() { return None; }
+    parse_u64(&data[i..stop])
+}
+
+fn string(data: &[u8], i: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let stop = end(&data, i);
+    if i >= stop || stop > data.len() { return None; }
+    decode(&data[i..stop])
+}
+
+fn same(a: &[u8], pos: usize, b: &[u8], other: usize) -> bool {
+    let stop = end(&a, pos);
+    pos < stop && stop <= a.len() && is_value(&b, other, &a[pos..stop])
+}
+
+fn source_index(d: &[u8]) -> Option<Vec<Key>>
+    uses alloc
+{
+    let start = field(&d, 0, b"source_files");
+    if start >= d.len() || d[start] != 123 { return None; }
+    let mut keys: Vec<Key> = vec_new();
+    let mut pos = start + 1;
+    while pos < d.len()
+        decreases d.len() - pos
+    {
+        if d[pos] == 125 { break; }
+        let m = member(&d, pos)?;
+        if m.value < 2 || m.value >= d.len() || d[m.value] != 34 { return None; }
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok { return None; }
+        vec_push(&mut keys, Key { start: pos + 1, end: m.value - 2, value: m.value });
+        pos = m.next;
+    }
+    let sorted = sort_unique(&d, &mut keys);
+    if !sorted { return None; }
+    Some(keys)
+}
+
+fn sources(stage: &[u8], prior: &[u8], current: &[u8], saved: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let revision = field(&prior, 0, b"base_commit");
+    if !same(&prior, revision, &current, field(&current, 0, b"base_commit")) { return None; }
+    let before = source_index(&prior)?;
+    let after = source_index(&current)?;
+    if before.len() > after.len() { return None; }
+    let added_files = (after.len() - before.len()) as u64;
+    let task = b"docs/native-proof-tasks.md";
+    let digest = string(&prior, field(&prior, field(&prior, 0, b"source_files"), &task))?;
+    let computed = hex(&saved);
+    if !equal(&digest, &computed) { return None; }
+    for i in 0usize..before.len() {
+        if i >= before.len() { return None; }
+        let a = before[i].start;
+        let b = before[i].end;
+        if b < a || b > prior.len() { return None; }
+        let next = lookup(&current, &after, &prior[a..b])?;
+        if !equal(&prior[a..b], &task) && !same(&prior, before[i].value, &current, next) {
+            return None;
+        }
+    }
+    let mut out = writer();
+    if equal(&stage, b"semantics") {
+        let name = b"crates/makoto-interp/src/exec.rs";
+        let found = lookup(&prior, &before, &name);
+        if before.len() != 1456 || found != None { return None; }
+        let added = lookup(&current, &after, &name)?;
+        put(&mut out, b"Matched all 1456 previous sources with the saved task list.");
+        return finish(out);
+    }
+    put(&mut out, b"Matched ");
+    number(&mut out, before.len() as u64);
+    if equal(&stage, b"retry") {
+        put(&mut out, b" parent sources including the earlier task list. ");
+        number(&mut out, added_files);
+        put(&mut out, b" additional sources.");
+        return finish(out);
+    }
+    if equal(&stage, b"closure") {
+        if before.len() != 1408 { return None; }
+        put(&mut out, b" prior sources with ");
+    } else if equal(&stage, b"concrete") || equal(&stage, b"integrated") {
+        put(&mut out, b" earlier sources with ");
+    } else {
+        put(&mut out, b" earlier sources, with ");
+    }
+    number(&mut out, added_files);
+    if equal(&stage, b"concrete") {
+        put(&mut out, b" additional");
+    } else if equal(&stage, b"closure") {
+        put(&mut out, b" new");
+    } else {
+        put(&mut out, b" added");
+    }
+    put(&mut out, b" files and the revised task list.");
+    finish(out)
+}
+
+fn parents(d: &[u8], stage: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut row = field(&d, 0, &stage);
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..9 {
+        let parent = string(&d, field(&d, row, b"parent"))?;
+        let digest = string(&d, field(&d, row, b"sha"))?;
+        if digest.len() != 64 || parent.len() == 0 { return None; }
+        for k in 0usize..parent.len() {
+            if k >= parent.len() { return None; }
+            if parent[k] < 97 || parent[k] > 122 { return None; }
+        }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[\"");
+        put(&mut out, &parent);
+        put(&mut out, b"\",\"");
+        put(&mut out, &digest);
+        put(&mut out, b"\"]");
+        if equal(&parent, b"base") {
+            put(&mut out, b"]");
+            return finish(out);
+        }
+        row = field(&d, 0, &parent);
+    }
+    None
+}
+
+fn resolve(bindings: &[u8], token: &[u8], tool: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let slash = find(&token, b"/", 0);
+    if slash == 0 || slash > token.len() || find(&token, b"..", 0) < token.len() { return None; }
+    if tool && !(equal(&token[0..slash], b"arm") || equal(&token[0..slash], b"s1")) { return None; }
+    let prefix = string(&bindings, field(&bindings, 0, &token[0..slash]))?;
+    if prefix.len() == 0 { return None; }
+    let mut path = writer();
+    put(&mut path, &prefix);
+    if slash < token.len() {
+        put(&mut path, &token[slash..token.len()]);
+    }
+    if tool { put(&mut path, b".py"); }
+    let body = finish(path)?;
+    encode(&body)
+}
+
+fn command(out: &mut Writer, recipe: &[u8], row: usize, bindings: &[u8]) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"[");
+    for i in 0usize..40 {
+        let p = item(&recipe, row, i);
+        if p >= recipe.len() {
+            if i == 0 { return None; }
+            put(&mut out, b"]");
+            return Some(true);
+        }
+        let arg = string(&recipe, p)?;
+        if arg.len() == 0 { return None; }
+        if field(&bindings, 0, b"records") == bindings.len()
+            && (equal(&arg, b"--records") || equal(&arg, b"records")) {
+            continue;
+        }
+        if i != 0 { put(&mut out, b","); }
+        if (i == 0 && arg[0] == 58) || (i != 0 && arg[0] == 45) {
+            let q = end(&recipe, p);
+            if p >= q || q > recipe.len() { return None; }
+            put(&mut out, &recipe[p..q]);
+        } else {
+            let resolved = resolve(&bindings, &arg, i == 0)?;
+            put(&mut out, &resolved);
+        }
+    }
+    None
+}
+
+// Groups within a phase run concurrently. A phase ends at a dependency
+// barrier, for example before composing the inner call and return results.
+fn schedule(d: &[u8], stage: &[u8], recipe: &[u8], bindings: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let row = field(&d, 0, &stage);
+    let counts = field(&d, row, b"groups");
+    let jobs = num(&bindings, field(&bindings, 0, b"jobs"))?;
+    let limit = num(&d, field(&d, row, b"jobs"))?;
+    if jobs == 0 || jobs > limit { return None; }
+    let barrier = field(&d, row, b"after");
+    let mut out = writer();
+    put(&mut out, b"[[");
+    for i in 0usize..16 {
+        let group = item(&recipe, 0, i);
+        let expected = item(&d, counts, i);
+        if group == recipe.len() {
+            if i == 0 || expected != d.len() { return None; }
+            put(&mut out, b"]]");
+            return finish(out);
+        }
+        if i != 0 {
+            if barrier < d.len() && num(&d, barrier)? == i as u64 {
+                put(&mut out, b"],[");
+            } else {
+                put(&mut out, b",");
+            }
+        }
+        put(&mut out, b"[");
+        let size = num(&d, expected)?;
+        if size == 0 || size > 32 || item(&recipe, group, size as usize) != recipe.len() { return None; }
+        for k in 0usize..size as usize {
+            let cmd = item(&recipe, group, k);
+            if k != 0 { put(&mut out, b","); }
+            let ok = command(&mut out, &recipe, cmd, &bindings);
+            if !ok? { return None; }
+        }
+        put(&mut out, b"]");
+    }
+    None
+}
+
+fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let d = json_input(3)?;
+    if field(&d, 0, &stage) == d.len() { return None; }
+    if equal(&mode, b"inventory") {
+        let csv = input(4)?;
+        if equal(&stage, b"integrated") { return integrated(&csv); }
+        if equal(&stage, b"closure") {
+            let report = json_input(5)?;
+            let comparisons = num(&report, field(&report, 0, b"comparisons"))?;
+            let banks = input(6)?;
+            let memory = input(7)?;
+            let verdicts = input(8)?;
+            let replay = input(9)?;
+            let supplement = input(10)?;
+            return closure(&csv, comparisons, &banks, &memory, &verdicts, &replay, &supplement);
+        }
+        if equal(&stage, b"concrete") {
+            let scalar = json_input(5)?;
+            let vector = json_input(6)?;
+            let cases = json_input(7)?;
+            let replay = input(8)?;
+            let supplement = input(9)?;
+            return concrete(&csv, &scalar, &vector, &cases, &replay, &supplement);
+        }
+        return None;
+    }
+    if equal(&mode, b"parents") { return parents(&d, &stage); }
+    if equal(&mode, b"schedule") {
+        let recipe = json_input(4)?;
+        let paths = json_input(5)?;
+        return schedule(&d, &stage, &recipe, &paths);
+    }
+    if equal(&mode, b"sources") {
+        let prior = json_input(4)?;
+        let current = json_input(5)?;
+        let saved = input(6)?;
+        return sources(&stage, &prior, &current, &saved);
+    }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut mode = [0u8; 32];
+    let mut stage = [0u8; 32];
+    let m = os_arg(1, &mut mode);
+    let n = os_arg(2, &mut stage);
+    if m <= 0 || n <= 0 { return 2; }
+    match run(&mode[0..m as usize], &stage[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid packet, source binding or audit schedule\n"); 1 },
+    }
+}

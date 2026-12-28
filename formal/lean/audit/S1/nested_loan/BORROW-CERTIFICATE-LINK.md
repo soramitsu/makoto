@@ -8,6 +8,10 @@ remain open.
 
 ## Reproduction
 
+Build the [Makoto observer](BORROW-CHAIN.md#reproduce) once and set
+`S1_LOAN_OBSERVER` to its absolute path. Without this setting the host
+builds the observer with the current Makoto toolchain before checking the archive.
+
 Use the published nested-loan bundle root that contains `s1/nested`,
 `s1/nested-indices`, `certificate`, `certificate-tags` and `certificate-link`.
 Run the offline check from the repository root.
@@ -20,10 +24,23 @@ python3.12 -OB "$here/borrow_certificate_link.py" --bundle "$bundle"
 The offline command re-reads the original bytes, regenerates all Lean
 sources and audited names, validates the earlier two reports, and checks
 the identity report and dependency order of its replay logs. It uses this
-source checkout, including the definition block and the Prelude file. It
-does not invoke Lean, a compiler or the native verifier. To inspect the
+source checkout, including the definition block and the Prelude file. The
+[Makoto replay planner](observer/src/replay.mkt) rejects duplicate modules
+and imports outside the current or earlier stages. The offline run uses
+the prebuilt observer without running Lean or the native verifier. To inspect the
 regenerated declarations, add `--emit "$fresh/lean"` with a new destination
 directory. The command writes the Lean sources only after checking the reports.
+
+The [Makoto renderer](observer/src/link.mkt) produces the seven groups
+of Lean sources, including the audit of 285 declarations. It works from
+the six ordered releases and their original goal text. It represents
+Unicode statements as scalar lists and Ofuda fields as ordered JSON
+fragments. The [chaining states](observer/link_states.json) are hints for
+the historical proofs. The kernel must still prove both sides of each
+split from the framed bytes. The report reader independently recomputes
+each identity. Run `sh "$here/observer/check.sh" "$bundle"` on a bundle
+including `borrow-indices.json` to check the shared rebase renderer and
+its altered-statement and fragment controls.
 
 For a cold proof replay, put Lean 4.30.0 and the matching `leanchecker` on
 the tool path. The following command builds all dependencies in a private
@@ -81,7 +98,7 @@ rendering, the witness base and the embedded matrix verdict. Positions 8
 and 9 use the prepared field-slice decoder. The remaining positions use
 the direct receipt decoder.
 
-[The generator](borrow_cert_link.py) emits `BorrowCertLinked.lean` in
+[The generator](observer/src/link.mkt) emits `BorrowCertLinked.lean` in
 namespace `Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link`.
 The theorem `allRows` supplies both the complete binding and the 16 row
 results for each index below six. The theorem `exactRange` also excludes

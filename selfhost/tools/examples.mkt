@@ -590,7 +590,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         return 2;
     }
     let mut p: usize = first;
-    let mut best: usize = 7;
+    let mut best: usize = 8;
     let mut op: usize = limit;
     while p < limit && best > 1
         decreases limit - p
@@ -598,17 +598,21 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         let prior: usize = p;
         if opener(&s, p) { p = closing(&s, p); }
         else {
-            let rank: usize = ex_rank(&s, p);
+            // In a mathematical expression multiplication binds tighter
+            // than addition, and the conversion to int binds first.
+            let mut rank: usize = ex_rank(&s, p);
+            if rank == 6 { rank = 7; }
+            else if at(&s, p, b"*") { rank = 6; }
             if rank > 0 && rank <= best { best = rank; op = p; }
         }
         p = next(&s, p);
         if p <= prior || p > limit { return 0; }
     }
-    if best == 6 {
+    if best == 7 {
         if !at(&s, next(&s, op), b"int") || next(&s, next(&s, op)) != limit { return 0; }
         return rendered(&s, &ctx, &env, first, op, nested, depth - 1, &mut dst);
     }
-    if best < 6 {
+    if best < 7 {
         let mut __mkc_test_13215: bool = false;
         __mkc_test_13215 = nested;
         if __mkc_test_13215 {
@@ -641,7 +645,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
             __mkc_test_13567 = !__mkc_call_13581;
         }
         if __mkc_test_13567 { return 0; }
-        if best == 5 { return 1; }
+        if best >= 5 { return 1; }
         return 2;
     }
     if at(&s, first, b"!") {
@@ -692,12 +696,14 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         if !at(&s, closed, b")") { return 0; }
         tail = next(&s, closed);
     }
-    if ctx.len() != 128 || ctx[0] > 128 { return 0; }
+    // Proposal arguments occupy 128 words. Declaration and loop
+    // contexts have room for 64 bindings plus the profile marker.
+    if (ctx.len() != 128 && ctx.len() != 208) || ctx[0] > ctx.len() as u64 { return 0; }
     let mut i: usize = 4;
     while i < ctx[0] as usize
         decreases ctx[0] as usize - i
     {
-        if i > 125 { return 0; }
+        if i + 3 > ctx.len() { return 0; }
         let name: usize = ctx[i] as usize;
         if initial_value == (ctx[i + 1] == 16) && ((name == s.len() && at(&s, reference, b"result"))
             || (name < s.len() && same_token(&s, name, reference))) {
@@ -1043,10 +1049,11 @@ fn ex_one(s: &[u8], name: &[u8], call: usize, semi: usize, index: u64, dst: &mut
     while p < call
         decreases call - p
     {
-        if at(&s, p, b"pub") {
-            let word: usize = next(&s, p);
-            let pos: usize = next(&s, word);
-            if at(&s, word, b"fn") && same_token(&s, call, pos) {
+        // Examples refer to declarations in the same companion. Both
+        // public and private names participate in the uniqueness check.
+        if at(&s, p, b"fn") {
+            let pos: usize = next(&s, p);
+            if same_token(&s, call, pos) {
                 if decl != 0 { return 0; }
                 decl = pos;
             }
@@ -1164,7 +1171,11 @@ pub fn ex_module(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize {
             }
             if proofs > 18446744073709551615usize - n { return 0; }
             proofs += n;
-        } else if !at(&s, start, b"pub") && !at(&s, start, b"fn") { return 0; }
+        } else {
+            let mut word = start;
+            if at(&s, word, b"pub") { word = next(&s, word); }
+            if !at(&s, word, b"fn") || !ident(&s, next(&s, word)) { return 0; }
+        }
         p = next(&s, p);
         if p <= start { return 0; }
     }

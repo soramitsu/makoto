@@ -1,0 +1,129 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::little_endian::load16;
+
+// First the three SIMD vectors, then 15 lead-byte rows of (pc, moved,
+// remaining, tag), 51 second-byte rows of pc, and three continuation
+// rows of (pc, moved, remaining). Each row covers every possible byte.
+fn leading(data: &[u8], n: usize, b: usize) -> Option<u8> {
+    if n >= 16 || b >= 256 { return None; }
+    if n == 0 { return Some(4); }
+    let i = 48 + ((n-1)*256+b)*5;
+    if i+4 >= data.len() { return None; }
+    let pc = load16(&data, i);
+    if pc == 0x418 { return Some(4); }
+    let mut tag = 0u8;
+    if pc == 0x39c { tag = data[i+4]; }
+    else if pc != 0x364 { return None; }
+    if data[i+2] != 1 || (data[i+3] as usize)+1+(tag as usize) != n { return None; }
+    Some(tag)
+}
+
+fn second(data: &[u8], n: usize, b: usize) -> Option<u8> {
+    if n >= 51 || b >= 256 { return None; }
+    let i = 19248 + (n*256+b)*2;
+    if i+1 >= data.len() { return None; }
+    let pc = load16(&data, i);
+    if pc == 0x418 { return Some(0); }
+    if pc != 0x3f4 { return None; }
+    Some(1)
+}
+
+fn continuation(data: &[u8], b: usize) -> Option<u8> {
+    if b >= 256 { return None; }
+    let mut accepted = false;
+    for k in 0usize..3 {
+        let i = 45360 + (k*256+b)*4;
+        if i+3 >= data.len() { return None; }
+        let pc = load16(&data, i);
+        let valid = pc != 0x418;
+        if k != 0 && valid != accepted { return None; }
+        if valid {
+            if k == 0 && pc != 0x360 || k != 0 && pc != 0x3f4 { return None; }
+            if data[i+2] != 1 || data[i+3] != (k as u8) { return None; }
+        }
+        accepted = valid;
+    }
+    if accepted { Some(1) } else { Some(0) }
+}
+
+fn boundary(out: &mut Writer, key: &[u8], i: usize) uses alloc {
+    put(&mut out, b"if ");
+    put(&mut out, &key);
+    put(&mut out, b" < ");
+    number(&mut out, i as u64);
+    put(&mut out, b" then ");
+}
+
+fn value(out: &mut Writer, digit: bool, v: u8) uses alloc {
+    if digit { number(&mut out, v as u64); }
+    else if v == 0 { put(&mut out, b"false"); }
+    else { put(&mut out, b"true"); }
+}
+
+// Compress runs only after observing their concrete outcomes.
+fn row(data: &[u8], mode: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut last = 0u8;
+    for b in 0usize..256 {
+        let mut v = 0u8;
+        if mode == 0 { v = leading(&data, n, b)?; }
+        else if mode == 1 { v = second(&data, n, b)?; }
+        else { v = continuation(&data, b)?; }
+        if b != 0 && last != v {
+            if mode == 0 { boundary(&mut out, b"b", b); }
+            else { boundary(&mut out, b"c", b); }
+            value(&mut out, mode == 0, last);
+            put(&mut out, b" else ");
+        }
+        last = v;
+    }
+    value(&mut out, mode == 0, last);
+    finish(out)
+}
+
+fn table(out: &mut Writer, data: &[u8], mode: usize, key: &[u8], n: usize) -> Option<bool> uses alloc {
+    if n == 0 || n > 51 { return None; }
+    let mut last = row(&data, mode, 0)?;
+    for i in 1usize..n {
+        let next = row(&data, mode, i)?;
+        if !equal(&last, &next) {
+            boundary(&mut out, &key, i);
+            put(&mut out, &last);
+            put(&mut out, b" else ");
+        }
+        last = next;
+    }
+    put(&mut out, &last);
+    Some(true)
+}
+
+pub fn rows(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != 48432 { return None; }
+    let mut out = writer();
+    put(&mut out, b"import MakotoPkg.Defs\nnamespace Norito.Release.Utf8Result\n");
+    for k in 0usize..3 {
+        if k == 0 { put(&mut out, b"def nativeHi"); }
+        else if k == 1 { put(&mut out, b"def nativeLo"); }
+        else { put(&mut out, b"def nativeCur"); }
+        put(&mut out, b" : List Nat := [");
+        for j in 0usize..16 {
+            if j != 0 { put(&mut out, b", "); }
+            number(&mut out, data[16*k+j] as u64);
+        }
+        put(&mut out, b"]\n");
+    }
+    put(&mut out, b"def lead (n b : Nat) : Nat := ");
+    table(&mut out, &data, 0, b"n", 16)?;
+    put(&mut out, b"\ndef second (b c : Nat) : Bool := ");
+    table(&mut out, &data, 1, b"(b-194)", 51)?;
+    put(&mut out, b"\ndef cont (c : Nat) : Bool := ");
+    let cont = row(&data, 2, 0)?;
+    put(&mut out, &cont);
+    put(&mut out, b"\nend Norito.Release.Utf8Result\n");
+    finish(out)
+}

@@ -91,7 +91,7 @@ with Rust first. The corresponding CPU minima were 1.250× and 1.258×.
 
 ## Independent rebuild and repeat
 
-The [replication check](../../../../formal/native/reconciliation/vector_replicas.py)
+The [replication check](../../../../formal/native/reconciliation/study_reports/README.md)
 adds two new builds and a repeat on those same binaries. It compares
 all 16 sections, fixups, entry points and batch call sites with the
 earlier qualified links. It checks the ordered clock identities and
@@ -163,8 +163,8 @@ b=crates/makoto-cgen/benchmarks/reconciliation
 d=formal/native/reconciliation
 e=target/services-02
 work=$(mktemp -d)
-"$py" -OB "$d/vector_studies.py" --evidence "$e" --output "$work/retained"
-"$py" -OB "$d/vector_replicas.py" --evidence "$e" --output "$work/all-four"
+"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/retained"
+"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/all-four"
 "$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
 "$py" -OB "$b/blocked.py" --evidence "$e" --emit "$work/kernel.c"
 ```
@@ -184,5 +184,5 @@ the new runs against the original pair of studies.
 ```sh
 "$py" -OB "$b/blocked.py" --evidence "$e" --measure "$work/trial" --repeat
 "$py" -OB "$b/blocked.py" --evidence "$e" --replay "$work/trial" --repeat
-"$py" -OB "$d/vector_replicas.py" --evidence "$e" --study "$work/trial" --output "$work/new-comparison"
+"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --study "$work/trial" --output "$work/new-comparison"
 ```

@@ -1,0 +1,111 @@
+// Keep the source corpus independent of the type spellings read from Core.
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+
+fn add(labels: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    // The nested pointer option is already in the initial group.
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        if equal(&labels[i],&text) { return Some(()); }
+    }
+    let ok = vec_try_reserve(&mut labels,1);
+    if !ok { return None; }
+    vec_push(&mut labels,text);
+    Some(())
+}
+
+fn wrap(labels: &mut Vec<Vec<u8>>, left: &[u8], name: &[u8], right: &[u8]) -> Option<()> uses alloc {
+    let mut w = writer();
+    put(&mut w,&left);
+    put(&mut w,&name);
+    put(&mut w,&right);
+    let text = finish(w)?;
+    add(&mut labels,text)
+}
+
+fn group(labels: &mut Vec<Vec<u8>>, names: &[u8], nested: bool) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < names.len()
+        decreases names.len() - i
+    {
+        let row = line(&names,i)?;
+        if row.end <= i || row.end > names.len() || row.next <= i || row.next > names.len() { return None; }
+        let name = copy(&names[i..row.end])?;
+        if nested {
+            wrap(&mut labels,b"Option<",&name,b">")?;
+            wrap(&mut labels,b"[",&name,b"; 2]")?;
+            wrap(&mut labels,b"Vec<",&name,b">")?;
+        } else { add(&mut labels,name)?; }
+        i = row.next;
+    }
+    Some(())
+}
+
+pub fn corpus(lengths: &[u64]) -> Option<Corpus> {
+    if lengths.len() != 6 { return None; }
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    group(&mut labels,b"()\nbool\nusize\nEmpty\nEntry\nNode\nTag\nMixed\nPayload\nCount\nVec<u8>\nBox<Node>\nShared<u8>\nOption<Box<Node>>\nOption<Shared<u8>>\nOption<Option<Box<Node>>>\nOption<Option<Shared<u8>>>\n[u128; 0]\n[u8; 65535]\nBigInt\nBigUint\nOption<BigInt>\n[BigUint; 3]\nVec<BigInt>\nTotal\nOption<Total>",false)?;
+    let mut w = writer();
+    put(&mut w,b"\ntype Count = u32 where self > 0;\nstruct Empty {}\n");
+    put(&mut w,b"struct Entry { key: Vec<u8>, value: Vec<u8> }\n");
+    put(&mut w,b"struct Node { head: u8, tail: Option<Box<Node>> }\n");
+    put(&mut w,b"enum Tag { A, B }\nenum Mixed { Empty, Long([u8; 17]), Aligned(u128) }\n");
+    put(&mut w,b"enum Payload { Empty, Pair(u8, u64), Many([u8; 17]) }\n\n");
+    let widths = [8u64,16,32,64,128];
+    for i in 0usize..5 {
+        let bits = digits(widths[i])?;
+        let ty = concat(b"u",&bits)?;
+        wrap(&mut labels,b"u",&bits,b"")?;
+        wrap(&mut labels,b"i",&bits,b"")?;
+        wrap(&mut labels,b"Option<",&ty,b">")?;
+        wrap(&mut labels,b"Mutex<",&ty,b">")?;
+        if widths[i] < 128 { wrap(&mut labels,b"Atomic<",&ty,b">")?; }
+        let pad = concat(b"Pad",&bits)?;
+        let prefix = concat(&pad,b"x")?;
+        for j in 0usize..lengths.len() {
+            if j >= lengths.len() || lengths[j] > 65535 { return None; }
+            let count = digits(lengths[j])?;
+            let name = concat(&prefix,&count)?;
+            put(&mut w,b"struct ");
+            put(&mut w,&name);
+            put(&mut w,b" { a: [u8; ");
+            put(&mut w,&count);
+            put(&mut w,b"], b: ");
+            put(&mut w,&ty);
+            put(&mut w,b", c: u8 }\n");
+            wrap(&mut labels,b"",&name,b"")?;
+            wrap(&mut labels,b"[",&name,b"; 3]")?;
+            wrap(&mut labels,b"Option<",&name,b">")?;
+        }
+    }
+    group(&mut labels,b"Mixed\nPayload\nEntry\nNode\nCount\nOption<Box<Node>>\nOption<Vec<u8>>",true)?;
+    // Keeping Total last preserves the nominal numbers used by the C edits.
+    put(&mut w,b"struct Total { exact: bool, sum: BigInt, count: BigUint }\n");
+    put(&mut w,b"fn main() -> u8 uses alloc, io {\n");
+    if labels.len() != 160 { return None; }
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        put(&mut w,b"  let mut v");
+        number(&mut w,i as u64);
+        put(&mut w,b": Vec<");
+        put(&mut w,&labels[i]);
+        put(&mut w,b"> = vec_new();\n  let ok");
+        number(&mut w,i as u64);
+        put(&mut w,b" = vec_try_reserve(&mut v");
+        number(&mut w,i as u64);
+        put(&mut w,b", 1);\n  print_bool(ok");
+        number(&mut w,i as u64);
+        put(&mut w,b");\n");
+    }
+    put(&mut w,b"  0\n}\n");
+    let source = finish(w)?;
+    if source.len() == 0 || labels.len() != 160 { return None; }
+    Some(Corpus { labels: labels, source: source })
+}

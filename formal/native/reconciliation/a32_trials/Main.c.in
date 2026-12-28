@@ -1,0 +1,106 @@
+
+static unit apply(unsigned n, uint32_t *a, sail_int amount) {
+    switch(n) {
+SWITCH
+        default: exit(11);
+    }
+}
+
+/* The concrete User-mode stub returns Constraint_NONE, so the helper
+   must reject before either of the authorized outcomes. A signal,
+   another diagnostic, or a normal return fails the trial. */
+static int blocked(unsigned n, uint32_t *a, sail_int amount) {
+    const char *expected = "Assertion failed: src/v8_base.sail:42344.58-42344.59\n";
+    int fds[2];
+    if (fflush(stdout) || pipe(fds)) return 20;
+    pid_t child=fork();
+    if (child<0) return 21;
+    if (child==0) {
+        close(fds[0]);
+        if (dup2(fds[1],STDERR_FILENO)<0) _exit(22);
+        close(fds[1]);
+        apply(n,a,amount);
+        _exit(23);
+    }
+    close(fds[1]);
+    char message[256];
+    size_t len=0;
+    while (len<sizeof message) {
+        ssize_t bytes=read(fds[0],message+len,sizeof message-len);
+        if (bytes<0) return 24;
+        if (!bytes) break;
+        len+=bytes;
+    }
+    close(fds[0]);
+    int status=0;
+    if (waitpid(child,&status,0)!=child || !WIFEXITED(status) ||
+        WEXITSTATUS(status)!=EXIT_FAILURE) return 25;
+    if (len!=strlen(expected) || memcmp(message,expected,len)) return 26;
+    return 0;
+}
+
+/* Isolate one previously observed uncorrected ASR result. */
+static void arithmetic_fault(int sig) {
+    _exit(sig==SIGFPE?33:34);
+}
+
+static int baseline(unsigned n, uint32_t *a, sail_int amount) {
+    if (fflush(stdout)) return 30;
+    pid_t child=fork();
+    if (child<0) return 31;
+    if (!child) {
+        const struct rlimit limit={0,0};
+        if (setrlimit(RLIMIT_CORE,&limit) || signal(SIGFPE,arithmetic_fault)==SIG_ERR) _exit(32);
+        apply(n,a,amount);
+        _exit(35);
+    }
+    int status=0;
+    if (waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)!=33)
+        return 36;
+    return 0;
+}
+
+int main(void) {
+    _Static_assert(GMP_NUMB_BITS==64 && sizeof zPSTATE==32*8,"model width");
+    model_init();
+    if (z__InitSystem(UNIT)!=UNIT || have_exception) return 10;
+    sail_int amount;
+    CREATE(sail_int)(&amount);
+    uint32_t fields[27];
+    for (;;) {
+        size_t n=fread(fields,1,sizeof fields,stdin);
+        if (!n && feof(stdin)) break;
+        if (n!=sizeof fields) return 12;
+        unsigned which=fields[0],deny=fields[1],thumb=fields[2],f=fields[3];
+        zPSTATE=(struct zProcState){.znRW=1,.zM=16,.zT=thumb,.zEL=0,.zN=(f>>3)&1,
+            .zZ=(f>>2)&1,.zC=(f>>1)&1,.zV=f&1};
+        struct zProcState before=zPSTATE;
+        z__currentCond=14;
+        z__ThisInstrEnc=thumb?z__T32:z__A32;
+        z__BranchTaken=false;
+        z_PC=fields[4];
+        for (int j=0;j<31;j++) *gprs[j]=j<15?fields[5+j]:0x12340000u+j;
+        uint32_t *args=fields+20;
+        mpz_set_ui(amount,fields[26]);
+        if (deny) {
+            int code=deny==1?blocked(which,args,amount):baseline(which,args,amount);
+            if (code) return code;
+            if (fputc(deny,stdout)==EOF) return 13;
+            continue;
+        }
+        if (apply(which,args,amount)!=UNIT || have_exception) return 14;
+        before.zN=zPSTATE.zN;
+        before.zZ=zPSTATE.zZ;
+        before.zC=zPSTATE.zC;
+        before.zV=zPSTATE.zV;
+        before.zT=zPSTATE.zT;
+        if (memcmp(&before,&zPSTATE,sizeof before)) return 15;
+        for (int j=15;j<31;j++) if (*gprs[j]!=0x12340000u+j) return 16;
+        uint64_t out[21]={z_PC,zPSTATE.zN,zPSTATE.zZ,zPSTATE.zC,zPSTATE.zV,zPSTATE.zT};
+        for (int j=0;j<15;j++) out[6+j]=*gprs[j];
+        if (fwrite(out,1,sizeof out,stdout)!=sizeof out) return 17;
+    }
+    KILL(sail_int)(&amount);
+    model_fini();
+    return fflush(stdout)!=0;
+}

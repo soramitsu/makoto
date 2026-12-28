@@ -15,7 +15,6 @@ import dispatch_source
 import execution_dimensions as dims
 import integrated_build as build
 import integrated_constraints as constraints
-import integrated_lookup as lookup
 import integrated_memory_driver as driver
 import integrated_policy as policy
 import operand_proofs as proof
@@ -135,7 +134,7 @@ def inputs(packet,arm,integrated):
     variant = model.replace(LINE,CONTROL)
     check(digest(variant)==ALTERNATE and variant.replace(CONTROL,LINE)==model,"policy edit drift")
     _,rows = dims.pinned(integrated/"constraints",constraints.REPORT)
-    _,inner = dims.pinned(integrated/"lookup",lookup.REPORT)
+    _,inner = dims.pinned(integrated/"lookup",proof.STAGES["policy"]["report"])
     keys,values,guards = [json.loads(rows[k+".json"]) for k in ("keys","values","guards")]
     check(keys[3]==KEY and [values[i] for i in (1,2,4)]==
           ["Constraint_UNKNOWN","Constraint_UNDEF","Constraint_NOP"],"wrong enum labels")
@@ -181,7 +180,7 @@ def inputs(packet,arm,integrated):
                  "SemanticsChoices.lean":files["SemanticsChoices"].encode()}
     report = dict(key=KEY,uses=seen,policy=policy.MODEL,alternate=ALTERNATE,
                   policy_object=policy.OBJECT,alternate_object=OBJECT,
-                  runtime=build.RUNTIME,inner=lookup.REPORT,constraints=constraints.REPORT,
+                  runtime=build.RUNTIME,inner=proof.STAGES["policy"]["report"],constraints=constraints.REPORT,
                   modules={k:digest(v.encode()) for k,v in files.items()},negative=FALSE)
     return files,artifacts,report,model,variant,runtime
 

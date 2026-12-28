@@ -1,0 +1,328 @@
+use std::byte_writer::Writer;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+use std::source_text::replace_all;
+use std::source_text::section;
+
+pub fn specialize(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let a = replace_all(&raw,b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined",
+                             b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined.Second")?;
+    let b = replace_all(&a,b"import LoanRebase",b"import LoanNested")?;
+    let c = replace_all(&b,b"import LoanNestedChain",b"import LoanRebaseChain")?;
+    replace_all(&c,b"import LoanNested\n",b"import LoanRebase\n")
+}
+
+fn ledger(template: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let body = section(&template,b"def receive ",b"inductive Site ")?;
+    let renamed = replace_unique(&body,b"def receive ",b"def readNested ")?;
+    let counts = replace_exact(&renamed,b"some 24",b"some 27",2)?;
+    let code = replace_unique(&counts,b"rows.length = 24",b"rows.length = 27")?;
+    let mut out = writer();
+    put(&mut out,&code);
+    put(&mut out,b"def tree : J");
+    let replacement = finish(out)?;
+    let calls = replace_all(&source,b"receive",b"readNested")?;
+    replace_unique(&calls,b"def tree : J",&replacement)
+}
+
+fn bounds(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_exact(&raw,b"i < 24",b"i < 27",2)?;
+    let b = replace_unique(&a,b"replicate 24 ",b"replicate 27 ")?;
+    let c = replace_exact(&b,b"replicate 14 ",b"replicate 17 ",2)?;
+    replace_exact(&c,b"receive m",b"readNested m",2)
+}
+
+// The two adjacent statement proofs share the cut after block 68.
+// Replace only the hash lemma. Keep the following checked proposition.
+fn split(raw: &[u8], opening: &[u8], closing: &[u8], cut: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if cut.len() == 0 { return None; }
+    let fragment = section(&raw,&opening,&closing)?;
+    replace_unique(&raw,&fragment,&cut)
+}
+
+fn module_text(name: &[u8], code: &[u8], reader: &[u8], first: &[u8], second: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if equal(&name,b"LoanNestedLedger") {
+        let patched = ledger(&reader,&code)?;
+        return specialize(&patched);
+    }
+    if equal(&name,b"LoanNestedBound") {
+        let patched = bounds(&code)?;
+        return specialize(&patched);
+    }
+    if equal(&name,b"LoanNestedGoal18") {
+        let patched = split(&code,b"theorem hashGoal18",b"theorem checkedGoal18",&first)?;
+        return specialize(&patched);
+    }
+    if equal(&name,b"LoanNestedGoal19") {
+        let patched = split(&code,b"theorem hashGoal19",b"theorem checkedGoal19",&second)?;
+        return specialize(&patched);
+    }
+    specialize(&code)
+}
+
+pub fn bind(raw: &[u8], fragments: &[u8], reader: &[u8]) -> Option<Vec<u8>> {
+    if fragments.len() == 0 || reader.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let names = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    let doc = compact(&fragments)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"modules"))?;
+    let cuts = field(&doc,0,b"split");
+    if names.len() != 25 || rows.len() != 20 || count(&doc,cuts)? != 2
+        || unsigned(&doc,field(&doc,0,b"goals"))? != 27
+        || unsigned(&doc,field(&doc,0,b"obligations"))? != 27 { return None; }
+    let first = string(&doc,item(&doc,cuts,0))?;
+    let second = string(&doc,item(&doc,cuts,1))?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..20 {
+        if i >= rows.len() || i+4 >= names.len() { return None; }
+        let row = rows[i];
+        if count(&doc,row)? != 2 { return None; }
+        let original = string(&doc,item(&doc,row,0))?;
+        let name = replace_unique(&original,b"LoanRebase",b"LoanNested")?;
+        let expected = string(&plan,names[i+4])?;
+        if !equal(&name,&expected) { return None; }
+        let source = string(&doc,item(&doc,row,1))?;
+        if source.len() == 0 { return None; }
+        let rendered = module_text(&name,&source,&reader,&first,&second)?;
+        let key = encode(&name)?;
+        let value = encode(&rendered)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&value);
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+pub fn altered(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let positions = field(&plan,0,b"altered");
+    if !is_value(&plan,positions,b"[1,16,17,18,19,27]") { return None; }
+    let code = section(&template,b"namespace ",b"theorem all_statements")?;
+    let header = replace_unique(&code,b"publishedNestedClaims",b"changedClaims")?;
+    let mut out = writer();
+    let mut body = writer();
+    put(&mut out,b"[");
+    for i in 0usize..6 {
+        let pos = unsigned(&plan,item(&plan,positions,i))?;
+        if pos == 0 { return None; }
+        put(&mut body,b"  let source := source.set ");
+        number(&mut body,pos-1);
+        put(&mut body,b" (\"same\",\"False\")\n  unless source.length");
+        let patch = take(&mut body)?;
+        let text = replace_unique(&header,b"  unless source.length",&patch)?;
+        put(&mut body,b"import LoanNestedFinal\n");
+        put(&mut body,&text);
+        put(&mut body,b"theorem changed : changedClaims := all_statements\n");
+        put(&mut body,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined.Second\n");
+        let source = take(&mut body)?;
+        let value = encode(&source)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,pos);
+        put(&mut out,b",");
+        put(&mut out,&value);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn third(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_all(&raw,b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined",
+                             b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined.Third")?;
+    let b = replace_all(&a,b"import LoanRebase",b"import LoanRecognizeRelease")?;
+    let c = replace_all(&b,b"import LoanRecognizeReleaseChain",b"import LoanRebaseChain")?;
+    replace_all(&c,b"import LoanRecognizeRelease\n",b"import LoanRebase\n")
+}
+
+// The larger release needs one more equality at the next SHA block
+// boundary. Lean derives every intermediate equality from the message.
+fn core(plan: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let state = field(&plan,0,b"core4");
+    if count(&plan,state)? != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"def from4 := from3.drop (64*68)\ndef word4 : State := \xe2\x9f\xa8");
+    for i in 0usize..8 {
+        let word = unsigned(&plan,item(&plan,state,i))?;
+        if word > 4294967295 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,word);
+    }
+    put(&mut out,b"\xe2\x9f\xa9\ndef word5 : State :=");
+    let text = finish(out)?;
+    let a = replace_unique(&source,b"def word4 : State :=",&text)?;
+    let b = replace_unique(&a,b"chain word3 from3 = word4",
+           b"chain word3 (from3.take (64*68)) = word4 := by decide +kernel\ntheorem cut5 : chain word4 from4 = word5")?;
+    let c = replace_unique(&b,b"(pad msgCore) = word4",b"(pad msgCore) = word5")?;
+    replace_unique(&c,b"cut3 cut4))",b"cut3 (through (xs := from3) (n := 68) (by decide +kernel) cut4 cut5)))")
+}
+
+fn publish(out: &mut Writer, name: &[u8], code: &[u8], first: bool) -> Option<()> uses alloc {
+    if name.len() <= 10 || find(&name,b"LoanRebase",0) != 0 { return None; }
+    let module_name = replace_unique(&name,b"LoanRebase",b"LoanRecognizeRelease")?;
+    let key = encode(&module_name)?;
+    let value = encode(&code)?;
+    if !first { put(&mut out,b","); }
+    put(&mut out,&key);
+    put(&mut out,b":");
+    put(&mut out,&value);
+    Some(())
+}
+
+fn basic(out: &mut Writer, plan: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let entries = array_offsets(&doc,field(&doc,0,b"basic"))?;
+    if entries.len() != 9 { return None; }
+    for i in 0usize..9 {
+        if i >= entries.len() { return None; }
+        let pair = entries[i];
+        let name = string(&doc,item(&doc,pair,0))?;
+        let raw = string(&doc,item(&doc,pair,1))?;
+        let code = if equal(&name,b"LoanRebaseCore") { core(&plan,&raw)? }
+            else if equal(&name,b"LoanRebaseOfuda") {
+                let changed = replace_exact(&raw,b"64*78",b"64*90",2)?;
+                replace_unique(&changed,b"n := 78",b"n := 90")?
+            } else { raw };
+        let text = third(&code)?;
+        let printed = publish(&mut out,&name,&text,i == 0)?;
+    }
+    Some(())
+}
+
+// Separate the encoding witnesses from the ordered base reduction.
+// This keeps each module within the independent kernel replay limit.
+fn divide(out: &mut Writer, source: &[u8]) -> Option<()> uses alloc {
+    let mark = b"def dataBase :";
+    let pos = find(&source,&mark,0);
+    if pos >= source.len() || find(&source,&mark,pos+1) != source.len() { return None; }
+    let mut text = writer();
+    put(&mut text,b"import LoanRecognizeReleaseIndex\n");
+    put(&mut text,&source[0..pos]);
+    put(&mut text,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n");
+    let manifest = take(&mut text)?;
+    let a = third(&manifest)?;
+    let b = replace_unique(&a,b"receive tree",
+        b"Makoto.S1.Loans.Nested.Borrow.Joint.Combined.Structured.Nested.Canonical.Recognize.Issuance.ledger tree")?;
+    let c = replace_unique(&b,b"receive manifest",
+        b"Makoto.S1.Loans.Nested.Borrow.Joint.Combined.Structured.Nested.Canonical.Recognize.Issuance.ledger manifest")?;
+    let emit_manifest = publish(&mut out,b"LoanRebaseManifest",&c,false)?;
+    put(&mut text,b"import LoanRebaseManifest\nimport LoanRebasePayload\n\n");
+    put(&mut text,b"namespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined\n");
+    put(&mut text,b"open Makoto.S1.CoreVC.Native.SHA256\nopen NativeProof EvidenceReplay Windows CoreJson\n");
+    put(&mut text,b"set_option maxRecDepth 131072\nset_option maxHeartbeats 100000000\n");
+    put(&mut text,&source[pos..source.len()]);
+    let ledger = finish(text)?;
+    let reduced = replace_unique(&ledger,b"dataBase := by decide +kernel",
+                                  b"dataBase := by\n  rw [orderedBytes]\n  decide +kernel")?;
+    let code = third(&reduced)?;
+    publish(&mut out,b"LoanRebaseLedger",&code,false)
+}
+
+fn suffix(prefix: &[u8], i: u64) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text,&prefix);
+    number(&mut text,i);
+    finish(text)
+}
+
+fn goal_cut(out: &mut Writer, doc: &[u8], row: usize, i: u64) -> Option<()> uses alloc {
+    let code = string(&doc,item(&doc,row,1))?;
+    let cut = string(&doc,item(&doc,row,2))?;
+    let start = suffix(b"theorem hashGoal",i)?;
+    let stop = suffix(b"theorem checkedGoal",i)?;
+    let patched = split(&code,&start,&stop,&cut)?;
+    let generated = third(&patched)?;
+    let name = suffix(b"LoanRebaseGoal",i)?;
+    publish(&mut out,&name,&generated,false)
+}
+
+fn reused(out: &mut Writer, doc: &[u8], original: &[u8], i: u64, j: u64, template: &[u8])
+    -> Option<()> uses alloc
+{
+    if i < 17 || i > 29 || j < 17 || j > 27 { return None; }
+    let goal = item(&doc,field(&doc,0,b"goals"),(i-1) as usize);
+    let prior = item(&original,field(&original,0,b"goals"),(j-1) as usize);
+    let text = string(&doc,field(&doc,goal,b"statement"))?;
+    let digest = string(&doc,field(&doc,goal,b"digest"))?;
+    let old_text = string(&original,field(&original,prior,b"statement"))?;
+    let old_digest = string(&original,field(&original,prior,b"digest"))?;
+    if !equal(&text,&old_text) || !equal(&digest,&old_digest) { return None; }
+    let current = suffix(b"",i)?;
+    let old_index = suffix(b"",j)?;
+    let statement = encode(&text)?;
+    let hash = encode(&digest)?;
+    let a = replace_all(&template,b"@i@",&current)?;
+    let b = replace_all(&a,b"@old@",&old_index)?;
+    let c = replace_unique(&b,b"@statement@",&statement)?;
+    let result_text = replace_unique(&c,b"@digest@",&hash)?;
+    let name = suffix(b"LoanRebaseGoal",i)?;
+    publish(&mut out,&name,&result_text,false)
+}
+
+pub fn issue(raw: &[u8], fragments: &[u8], inventory: &[u8], previous: &[u8],
+             template: &[u8]) -> Option<Vec<u8>>
+{
+    if inventory.len() == 0 || previous.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let doc = compact(&fragments)?;
+    let goals = compact(&inventory)?;
+    let prior = compact(&previous)?;
+    let cuts = array_offsets(&doc,field(&doc,0,b"cuts"))?;
+    let hints = field(&plan,0,b"cuts");
+    let shared = field(&plan,0,b"shared");
+    if count(&goals,field(&goals,0,b"goals"))? != 29 || count(&prior,field(&prior,0,b"goals"))? != 27
+        || unsigned(&doc,field(&doc,0,b"goals"))? != 29
+        || unsigned(&doc,field(&doc,0,b"obligations"))? != 29
+        || cuts.len() != 8 || count(&plan,hints)? != 8 || count(&plan,shared)? != 5 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let common = basic(&mut out,&plan,&doc)?;
+    let manifest = string(&doc,field(&doc,0,b"ledger"))?;
+    let headers = divide(&mut out,&manifest)?;
+    for pos in 17usize..30 {
+        let i = pos as u64;
+        let id = suffix(b"",i)?;
+        let k = field(&plan,shared,&id);
+        if k < plan.len() {
+            let j = unsigned(&plan,k)?;
+            let printed = reused(&mut out,&goals,&prior,i,j,&template)?;
+        } else {
+            if field(&plan,hints,&id) >= plan.len() { return None; }
+            let mut found = false;
+            for n in 0usize..8 {
+                if n >= cuts.len() { return None; }
+                let row = cuts[n];
+                if unsigned(&doc,item(&doc,row,0))? == i {
+                    if found { return None; }
+                    let printed = goal_cut(&mut out,&doc,row,i)?;
+                    found = true;
+                }
+            }
+            if !found { return None; }
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

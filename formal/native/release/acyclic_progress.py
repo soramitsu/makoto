@@ -9,6 +9,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
 from flow import PIN, linkage, words
 from macho import Image, require
 from norito import sha, write_json
@@ -25,6 +26,22 @@ CALLERS = {
 PREFIX = 'payload::get_prefix'
 UTF = 'simdutf8::valid_utf8'
 UTF_CAP = 88 * (2**64 - 1) + 404
+
+
+def scan_claims(image, start, body, loans, **details):
+    """Observe every successor for one byte scan and request its two Lean modules."""
+    imports, probes = linkage(image)
+    entries = set(image.starts)
+    transfers = [successors(start+4*i,w,imports,probes,entries,None) for i,w in enumerate(words(body))]
+    data = dict(start=start,graph=transfers,**details)
+    pkg = HERE/'parse_paths'
+    if details.get('mode') == 'frame':
+        args, progress, model = 'FrameArguments', 'Frame', 'frame_open_progress'
+    else:
+        args, progress, model = 'Arguments', 'Progress', 'literal_parse_progress'
+    templates = [HERE.parent/'core_axioms.lean.inc',pkg/(args+'.lean.inc'),HERE/'scan_bytes.lean.inc',
+                 HERE/(model+'.lean.inc'),pkg/(progress+'.lean.inc')]
+    return json.loads(run_checker('release/parse_paths', [], [encoded(data),body,loans.encode()],trailing=templates))
 
 
 def graph(image, core, domains):
@@ -154,6 +171,27 @@ def prepare(image, core, out, control, readers, fixtures):
             'prefix':prefix,'utf':utf,'mutations':{'changed_tail_target':tail,'underbudget':tail,'self_loop':nested}}
 
 
+def prefix_control(image, core, out, control):
+    """Check get_prefix independently of scalar SAT reflection."""
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    fid, = [i for i, fn in enumerate(core["fns"])
+            if fn["name"] == {"module": "payload", "name": "get_prefix"}]
+    base, data = image.core_entries(core)[fid]
+    inputs = [encoded([base]), data, (HERE / "acyclic_progress_prefix.lean.inc").read_bytes(),
+              image.data, (HERE / "progress_goals/prefix.lean.inc").read_bytes()]
+    payload = run_checker("release/progress_goals", ["prefix"], inputs)
+    header, source = payload.split(b"\n", 1)
+    report = json.loads(header)
+    require(report["start"] == base and report["code_sha256"] == sha(data)
+            and report["image_sha256"] == sha(image.data) and report["source_sha256"] == sha(source),
+            "prefix rank inputs changed")
+    digest = compile_module(out, "PrefixControl", source.decode(), [out, Path(control).resolve()])
+    require(digest == report["source_sha256"], "prefix rank source changed during replay")
+    write_json(out / "prefix-control.json", report)
+    return report
+
+
 def run(image, core, out, control, readers, fixtures, domains, libraries):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -165,9 +203,8 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
     paths = list(dict.fromkeys([out,domains,control,readers,fixtures]+[Path(lib).resolve() for lib in libraries]))
     source = 'import AcyclicImage\nimport AcyclicDomains\n' + (HERE/'acyclic_progress_complete.lean.inc').read_text()
     complete = compile_module(out,'AcyclicComplete',source,paths)
-    from release import acyclic_progress_prefix
     kernel_prefix = out/'prefix'
-    prefix = acyclic_progress_prefix.run(image,core,kernel_prefix,control)
+    prefix = prefix_control(image, core, kernel_prefix, control)
     kernel = compile_module(out,'AcyclicKernel','import AcyclicComplete\nimport PrefixControl\n'+
                             (HERE/'acyclic_progress_kernel.lean.inc').read_text(), [kernel_prefix,*paths])
     report = {'image_sha256':checksum,'core_sha256':sha(json.dumps(core,sort_keys=True).encode()),
@@ -182,11 +219,23 @@ def run(image, core, out, control, readers, fixtures, domains, libraries):
     return report
 
 
-if __name__=='__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('image','core','out','control','readers','fixtures','domains'):
-        parser.add_argument('--'+key,type=Path,required=True)
-    parser.add_argument('--library',type=Path,action='append',default=[])
+    parser.add_argument("--prefix-only", action="store_true", help="replay only the compact prefix loop")
+    for key in ("image", "core", "out", "control"):
+        parser.add_argument("--" + key, type=Path, required=True)
+    for key in ("readers", "fixtures", "domains"):
+        parser.add_argument("--" + key, type=Path)
+    parser.add_argument("--library", type=Path, action="append", default=[])
     a = parser.parse_args()
-    answer = run(Image(a.image),json.loads(a.core.read_bytes()),a.out,a.control,a.readers,a.fixtures,a.domains,a.library)
-    print(len(answer['entries']),'Core return bounds,',len(answer['handoffs']),'linked handoffs')
+    if a.prefix_only:
+        if any((a.readers, a.fixtures, a.domains, a.library)):
+            parser.error("--prefix-only takes no caller domains or proof libraries")
+        answer = prefix_control(Image(a.image), json.loads(a.core.read_bytes()), a.out, a.control)
+        print(answer["abstract_states"], "compact prefix states, bound", answer["bound"])
+    else:
+        if not all((a.readers, a.fixtures, a.domains)):
+            parser.error("composed replay requires --readers, --fixtures and --domains")
+        answer = run(Image(a.image), json.loads(a.core.read_bytes()), a.out, a.control,
+                     a.readers, a.fixtures, a.domains, a.library)
+        print(len(answer["entries"]), "Core return bounds,", len(answer["handoffs"]), "linked handoffs")

@@ -1,239 +1,255 @@
-"""Use the observed nonzero rows to prove the published nested scalar statements."""
+"""Replay the 27 nested receipts, their uses along each path and the active scalar rows."""
 import argparse
+import gzip
 import json
+import os
 from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 
-import loan_nested_flow as flow
-from loan_nested_binding import claims
+import loan_trace as trace
+import loan_lengths as lengths
+import loan_counter_rebase as rebase
+import loan_counter_final as nested
 
-check, machine, digest = flow.check, flow.machine, flow.digest
-NS=claims.weights.NS+".Sparse"
-# Each positive row is justified by one original premise number, a
-# resolved Boolean guard (G), or one counterexample inequality (F).
-ORIGINS={
-    17:[[6,8,"F"],[6,8,"F"]],
-    19:[["F",19,21,22]],
-    21:[[12,"F"],[1,13,"G","F"]],
-    22:[[13,19,21,22,24,26,"F"]]*2,
-    24:[["F",19,21,22]],
-    25:[[13,"G","F"],[11,13,"F"]],
-    26:[[3,"F"],[1,"F"]],
-}
-FAIL={
-    17:["x0_total + x0_left < x0_n","x0_total + x0_left > x0_n"],
-    19:["x1_left ≤ x2_left"],
-    21:["x1_total + 1 < 0","65535 < x1_total + 1"],
-    22:["x2_total + x2_left < x0_n","x2_total + x2_left > x0_n"],
-    24:["x1_left ≤ x2_left"],
-    25:["x1_total < x0_n","x1_total > x0_n"],
-    26:["x0_x - 1 < 0","255 < x0_x - 1"],
-}
-DIRECT={18:"exact h29",20:"rw [h14] at h15; exact of_decide_eq_true h15",
-        23:"exact h29",27:"exact h7"}
+machine, check = nested.machine, nested.check
+counter, obs = nested.counter, rebase.obs
+canonical, digest = trace.canonical, trace.digest
+PLANS = {stage: json.loads((counter.CASES / (stage + ".json")).read_bytes()) for stage in ("receipts", "binding", "flow", "sparse")}
 
 
-def proof(i,trace):
-    goal=trace["goal"]
-    slots=goal["binders"]
-    n=len(slots)
-    args=" ".join(k for k,t in slots if t=="Int")
-    assignment="["+",".join(k if t=="Int" else "0" for k,t in slots)+"]"
-    rows,weights=[],[]
-    for matrix,ws in zip(trace["branches"],trace["weights"],strict=True):
-        rows.append([[int(x) for x in row] for row,w in zip(matrix,ws,strict=True) if w])
-        weights.append([w for w in ws if w])
-    text=f"""import LoanNestedSparse
-import LoanNestedClaims
-namespace {NS}
-open NativeProof EvidenceReplay Makoto.S1.CoreVC.Native
-open {claims.NS} {claims.MATH}
-set_option autoImplicit false
-set_option maxRecDepth 131072
-set_option maxHeartbeats 40000000
+def claim_inputs(bundle, folder, observed):
+    traces = rebase.read(observed)
+    rows, doc, report = rebase.compare(folder, bundle / "ownership", traces[:16], validator=nested.validate)
+    goals = obs.read(folder / "inventory.json")["goals"]
+    lower, _ = rebase.file_proofs(rows, doc)
+    upper = rebase.suffix_files(folder, doc, goals, total=27)
+    replay, report["scalar"] = json.loads(counter.observe(
+        "issued", folder / "arith.ofuda", folder / "inventory.json", folder / "definitions.txt",
+        obs.canonical(traces), folder / "arith.evidence", counter.CASES / "ReceiptReplay.lean.in",
+        counter.CASES / "ReceiptRow.lean.in"))
+    report["observed"] = digest(observed.read_bytes())
+    nested.validate(folder)
+    sources = {
+        "LoanNestedFiles": counter.observe("specialize", lower.encode()).decode(),
+        "LoanNestedSuffix": counter.observe("specialize", upper.encode()).decode(),
+        "LoanNestedClaims": counter.observe("literal_suffix", folder / "inventory.json",
+                                             counter.CASES / "ReceiptClaims.lean.in").decode(),
+        "LoanNestedReplay": replay,
+    }
+    check(list(sources) == PLANS["receipts"]["modules"], "changed receipt coverage")
+    extra = {name: (machine.HERE / (name + ".lean")).read_text() for name in
+             ("LoanRebase", "LoanWeights", "LoanWeightsSound", "LoanCounterGoals")}
+    closure = machine.closure(machine.parents(bundle) | extra | sources, sources.keys())
+    parents = {k: v for k, v in closure.items() if k not in sources}
+    script = audit("receipts")
+    info = dict(production=report, prior=machine.digests(parents), modules=machine.digests(sources),
+                audit=digest(script.encode()))
+    return parents, sources, script, info
 
-def support{i} : Signed := {rows}
-def active{i} : List Weights := {weights}
-theorem sent_again{i} :
-    issued (some ({n},Prefix.concrete support{i})) active{i} = issued sent{i} scalar{i}.weights := by
-  rw [host{i}]
-  decide +kernel
 
-theorem excludes{i} (xs : List Int) (count : xs.length = {n}) :
-    TranslateRoots.Refutes xs (Prefix.concrete support{i}) :=
-  refutes Makoto.S1.CoreVC.Native.Example.kernel run{i} sent_again{i} (by decide +kernel) xs count
-
-"""
-    steps=[]
-    if i in DIRECT:
-        check(rows==[[[-1]+n*[0]]] and weights==[[1]],"wrong constant precheck")
-    else:
-        check(len(rows)==len(ORIGINS[i]),"branch count")
-        for j,(matrix,indices) in enumerate(zip(rows,ORIGINS[i],strict=True)):
-            apply=[]
-            for k,(row,origin) in enumerate(zip(matrix,indices,strict=True)):
-                title=f"justifies{i}_{j}_{k}"
-                if origin=="F":
-                    premise,term=FAIL[i][j],"fail"
-                elif origin=="G":
-                    premise,term=("x1_left ≤ 0" if i==25 else "x1_left > 0"),"tested"
-                else:
-                    premise,term=goal["hyps"][origin-1],"h"+str(origin)
-                check(all(t=="Int" or c==0 for (_,t),c in zip(slots,row[1:],strict=True)),
-                      "non-scalar in active support")
-                text+=f"""theorem {title} ({args} : Int) (evidence : {premise}) :
-    0 ≤ value (Prefix.rowOf {row}) {assignment} := by
-  simp [value,dot,Prefix.rowOf]
-  omega
-
-"""
-                apply.append(f"({title} {args} {term})")
-            tactic="Int.lt_of_not_ge" if i in (19,24) else "Int.le_of_not_gt"
-            proofs="empty"
-            for a in reversed(apply):
-                proofs=f"cons {a} ({proofs})"
-            membership="by exact List.mem_cons_self" if j==0 else "by exact List.mem_cons_of_mem _ List.mem_cons_self"
-            steps.append(f"""  · apply {tactic}
-    intro fail
-    apply rejected (List.map Prefix.rowOf {matrix}) ({membership})
-    exact {proofs}""")
-    intro=" ".join([*(k for k,t in slots),*("h"+str(j+1) for j in range(len(goal["hyps"])))])
-    text+=f"""theorem valid{i} : goal{i} := by
-  unfold goal{i}
-  intro {intro}
-"""
-    if i in DIRECT:
-        text+="  "+DIRECT[i]+"\n"
-    else:
-        if i==21:
-            text+="  rw [h14] at h15\n  have tested := of_decide_eq_true h15\n"
-        if i==25:
-            text+="  rw [h14] at h15\n  have tested : x1_left ≤ 0 := by simpa using h15\n"
-        text+=f"  have rejected := excludes{i} {assignment} rfl\n"
-        if i in (17,22,25):
-            text+="  apply Int.le_antisymm\n"
-            steps.reverse()
-        elif i in (19,24):
-            text+="  constructor\n  · exact h11.1\n"
+def receipt_check(args):
+    if args.harness:
+        check(args.work, "use a fresh output directory with the observer")
+        folder, tool = args.nested.resolve(), args.harness.resolve()
+        traces = rebase.observe(folder, tool) + rebase.observe(folder, tool, suffix=True)
+        with args.observed.open("xb") as out:
+            out.write(gzip.compress(obs.canonical(traces), mtime=0))
+    prior, sources, script, info = claim_inputs(args.bundle, args.nested, args.observed)
+    plan = canonical(PLANS["receipts"])
+    if args.archive:
+        counter.observe("archive", plan, canonical(info), args.archive / "report.json")
+        print("Matched 27 typed receipts, host calls and original claims. No Lean execution.")
+        return
+    with TemporaryDirectory(prefix="loan-claims-") as tmp:
+        tree = Path(tmp).resolve()
+        if args.checked:
+            machine.load_dependencies(tree, args.checked, prior)
+            print("Trusting", len(prior), "source-matched parent objects.", flush=True)
         else:
-            text+="  constructor\n"
-        text+="\n".join(steps)+"\n"
-    return text+f"""
-#print axioms sent_again{i}
-#print axioms excludes{i}
-#print axioms valid{i}
-end {NS}
-"""
+            machine.replay(tree, prior, args.jobs)
+        logs = machine.replay(tree, sources, args.jobs)
+        checks = machine.execute(tree, ["--stdin"], script)
+        check(len(checks) == 1 and checks[0].startswith("Audited "), "missing assumption audit")
+    raw = canonical(dict(inputs=info, logs=logs, assumptions=checks, trusted=len(prior) if args.checked else 0))
+    counter.observe("record", plan, canonical(info), raw)
+    args.work.mkdir()
+    (args.work / "report.json").write_bytes(raw)
+    print(*checks, digest(raw))
 
 
-PIN = "44b2ce4bd3ca04479a01c09e1ac96fcc4b5ab55ae80d8b8690e67b439846af0c"
+def binding_modules(folder):
+    doc = obs.read(folder / "arith.ofuda")
+    goals = obs.read(folder / "inventory.json")["goals"]
+    plan = PLANS["binding"]
+    check(len(goals) == len(doc["obligations"]) == 27, "wrong manifest length")
+    cuts = [*rebase.CORE_MIDS[:2], plan["last"]]
+    proofs, _ = rebase.tail_goals(doc, goals)
+    fragments = {
+        **rebase.hashes(folder, ofuda_mid=plan["ofuda"], core_mids=cuts), **rebase.tags(doc), **proofs,
+        "LoanRebaseLedger": rebase.ledger(doc), "LoanRebaseInputs": rebase.input_proofs(folder, goals),
+        "LoanRebaseBound": (machine.HERE / "LoanRebaseBound.lean").read_text(),
+    }
+    split = [rebase.link.split(f"Goal{i}", "goal", goals[i - 1]["digest"], 68, halfway=plan["mid"])
+             for i in (18, 19)]
+    data = dict(modules=list(fragments.items()), split=split, goals=len(goals), obligations=len(doc["obligations"]))
+    return json.loads(counter.observe("bind", canonical(plan), canonical(data), machine.HERE / "LoanRebase.lean"))
 
 
-def walk(joined=False):
-    """Check dependencies of the execution result before adjoining recorded receipts."""
-    old=[claims.MATH+".proves"+str(i) for i in range(17,28)]
-    old.extend([claims.MATH+".arithmetic",claims.NS+".execution",claims.NS+".closed_release",
-                claims.nested.control.STRUCTURED+"Nested.nested_valid"])
-    used=[NS+"."+k for k in ("refutes","passed","exact_suffix")]
-    used.extend(NS+".valid"+str(i) for i in range(17,28))
-    for i in ORIGINS:
-        used.extend([NS+".sent_again"+str(i),claims.weights.NS+".run"+str(i)])
-    used.extend([claims.nested.control.STRUCTURED+"Nested.Steps.iteration",
-                 claims.nested.control.STRUCTURED+"Nested.Steps.substitution",
-                 "NativeProof.MixedReceipt.accepted","NativeProof.DirectAffineGoal.accepted_refutes"])
-    names=lambda entries:",".join("`"+entry for entry in entries)
-    contracts=claims.nested.control.STRUCTURED+"Nested.Contracts."
-    used.extend([contracts+"count_spec",contracts+"count_ensured",NS+".checked_execution"])
-    if joined:
-        used.extend(contracts+k for k in ["nested_post","helper_safe","step_spec","step_post",
-                                         "helper_at_guard","back_edge","invariants"])
-        used.append("Makoto.S1.Loans.Nested.Borrow.Lengths.Use.viaObligations")
-        used.extend(claims.weights.NS+".run"+str(i) for i in DIRECT)
-    return """import Lean
-import LoanNestedPackage
-open Lean
-set_option maxHeartbeats 200000000 in
-run_cmd do
-  let env := (← getEnv).setExporting false
-  let forbidden := #[FORBIDDEN]
-  let needed := #[NEEDED]
-  let mut found : NameSet := {}
-  let mut queue := [`POST]
-  let mut n := 0
-  for _ in [:1000000] do
-    let head :: rest := queue | break
-    queue := rest
-    if found.contains head then continue
-    let some entry := env.find? head | throwError "absent declaration {head}"
-    found := found.insert head
-    n := n + 1
-    for item in entry.getUsedConstantsAsSet do
-      unless found.contains item do queue := item :: queue
-  unless queue.isEmpty do throwError "dependency budget exhausted"
-  for target in forbidden do
-    unless env.contains target do throwError "missing control {target}"
-    if found.contains target then throwError "forbidden alternative {target}"
-  for target in needed do
-    unless found.contains target do throwError "missing dependency {target}"
-  logInfo m!"Visited {n} declarations. Required {needed.size}, excluded {forbidden.size}."
-""".replace("`POST", "`"+contracts+("all_inputs" if joined else "nested_post")).replace("FORBIDDEN",names(old)).replace("NEEDED",names(used))
+def audit(stage):
+    return counter.observe(stage, canonical(PLANS[stage]), counter.CASES / "Audit.lean.in").decode()
 
 
-def compose(bundle,root):
-    old,more,_=flow.proof_inputs(bundle,root)
-    parents=old|more
-    traces=claims.weights.read(root/"nested-observed.json.gz")
-    inputs={f"LoanActive{i}":proof(i,traces[i-1]) for i in range(17,28)}
-    for name in ("LoanNestedSparse","LoanNestedEvidence","LoanNestedContracts","LoanNestedPost","LoanNestedPackage"):
-        inputs[name]=(machine.HERE/(name+".lean")).read_text()
-    check(not inputs.keys() & parents.keys(),"shadowed source")
-    linked=machine.closure(parents|inputs,["LoanNestedPackage"])
-    check(linked==parents|inputs,"unaccounted input")
-    goals=["refutes","passed","exact_suffix","checked_execution","verified",
-           "wrong_column","wrong_sign","dropped_branch","changed_weight"]
-    goals.extend(k+str(i) for i in range(17,28) for k in ("valid","sent_again","excludes"))
-    names=[NS+"."+k for k in goals]
-    names.extend(claims.nested.control.STRUCTURED+"Nested.Contracts."+k for k in
-                 ("count_spec","plain_spec","step_spec","plain_step_spec","invariants",
-                  "nested_post","plain_post","step_post","back_edge","helper_at_guard","all_inputs"))
-    audit=machine.scalar.verified.theorem_audit(sorted(inputs),names,["LoanNestedPackage"])
-    return parents,inputs,audit,[walk(),walk(True)]
+def include(base, group):
+    for name, text in group.items():
+        check(base.setdefault(name, text) == text, "different parent source " + name)
+
+
+def binding_inputs(bundle, combined, folder, observed):
+    prior, core, _, _ = nested.nested_inputs(bundle, combined, folder)
+    support, new, _, _ = claim_inputs(bundle, folder, observed)
+    base = machine.parents(bundle)
+    base["LoanRebaseChain"] = (machine.HERE / "LoanRebaseChain.lean").read_text()
+    for group in (prior, core, support):
+        include(base, group)
+    sources = new | binding_modules(folder)
+    sources["LoanNestedFinal"] = (machine.HERE / "LoanNestedFinal.lean").read_text()
+    check(list(sources) == PLANS["binding"]["modules"], "changed binding coverage")
+    check(not sources.keys() & base.keys(), "duplicate proof name")
+    closure = machine.closure(base | sources, ["LoanNestedFinal"])
+    check(sources.keys() <= closure.keys(), "missing receipt proof")
+    deps = {k: v for k, v in closure.items() if k not in sources}
+    return deps, sources, audit("binding")
+
+
+def proof_inputs(bundle, root):
+    parents, _, _, _ = trace.cold_projection(bundle, root)
+    sources = parents.copy()
+    before, extra, _, _ = lengths.projection(bundle / "ownership", root, root / "lengths")
+    include(sources, before)
+    include(sources, extra)
+    include(sources, {"LoanControlReject": (machine.HERE / "LoanControlReject.lean").read_text()})
+    prior, new, _ = binding_inputs(bundle, root / "combined", root / "nested", root / "nested-observed.json.gz")
+    include(sources, prior)
+    include(sources, new)
+    proofs = PLANS["flow"]["modules"]
+    check(not set(proofs).intersection(sources), "duplicate proof")
+    include(sources, {name: (machine.HERE / (name + ".lean")).read_text() for name in proofs})
+    closure = machine.closure(sources, [proofs[-1]])
+    check(set(proofs) <= set(closure), "incomplete flow proof")
+    return ({k: v for k, v in closure.items() if k in parents},
+            {k: v for k, v in closure.items() if k not in parents}, audit("flow"))
+
+
+def negative(tree):
+    changed = counter.observe("altered", canonical(PLANS["binding"]), machine.HERE / "LoanNestedFinal.lean")
+    env = dict(os.environ, LEAN_PATH=str(tree), LEAN_NUM_THREADS="1")
+    for pos, code in json.loads(changed):
+        trial = subprocess.run(["lean", "-j1", "-s131072", "-M6800", "--stdin"], input=code, text=True,
+                               cwd=tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        check(trial.returncode == 1 and trial.stdout.count("error") == 1 and
+              "Type mismatch" in trial.stdout and "all_statements" in trial.stdout,
+              "wrong alteration verdict " + trial.stdout[:400])
+        print("Refused false claim", pos, flush=True)
+
+
+def active(traces, total):
+    return json.loads(counter.observe("support" + str(total), counter.CASES / "support.json", traces,
+                                      counter.CASES / "Active.lean.in", counter.CASES / "Justify.lean.in"))
+
+
+def compose(bundle, root):
+    old, more, _ = proof_inputs(bundle, root)
+    parents = old | more
+    traces = obs.canonical(rebase.read(root / "nested-observed.json.gz"))
+    plan = PLANS["sparse"]
+    inputs = {f"LoanActive{i}": text for i, text in enumerate(active(traces, 27), 17)}
+    for name in ("LoanNestedSparse", "LoanNestedEvidence", "LoanNestedContracts", "LoanNestedPost", "LoanNestedPackage"):
+        inputs[name] = (machine.HERE / (name + ".lean")).read_text()
+    check(sorted(inputs) == plan["modules"] and not inputs.keys() & parents.keys(), "changed or shadowed source")
+    linked = machine.closure(parents | inputs, [plan["root"]])
+    check(linked == parents | inputs, "unaccounted input")
+    scans = counter.observe("walk", canonical(plan), counter.CASES / "SparseWalk.lean.in")
+    return parents, inputs, audit("sparse"), json.loads(scans)
+
+
+def replay(args):
+    stage = args.stage
+    plan = PLANS[stage]
+    scans = []
+    if stage == "sparse":
+        prior, sources, script, scans = compose(args.bundle.resolve(), args.dispatch.resolve())
+        print("Parent modules", len(prior), "additional", len(sources), flush=True)
+        info = dict(prior=machine.digests(prior), extension=machine.digests(sources),
+                    audit=digest(script.encode()), sweep=[digest(scan.encode()) for scan in scans],
+                    release=nested.ARCHIVE)
+        message = "Matched all 16 calls, sparse matrices and proof inputs. No Lean execution."
+    elif stage == "binding":
+        prior, sources, script = binding_inputs(args.bundle, args.combined, args.nested, args.observed)
+        info = dict(deps=machine.digests(prior), new=machine.digests(sources),
+                    audit=digest(script.encode()), release=nested.ARCHIVE)
+        message = "Matched 27 goal, evidence, manifest and execution proof inputs. No Lean execution."
+    else:
+        prior, sources, script = proof_inputs(args.bundle.resolve(), args.dispatch.resolve())
+        print("Dependencies from cold set", len(prior), "additional modules", len(sources), flush=True)
+        info = dict(prior=machine.digests(prior), extra=machine.digests(sources), audit=digest(script.encode()),
+                    binding=PLANS["binding"]["pin"], negative=PLANS["binding"]["altered"], release=nested.ARCHIVE)
+        message = "Matched all claim applications and negative controls. No Lean execution."
+    if args.archive:
+        if stage != "binding":
+            check(not args.checked, "offline check needs no object tree")
+        counter.observe("archive", canonical(plan), canonical(info), args.archive / "report.json")
+        print(message)
+        return
+    tree = args.work.resolve()
+    tree.mkdir()
+    if args.checked:
+        machine.load_dependencies(tree, args.checked, prior)
+        if stage == "binding":
+            print("Trusting", len(prior), "source-matched parent objects.", flush=True)
+    else:
+        machine.replay(tree, prior, args.jobs)
+    logs = machine.replay(tree, sources, args.jobs)
+    assumptions = machine.execute(tree, ["--stdin"], script)
+    check(len(assumptions) == 1 and assumptions[0].startswith("Audited "), "missing assumption audit")
+    dependencies = []
+    if stage == "sparse":
+        dependencies = [line for scan in scans for line in machine.execute(tree, ["--stdin"], scan)]
+        report = dict(inputs=info, reports=logs, axioms=assumptions, closure=dependencies)
+    else:
+        negative(tree)
+        report = dict(inputs=info, logs=logs, assumptions=assumptions)
+    if stage == "binding":
+        report.update(refused=plan["altered"], trusted=len(prior) if args.checked else 0)
+    raw = canonical(report)
+    counter.observe("record", canonical(plan), canonical(info), raw)
+    (tree / "report.json").write_bytes(raw)
+    print(*assumptions, *dependencies, digest(raw))
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--bundle",type=Path,required=True)
-    p.add_argument("--dispatch",type=Path,required=True)
-    p.add_argument("--checked",type=Path,help="reuse the locally checked flow proof directory")
-    p.add_argument("--jobs",type=int,choices=(1,2),default=1)
-    group=p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--work",type=Path)
-    group.add_argument("--archive",type=Path)
-    opts=p.parse_args()
-    prior,sources,audit,sweep=compose(opts.bundle.resolve(),opts.dispatch.resolve())
-    print("Parent modules",len(prior),"additional",len(sources),flush=True)
-    info=dict(prior=machine.digests(prior),extension=machine.digests(sources),
-              audit=digest(audit.encode()),sweep=[digest(rule.encode()) for rule in sweep],release=flow.nested.ARCHIVE)
-    if opts.archive:
-        check(not opts.checked,"offline audit uses no objects")
-        raw=(opts.archive/"report.json").read_bytes()
-        check(digest(raw)==PIN and json.loads(raw)["inputs"]==info,"different evidence replay")
-        print("Matched all 16 calls, sparse matrices and proof inputs. No Lean execution.")
-        return
-    tree=opts.work.resolve()
-    tree.mkdir()
-    if opts.checked:
-        machine.load_dependencies(tree,[opts.checked],prior)
-    else:
-        machine.replay(tree,prior,opts.jobs)
-    logs=machine.replay(tree,sources,opts.jobs)
-    tests=machine.execute(tree,["--stdin"],audit)
-    deps=[line for rule in sweep for line in machine.execute(tree,["--stdin"],rule)]
-    check(len(tests)==1 and len(deps)==2 and tests[0].startswith("Audited ") and
-          all(x.startswith("Visited ") for x in deps),"missing audit output")
-    raw=flow.canonical(dict(inputs=info,reports=logs,axioms=tests,closure=deps))
-    (tree/"report.json").write_bytes(raw)
-    print(*tests,*deps,digest(raw))
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--stage", choices=("claims", "binding", "flow", "sparse"), default="sparse")
+    p.add_argument("--bundle", type=Path, required=True)
+    for name in ("combined", "nested", "observed", "dispatch", "harness"):
+        p.add_argument("--" + name, type=Path)
+    p.add_argument("--checked", "--trusted", type=Path, action="append", default=[],
+                   help="reuse objects only after comparing their source closure")
+    p.add_argument("--jobs", type=int, choices=(1, 2), default=1)
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--work", "--out", type=Path)
+    group.add_argument("--archive", type=Path)
+    opts = p.parse_args()
+    required = {"claims": ("nested", "observed"), "binding": ("combined", "nested", "observed")}
+    for arg in required.get(opts.stage, ("dispatch",)):
+        if not getattr(opts, arg):
+            p.error("--stage " + opts.stage + " requires --" + arg)
+    if opts.stage == "claims":
+        return receipt_check(opts)
+    if opts.harness:
+        p.error("--harness requires --stage claims")
+    replay(opts)
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()

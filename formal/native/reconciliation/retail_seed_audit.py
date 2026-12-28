@@ -8,8 +8,10 @@ same source result to alternate entries. Binding a machine image to these
 rows and establishing the execution observations remain separate obligations.
 """
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
 
 if __package__:
     from . import vector_continuous as continuous
@@ -19,121 +21,35 @@ else:
 split = continuous.split
 check, read, digest = split.check, split.read, split.digest
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import run_checker
+sys.path.pop(0)
+
 DRIVER = {
     "main.rs": "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45",
     "selfcheck.rs": "f603fdbc75e29f8aee87b1c8f0a1b75d2d1ae51803971ccd1769c54d4ef1b2cd",
 }
 SEED = 0x0123456789abcdef
-MASK = 2**64-1
 ROWS = 1_000_000
-WIDTH = 65535
 CHUNK = 512
 BLOCKS = 16
+MONITOR_PRINTS = {
+    "RetailBoot": ("RetailBoot", ""),
+    "RetailMonitor": ("RetailMonitor", "layout geometry disjoint counter unchanged entries mapping "
+                                      "image tableBytes storeRegion configuration writes trajectory controls"),
+}
 
 
-def candidates(columns):
-    """Untrusted checkpoints. The kernel recomputes all draws and sums."""
-    cursor = SEED
-    kind, *amounts, flag = columns
-    due_bytes, paid_bytes, waived, counts, qualifiers, charged = (
-        memoryview(data).cast("Q") for data in amounts
-    )
-
-    def draw():
-        nonlocal cursor
-        cursor ^= cursor >> 12
-        cursor ^= (cursor << 25) & MASK
-        cursor ^= cursor >> 27
-        return cursor*0x2545f4914f6cdd1d & MASK
-
-    m = s = c = w = p = q = f = 0
-    yield cursor, m, s, c, w, p, q, f
-    for j in range(ROWS):
-        if draw() % 5 == 0:
-            due = (100, 200, 300, 500, 1000)[draw() % 5]
-            paid = draw() % due if draw() % 10 == 0 else due
-            m += 1
-            s += due
-            c += paid
-            w += due-paid
-            expected = (0, due, paid, due-paid, 0, 0, 0, 4)
-        else:
-            count = 1+draw() % 3
-            paid = 0 if draw() % 3 == 0 else 10*count
-            p += 1
-            q += count
-            f += paid
-            expected = (1, paid, paid, 0, count, count, paid, 11)
-        check((kind[j], due_bytes[j], paid_bytes[j], waived[j], counts[j], qualifiers[j],
-               charged[j], flag[j]) == expected, "different seeded column bytes")
-        yield cursor, m, s, c, w, p, q, f
-
-
-def literal(row):
-    return "⟨" + ",".join(map(str, row)) + "⟩"
-
-
-def theorem(name, steps, start, end):
-    return f"theorem {name} : Span {steps} {literal(start)} {literal(end)} := by"
-
-
-def slices(columns):
-    """Use small equalities so kernel reduction keeps bounded working space."""
-    stream = candidates(columns)
-    initial = next(stream)
-    for block, lo in enumerate(range(0, ROWS, WIDTH)):
-        count = min(WIDTH, ROWS-lo)
-        first = initial
-        name = f"RetailChunk{block:02d}"
-        lines = ["import RetailDraw", f"namespace NiuePay.{name}", "open RetailDraw",
-                 "set_option maxRecDepth 100000", "set_option maxHeartbeats 5000000", ""]
-        proofs = []
-        for j, consumed in enumerate(range(0, count, CHUNK)):
-            width = min(count-consumed, CHUNK)
-            for _ in range(width):
-                end = next(stream)
-            part = f"part{j}"
-            lines += ["private "+theorem(part, width, initial, end),
-                      "  apply verify", "  decide +kernel", ""]
-            proofs.append(part)
-            initial = end
-        while len(proofs) > 1:
-            proofs = [f"(combine {proofs[j]} {proofs[j+1]})" if j+1 < len(proofs) else proofs[j]
-                      for j in range(0, len(proofs), 2)]
-        lines += [theorem("batch", count, first, initial), f"  exact {proofs[0]}",
-                  "", "#print axioms batch", f"end NiuePay.{name}"]
-        yield name, first, initial, ("\n".join(lines)+"\n").encode()
-    check(next(stream, None) is None, "unfinished generator")
-
-
-def certificate(names, ends):
-    """Connect the independent batches, including the partial sixteenth call."""
-    lines = ["import RetailSeed", *(f"import {name}" for name in names), "",
-             "namespace NiuePay.RetailCertificate", "open RetailDraw",
-             "open RetailSeed (atPrefix million extent output)",
-             "open RetailResult (aggregate)", "open RetailPrefixes (sumsAt Sums)",
-             "set_option autoImplicit false", "set_option maxRecDepth 8192",
-             "set_option maxHeartbeats 4000000", "",
-             "private theorem total (k n : Nat) (size : extent k = n) {s : State}",
-             "    (checked : Span n initial s) (sum : output s = sumsAt k) :",
-             "    aggregate (million.take (k*65535)) = sumsAt k := by",
-             "  rw [atPrefix,size,checked.runs,sum]", ""]
-    for k, state in enumerate(ends):
-        n = min(k*WIDTH, ROWS)
-        proof = f"combine reached{k-1} {names[k-1]}.batch" if k else "⟨rfl⟩"
-        lines += [f"private theorem reached{k} : Span {n} initial {literal(state)} :=",
-                  f"  {proof}", ""]
-    indices = range(len(ends))
-    cases = " ∨ ".join(f"k = {i}" for i in indices)
-    subst = " | ".join("rfl" for _ in indices)
-    lines += [f"theorem cursor : (walk {ROWS} initial).cursor = {ends[-1][0]} :=",
-              f"  congrArg State.cursor reached{BLOCKS}.runs", "",
-              "theorem sums : Sums million := by", "  intro k hk",
-              f"  have cover : {cases} := by omega", f"  rcases cover with {subst}"]
-    for k in indices:
-        lines.append(f"  · exact total {k} {min(k*WIDTH, ROWS)} (by decide) reached{k} rfl")
-    lines += ["", "#print axioms cursor", "#print axioms sums", "end NiuePay.RetailCertificate"]
-    return ("\n".join(lines)+"\n").encode()
+def seed_inputs(columns):
+    """Split the checked state table and the complete Lean modules in batch order."""
+    check(len(columns) == 8, "wrong seeded column count")
+    table, *modules = run_checker("reconciliation/seed_chunks", ["render"], columns).split(b"\0")
+    ends = json.loads(table)
+    check(len(ends) == BLOCKS + 1 and ends[0] == [SEED] + [0]*7 and
+          all(len(state) == 8 for state in ends), "broken cursor chain")
+    check(len(modules) == BLOCKS + 1 and all(modules), "missing proof inputs")
+    batches = {f"RetailChunk{i:02d}": src for i, src in enumerate(modules[:-1])}
+    return ends, batches, modules[-1]
 
 
 def prepare(evidence, support=None, *, trial=None):
@@ -162,17 +78,11 @@ def prepare(evidence, support=None, *, trial=None):
     ):
         sources[name] = (HERE/(name+".lean")).read_bytes()
         prints[name] = (name, targets)
-    batches = {}
-    ends = [(SEED, 0, 0, 0, 0, 0, 0, 0)]
-    for name, start, end, src in slices(trial.columns):
-        check(start == ends[-1], "broken cursor chain")
-        ends.append(end)
-        batches[name] = src
+    ends, batches, certificate = seed_inputs(trial.columns)
+    for name in batches:
         prints[name] = (name, "batch")
-    check(len(batches) == BLOCKS and [split.schedule.ledger(s[1:]) for s in ends] ==
-          trial.plan["prefixes"], "seeded prefix mismatch")
-    last = {"RetailCertificate": certificate(list(batches), ends),
-            "SeededRetail": (HERE/"SeededRetail.lean").read_bytes()}
+    check([split.schedule.ledger(s[1:]) for s in ends] == trial.plan["prefixes"], "seeded prefix mismatch")
+    last = {"RetailCertificate": certificate, "SeededRetail": (HERE/"SeededRetail.lean").read_bytes()}
     prints["RetailCertificate"] = ("RetailCertificate", "cursor sums")
     prints["SeededRetail"] = ("SeededRetail", "certified actual alternate")
     if support is not None:
@@ -187,20 +97,30 @@ def prepare(evidence, support=None, *, trial=None):
     return sources, batches, last, prints, report
 
 
+def monitor_inputs(trial, run):
+    for name, pin in continuous.ADAPTER.items():
+        check(digest((HERE/name).read_bytes()) == pin, "changed observation adapter")
+    raw = read(run/"control.bin", 712, "missing runtime control record")
+    request, _ = continuous.boot_image(trial.live, trial.columns)
+    source = run_checker("reconciliation/boot_monitor", ["module"], [request[:1024], raw])
+    return {"RetailBoot": source, "RetailMonitor": (HERE/"RetailMonitor.lean").read_bytes()}, {
+        "request": digest(request), "controls": digest(raw), "adapter": continuous.ADAPTER,
+        "scope": "counter arithmetic and boot descriptor layout under the monitor correspondence"
+    }
+
+
 def execution_inputs(snapshot, trial, support, archive):
     """Rebuild the decoder masks, PC program, code pages and control record."""
     if __package__:
-        from . import hidden_dispatch, retail_monitor, retail_pc
+        from . import hidden_dispatch
     else:
         import hidden_dispatch
-        import retail_monitor
-        import retail_pc
 
     extra, prints = hidden_dispatch.proof_inputs(snapshot, support)
-    fetch, pc = retail_pc.proof_inputs(trial.live[2][1], archive)
-    monitor, settings = retail_monitor.proof_inputs(trial, archive)
+    fetch, pc = split.schedule.trace_inputs(trial.live[2][1], archive)
+    monitor, settings = monitor_inputs(trial, archive)
     final = "RetailExecution"
-    for files, targets in ((fetch, retail_pc.PRINTS), (monitor, retail_monitor.PRINTS),
+    for files, targets in ((fetch, split.schedule.TRACE_PRINTS), (monitor, MONITOR_PRINTS),
                            ({final: (HERE/(final+".lean")).read_bytes()},
                             {final: (final, "mode visits fetch actual alternate publication")})):
         check(not extra.keys() & files.keys() and list(files) == list(targets), "proof overlap")

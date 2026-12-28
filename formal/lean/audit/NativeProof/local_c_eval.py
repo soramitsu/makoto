@@ -7,13 +7,15 @@ or update does the read. Only the constructs reached here have semantics.
 import ast
 from collections import Counter
 from functools import cache
+import json
 import operator
+from pathlib import Path
 
-from local_c_layout import alignof, fields, offset, sizeof
-from local_c_memory import Image, Memory, PRIVATE, Streams, pack, unpack
-from local_memory_sites import PROBES
-from local_c_trees import CONSTANTS
-from retry_c import require
+from local_c_memory import Image, Memory, OBJECT_CONSTANTS, PRIVATE, Streams, alignof, fields, offset, pack, sizeof, unpack
+from linked_goals import require
+
+CONSTANTS = json.loads(OBJECT_CONSTANTS.read_bytes())
+PROBES = set(json.loads((Path(__file__).with_name("memory_walk") / "probes.json").read_bytes()))
 
 FORTIFIED = {"__builtin___memcpy_chk": "memcpy", "__builtin___memmove_chk": "memmove"}
 RELOCATED = {"lookup_read", "lookup_bucket", "lookup_candidate"}

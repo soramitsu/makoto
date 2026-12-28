@@ -138,12 +138,15 @@ validator, the interpreter or Ukehi.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
+selects the comparison plan and generates the changes to the Lean proofs,
+Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_slice.py --work /path/to/new/folder --jobs 1
-python3.12 -B data_slice.py --archive /path/to/new/folder
+python3.12 -B data_call.py --family slices --work /path/to/new/folder --jobs 1
+python3.12 -B data_call.py --family slices --archive /path/to/new/folder
 ```
 
 `--work` replays all modules, also those of the earlier packets, and runs the

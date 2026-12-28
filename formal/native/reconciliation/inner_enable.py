@@ -5,16 +5,40 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import inner_effects as effects
-import inner_enable_lean as lean
 import inner_enable_observed as observed
 import inner_enable_paths as paths
-import inner_enable_trials as trials
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 
 REPORT = "2759e6913c361a0ef44bb8ddfda933c5b5fc97927974b87cffd7ef2b2770fab1"
 digest = proof.digest
-native = effects.trials.native
+native = effects.native
+
+
+def matrix(mode,*parts):
+    return proof.run_checker("reconciliation/enable_matrix",[mode],parts)
+
+
+def harness(model):
+    return matrix("harness",model,effects.ABI.encode(),native.reset.abi(model).encode(),
+                  (proof.HERE/"enable_matrix/el3.c.in").read_bytes())
+
+
+def decisions(columns,roots):
+    return matrix("table",proof.serialized([columns,roots,paths.FIELDS]),
+                  (proof.HERE/"enable_matrix/selectors.json").read_bytes(),
+                  (proof.HERE/"enable_matrix/EnableRows.lean.in").read_bytes()).decode()
+
+
+def expected(machine,cases):
+    # Run the independent language interpreters on separate environments.
+    outcomes = []
+    for row in cases:
+        ctx = row.copy()
+        for key in ("EL3SDDUndefPriority","EL3SDDUndef"):
+            ctx[key] = machine.run(key,ctx)
+        outcomes.append(machine.run(paths.ROOT,ctx))
+    return matrix("observations",proof.serialized(outcomes))
 
 
 def controls(s,c):
@@ -55,10 +79,10 @@ def controls(s,c):
 def inputs(a):
     report,parent = dims.pinned(a.effects,effects.REPORT)
     check(report["model"]==abi.dec.MODEL==native.MODEL and
-          report["operands"]==base.REPORT and report["sites"]==effects.sites.REPORT,
+          report["operands"]==base.REPORT and report["sites"]==proof.SITE_REPORT,
           "effects profile")
     _,old = dims.pinned(a.root/"execution-operands",base.REPORT)
-    _,sites = dims.pinned(a.operands/"sites",effects.sites.REPORT)
+    _,sites = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
     check(all(old[k]==sites[k]==parent[k] for k in ("ExecutionRows.lean","ExecutionOperands.lean")),
           "different operand sources")
     labels = json.loads(sites["labels.json"])
@@ -69,7 +93,7 @@ def inputs(a):
     docs = [read(tree/k,12<<20,pin).decode() for k,pin in abi.source.pin.arm(tree,"new")[0]["inputs"]]
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     programs = observed.load("\n".join(docs),model,abi.census.index(model))
-    return parent,programs,trials.harness(model)
+    return parent,programs,harness(model)
 
 
 def main():
@@ -90,11 +114,12 @@ def main():
           counts[paths.ROOT]==1871 and left.visited.keys()==right.visited.keys()==set(paths.HELPERS),
           "wrong path domain")
     edits = controls(s,c)
-    expect = trials.expected(left,paths)
-    check(expect==trials.expected(right,paths),"EL3 agreement")
+    cases = json.loads(matrix("cases"))
+    expect = expected(left,cases)
+    check(expect==expected(right,cases),"EL3 agreement")
     files = {k[:-5]:v.decode() for k,v in parent.items() if k.endswith(".lean")}
     files["InnerEnable"] = (proof.HERE/"InnerEnable.lean").read_text()
-    files["EnableRows"] = lean.table(columns,roots)
+    files["EnableRows"] = decisions(columns,roots)
     if a.archive:
         old = json.loads(read(a.archive/"report.json",1<<20,REPORT))
         logs,program = old["logs"],old["executable"]
@@ -109,7 +134,7 @@ def main():
     data.update({"el3.bin":raw,"el3.c":driver,"targets.json":parent["targets.json"],
                  "calls.json":parent["calls.json"],"graph.json":proof.serialized([nodes,roots]),
                  "fields.json":proof.serialized(fields)})
-    report = dict(effects=effects.REPORT,sites=effects.sites.REPORT,model=abi.dec.MODEL,
+    report = dict(effects=effects.REPORT,sites=proof.SITE_REPORT,model=abi.dec.MODEL,
                   object=native.OBJECT,executable=program,runtime=digest(proof.serialized(
                       base.values.runtime(a.packet))),targets=64,calls=176,el3=24,
                   paths=counts,nodes=len(nodes),exits=exits,controls=edits,

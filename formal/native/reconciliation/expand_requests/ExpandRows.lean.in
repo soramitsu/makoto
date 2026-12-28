@@ -1,0 +1,98 @@
+import InnerExpand
+namespace NiuePay.InnerExpand
+open InnerPaths InnerRequests OperandMachine
+set_option autoImplicit false
+set_option maxRecDepth 65536
+set_option maxHeartbeats 16000000
+noncomputable section
+
+structure Row where
+  decoder : String
+  event : Nat
+  shape : Shape
+
+def Row.site (r : Row) : Site := ⟨r.decoder,name,r.event,terms r.shape⟩
+
+@ROWS@
+
+theorem coverage :
+    rows.length = 27 ∧ rows.map Row.site = InnerRequests.sites.filter (fun q => q.name == name) :=
+  ⟨rfl,rfl⟩
+
+theorem member (row : Row) (mem : row ∈ rows) : row.site ∈ InnerRequests.sites := by
+  have h := List.mem_map_of_mem (f := Row.site) mem
+  rw [coverage.2] at h
+  exact (List.mem_filter.mp h).1
+
+theorem at_all {σ : Type} (row : Row) (mem : row ∈ rows) (m : Machine σ)
+    (h : Handlers σ) (s : Store σ) (r : Registers) :
+    let v := supplied row.shape m.lengths.word r
+    let a := machine m r h row.decoder
+    a.sail name row.event s = sailReply s v ∧
+    a.emitted name row.event s = cReply s v :=
+  at_request m r h s row.site row.shape rfl rfl (member row mem)
+
+theorem arm_positions :
+    arm.map (fun q => ExecutionHelpers.sites[q.2.1]?) =
+    arm.map (fun q => some (ExecutionHelpers.Position.mk q.1.decoder 0 q.2.2 (rule q.1.shape))) := by
+  rfl
+
+theorem at_arm {σ : Type} (x : Row × Nat × Nat) (mem : x ∈ arm) (m : Machine σ)
+    (h : Handlers σ) (s : Store σ) (r : Registers) (word : m.lengths.word = r.word.toNat) :
+    let p := ExecutionHelpers.Position.mk x.1.decoder 0 x.2.2 (rule x.1.shape)
+    let a := machine m r h x.1.decoder
+    let v := ExecutionHelpers.run false ExecutionHelpers.fromSail (inputs r)
+      ExecutionHelpers.emittedChoice p.rule
+    ExecutionHelpers.sites[x.2.1]? = some p ∧
+    a.sail name x.1.event s = sailReply s v ∧ a.emitted name x.1.event s = cReply s v := by
+  have sub : arm.map Prod.fst = rows.take 22 := by rfl
+  have found : x.1 ∈ rows := by
+    have p := List.mem_map_of_mem (f := Prod.fst) mem
+    rw [sub] at p
+    exact List.mem_of_mem_take p
+  have both := at_all x.1 found m h s r
+  rw [word,operand] at both
+  exact ⟨List.map_inj_left.mp arm_positions x mem,both⟩
+
+theorem vector_identity (r : Registers) (e : Scalar.Inputs) (eq : e.word = r.word.toNat) :
+    supplied WIDE r.word.toNat r =
+      vector false r (OperandEntry.op e) (OperandEntry.mode e) (OperandEntry.imm e) := by
+  unfold supplied
+  rw [← eq]
+  change vector false r (BitVec.ofNat 1 (OperandEntry.op e).toNat)
+    (BitVec.ofNat 4 (OperandEntry.mode e).toNat)
+    (BitVec.ofNat 8 (OperandEntry.imm e).toNat) = _
+  simp
+
+theorem wide_bound :
+    rows.drop 22 = wide.map (fun t => Row.mk t.decoder 1 WIDE) ∧
+    wide.all (fun t => decide (t.mode = .simd)) = true := ⟨rfl,by decide +kernel⟩
+
+theorem at_wide {σ : Type} (t : InnerGuarded.Ticket) (mem : t ∈ wide)
+    (m : Machine σ) (r : Registers) (h : Handlers σ)
+    (word : m.lengths.word = r.word.toNat) :
+    InnerGuarded.Environment (machine m r h t.decoder) r t.mode := by
+  have p := List.mem_map_of_mem (f := fun y : InnerGuarded.Ticket => Row.mk y.decoder 1 WIDE) mem
+  rw [← wide_bound.1] at p
+  have q := member _ (List.mem_of_mem_drop p)
+  rw [of_decide_eq_true (List.all_eq_true.mp wide_bound.2 _ mem)]
+  exact replicate_guard m r h t.decoder WIDE word _ q rfl rfl rfl rfl (vector_identity r)
+
+theorem available {σ : Type} (t : InnerGuarded.Ticket) (mem : t ∈ wide)
+    (m : Machine σ) (r : Registers) (h : Handlers σ)
+    (word : m.lengths.word = r.word.toNat) (start finish : Store σ)
+    (ok : InnerPaths.source (machine m r h t.decoder) t.code.early start = .ok finish) :
+    OperandSites.atCall t.site r :=
+  InnerGuarded.available t _ start finish r ok (at_wide t mem m r h word)
+
+#print axioms coverage
+#print axioms member
+#print axioms at_all
+#print axioms arm_positions
+#print axioms at_arm
+#print axioms vector_identity
+#print axioms wide_bound
+#print axioms at_wide
+#print axioms available
+end
+end NiuePay.InnerExpand

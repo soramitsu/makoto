@@ -1,0 +1,399 @@
+// Checked controls for the S1 comparison of Lean, Rust and Ukehi.
+// The plans identify one source fragment or JSON location per edit.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::decimal::parse_u64;
+use std::sha256::hex;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+
+fn get(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    match read(&path, 134217728) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => { eprint_bytes(&path); eprint_bytes(b": failed to read\n"); None },
+    }
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) -> Option<bool> uses alloc {
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn part(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &s[a..b])?;
+    Some(out)
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut arg = [0u8;4096];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 { return None; }
+    part(&arg, 0, n as usize)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, io, fs, alloc {
+    let path = argument(i)?;
+    get(&path)
+}
+
+fn token(s: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    part(&s, pos, stop)
+}
+
+// Both kinds of changed sources must match at exactly one point.
+fn rewrite(plan: &[u8], at: usize, source: &[u8], lean: bool) -> Option<Vec<u8>> uses alloc {
+    let i = if lean { 1usize } else { 0usize };
+    let before = string(&plan, item(&plan, at, i))?;
+    let new = string(&plan, item(&plan, at, i+1))?;
+    if equal(&before, &new) { return None; }
+    replace_unique(&source, &before, &new)
+}
+
+fn fields(doc: &[u8], pos: usize, one: &[u8], two: &[u8]) -> usize {
+    field(&doc, field(&doc, pos, &one), &two)
+}
+
+fn offset(indexes: &[usize], i: usize) -> Option<usize> {
+    if i >= indexes.len() { return None; }
+    Some(indexes[i])
+}
+
+// Function indexes vary with the number of builtins. The selectors use
+// the first user body, first matching statement or vector intrinsic.
+fn select(doc: &[u8], pos: usize, selector: &[u8]) -> Option<usize> uses alloc {
+    let indexes = array_offsets(&doc, pos)?;
+    for i in 0usize..indexes.len() {
+        let row = offset(&indexes, i)?;
+        if equal(&selector, b"$body") {
+            let body = field(&doc, row, b"body");
+            if body >= doc.len() { return None; }
+            if !is_value(&doc, body, b"null") { return Some(body); }
+        } else if equal(&selector, b"$push") {
+            let op = field(&doc, row, b"intrinsic");
+            if is_value(&doc, fields(&doc, row, b"intrinsic", b"Heap"), b"\"VecPush\"")
+                && count(&doc, op)? == 1 { return Some(row); }
+        } else {
+            if !equal(&selector, b"$range") && !equal(&selector, b"$call") { return None; }
+            let value = if equal(&selector, b"$call") { fields(&doc, row, b"kind", b"Call") }
+                        else { fields(&doc, row, b"kind", b"RangeCheck") };
+            if value < doc.len() { return Some(value); }
+        }
+    }
+    None
+}
+
+fn advance(doc: &[u8], pos: usize, path: &[u8], step: usize) -> Option<usize> uses alloc {
+    if step >= path.len() { return None; }
+    if path[step] == 34 {
+        let key = string(&path, step)?;
+        if key.len() > 0 && key[0] == 36 { return select(&doc, pos, &key); }
+        return Some(field(&doc, pos, &key));
+    }
+    let n = unsigned(&path, step)?;
+    if n >= doc.len() as u64 { return None; }
+    Some(item(&doc, pos, n as usize))
+}
+
+fn pinpoint(doc: &[u8], plan: &[u8], edit: usize) -> Option<usize> uses alloc {
+    let slot = unsigned(&plan, item(&plan, edit, 1))?;
+    if slot > 2 { return None; }
+    let mut pos = item(&doc, 0, slot as usize);
+    let steps = array_offsets(&plan, item(&plan, edit, 2))?;
+    for i in 0usize..steps.len() {
+        if pos >= doc.len() { return None; }
+        pos = advance(&doc, pos, &plan, offset(&steps, i)?)?;
+    }
+    if pos >= doc.len() { return None; }
+    Some(pos)
+}
+
+fn append_element(out: &mut Vec<u8>, doc: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let stop = end(&doc, pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    if out.len() > 1 { add(&mut out, b",")?; }
+    add(&mut out, &doc[pos..stop])
+}
+
+fn replacement(doc: &[u8], pos: usize, plan: &[u8], edit: usize) -> Option<Vec<u8>> uses alloc {
+    let op = item(&plan, edit, 3);
+    let arg = item(&plan, edit, 4);
+    let mut out: Vec<u8> = vec_new();
+    if is_value(&plan, op, b"\"set\"") { return token(&plan, arg); }
+    if is_value(&plan, op, b"\"increment\"") {
+        let before = unsigned(&doc, pos)?;
+        if before == 18446744073709551615 { return None; }
+        let ok = append_decimal(&mut out, before+1);
+        if !ok { return None; }
+        return Some(out);
+    }
+    let indexes = array_offsets(&doc, pos)?;
+    let n = indexes.len();
+    add(&mut out, b"[")?;
+    if is_value(&plan, op, b"\"prepend\"") {
+        append_element(&mut out, &plan, arg)?;
+        for i in 0usize..n { append_element(&mut out, &doc, offset(&indexes, i)?)?; }
+    } else if is_value(&plan, op, b"\"pop\"") {
+        if n == 0 { return None; }
+        for i in 0usize..n-1 { append_element(&mut out, &doc, offset(&indexes, i)?)?; }
+    } else if is_value(&plan, op, b"\"reverse\"") {
+        for i in 0usize..n { append_element(&mut out, &doc, offset(&indexes, n-1-i)?)?; }
+    } else { return None; }
+    add(&mut out, b"]")?;
+    Some(out)
+}
+
+fn record(raw: &[u8], plan: &[u8], edit: usize) -> Option<bool> uses alloc, io {
+    let doc = compact(&raw)?;
+    let pos = pinpoint(&doc, &plan, edit)?;
+    let stop = end(&doc, pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    let changed = replacement(&doc, pos, &plan, edit)?;
+    if equal(&doc[pos..stop], &changed) { return None; }
+    print_bytes(&doc[0..pos]); print_bytes(&changed); print_bytes(&doc[stop..doc.len()]);
+    Some(true)
+}
+
+fn dec(n: usize) -> Option<bool> uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut text, n as u64);
+    if !ok { return None; }
+    print_bytes(&text);
+    Some(true)
+}
+
+fn line_of(source: &[u8], stop: usize) -> Option<usize> {
+    let mut n = 1usize;
+    if stop > source.len() { return None; }
+    for i in 0usize..stop {
+        if source[i] == 10 {
+            if n >= 134217729 { return None; }
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+fn space(c: u8) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+fn theorem_start(source: &[u8], theorem: &[u8]) -> Option<usize> uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    add(&mut key, b"theorem ")?;
+    add(&mut key, &theorem)?;
+    let mut p = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let found = find(&source, &key, p);
+        if found < p || found >= source.len() || key.len() >= source.len()-found { return None; }
+        if (found == 0 || source[found-1] == 10) && space(source[found+key.len()]) {
+            return Some(found);
+        }
+        p = found+1;
+    }
+    None
+}
+
+// Check only through the first theorem which must fail. The caller uses
+// the returned inclusive interval for every Lean error in that module.
+fn candidate(source: &[u8], theorem: &[u8]) -> Option<bool> uses io, alloc {
+    let at = theorem_start(&source, &theorem)?;
+    let limit = find(&source, b"\n\n", at);
+    if limit <= at || limit >= source.len() { return None; }
+    let ns = find(&source, b"\nnamespace ", 0);
+    if ns >= source.len() || source.len()-ns <= 11 { return None; }
+    let first = ns+11;
+    let mut last = first;
+    while last < source.len()
+        decreases source.len()-last
+    {
+        if space(source[last]) { break; }
+        last += 1;
+    }
+    if last <= first || last > source.len() { return None; }
+    dec(line_of(&source, at)?)?; print_str(" "); dec(line_of(&source, limit)?)?; print_str("\n");
+    print_bytes(&source[0..limit+1]);
+    print_str("end "); print_bytes(&source[first..last]); print_str("\n");
+    Some(true)
+}
+
+fn layout(cfg: &[u8], family: &[u8]) -> Option<bool> uses alloc {
+    let value = string(&cfg, field(&cfg, 0, b"family"))?;
+    if !equal(&family, &value) { return None; }
+    let modules = count(&cfg, field(&cfg, 0, b"modules"))?;
+    let proofs = count(&cfg, field(&cfg, 0, b"proofs"))?;
+    let runs = count(&cfg, field(&cfg, 0, b"runs"))?;
+    let observations = count(&cfg, field(&cfg, 0, b"observations"))?;
+    let batches = unsigned(&cfg, field(&cfg, 0, b"batches"))?;
+    if observations != 4 { return None; }
+    if equal(&family, b"values") { return Some(modules == 13 && proofs == 15 && runs == 4 && batches == 100); }
+    if equal(&family, b"loans") { return Some(modules == 4 && proofs == 15 && runs == 4 && batches == 60); }
+    if equal(&family, b"slices") { return Some(modules == 3 && proofs == 7 && runs == 6 && batches == 100); }
+    Some(equal(&family, b"vectors") && modules == 3 && proofs == 12 && runs == 6 && batches == 80)
+}
+
+// The two data certificates stop before allPairs. The relation control
+// keeps the rejected branch and removes unrelated intermediate theorems.
+fn prefix_source(label: &[u8], src: &[u8]) -> Option<bool> uses io, alloc {
+    let fault = equal(&label, b"IgnoreFault");
+    let cut = if fault { find(&src, b"theorem invariant", 0) }
+              else { find(&src, b"theorem allPairs", 0) };
+    if cut >= src.len() { return None; }
+    let mut changed = if fault {
+        replace_unique(&src[0..cut], b"| none => False", b"| none => True")?
+    } else if equal(&label, b"DoubleDrop") {
+        replace_unique(&src[0..cut], b"dropStmt 1, retStmt", b"dropStmt 0, retStmt")?
+    } else if equal(&label, b"ReversedOrder") {
+        replace_unique(&src[0..cut], b"t.retired = [b,a]", b"t.retired = [a,b]")?
+    } else { return None; };
+    if fault {
+        let from = find(&src, b"theorem reject", 0);
+        let until = find(&src, b"abbrev Local", 0);
+        if from >= until || until >= src.len() { return None; }
+        add(&mut changed, &src[from..until])?;
+    }
+    let at = if fault { find(&changed, b"theorem reject", 0) }
+             else { find(&changed, b"theorem certificate", 0) };
+    if at >= changed.len() { return None; }
+    dec(line_of(&changed, at)?)?; print_str(" ");
+    dec(line_of(&changed, changed.len())?)?; print_str("\n");
+    print_bytes(&changed);
+    if fault { print_str("end Makoto.S1.Raw.Relational\n"); }
+    else { print_str("end Makoto.S1.Raw.Data.Example\n"); }
+    Some(true)
+}
+
+// Diagnostics use <name>.lean:<line>:<column>: error. Require every
+// error in that file to point inside the selected theorem.
+fn error_lines(log: &[u8], name: &[u8], lower: u64, upper: u64) -> Option<bool> uses alloc {
+    let mut key = part(&name, 0, name.len())?;
+    add(&mut key, b".lean:")?;
+    let mut found = false;
+    let mut p = 0usize;
+    while p < log.len()
+        decreases log.len()-p
+    {
+        let i = find(&log, &key, p);
+        if i >= log.len() { break; }
+        if i < p || key.len() == 0 || key.len() > log.len()-i { return None; }
+        let start = i+key.len();
+        let line = find(&log, b":", start);
+        if line <= start || line >= log.len() { return None; }
+        let col = find(&log, b":", line+1);
+        if col <= line+1 || col >= log.len() { return None; }
+        if find(&log, b": error", col) == col {
+            let n = parse_u64(&log[start..line])?;
+            let column = parse_u64(&log[line+1..col])?;
+            if n < lower || n > upper { return None; }
+            found = true;
+        }
+        p = col;
+    }
+    Some(found)
+}
+
+fn prefix_report(audit: &[u8], names: &[u8], archive: bool) -> Option<bool> uses env, io, fs, alloc {
+    let mut report: Vec<u8> = vec_new();
+    let mut sources: Vec<u8> = vec_new();
+    let stamp = hex(&audit);
+    add(&mut report, b"{\n  \"audit\": \"")?;
+    add(&mut report, &stamp)?;
+    add(&mut report, b"\",\n  \"checks\": [\n")?;
+    let mut p = 0usize;
+    for i in 0usize..25 {
+        let q = find(&names, b"\n", p);
+        if q <= p || q >= names.len() { return None; }
+        let mut path = part(&names, p, q)?;
+        add(&mut path, b".lean")?;
+        let src = get(&path)?;
+        let digest = hex(&src);
+        if i > 0 { add(&mut report, b",\n")?; add(&mut sources, b",\n")?; }
+        add(&mut report, b"    \"Checking ")?;
+        add(&mut report, &names[p..q])?;
+        add(&mut report, b"\"")?;
+        add(&mut sources, b"    \"")?;
+        add(&mut sources, &names[p..q])?;
+        add(&mut sources, b"\": \"")?;
+        add(&mut sources, &digest)?;
+        add(&mut sources, b"\"")?;
+        p = q+1;
+    }
+    if p != names.len() { return None; }
+    add(&mut report, b"\n  ],\n  \"observations\": [\n    \"Audited 105 theorem declarations.\",\n")?;
+    add(&mut report, b"    \"Certificate rejected for DoubleDrop\",\n")?;
+    add(&mut report, b"    \"Certificate rejected for ReversedOrder\",\n")?;
+    add(&mut report, b"    \"Certificate rejected for IgnoreFault\"\n  ],\n  \"sources\": {\n")?;
+    add(&mut report, &sources)?;
+    add(&mut report, b"\n  }\n}\n")?;
+    let pin = b"2d8af31f7a8fa4875b3e45c8d6415f83cf3be261203ed3603ddabedc04217e76";
+    let observed = hex(&report);
+    if archive {
+        let raw = input(4)?;
+        let old_tag = hex(&raw);
+        if !equal(&old_tag, &pin) { eprint_bytes(b"changed invariant report\n"); return None; }
+        if !equal(&report, &raw) { eprint_bytes(b"changed invariant proof or audit\n"); return None; }
+        print_str("Matched 25 modules, 105 audited declarations and three rejected certificates.\n");
+    } else {
+        if !equal(&observed, &pin) { eprint_bytes(b"changed proof or audit\n"); return None; }
+        print_bytes(&report);
+    }
+    Some(true)
+}
+
+fn run() -> Option<bool> uses io, alloc, env, fs {
+    let mode = argument(1)?;
+    let family = argument(2)?;
+    let raw = input(3)?;
+    if equal(&mode, b"prefix") { return prefix_source(&family, &raw); }
+    if equal(&mode, b"report") || equal(&mode, b"archive") {
+        let audit = get(&family)?;
+        return prefix_report(&audit, &raw, equal(&mode, b"archive"));
+    }
+    if equal(&mode, b"errors") {
+        let lower = argument(4)?;
+        let upper = argument(5)?;
+        return error_lines(&raw, &family, parse_u64(&lower)?, parse_u64(&upper)?);
+    }
+    let plans = compact(&raw)?;
+    let cfg = token(&plans, field(&plans, 0, &family))?;
+    if !layout(&cfg, &family)? { return None; }
+    if equal(&mode, b"plan") { print_bytes(&cfg); return Some(true); }
+    let label = argument(4)?;
+    let data = input(5)?;
+    if equal(&mode, b"record") {
+        return record(&data, &cfg, fields(&cfg, 0, b"observations", &label));
+    }
+    let lean = !equal(&mode, b"validator");
+    let edit = if lean { fields(&cfg, 0, b"proofs", &label) }
+               else { fields(&cfg, 0, b"runs", &label) };
+    if equal(&mode, b"candidate") {
+        let theorem = string(&cfg, item(&cfg, edit, 4))?;
+        return candidate(&data, &theorem);
+    }
+    if lean && !equal(&mode, b"proof") { return None; }
+    let changed = rewrite(&cfg, edit, &data, lean)?;
+    print_bytes(&changed);
+    Some(true)
+}
+
+fn main() -> u8 uses io, alloc, env, fs {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 data case, source or observation\n"); 1 },
+    }
+}

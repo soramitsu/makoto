@@ -11,14 +11,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from core_lrat import replay
+from core_binding import assert_objects, closure, replay
 from flow import PIN, words
 from macho import require
 from norito import sha, write_json
 from release.composition_source import bind_source
-from release.frame_success import actions, admission, parts_source
+from release.header_writer import actions, admission, parts_source
 from release.header_contract import inputs as bind_inputs
-from release.module_identity import assert_objects, closure
 from release.string_results import archived
 
 ENDPOINT = 'FrameSuccessCrc'
@@ -196,7 +195,7 @@ def recompile(name, root, stage, expected, assertion):
         flags = ['--setup',str(setup)]
     if assertion:
         witness = stage/'assertions'/name
-        flags.append('-Dsat.solver='+str(HERE.parent/'core_lrat.py'))
+        flags.append('-Dsat.solver='+str(HERE.parent/'core_lrat.sh'))
         env.update(MAKOTO_CORE_REPLAY_DIR=str(witness),MAKOTO_CORE_LRAT_DIR=str(work))
     result = subprocess.run(['lean','-j1',*flags,'-DwarningAsError=true','-R',str(root),'-o',str(out),str(source)],
                             cwd=PIN,env=env,capture_output=True,text=True)
@@ -232,7 +231,7 @@ def validated_imports(manifest_file, *, paths=None, frame_file=None, prepared_fi
 
 
 def run(frame_file, prepared_file, out):
-    from release.module_identity import stale_archive_control
+    from core_binding import stale_archive_control
     frame, report, prepared, receipts, image, core = frame_inputs(frame_file,prepared_file)
     out.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out,prefix='.checking-') as tmp:

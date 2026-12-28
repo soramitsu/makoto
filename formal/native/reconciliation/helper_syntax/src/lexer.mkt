@@ -1,0 +1,205 @@
+use std::source_text::replace_all;
+use std::byte_fields::quoted;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::utf8::valid;
+
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn word_start(c: u8) -> bool {
+    c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn generated(key: &[u8]) -> bool {
+    if key.len() <= 5 || !starts_with(&key,b"zcbz3") { return false; }
+    for i in 5usize..key.len() {
+        if !digit(key[i]) { return false; }
+    }
+    true
+}
+
+// These are the only pointer and unary spellings admitted before the
+// expression parser. The replacement names cannot come from the input.
+fn rewrite(raw: &[u8], prefix: &[u8], suffix: &[u8], mode: u8)
+    -> Option<Vec<u8>> uses alloc
+{
+    if prefix.len() == 0 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < raw.len()
+        invariant pos <= raw.len()
+        decreases raw.len()-pos
+    {
+        let i = find(&raw,&prefix,pos);
+        if i < pos || i > raw.len() { return None; }
+        put(&mut out,&raw[pos..i]);
+        if i == raw.len() { break; }
+        if prefix.len() > raw.len()-i { return None; }
+        let start = i+prefix.len();
+        let mut next = i+1;
+        if start < raw.len() && (digit(raw[start]) || word_start(raw[start])) {
+            let s = identifier(&raw,start)?;
+            if s.start == start && starts_with(&raw[s.end..raw.len()],&suffix)
+                && (mode != 1 || generated(&raw[start..s.end])) {
+                if mode == 0 { put(&mut out,b"wireNot("); }
+                else if mode == 1 { put(&mut out,b"&"); }
+                else { put(&mut out,b"&wireTuple"); }
+                put(&mut out,&raw[start..s.end]);
+                if mode == 0 { put(&mut out,b")"); }
+                if suffix.len() > raw.len()-s.end { return None; }
+                next = s.end+suffix.len();
+            }
+        }
+        if next == i+1 { put(&mut out,&raw[i..i+1]); }
+        if next <= pos || next > raw.len() { return None; }
+        pos = next;
+    }
+    finish(out)
+}
+
+fn normalized(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&raw,b"wireNot",0) < raw.len() || find(&raw,b"wireTuple",0) < raw.len() {
+        return None;
+    }
+    let a = rewrite(&raw,b"~(",b")",0)?;
+    let b = rewrite(&a,b"(*(&",b"))",1)?;
+    rewrite(&b,b"&((&",b")->ztup0)",2)
+}
+
+fn pair(t: &[u8]) -> bool {
+    equal(&t,b"==") || equal(&t,b"!=") || equal(&t,b"<<") || equal(&t,b">>")
+    || equal(&t,b"=>") || equal(&t,b"..") || equal(&t,b">=") || equal(&t,b"<=")
+    || equal(&t,b"&&") || equal(&t,b"||")
+}
+
+fn punctuation(c: u8) -> bool {
+    let chars = b"!@&|(){}[],;=<>:.*+-";
+    for i in 0usize..chars.len() {
+        if chars[i] == c { return true; }
+    }
+    false
+}
+
+fn number_end(data: &[u8], pos: usize) -> Option<usize> {
+    if pos >= data.len() { return None; }
+    let mut i = pos;
+    let mut radix = 10u8;
+    if data.len()-pos >= 3 && data[pos] == 48 {
+        if data[pos+1] == 98 || data[pos+1] == 66 { radix = 2; }
+        if data[pos+1] == 120 { radix = 16; }
+        if radix != 10 { i += 2; }
+    }
+    let start = i;
+    while i < data.len()
+        invariant start <= i && i <= data.len()
+        decreases data.len()-i
+    {
+        let c = data[i];
+        if radix == 2 && c != 48 && c != 49 { break; }
+        if !digit(c) && !(radix == 16 && ((c >= 65 && c <= 70) || (c >= 97 && c <= 102))) {
+            break;
+        }
+        i += 1;
+    }
+    if i == start { return Some(pos+1); }
+    Some(i)
+}
+
+fn next_token(data: &[u8], pos: usize) -> Option<usize> {
+    if pos >= data.len() { return None; }
+    let c = data[pos];
+    if c == 34 {
+        let s = quoted(&data,pos,34,92)?;
+        for i in s.start..s.end {
+            if i >= data.len() || data[i] == 10 { return None; }
+        }
+        return Some(s.next);
+    }
+    if digit(c) { return number_end(&data,pos); }
+    if c == 39 || word_start(c) {
+        let at = if c == 39 { pos+1 } else { pos };
+        if at >= data.len() || !word_start(data[at]) { return None; }
+        let s = identifier(&data,at)?;
+        return Some(s.end);
+    }
+    if data.len()-pos >= 2 && pair(&data[pos..pos+2]) { return Some(pos+2); }
+    if !punctuation(c) { return None; }
+    Some(pos+1)
+}
+
+fn scan(data: &[u8], sail: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < data.len()
+        invariant i <= data.len()
+        decreases data.len()-i
+    {
+        let c = data[i];
+        if c == 32 || (c >= 9 && c <= 13) { i += 1; }
+        else if !sail && data.len()-i >= 2 && starts_with(&data[i..data.len()],b"/*") {
+            let end = find(&data,b"*/",i+2);
+            if end <= i || end > data.len() || data.len()-end < 2 { return None; }
+            i = end+2;
+        } else {
+            let end = next_token(&data,i)?;
+            if end <= i || end > data.len() { return None; }
+            let token = copy(&data[i..end])?;
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,token);
+            i = end;
+        }
+    }
+    Some(out)
+}
+
+// The original Sail grammar reserves wire* spellings. Quoted strings
+// retain their contents, including slashes, powers and bound variables.
+fn source(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&text,b"wire",0) < text.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len()-i
+    {
+        let c = text[i];
+        if c == 34 {
+            let q = quoted(&text,i,34,92)?;
+            put(&mut out,&text[i..q.next]);
+            i = q.next;
+        } else {
+            if c == 47 { put(&mut out,b" wireDiv "); }
+            else if c == 94 { put(&mut out,b" wirePower "); }
+            else if c == 63 { put(&mut out,b"wireBound"); }
+            else { put(&mut out,&text[i..i+1]); }
+            i += 1;
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn tokens(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if raw.len() == 0 || !valid(&raw) { return None; }
+    let data = normalized(&raw)?;
+    scan(&data,false)
+}
+
+pub fn execution(raw: &[u8], sail: bool) -> Option<Vec<Vec<u8>>> {
+    if sail {
+        if !valid(&raw) { return None; }
+        let text = source(&raw)?;
+        return scan(&text,true);
+    }
+    if raw.len() == 0 || find(&raw,b"wireXor",0) < raw.len() { return None; }
+    let text = replace_all(&raw,b"^",b" wireXor ")?;
+    tokens(&text)
+}

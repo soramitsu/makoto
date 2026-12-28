@@ -134,6 +134,14 @@ reject escaped 'fn main() ensures forall |k in 0..1| true ensures k == 0 {}'
 reject non-boolean 'fn main() ensures forall |k in 0..1| k {}'
 reject bad-bound 'fn main() ensures forall |k in false..1| true {}'
 reject impure 'fn f() -> bool { true } fn main() { while false invariant forall |k in 0..1| f() {} }'
-reject exec-chain 'fn main() { let x: usize = 1; assert 0 <= x <= 2; }'
+for tool in "$seed" "$checked"; do
+    echo 'fn main() { let x: usize = 1; assert 0 <= x <= 2; }' | "$tool" > "$tmp/program.c"
+    run assert-chain 0
+    echo 'fn main() { let x: usize = 3; assert 0 <= x <= 2; }' | "$tool" > "$tmp/program.c"
+    run false-chain 101
+done
+reject exec-chain 'fn main() { let x: usize = 1; let valid = 0 <= x <= 2; }'
+reject guard-chain 'fn main() { let x: usize = 1; if 0 <= x <= 2 { return; } }'
+reject assert-chain-type 'fn main() { let x: usize = 1; assert 0 <= x <= true; }'
 reject chain-type 'fn f(x: usize) requires 0 <= x <= true {} fn main() {}'
 echo 'Fill, u32 slice loans, comparison chains and quantified contracts passed'

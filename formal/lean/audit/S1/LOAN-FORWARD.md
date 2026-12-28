@@ -113,12 +113,36 @@ a correspondence with native machine code. This release remains S0.
 Use the same `prior` ownership bundle and `artifacts` root as the
 parent summary audit. Include its report and the `forward` directory
 containing `Forward/`, `observed.json.gz`, `interpreter.json.gz`,
-`controls.json` and `report.json`. Offline reconstruction uses Python
-alone and checks the recorded proof and observations.
+`controls.json` and `report.json`. The [Makoto reader](loan_cases/src/summary.mkt)
+checks the cost, identity and 44 input and output bytes of each row,
+then emits the comparison with the Lean evaluator. Build Kamotsu from
+this checkout or set `S1_LOAN_DRIVER` to an absolute path to a matching
+`s1_loan_cases` binary. Offline reconstruction checks the recorded proof
+and observations without executing Lean.
+
+The historical packet names the producer at revision
+`75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f`.
+The host measures `formal/lean/audit/NativeProof/interpreter_driver.py`
+from that exact revision with `git show` and checks its SHA-256. In an
+exported or shallow tree, supply the file in its original relative path
+under `S1_HISTORICAL_SOURCE`. For example, in a repository with the object,
 
 ```sh
-audit=formal/lean/audit/S1/loan_forward.py
-python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+export S1_HISTORICAL_SOURCE=$(mktemp -d)
+git archive 75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f \
+  formal/lean/audit/NativeProof/interpreter_driver.py | tar -x -C "$S1_HISTORICAL_SOURCE"
+```
+
+The host separately checks the current interpreter launcher, build script
+and probe source closure. The historical and current launchers linked
+byte-identical observers with the same Cargo artifacts and output paths.
+The `loan_forward` and `loan_counter` outputs matched their respective
+archived hashes. This qualification does not execute a new interpreter
+observation during offline reconstruction.
+
+```sh
+audit=formal/lean/audit/S1/loan_lengths.py
+python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --check-report "$artifacts/forward/report.json"
 ```
 
@@ -126,20 +150,28 @@ For a clean single-worker replay use Lean 4.30.0 and leanchecker.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --report "$work/report.json" --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/forward/report.json"
 ```
 
 For fresh production observations, add the frozen compiler, aggregate
 observer and native trace harness used by the parent packets. The
-interpreter probe builds offline in a new Cargo target directory.
+interpreter probe builds offline in a new Cargo target directory. A fresh
+run records the measured current launcher digest. Check the two identities
+before comparing all other report fields.
 
 ```sh
-nice -n 14 python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 python3.12 -OBS "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --packet "$work/new" --compiler "$compiler" --observer "$observer" \
   --harness "$harness" --report "$work/fresh.json"
-cmp "$work/fresh.json" "$artifacts/forward/report.json"
+test "$(jq -r .inputs.production.interpreter.driver "$work/fresh.json")" = \
+  5b2dfbb50d96be0194b65f11720ba1a89ea200e8007e5773631119fdd8579ad9
+test "$(jq -r .inputs.production.interpreter.driver "$artifacts/forward/report.json")" = \
+  e8521bfa445a9b48fc152001f4e85c8002ed5bf3285dcbc5111ae5d94adc6bec
+jq -S 'del(.inputs.production.interpreter.driver)' "$work/fresh.json" > "$work/new-fields"
+jq -S 'del(.inputs.production.interpreter.driver)' "$artifacts/forward/report.json" > "$work/old-fields"
+cmp "$work/new-fields" "$work/old-fields"
 ```
 
 The recorded replay used the repeatable `--checked-dependencies DIR`

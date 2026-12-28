@@ -1,0 +1,66 @@
+use std::byte_fields::identifier;
+use std::byte_fields::quoted;
+use std::bytes::find;
+
+fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+fn pair(a: u8, b: u8) -> bool {
+    if a == b {
+        return a == 60 || a == 62 || a == 61 || a == 124 || a == 38 || a == 43 || a == 45;
+    }
+    if b == 62 { return a == 45; }
+    b == 61 && (a == 33 || a == 60 || a == 62 || a == 43 || a == 45 ||
+                a == 42 || a == 47 || a == 38 || a == 124 || a == 94 || a == 37)
+}
+
+fn symbol(c: u8) -> bool {
+    (c >= 37 && c <= 47 && c != 39) || (c >= 58 && c <= 63) ||
+    c == 33 || c == 91 || c == 93 || c == 94 || (c >= 123 && c <= 126)
+}
+
+pub fn next(text: &[u8], offset: usize) -> Option<Span> {
+    if offset > text.len() { return None; }
+    let mut p = offset;
+    while p < text.len()
+        invariant offset <= p && p <= text.len()
+        decreases text.len()-p
+    {
+        let c = text[p];
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p += 1;
+            continue;
+        }
+        if c == 47 && p+1 < text.len() {
+            if text[p+1] == 47 {
+                p = find(&text,b"\n",p+2);
+                continue;
+            }
+            if text[p+1] == 42 {
+                let stop = find(&text,b"*/",p+2);
+                if stop >= text.len() || stop+1 >= text.len() { return None; }
+                p = stop+2;
+                continue;
+            }
+        }
+        let mut end = p+1;
+        if word(c) {
+            return identifier(&text,p);
+        } else if c == 34 {
+            let s = quoted(&text,p,34,92)?;
+            if s.next <= p || s.next > text.len() { return None; }
+            if find(&text[p..s.next],b"\n",0) < s.next-p { return None; }
+            end = s.next;
+        } else {
+            if !symbol(c) { return None; }
+            if end < text.len() && pair(c,text[end]) {
+                let shift = (c == 60 || c == 62) && c == text[end];
+                end += 1;
+                if shift && end < text.len() && text[end] == 61 { end += 1; }
+            }
+        }
+        return Some(Span { start:p, end:end, next:end });
+    }
+    Some(Span { start:p, end:p, next:p })
+}

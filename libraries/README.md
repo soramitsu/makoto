@@ -1,5 +1,34 @@
 # Kamotsu source libraries
 
+## Build an offline source kit with Makoto
+
+The [kit builder](standalone/kit.sh) packages 118 local roots with one
+source lock per manifest. It keeps license notices, the reviewed
+revisions, the patch list and the original pinned Vesta generator blob.
+The [Makoto checker](standalone/main.mkt) authenticates the entire tree
+before resolving the locks. Both the staged tree and a freshly extracted
+archive must pass. Independent conformance projects stay in the original
+checkouts.
+
+Start with local Git clones in `CLONES` and an empty scratch directory
+in `WORK`. The explicit locale option uses the local Makoto implementation
+of the missing external dependency. These commands need the standalone
+toolchain, a C11 compiler and Unix build tools.
+
+```sh
+export BIN="$PWD/target/selfhost"
+sh selfhost/maintainer/current-sources.sh "$CLONES" "$WORK/ports" --ports --local-locale
+sh libraries/standalone/kit.sh "$WORK/ports" "$WORK/out"
+"$WORK/out/verify-libraries" "$WORK/out/makoto-libraries"
+```
+
+The archive is `$WORK/out/makoto-libraries.tar.gz`. Keep the checker
+from a trusted checkout separate from the archive. Run it on immutable
+directories. A source lock check establishes the resolved compiler
+inputs. Compile, link and proof checks are separate.
+
+## Source repositories
+
 Soramitsu maintains each library in its own public Apache-2.0 repository. The table links to the source projects. The [checkout manifest](sources.toml) pins the exact commits and SHA-256 source digests for this toolchain checkout.
 
 From the Makoto root, use Python 3.11 or newer and Git to populate missing packages and check the selected sources.

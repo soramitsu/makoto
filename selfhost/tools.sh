@@ -34,6 +34,22 @@ MANIFEST
     done
 }
 
+prepare_verifier() {
+    kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
+    [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
+    prepare derive renderer resolver standard manifest symbols emit abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex compiler statements expr storage scan modules
+    sed '$d' "$kernel" >> "$root/src/branches.mkt"
+    sed '$d' "$kernel" >> "$root/src/focus.mkt"
+}
+
+# Make the installed verifier's source available to the same bootstrap
+# after the temporary tool-build directory has been removed.
+if [ "${4:-}" = --prepare-verifier ] && [ "$#" = 4 ]; then
+    prepare_verifier
+    exit 0
+fi
+[ "$#" = 3 ] || exit 2
+
 host_build() {
     "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$1" -o "$2"
 }
@@ -83,13 +99,12 @@ prepare claims binding claim logic reduce statement variant witness inventory bu
 build_tool claims
 prepare regenerate examples binding claim logic reduce statement variant witness inventory bundle digest files number tokens lex
 build_tool examples
-kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
-[ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
-prepare derive abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex
-sed '$d' "$kernel" >> "$root/src/branches.mkt"
-sed '$d' "$kernel" >> "$root/src/focus.mkt"
+prepare_verifier
 build_tool derive
-prepare legacy resolver standard manifest digest files symbols tokens number emit lex
+prepare reissue search branches lower binding claim logic reduce statement variant witness bundle digest files
+sed '$d' "$kernel" >> "$root/src/branches.mkt"
+build_tool reissue
+prepare legacy renderer resolver standard manifest digest files symbols tokens number emit lex
 build_tool models
 prepare replay witness
 sed '$d' "$kernel" >> "$root/src/main.mkt"

@@ -1,0 +1,457 @@
+// Counterexamples for the two source-bound span callers. The image reader
+// supplies the checked file intervals. Each output starts from original bytes.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json_value::same;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+struct Entry {
+    pc: u64,
+    start: usize,
+    limit: usize,
+}
+
+fn entry(d: &[u8], name: &[u8], length: usize) -> Option<Entry> uses alloc {
+    let table = index(&d, 0)?;
+    let row = get(&table, &name)?;
+    if count(&d, row)? != 3 { return None; }
+    let pc = unsigned(&d, item(&d, row, 0))?;
+    let start = unsigned(&d, item(&d, row, 1))? as usize;
+    let n = unsigned(&d, item(&d, row, 2))? as usize;
+    if pc % 4 != 0 || start > length || n == 0 || n % 4 != 0 ||
+        n > length - start || n as u64 > u64::MAX - pc { return None; }
+    Some(Entry { pc: pc, start: start, limit: start + n })
+}
+
+fn digest(out: &mut Writer, data: &[u8]) uses alloc {
+    let h = hex(&data);
+    put(&mut out,b"\"");
+    put(&mut out,&h);
+    put(&mut out,b"\"");
+}
+
+fn packet(out: &mut Writer, last: bool, data: &[u8]) -> Option<()> uses alloc {
+    if last { put(&mut out,b",\"last\":true}\n"); }
+    else { put(&mut out,b",\"last\":false}\n"); }
+    put(&mut out,&data);
+    Some(())
+}
+
+fn caller(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    if i > 1 { return None; }
+    let name = if i == 0 { b"write_field" } else { b"write_bytes" };
+    let r = entry(&d,&name,image.len())?;
+    if r.start > r.limit || r.limit > image.len() || r.limit - r.start < 64 ||
+        r.pc > u64::MAX - 60 { return None; }
+    let pos = r.start + 60;
+    let word = load32(&image,pos);
+    if word != 0x1a9f07e2 && word != 0x1a9f17e2 {
+        eprint_bytes(b"different CSET mutation site\n");
+        return None;
+    }
+    let replacement = word ^ 0x1000;
+    let mut changed = copy(&image)?;
+    let ok = store32(&mut changed,pos,replacement);
+    if !ok { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"entry\":{\"start\":");
+    number(&mut out,r.pc);
+    put(&mut out,b",\"instruction_words\":");
+    number(&mut out,((r.limit - r.start) / 4) as u64);
+    put(&mut out,b",\"machine_sha256\":");
+    digest(&mut out,&image[r.start..r.limit]);
+    put(&mut out,b"},\"change\":{\"address\":");
+    number(&mut out,r.pc + 60);
+    put(&mut out,b",\"word\":");
+    number(&mut out,word as u64);
+    put(&mut out,b",\"replacement\":");
+    number(&mut out,replacement as u64);
+    put(&mut out,b",\"image_sha256\":");
+    digest(&mut out,&changed);
+    put(&mut out,b"}");
+    packet(&mut out,i == 1,&changed)?;
+    finish(out)
+}
+
+fn unique_word(image: &[u8], r: &Entry, mask: u32, expected: u32) -> Option<usize> {
+    if r.start > r.limit || r.limit > image.len() { return None; }
+    let mut pos = r.start;
+    let mut found = image.len();
+    while pos < r.limit
+        invariant pos <= r.limit
+        decreases r.limit - pos
+    {
+        if r.limit - pos < 4 { return None; }
+        if load32(&image,pos) & mask == expected {
+            if found != image.len() { return None; }
+            found = pos;
+        }
+        pos = pos + 4;
+    }
+    if found == image.len() { return None; }
+    Some(found)
+}
+
+// The historical control admits only multiples of four strictly inside
+// the signed 28-bit displacement interval, including for backward calls.
+fn branch(from_pc: u64, to_pc: u64) -> Option<u32> {
+    let delta = if to_pc >= from_pc { to_pc - from_pc } else { from_pc - to_pc };
+    if delta >= 134217728 || delta % 4 != 0 { return None; }
+    let words = delta as u32 / 4;
+    if to_pc >= from_pc { return Some(0x94000000 | words); }
+    Some(0x94000000 | ((0u32 -% words) & 0x03ffffff))
+}
+
+fn transfer(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    if i > 2 { return None; }
+    let c = entry(&d,b"write_field",image.len())?;
+    let helper = entry(&d,b"put_span",image.len())?;
+    let other = entry(&d,b"put_prefix",image.len())?;
+    let call = unique_word(&image,&c,0xfc000000,0x94000000)?;
+    let cursor = unique_word(&image,&c,0xffffffff,0xaa0803e1)?;
+    if call < c.start || cursor < c.start || helper.start > helper.limit ||
+        helper.limit - helper.start < 0x1d8 { return None; }
+    let call_pc = c.pc +% ((call - c.start) as u64);
+    let alternate = branch(call_pc,other.pc)?;
+    let mut out = writer();
+    let mut pos = call;
+    let mut pc = call_pc;
+    let mut replacement = alternate;
+    if i == 0 {
+        put(&mut out,b"{\"label\":\"callee\",\"change\":{\"diagnostic\":\"unexpected span call\"");
+    } else if i == 1 {
+        pos = helper.start + 0x1d4;
+        pc = helper.pc +% 0x1d4;
+        replacement = 0x8b120281;
+        put(&mut out,b"{\"label\":\"return cursor\",\"change\":{\"diagnostic\":\"unexpected instruction at +0x1d4\"");
+    } else {
+        pos = cursor;
+        pc = c.pc +% ((cursor - c.start) as u64);
+        replacement = 0xaa0903e1;
+        put(&mut out,b"{\"label\":\"cursor argument\",\"change\":{\"diagnostic\":\"different span operands\"");
+    }
+    let old_word = load32(&image,pos);
+    if old_word == replacement {
+        eprint_bytes(b"ineffective span transfer mutation\n");
+        return None;
+    }
+    let mut changed = copy(&image)?;
+    let ok = store32(&mut changed,pos,replacement);
+    if !ok { return None; }
+    put(&mut out,b",\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"original\":");
+    number(&mut out,old_word as u64);
+    put(&mut out,b",\"replacement\":");
+    number(&mut out,replacement as u64);
+    put(&mut out,b"}");
+    packet(&mut out,i == 2,&changed)?;
+    finish(out)
+}
+
+
+// Use the exact signed branch and refuse changes to the shape of the constant.
+fn source(d: &[u8], id: usize) -> Option<Vec<u8>> uses alloc, io {
+    let f = item(&d,field(&d,0,b"fns"),id);
+    let name = field(&d,f,b"name");
+    if !is_value(&d,field(&d,name,b"module"),b"\"encoder\"") ||
+        !is_value(&d,field(&d,name,b"name"),b"\"advance\"") { return None; }
+    let c = at_path(&d,f,b"[\"body\",0,\"kind\",\"Switch\",\"arms\",1,\"body\",0,\"kind\",\"Assign\",\"src\",\"Const\"]",0)?;
+    if !is_value(&d,c,b"{\"Bool\":true}") {
+        eprint_bytes(b"unexpected assignment failure mutation site\n");
+        return None;
+    }
+    let changed = replace_value(&d,field(&d,c,b"Bool"),b"false")?;
+    spaced(&changed)
+}
+
+fn exchange(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let top = index(&d,0)?;
+    let terms = index(&d,get(&top,b"evidence")?)?;
+    if terms.keys.len() != 2 { return None; }
+    let a = get(&terms,b"encoder::write_bytes")?;
+    let b = get(&terms,b"encoder::write_field")?;
+    let changed = swap_values(&d,a,b)?;
+    if equal(&changed,&d) { return None; }
+    spaced(&changed)
+}
+
+fn render(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = index(&d,0)?;
+    if table.keys.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import Lean\nnamespace SpanCounterexamples\n");
+    for i in 0usize..2 {
+        let name = if i == 0 { b"write_field" } else { b"write_bytes" };
+        let goal = string(&d,get(&table,&name)?)?;
+        if goal.len() == 0 { return None; }
+        put(&mut out,b"theorem ");
+        put(&mut out,&name);
+        put(&mut out,b" : \xc2\xac(");
+        put(&mut out,&goal);
+        put(&mut out,b") := by\n  intro all\n  exact (by decide +kernel : _ \xe2\x89\xa0 _) (all (1 : Fin 3) false false true)\n");
+    }
+    put(&mut out,b"end SpanCounterexamples\n");
+    finish(out)
+}
+
+// Receipts arrive encoded with sorted keys. Compare the complete signed
+// identities, then bind them to the exact retained bytes, including modules.
+fn matches_file(d: &[u8], value: usize, arg: usize) -> Option<bool> uses alloc, fs, env {
+    let data = read_argument(arg,268435456)?;
+    let got = hex(&data);
+    let expected = string(&d,value)?;
+    Some(equal(&got,&expected))
+}
+
+fn bind_inputs(d: &[u8]) -> Option<Vec<u8>> uses alloc, io, fs, env {
+    let signed = field(&d,0,b"signed");
+    let public_row = field(&d,0,b"public");
+    let span = field(&d,0,b"writer");
+    let image = field(&d,public_row,b"image_sha256");
+    if !same(&d,signed,field(&d,public_row,b"signed")) ||
+        !same(&d,signed,field(&d,span,b"signed")) ||
+        !same(&d,image,field(&d,span,b"image_sha256")) ||
+        !matches_file(&d,field(&d,span,b"public_receipt_sha256"),3)? ||
+        !matches_file(&d,image,4)? {
+        eprint_bytes(b"different signed caller inputs\n");
+        return None;
+    }
+    let modules = field(&d,span,b"compiled_modules");
+    let code = field(&d,modules,b"EncoderSpan");
+    if !is_value(&d,field(&d,span,b"instruction_theorem"),b"\"Norito.Release.EncoderSpan.executed\"") ||
+        !matches_file(&d,field(&d,code,b"source_sha256"),5)? ||
+        !matches_file(&d,field(&d,code,b"object_sha256"),6)? {
+        eprint_bytes(b"different instruction theorem\n");
+        return None;
+    }
+    copy(b"ok")
+}
+
+fn same_member(d: &[u8], a: usize, b: usize, name: &[u8]) -> bool {
+    same(&d,field(&d,a,&name),field(&d,b,&name))
+}
+
+fn check_replay(d: &[u8]) -> Option<()> uses alloc, io {
+    let replay = field(&d,0,b"replay");
+    let signed = field(&d,0,b"signed");
+    let span = field(&d,0,b"writer");
+    let entries = index(&d,field(&d,span,b"entries"))?;
+    let keys = field(&d,replay,b"entries");
+    let a = string(&d,item(&d,keys,0))?;
+    let b = string(&d,item(&d,keys,1))?;
+    if !same(&d,field(&d,replay,b"source_certificate"),field(&d,signed,b"ofuda")) ||
+        entries.keys.len() != 2 || count(&d,keys)? != 2 || equal(&a,&b) {
+        eprint_bytes(b"different replayed objects or certificate\n");
+        return None;
+    }
+    get(&entries,&a)?;
+    get(&entries,&b)?;
+    get(&entries,b"encoder::write_field")?;
+    get(&entries,b"encoder::write_bytes")?;
+    Some(())
+}
+
+fn replay_fields(out: &mut Writer, d: &[u8], replay: usize) -> Option<()> uses alloc {
+    put(&mut out,b"{\"image_sha256\":");
+    put_json(&mut out,&d,field(&d,replay,b"image_sha256"))?;
+    put(&mut out,b",\"core_sha256\":");
+    put_json(&mut out,&d,field(&d,replay,b"core_sha256"))?;
+    put(&mut out,b",\"source_certificate\":");
+    put_json(&mut out,&d,field(&d,replay,b"source_certificate"))?;
+    put(&mut out,b",\"entries\":");
+    put_json(&mut out,&d,field(&d,replay,b"entries"))?;
+    put(&mut out,b",\"bundle_sha256\":");
+    put_json(&mut out,&d,field(&d,replay,b"bundle_sha256"))?;
+    Some(())
+}
+
+fn receipt(d: &[u8], original: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    check_replay(&d)?;
+    let span = field(&d,0,b"writer");
+    let replay = field(&d,0,b"replay");
+    let controls = field(&d,0,b"controls");
+    let expected = field(&d,span,b"entries");
+    let actual = field(&d,controls,b"entries");
+    for i in 0usize..2 {
+        let key = if i == 0 { b"encoder::write_field" } else { b"encoder::write_bytes" };
+        let a = field(&d,actual,&key);
+        let b = field(&d,expected,&key);
+        if !same_member(&d,a,b,b"start") || !same_member(&d,a,b,b"machine_sha256") ||
+            !same_member(&d,a,b,b"instruction_words") {
+            eprint_bytes(b"different instruction entry ");
+            eprint_bytes(&key);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    if !same_member(&d,span,controls,b"observed_rows") {
+        eprint_bytes(b"different rows from the instruction-checked caller\n");
+        return None;
+    }
+    let mut out = writer();
+    replay_fields(&mut out,&d,replay)?;
+    put(&mut out,b",\"observed_rows\":");
+    put_json(&mut out,&d,field(&d,controls,b"observed_rows"))?;
+    put(&mut out,b",\"changed_native\":");
+    put_json(&mut out,&d,field(&d,controls,b"changed_native"))?;
+    put(&mut out,b",\"counterexamples_sha256\":");
+    put_json(&mut out,&d,field(&d,controls,b"counterexamples_sha256"))?;
+    put(&mut out,b",\"changed_source\":");
+    put_json(&mut out,&d,field(&d,controls,b"changed_source"))?;
+    put(&mut out,b",\"swapped_object_control\":");
+    put_json(&mut out,&d,field(&d,controls,b"swapped_object_control"))?;
+    put(&mut out,b",\"proof_directory\":");
+    put_json(&mut out,&d,field(&d,0,b"proof_directory"))?;
+    put(&mut out,b",\"instruction_receipt_sha256\":");
+    digest(&mut out,&original);
+    put(&mut out,b",\"signed\":");
+    put_json(&mut out,&d,field(&d,0,b"signed"))?;
+    put(&mut out,b",\"domain\":");
+    put_json(&mut out,&d,field(&d,0,b"domain"))?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Bind the independent heap theorem before asking for either caller transfer.
+// The host obtains the retained put_span entry from the signed Core and image.
+fn callee_binding(d: &[u8]) -> Option<Vec<u8>> uses alloc, fs, env, io {
+    let callee = field(&d,0,b"callee");
+    let archive = field(&d,0,b"public");
+    if !same_member(&d,callee,archive,b"signed") ||
+        !same_member(&d,callee,archive,b"image_sha256") ||
+        !same_member(&d,callee,0,b"start") ||
+        !matches_file(&d,field(&d,callee,b"image_sha256"),3)? ||
+        !matches_file(&d,field(&d,callee,b"machine_sha256"),4)? ||
+        !is_value(&d,field(&d,callee,b"theorem"),b"\"Norito.Release.SpanWriter.verified\"") {
+        eprint_bytes(b"fresh callee proof has different code, source or theorem\n");
+        return None;
+    }
+    copy(b"ok")
+}
+
+fn transfer_binding(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let replay = field(&d,0,b"replay");
+    let callee = field(&d,0,b"callee");
+    let archive = field(&d,0,b"public");
+    let signed = field(&d,archive,b"signed");
+    if !same(&d,field(&d,replay,b"source_certificate"),field(&d,signed,b"ofuda")) ||
+        !same_member(&d,replay,callee,b"image_sha256") ||
+        !matches_file(&d,field(&d,replay,b"core_sha256"),3)? {
+        eprint_bytes(b"portable proof belongs to different signed inputs\n");
+        return None;
+    }
+    copy(b"ok")
+}
+
+fn file_digest(out: &mut Writer, i: usize) -> Option<()> uses env, fs, alloc {
+    let data = read_argument(i,268435456)?;
+    digest(&mut out,&data);
+    Some(())
+}
+
+fn transfer_receipt(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let replay = field(&d,0,b"replay");
+    let callee = field(&d,0,b"callee");
+    let archive = field(&d,0,b"public");
+    if !matches_file(&d,field(&d,replay,b"bundle_sha256"),3)? {
+        eprint_bytes(b"portable proof bytes changed during replay\n");
+        return None;
+    }
+    let mut out = writer();
+    replay_fields(&mut out,&d,replay)?;
+    put(&mut out,b",\"proof_directory\":");
+    put_json(&mut out,&d,field(&d,0,b"proof_directory"))?;
+    put(&mut out,b",\"signed\":");
+    put_json(&mut out,&d,field(&d,archive,b"signed"))?;
+    put(&mut out,b",\"public_receipt_sha256\":");
+    file_digest(&mut out,4)?;
+    put(&mut out,b",\"callee\":{\"name\":");
+    put_json(&mut out,&d,field(&d,callee,b"entry"))?;
+    put(&mut out,b",\"start\":");
+    put_json(&mut out,&d,field(&d,callee,b"start"))?;
+    put(&mut out,b",\"machine_sha256\":");
+    put_json(&mut out,&d,field(&d,callee,b"machine_sha256"))?;
+    put(&mut out,b",\"theorem\":");
+    put_json(&mut out,&d,field(&d,callee,b"theorem"))?;
+    put(&mut out,b",\"prefix_cases\":");
+    put_json(&mut out,&d,field(&d,callee,b"prefix_cases"))?;
+    put(&mut out,b",\"checked_words\":");
+    put_json(&mut out,&d,field(&d,callee,b"typed_path_instruction_words"))?;
+    put(&mut out,b",\"receipt_sha256\":");
+    file_digest(&mut out,5)?;
+    put(&mut out,b"},\"theorems\":[\"Norito.Release.SpanTransfer.fieldConcrete\",\"Norito.Release.SpanTransfer.bytesConcrete\"]");
+    put(&mut out,b",\"compiled_modules\":");
+    put_json(&mut out,&d,field(&d,0,b"compiled_modules"))?;
+    put(&mut out,b",\"bridge_sha256\":");
+    put_json(&mut out,&d,field(&d,0,b"bridge_sha256"))?;
+    put(&mut out,b",\"changed_image\":");
+    put_json(&mut out,&d,field(&d,0,b"changed_image"))?;
+    put(&mut out,b",\"swapped_objects\":");
+    put_json(&mut out,&d,field(&d,0,b"swapped_objects"))?;
+    put(&mut out,b",\"kernel_counterexamples\":[\"wrongHeapAndCursor\",\"exchangedMode\"]");
+    put(&mut out,b",\"domain\":\"Separate typed Writer and slice loans, private stack, nonwrapping mapped extents, valid layout, returning Darwin memcpy with its byte-copy effect.\"");
+    put(&mut out,b",\"portable_scope\":\"Both caller control-flow projections carry the same input heap and cursor into their selected callee. Its returned heap, cursor and tag determine the full result tuple.\"");
+    put(&mut out,b",\"kernel_scope\":\"The bridge instantiates both replayed propositions with the freshly checked put_span. Every successful payload and prefix byte, all bytes outside the output range, sticky failures and capacity refusals match the original heap and signed result.\"}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, fs, env, io {
+    let raw = read_argument(2,67108864)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"callee") { return callee_binding(&d); }
+    if equal(&mode,b"objects") { return transfer_binding(&d); }
+    if equal(&mode,b"summary") { return transfer_receipt(&d); }
+    if equal(&mode,b"bind") { return bind_inputs(&d); }
+    if equal(&mode,b"replay") { check_replay(&d)?; return copy(b"ok"); }
+    if equal(&mode,b"receipt") {
+        let original = read_argument(3,67108864)?;
+        return receipt(&d,&original);
+    }
+    if equal(&mode,b"source") {
+        let id = argument(3,4294967295)?;
+        return source(&d,id as usize);
+    }
+    if equal(&mode,b"exchange") { return exchange(&d); }
+    if equal(&mode,b"proof") { return render(&d); }
+    let image = read_argument(3,67108864)?;
+    let i = argument(4,2)? as usize;
+    if equal(&mode,b"callers") { return caller(&d,&image,i); }
+    if equal(&mode,b"transfer") { return transfer(&d,&image,i); }
+    None
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut arg = [0u8; 32];
+    let n = os_arg(1,&mut arg);
+    if n <= 0 { return 2; }
+    match run(&arg[0..n as usize]) {
+        Some(v) => { print_bytes(&v); 0 },
+        None => { eprint_bytes(b"invalid span control\n"); 1 },
+    }
+}

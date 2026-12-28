@@ -5,14 +5,17 @@ import json
 from pathlib import Path
 import unittest
 
+if __package__:
+    from . import qualify_collected as studies
+else:
+    import qualify_collected as studies
+
 AVAILABLE = all(find_spec(n) for n in ("unicorn", "z3", "capstone", "pypcode"))
 if AVAILABLE:
     if __package__:
         from . import vector_verify as v
-        from . import vector_replicas as replicas
     else:
         import vector_verify as v
-        import vector_replicas as replicas
 
 ROOT = Path(__file__).resolve().parents[3]/"target/services-02/niuepay-machine/vector"
 
@@ -47,7 +50,6 @@ class HelperBytes(unittest.TestCase):
                 v.helper_bytes(b, s)
 
 
-@unittest.skipUnless(AVAILABLE, "external verification environment required")
 class Study(unittest.TestCase):
     def setUp(self):
         metric = dict(balanced=1.4, interval95=(0.95, 1.7), makoto_first=1.96, rust_first=1)
@@ -55,25 +57,25 @@ class Study(unittest.TestCase):
                         diagnostic=dict(cpu=deepcopy(metric), wall=metric, over_twice_cpu=0))
         self.blocks = {f"{i}/{run}/{key}": deepcopy(self.row)
                        for i in (1, 2) for run in ("first", "repeat")
-                       for key in v.studies.consistency.gate.WORKLOADS}
+                       for key in studies.order_gate.WORKLOADS}
         self.report = dict(samples=120, pairs=4320, joint=36, blocks=self.blocks,
-                           builds=[dict(images=deepcopy(x)) for x in v.studies.IMAGES])
+                           builds=[dict(images=deepcopy(x)) for x in studies.IMAGES])
 
     def test_no_substitution(self):
         self.report["builds"].reverse()
         with self.assertRaisesRegex(ValueError, "different measured images"):
-            v.studies.validate(self.report)
+            studies.validate(self.report)
 
     def test_balanced_miss(self):
         key = next(iter(self.blocks))
         self.blocks[key]["balanced"] = False
         with self.assertRaisesRegex(ValueError, "comparison count"):
-            v.studies.validate(self.report)
+            studies.validate(self.report)
         self.report["joint"] = 35
-        self.assertEqual(v.studies.validate(self.report)["misses"], {key: ["balanced"]})
+        self.assertEqual(studies.validate(self.report)["misses"], {key: ["balanced"]})
 
     def test_consistency_requires_each_clock_order(self):
-        passes = v.studies.blocked.consistent
+        passes = studies.blocked.consistent
         self.assertFalse(passes(self.report))  # Parity with Rust first.
         for record in self.blocks.values():
             for clock in ("wall", "cpu"):
@@ -95,35 +97,35 @@ class Study(unittest.TestCase):
         self.assertFalse(passes(self.report))
 
     def test_shape_and_identity(self):
-        first = v.studies.validate(self.report)
+        first = studies.validate(self.report)
         self.assertEqual(first["execution_order"]["wall"]["rust_first"]["passed"], 0)
         self.assertEqual(first["execution_order"]["cpu"]["makoto_first"]["passed"], 36)
         key = next(iter(self.blocks))
         self.blocks[key]["sha256"] = "1"*64
-        self.assertNotEqual(first["identity"], v.studies.validate(self.report)["identity"])
+        self.assertNotEqual(first["identity"], studies.validate(self.report)["identity"])
         del self.blocks[key]
         with self.assertRaisesRegex(ValueError, "comparison protocol"):
-            v.studies.validate(self.report)
+            studies.validate(self.report)
 
     def test_repeated_order_diagnostics(self):
-        self.assertEqual(len(replicas.failures(self.blocks)), 36)
+        self.assertEqual(len(studies.failures(self.blocks)), 36)
         for record in self.blocks.values():
             for clock in ("wall", "cpu"):
                 record["diagnostic"][clock]["rust_first"] = 1.25
-        self.assertFalse(replicas.failures(self.blocks))
+        self.assertFalse(studies.failures(self.blocks))
         name = next(iter(self.blocks))
         row = self.blocks[name]
         row["diagnostic"]["cpu"]["makoto_first"] = 0.999
         row["diagnostic"]["wall"]["rust_first"] = 1.0
-        self.assertEqual(replicas.failures(self.blocks),
+        self.assertEqual(studies.failures(self.blocks),
                          {name: ["wall.rust_first", "cpu.makoto_first"]})
-        self.assertFalse(v.studies.blocked.consistent(self.report))
+        self.assertFalse(studies.blocked.consistent(self.report))
 
     def test_repeated_image_binding(self):
-        images = deepcopy(v.studies.IMAGES)
+        images = deepcopy(studies.IMAGES)
         images[0]["chain"] = "f"*64
         with self.assertRaisesRegex(ValueError, "different measured images"):
-            v.studies.validate(self.report, images=images)
+            studies.validate(self.report, images=images)
 
 
 @unittest.skipUnless(AVAILABLE and (ROOT/"chain.json").is_file(), "requires retained chain checks")

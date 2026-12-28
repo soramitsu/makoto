@@ -2,15 +2,47 @@
 
 from collections import Counter
 from functools import cache
+import json
+from pathlib import Path
 import re
 
-from local_c_layout import alignof, sizeof
-from retry_c import require
+import local_stream
+from linked_goals import require
 
 # Keep neighbors and one-past pointers distinct. Instrumentation can never
 # consume a program address. Reuse of a freed heap slot is optional.
 STEP = 1 << 16
 PRIVATE = 1 << 60
+OBJECT_TYPES = Path(__file__).with_name("object_layout") / "types.tsv"
+OBJECT_CONSTANTS = OBJECT_TYPES.with_name("constants.json")
+
+
+@cache
+def layout(qual):
+    """Cache native size, alignment and ordered offsets for the interpreter."""
+    data = local_stream.native("object_layout", "layout", OBJECT_TYPES, qual.encode())
+    width, alignment, members = json.loads(data)
+    return width, alignment, {name: at for name, _, at in members}
+
+
+def sizeof(qual):
+    return layout(qual)[0]
+
+
+def alignof(qual):
+    return layout(qual)[1]
+
+
+def fields(qual):
+    names = tuple(layout(qual)[2])
+    require(names, f"expected table record, got {qual!r}")
+    return names
+
+
+def offset(base, field):
+    members = layout(base)[2]
+    require(field in members, f"unknown table field {base!r}.{field}")
+    return members[field]
 
 
 class HeapPointer(int):

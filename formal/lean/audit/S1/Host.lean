@@ -14,6 +14,7 @@ inductive Record where
   | chachaSeal | chachaOpen | argon2id | blsSign | fileSnapshot | envGet | unixMs | sleepUntil
   | listen | localPort | accept | recv | send | shutdown | netClose | tlsClient | tlsAlpn | tlsServer
   | hardenProcess | fileStat | tlsServerNoClientAuth | tcpNodelay | unixConnect | pathStat | signalWait
+  | steadyNs
   deriving DecidableEq
 
 inductive Range where
@@ -47,7 +48,7 @@ def shape : Record → Shape
   | .fileSnapshot => ⟨some .fs,.fixed 64,.all⟩
   | .fileStat | .pathStat => ⟨some .fs,.fixed 64,.stat⟩
   | .sleep | .sleepUntil => ⟨some .time,.zero,.absent⟩
-  | .steadyMs => ⟨some .time,.nonnegative,.absent⟩
+  | .steadyMs | .steadyNs => ⟨some .time,.nonnegative,.absent⟩
   | .unixMs | .unixSeconds => ⟨some .time,.any,.absent⟩
   | .random => ⟨some .rand,.zero,.count⟩
   | .connect | .listen | .accept | .unixConnect => ⟨some .net,.positive,.absent⟩
@@ -158,7 +159,9 @@ def facts (f : Observe X) (c : Call X) (s t : State) :=
     (¬Inside w s.buf.length → t.buf = s.buf ∧ t.status < 0) ∧
     (deterministic (shape c.op).window = true → 0 ≤ t.status → data = f c.op c.inputs)
 
-theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c s r := by
+/-- A concrete admissible reply for the host model. It returns an error
+    whenever permitted. Only wipe requires success. -/
+def fallback (f : Observe X) (c : Call X) (s : State) : {r : Reply // Admitted f c s r} := by
   by_cases wipe : (shape c.op).window = .wipe
   · have eq : c.op = .wipe := by
       cases h : c.op <;> simp_all [shape]
@@ -177,6 +180,9 @@ theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c
     · intro _ h
       contradiction
     · exact fun h => False.elim (wipe h)
+
+theorem permitted (f : Observe X) (c : Call X) (s : State) : ∃ r, Admitted f c s r := by
+  exact ⟨_,(fallback f c s).property⟩
 
 theorem frame {f : Observe X} {c : Call X} {s : State} {r : Reply} (h : Admitted f c s r) :
     let t := applyReply c s r

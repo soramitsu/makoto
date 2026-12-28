@@ -1,0 +1,280 @@
+// Reconstruct the closed Text fixture's call-site and stack-loan proofs.
+// The symbolic executor supplies the concrete argument observations and
+// its own closed declarations. Lean checks this additional projection.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_text::compact;
+use std::template::render;
+
+fn value(d: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d, field(&d, pos, &key))
+}
+
+fn n(out: &mut Writer, prefix: &[u8], x: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, x);
+}
+
+fn push(args: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, v);
+    Some(())
+}
+
+fn text(args: &mut Vec<Vec<u8>>, s: &[u8]) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out, &s);
+    push(&mut args, finish(out)?)
+}
+
+fn decimal(args: &mut Vec<Vec<u8>>, number_: u64) -> Option<()> uses alloc {
+    let mut out = writer();
+    number(&mut out, number_);
+    push(&mut args, finish(out)?)
+}
+
+fn array(args: &mut Vec<Vec<u8>>, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    let items = array_offsets(&d, pos)?;
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let v = unsigned(&d, items[i])?;
+    }
+    let mut out = writer();
+    put_json(&mut out, &d, pos)?;
+    push(&mut args, finish(out)?)
+}
+
+fn depth_tree(out: &mut Writer, runs: &[[u64;2]], fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if runs.len() == 0 || fuel == 0 { return None; }
+    if runs.len() == 1 {
+        number(&mut out, runs[0][1]);
+        return Some(());
+    }
+    let mid = runs.len()/2;
+    if mid == 0 || mid >= runs.len() { return None; }
+    n(&mut out, b"(if p < ", runs[mid][0]);
+    put(&mut out, b" then ");
+    depth_tree(&mut out, &runs[0..mid], fuel-1)?;
+    put(&mut out, b" else ");
+    depth_tree(&mut out, &runs[mid..runs.len()], fuel-1)?;
+    put(&mut out, b")");
+    Some(())
+}
+
+fn depths(d: &[u8], base: u64, data: usize, size: usize) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&d, data)?;
+    if size == 0 || size > 4096 || size != offsets.len() || base > u64::MAX-16384 { return None; }
+    let mut runs: Vec<[u64;2]> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..size {
+        if i >= offsets.len() || i >= 4096 { return None; }
+        let depth = unsigned(&d, offsets[i])?;
+        if i == 0 || previous != depth {
+            let room = vec_try_reserve(&mut runs, 1);
+            if !room { return None; }
+            vec_push(&mut runs, [base+4*(i as u64), depth]);
+            previous = depth;
+        }
+    }
+    let mut out = writer();
+    depth_tree(&mut out, &runs, 14)?;
+    finish(out)
+}
+
+fn preamble(args: &mut Vec<Vec<u8>>, d: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"declarations"))?;
+    if rows.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let line = string(&d, rows[i])?;
+        put(&mut out, &line);
+        put(&mut out, b"\n");
+    }
+    push(&mut args, finish(out)?)?;
+    array(&mut args, &d, field(&d, 0, b"starts"))?;
+    array(&mut args, &d, field(&d, 0, b"imports"))?;
+    array(&mut args, &d, field(&d, 0, b"stops"))?;
+    array(&mut args, &d, field(&d, 0, b"probes"))
+}
+
+fn target(pc: u64, word: u64) -> Option<u64> {
+    if word >> 26 != 37 { return None; }
+    relative(pc, word & 0x03ffffff, 26, 2)
+}
+
+fn control(out: &mut Writer, d: &[u8], site: usize, validator: u64, template: &[u8]) -> Option<()> uses alloc {
+    if !is_value(&d, field(&d, site, b"outcome"), b"\"unreachable\"")
+        || value(&d, site, b"target")? != validator { return None; }
+    let routine = field(&d, 0, b"short");
+    let base = unsigned(&d, item(&d, routine, 0))?;
+    let code = item(&d, routine, 1);
+    let size = count(&d, code)?;
+    let guard = value(&d, site, b"guard_pc")?;
+    let pc = value(&d, site, b"pc")?;
+    if base%4 != 0 || base > u64::MAX-16384 || size > 4096 || guard < base ||
+        guard%4 != 0 || guard > u64::MAX-20 || pc != guard+16 { return None; }
+    let ix = (guard-base)/4;
+    if ix >= 4096 || ix+4 >= size as u64 { return None; }
+    let call = unsigned(&d, item(&d, code, (ix+4) as usize))?;
+    if target(pc, call)? != validator { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    preamble(&mut args, &d)?;
+    array(&mut args, &d, code)?;
+    decimal(&mut args, base)?;
+    decimal(&mut args, base+4*(size as u64))?;
+    push(&mut args, depths(&d, base, item(&d, routine, 2), size)?)?;
+    decimal(&mut args, guard)?;
+    decimal(&mut args, pc)?;
+    let start = render(&template, &args)?;
+    put(&mut out, &start);
+    let pairs = array_offsets(&d, field(&d, site, b"unsigned_length_and_room"))?;
+    if pairs.len() == 0 { return None; }
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let length = unsigned(&d, item(&d, pairs[i], 0))?;
+        let room = unsigned(&d, item(&d, pairs[i], 1))?;
+        n(&mut out, b"theorem rejects", i as u64);
+        n(&mut out, b" : rejectedNext (raw[", ix);
+        n(&mut out, b"]!) (raw[", ix+1);
+        n(&mut out, b"]!) ", guard+4);
+        n(&mut out, b" ", length);
+        n(&mut out, b" ", room);
+        n(&mut out, b" = some ", pc+4);
+        put(&mut out, b" := by decide +kernel\n");
+    }
+    Some(())
+}
+
+fn observed(args: &mut Vec<Vec<u8>>, d: &[u8], site: usize) -> Option<()> uses alloc {
+    if !is_value(&d, field(&d, site, b"outcome"), b"\"domain\"") { return None; }
+    decimal(&mut args, value(&d, site, b"pc")?)?;
+    decimal(&mut args, value(&d, site, b"frame")?)?;
+    decimal(&mut args, value(&d, site, b"descriptor")?)?;
+    decimal(&mut args, value(&d, site, b"data")?)?;
+    decimal(&mut args, value(&d, site, b"bytes")?)?;
+    decimal(&mut args, value(&d, site, b"start")?)
+}
+
+fn validator(out: &mut Writer, d: &[u8], site: usize, template: &[u8]) -> Option<()> uses alloc {
+    let octets = field(&d, site, b"octets");
+    if count(&d, octets)? != 2 || unsigned(&d, item(&d, octets, 0))? != 195 { return None; }
+    let tail = unsigned(&d, item(&d, octets, 1))?;
+    if tail != 0 && tail != 169 { return None; }
+    let accepted = boolean(&d, field(&d, site, b"returns"))?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    observed(&mut args, &d, site)?;
+    decimal(&mut args, value(&d, site, b"end")?)?;
+    if accepted { text(&mut args, b"")?; }
+    else { text(&mut args, b"¬ ")?; }
+    decimal(&mut args, tail)?;
+    let source = render(&template, &args)?;
+    put(&mut out, &source);
+    Some(())
+}
+
+fn compact_write(out: &mut Writer, d: &[u8], site: usize, template: &[u8]) -> Option<bool> uses alloc {
+    let length = value(&d, site, b"bytes")?;
+    let start = value(&d, site, b"start")?;
+    let used = value(&d, site, b"used")?;
+    if value(&d, site, b"layout")? != 1 || start > length { return None; }
+    // One compact length byte, followed by the initialized prefix.
+    let fits = used < length-start;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    observed(&mut args, &d, site)?;
+    decimal(&mut args, value(&d, site, b"text")?)?;
+    decimal(&mut args, used)?;
+    if fits { text(&mut args, b"≤")?; }
+    else { text(&mut args, b">")?; }
+    let source = render(&template, &args)?;
+    put(&mut out, &source);
+    Some(fits)
+}
+
+fn receipts(report: &mut Writer, source: &mut Writer, d: &[u8], sites: &[usize],
+            valid: u64, write: u64, utf: &[u8], compact_text: &[u8]) -> Option<()> uses alloc {
+    if sites.len() != 5 { return None; }
+    put(&mut report, b"{\"sites\":[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut report, b","); }
+        let site = sites[i];
+        if i == 4 { put_json(&mut report, &d, site)?; continue; }
+        let callee = field(&d, site, b"callee");
+        let dst = value(&d, site, b"target")?;
+        if dst == valid && is_value(&d, callee, b"\"simdutf8::valid_utf8\"") {
+            validator(&mut source, &d, site, &utf)?;
+            put_json(&mut report, &d, site)?;
+        } else if dst == write && is_value(&d, callee, b"\"text::write\"") {
+            let fits = compact_write(&mut source, &d, site, &compact_text)?;
+            let q = end(&d, site);
+            if q > d.len() || q <= site || site >= q-1 || d[site] != 123 || d[q-1] != 125 ||
+                field(&d, site, b"compact_write_fits") < d.len() { return None; }
+            put(&mut report, &d[site..q-1]);
+            if fits { put(&mut report, b",\"compact_write_fits\":true}"); }
+            else { put(&mut report, b",\"compact_write_fits\":false}"); }
+        } else { return None; }
+    }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut more = [0u8;1];
+    let extra = os_arg(6, &mut more);
+    if extra != -2 { return None; }
+    let raw = read_argument(1, 4194304)?;
+    let d = compact(&raw)?;
+    let header = read_argument(2, 1048576)?;
+    let utf = read_argument(3, 1048576)?;
+    let write = read_argument(4, 1048576)?;
+    let memory = read_argument(5, 1048576)?;
+    let context = field(&d, 0, b"text");
+    let start = unsigned(&d, item(&d, context, 0))?;
+    let call = unsigned(&d, item(&d, context, 1))?;
+    let memcpy = unsigned(&d, item(&d, context, 2))?;
+    let writer_pc = unsigned(&d, item(&d, context, 3))?;
+    let validator_pc = unsigned(&d, item(&d, context, 4))?;
+    if start > u64::MAX-176 || start%4 != 0 { return None; }
+    let pc = start+176;
+    if target(pc, call)? != memcpy { return None; }
+    let sites = array_offsets(&d, field(&d, 0, b"sites"))?;
+    if sites.len() != 5 { return None; }
+    let mut source = writer();
+    control(&mut source, &d, sites[4], validator_pc, &header)?;
+    let mut report = writer();
+    receipts(&mut report, &mut source, &d, &sites, validator_pc, writer_pc, &utf, &write)?;
+    put(&mut source, &memory);
+    n(&mut report, b"],\"memory_sites\":[{\"pc\":", pc);
+    n(&mut report, b",\"target\":", memcpy);
+    put(&mut report, b",\"caller\":\"text::owns_validated_bytes_and_preserves_failures\",\"callee\":\"_memcpy\",\"outcome\":\"domain\"");
+    put(&mut report, b",\"source_offset\":65608,\"destination_offset\":64,\"bytes\":65535,\"frame\":131200");
+    put(&mut report, b",\"source_initialized\":\"all 65535 source bytes are zero\",\"separation\":\"destination ends before source\"}]");
+    put(&mut report, b",\"domain\":\"closed capability-free Unit fixture, valid private stack and returning Darwin ABI calls\"");
+    put(&mut report, b",\"uses\":[\"simdutf8::valid_utf8\",\"text::write\",\"payload::put_span\",\"payload::get_span\"]}\n");
+    let claims = finish(source)?;
+    put(&mut report, &claims);
+    finish(report)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Text fixture observations\n"); 1 },
+    }
+}

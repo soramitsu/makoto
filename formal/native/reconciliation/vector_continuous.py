@@ -21,6 +21,11 @@ sail, seg = split.sail, split.seg
 check, read, digest, write = split.check, split.read, split.digest, split.write
 HERE = Path(__file__).resolve().parent
 STEPS = 20_069_979
+ADAPTER = {
+    "vector_continuous.h": "69c30023f42df30ea2dc4464d68ebbaa06281aef2200915b40776f07cf031dae",
+    "vector_sail.c": "c50ff8af5cc1263b7157d8cb05e4157419c914093966e54917d9c92a59619ba8",
+    "vector_trace.h": "d62369f2f4740f281a79bece878ebcb6db4e9b9aa2b2ecc2bab92492f5d07ba3",
+}
 FIELDS = ("A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS SSBS "
           "T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 "
           "TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR TTBR0_EL1_len TTBR0_EL1_lo "

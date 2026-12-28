@@ -1,4 +1,4 @@
-//! Write the C that this compiler emits for each program, for `emitted.py`.
+//! Write the C that this compiler emits for each program, for `native.py --base`.
 //!
 //!     emitted OUT FILE...
 use makoto_cgen::{emit_c_for_target, emit_library, target::Target, Mode};

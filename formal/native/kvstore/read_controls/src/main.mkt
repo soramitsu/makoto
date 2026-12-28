@@ -1,0 +1,223 @@
+// Build counterexamples for the independent Core-trace reader and the
+// ARM64 simulator. No mutated executable is run on the machine.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::source_text::replace_all;
+use std::source_text::replace_span;
+
+fn record(out: &mut Writer, label: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let name = encode(&label)?;
+    let text = encode(&data)?;
+    put(&mut out,b"[");
+    put(&mut out,&name);
+    put(&mut out,b",");
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn edit(out: &mut Writer, doc: &[u8], row: usize, key: &[u8], after: &[u8], label: &[u8])
+    -> Option<()> uses alloc {
+    let pos = field(&doc,row,&key);
+    if pos >= doc.len() { return None; }
+    let changed = replace_span(&doc,pos,end(&doc,pos),&after)?;
+    let text = spaced(&changed)?;
+    put(&mut out,b",");
+    record(&mut out,&label,&text)
+}
+
+fn traces(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let core = string(&doc,field(&doc,0,b"core"))?;
+    let generated = string(&doc,field(&doc,0,b"generated_c"))?;
+    let pos = field(&doc,0,b"runs");
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 29 { return None; }
+    let text = spaced(&doc)?;
+    if text.len() == 0 || text[0] != 123 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let other = replace_all(&text,&core,b"other")?;
+    record(&mut out,b"other Core",&other)?;
+    let code = replace_all(&text,&generated,b"other")?;
+    put(&mut out,b",");
+    record(&mut out,b"other generated C",&code)?;
+    let mut duplicate = writer();
+    put(&mut duplicate,b"{\"runs\":[],");
+    put(&mut duplicate,&text[1..text.len()]);
+    let repeated = finish(duplicate)?;
+    put(&mut out,b",");
+    record(&mut out,b"duplicate key",&repeated)?;
+    let last = rows[28];
+    if last == 0 { return None; }
+    let short = replace_span(&doc,last-1,end(&doc,last),b"")?;
+    let missing = spaced(&short)?;
+    put(&mut out,b",");
+    record(&mut out,b"missing final failure",&missing)?;
+    let mut reversed = writer();
+    put(&mut reversed,b"[");
+    for i in 0usize..29 {
+        if i > 0 { put(&mut reversed,b","); }
+        if i > 28 || 28-i >= rows.len() { return None; }
+        put_json(&mut reversed,&doc,rows[28-i])?;
+    }
+    put(&mut reversed,b"]");
+    let backward = finish(reversed)?;
+    let new_doc = replace_span(&doc,pos,end(&doc,pos),&backward)?;
+    let changed = spaced(&new_doc)?;
+    put(&mut out,b",");
+    record(&mut out,b"reordered runs",&changed)?;
+    if rows.len() != 29 { return None; }
+    edit(&mut out,&doc,rows[1],b"fail_at",b"true",b"wrong first failure index")?;
+    edit(&mut out,&doc,rows[21],b"allocations",b"22",b"changed allocations")?;
+    edit(&mut out,&doc,rows[21],b"status",b"0",b"changed status")?;
+    edit(&mut out,&doc,rows[21],b"stdout",b"[]",b"changed stdout")?;
+    edit(&mut out,&doc,rows[21],b"stderr",b"[1]",b"changed stderr")?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn value(doc: &[u8], key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,0,&key))
+}
+
+fn location(doc: &[u8], address: u64, n: usize) -> Option<usize> {
+    let base = value(&doc,b"base")?;
+    let offset = value(&doc,b"offset")?;
+    if address < base || offset > n as u64 || address-base > n as u64-offset { return None; }
+    Some((offset + (address-base)) as usize)
+}
+
+// Check the original instruction before emitting each private copy.
+fn patch(doc: &[u8], image: &mut [u8], symbol: &[u8], delta: u64, before: u32, after: u32)
+    -> Option<()> uses io {
+    let pc = value(&doc,&symbol)?;
+    if pc > u64::MAX-delta { return None; }
+    let index = location(&doc,pc+delta,image.len())?;
+    if load32(&image,index) != before {
+        eprint_bytes(b"review changed ARM64 control site\n");
+        return None;
+    }
+    let ok = store32(&mut image,index,after);
+    if !ok { return None; }
+    Some(())
+}
+
+fn changed(doc: &[u8], original: &[u8], i: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut image = copy(&original)?;
+    if i == 0 {
+        // Continue after the failed read following deletion.
+        patch(&doc,&mut image,b"main",0x2ac,0x360010a0,0x370010a0)?;
+    } else if i == 1 {
+        // Report a failed key allocation as a missing key.
+        patch(&doc,&mut image,b"show",0x9c,0x1400000b,0x14000052)?;
+    } else if i == 2 {
+        // Compare the first byte against 0x66 instead of 0x67.
+        patch(&doc,&mut image,b"show",0x1a8,0x71019d3f,0x7101993f)?;
+    } else if i == 3 {
+        // Replace the little-endian Err tag written into the result.
+        let constants = array_offsets(&doc,field(&doc,0,b"constants"))?;
+        for j in 0usize..constants.len() {
+            if j >= constants.len() { return None; }
+            let addr = unsigned(&doc,constants[j])?;
+            let offset = location(&doc,addr,image.len())?;
+            if offset < image.len() && load64(&image,offset) == 1 {
+                image[offset] = 0;
+                return Some(image);
+            }
+        }
+        return None;
+    } else { return None; }
+    Some(image)
+}
+
+fn output(doc: &[u8], row: usize, bytes: &[u8]) -> Option<bool> uses alloc {
+    let items = array_offsets(&doc,field(&doc,row,b"stdout"))?;
+    if items.len() != bytes.len() { return Some(false); }
+    for i in 0usize..items.len() {
+        if i >= items.len() || i >= bytes.len() { return None; }
+        if unsigned(&doc,items[i])? != bytes[i] as u64 { return Some(false); }
+    }
+    Some(true)
+}
+
+fn witness(doc: &[u8], row: usize, i: usize) -> Option<bool> uses alloc {
+    let count = unsigned(&doc,field(&doc,row,b"allocations"))?;
+    let status = unsigned(&doc,field(&doc,row,b"status"))?;
+    if i < 2 {
+        if count != 28 || status != 0 { return Some(false); }
+        if i == 0 { return output(&doc,row,b"green\nout of memory\ngreen\n"); }
+        return output(&doc,row,b"green\n-\ngreen\n");
+    }
+    if count != 17 || status != 1 { return Some(false); }
+    if i == 2 { return output(&doc,row,b"green\n"); }
+    output(&doc,row,b"-\n")
+}
+
+fn check(original: &[u8], observations: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&observations,0)?;
+    let runs = array_offsets(&original,field(&original,0,b"runs"))?;
+    if rows.len() != 4 || runs.len() != 29 { return None; }
+    let failures = [21usize,21,0,17];
+    for i in 0usize..4 {
+        if i >= rows.len() { return None; }
+        let n = failures[i];
+        if n >= runs.len() { return None; }
+        let row = rows[i];
+        if same_encoded(&original,runs[n],&observations,row) || !witness(&observations,row,i)? {
+            eprint_bytes(b"missing expected counterexample\n");
+            return None;
+        }
+    }
+    copy(b"[\"ignored read error\",\"key error as miss\",\"wrong byte comparison\",\"value error as miss\"]")
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses io,alloc,fs,env {
+    let input = read_argument(2,1048576)?;
+    let doc = compact(&input)?;
+    if equal(&mode,b"traces") { return traces(&doc); }
+    if equal(&mode,b"check") {
+        let data = read_argument(3,65536)?;
+        let observed = compact(&data)?;
+        return check(&doc,&observed);
+    }
+    if mode.len() != 1 || mode[0] < 48 || mode[0] > 51 { return None; }
+    let image = read_argument(3,16*1024*1024)?;
+    let i = (mode[0]-48) as usize;
+    let edited = changed(&doc,&image,i)?;
+    let mut out = writer();
+    if i < 2 { put(&mut out,b"21\n"); }
+    else if i == 2 { put(&mut out,b"null\n"); }
+    else { put(&mut out,b"17\n"); }
+    put(&mut out,&edited);
+    finish(out)
+}
+
+fn main() -> u8 uses io,alloc,fs,env {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid read control\n"); 1 },
+    }
+}

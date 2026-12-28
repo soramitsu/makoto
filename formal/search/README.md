@@ -110,6 +110,15 @@ python3.12 -B formal/search/native.py --work /path/to/folder --mutations 3 --job
 python3.12 -B formal/search/native.py --work /path/to/folder --controls
 ```
 
+Both compiler comparisons use [compiler_checks](compiler_checks/src/main.mkt).
+Set `KAMOTSU` to a Kamotsu built from this checkout. If the Norito and SIMD
+UTF-8 sources live outside `libraries/`, add `--libraries DIR` with
+`DIR/norito/src` and `DIR/simdutf8/src` populated. The host collects the
+files, builds the Makoto checker in a temporary directory and runs the Rust
+observers. [The extractor](compiler_checks/src/programs.mkt) expands Rust
+test templates and assembles the library cases. The checker counts each
+rewrite once per program and retains the first four mismatches per program.
+
 The programs come from the tests of the back end, the examples, the targets of the searches
 above, and any package given with `--core`. The checksum, UTF-8 and SHA-256 loops that the
 back end replaces by special code are taken from the library sources. `--generated N` adds
@@ -133,11 +142,19 @@ every change.
 Functions with a `Shared`, a lock, a task or a ghost value among their arguments, or with an
 effect other than allocation, are left out. Failed allocations are not tried.
 
-[emitted.py](emitted.py) compares two versions of the compiler. Both emit the C of the same
-programs, and the texts must be equal except for the exported names of methods.
+With `--base`, [native.py](native.py) compares two versions of the compiler.
+[The Rust observer](emitted.rs) writes checked, release, ARM64, library and
+header output for the same programs. The Makoto checker accepts identical
+texts and [the exported method-name change](compiler_checks/src/names.mkt).
+It reports new `E0668` refusals separately, allowing only a previously
+accepted program or `E0890` followed by `E0916`, `E0920` or `E0921`.
+`--controls` must detect a changed digit in every mode and reject four
+unrelated changes to refusals. The small local test exercises both report
+formats without building the Rust observers.
 
 ```sh
-python3.12 -B formal/search/emitted.py --work /path/to/folder --base /path/to/other/tree --controls
+sh formal/search/compiler_checks/test.sh
+python3.12 -B formal/search/native.py --work /path/to/folder --base /path/to/other/tree --controls
 ```
 
 On 2026-12-23 the interpreter and the emitted C agreed on every call: 3,226 functions of 835

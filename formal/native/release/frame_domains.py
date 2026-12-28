@@ -12,7 +12,7 @@ import frame_write
 import header_write
 from core_expr import Terms, boolean
 from flow import linkage, signed, words
-from frame_kernel import audit_module
+from core_binding import audit_module
 from macho import Image, require
 from norito import sha, write_json
 from prepared_frame import Stack, lit

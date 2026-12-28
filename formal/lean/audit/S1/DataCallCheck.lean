@@ -46,7 +46,7 @@ def borrowed (l : Nat) : Bool :=
 
 /-- The parameters come first, and every type is inside the fragment. -/
 def declared : Bool :=
-  framed f && (f.locals.zipIdx.all fun (d,l) => bounded p 64 d.ty && (flat p 64 d.ty || (borrowed f l && slim p d.ty))) &&
+  framed f && (f.locals.zipIdx.all fun (d,l) => boundSlot p d && (flat p 64 d.ty || (borrowed f l && slim p d.ty))) &&
   bounded p 64 f.ret && flat p 64 f.ret
 
 /-- The parameters and the result of an operation on elements of type `t`. -/
@@ -105,6 +105,13 @@ def callee (st : St) (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : Li
   let u ← r p f st g args
   deliver p f u dst g.ret args
 
+/-- The caller has the effect, and the slot, if any, is initialized and of
+    the right scalar type. No loan is made and no slot changes. -/
+def readyOutput (st : St) (out : Output) : Bool :=
+  decide (.Io ∈ f.effects) && match out with
+  | .literal _ => true
+  | .scalar ty l => (f.locals[l]?).any (fun d => decide (d.ty = ty)) && st.ready ⟨l,[]⟩
+
 /-- Statements with one normal successor. -/
 def atomic (st : St) : StmtKind → Option St
   | .Assign q o => do
@@ -113,7 +120,13 @@ def atomic (st : St) : StmtKind → Option St
     if q.proj = [] then bind p f u q.localId t else
     guard (u.reaches q ∧ Static.place p f u q = some t ∧ (u.holes.contains (q,true) ∨ plain p t))
     u.fill q (plain p t)
-  | .Call dst (.Fn i) args ghosts => callee r p f st dst i args ghosts
+  | .Call dst (.Fn i) args ghosts =>
+    match printSite p dst i args ghosts with
+    | some out => if readyOutput f st out then some st else none
+    | none =>
+      if readSite p dst i args ghosts then
+        if Effect.Io ∈ f.effects then deliver p f st dst byteType [] else none
+      else callee r p f st dst i args ghosts
   | k => Static.atomic p f st k
 
 /-- At `Return` a local may not keep a box, and an exclusive parameter is

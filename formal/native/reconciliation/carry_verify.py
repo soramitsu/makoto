@@ -18,6 +18,8 @@ else:
     import source
     import verify
 
+import mixes
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -48,11 +50,31 @@ def generate(raw, package, base, output, controls):
     return modules, report
 
 
+def join(base, new, out):
+    raw = mixes.check_inputs(new, mixes.carry_fixture(new))
+    names, carry = generate(raw, new / "package", base, out, False)
+    shared = verify.inventory(out)
+    original, first = verify.generate(base / "measure", out, False)
+    extra = ["Bridge", "ColumnMemory"]
+    labels = "\n".join(names + original + extra).encode()
+    modules = verify.schedule("join", verify.encoded(shared), verify.encoded(verify.inventory(out)), labels)
+    verify.check_driver(new, carry, out)
+    for report in (first, carry):
+        report.pop("source")
+    for name in extra:
+        shutil.copyfile(HERE / (name + ".lean"), out / (name + ".lean"))
+    return modules.decode().splitlines(), {
+        "original": first, "carry": carry, "source": verify.inventory(out)}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("archive", "base", "tools", "output", "lean-bin"):
         p.add_argument("--" + arg, type=Path, required=True)
-    p.add_argument("--mutations", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--mutations", action="store_true")
+    mode.add_argument("--compare", action="store_true",
+                      help="compare the original and carry proofs without locked rebuilds")
     args = p.parse_args()
     out = args.output.absolute()
     out.mkdir()
@@ -64,6 +86,14 @@ def main():
         verify.inputs(base, args.tools)
         verify.inputs(root, args.tools, expected_obligations=carry_run.TOTAL)
         carry_run.check_source(root / "package", base, work / "expected")
+        if args.compare:
+            names, report = join(base, root, out)
+            for label, folder in (("original", base), ("carry", root)):
+                report[label]["manifest_sha256"] = verify.digest((folder / "manifest.json").read_bytes())
+            report["modules"] = verify.prove_modules(names, out, args.lean_bin.absolute())
+            (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            print("Checked", len(names), "modules", out / "report.json")
+            return
         raw = arm.linked(root / "measure")
         with ThreadPoolExecutor(max_workers=1) as pool:
             replay = pool.submit(carry_run.check, root, base, args.tools, work / "replay")

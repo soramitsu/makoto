@@ -8,10 +8,9 @@ import shutil
 import tempfile
 
 if __package__:
-    from . import source, timing, verify
+    from . import source, verify
 else:
     import source
-    import timing
     import verify
 
 # verify adds the local reconciliation benchmark directory to the module path.
@@ -111,7 +110,7 @@ def check(root: Path, base: Path, tools: Path, work: Path, *,
     projection = project_source(root / "package", base, work / "expected")
     report = {"manifest_sha256": verify.digest((root / "manifest.json").read_bytes()),
               "baseline_manifest_sha256": verify.digest((base / "manifest.json").read_bytes()),
-              "timing": timing.check(root, info),
+              "timing": verify.check_timing(root, info),
               "source": verify.replay(root, frozen, work, projection),
               "rebuild": verify.rebuild(root, info, work)}
     require(verify.inputs(root, frozen, expected_obligations=expected_obligations) == info,

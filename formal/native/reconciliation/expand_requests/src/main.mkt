@@ -1,0 +1,600 @@
+// Reconstruct each immediate twice. Walk the left-associated Sail joins
+// alongside C's packed temporaries, then compare the independent request.
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::append;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json::member;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_string::encode_ascii;
+use std::source_text::unique;
+use std::source_text::find_last;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+struct Pack {
+    name: Vec<u8>,
+    left: Vec<u8>,
+    shift: u64,
+    right: Vec<u8>,
+}
+
+struct Term {
+    lean: Vec<u8>,
+    json: Vec<u8>,
+    width: u64,
+}
+
+struct Call {
+    args: Vec<Vec<u8>>,
+    actual: Vec<Vec<u8>>,
+    terms: Vec<Term>,
+}
+
+fn copy_bytes(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let ok = append(&mut bytes, &text);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn after(text: &[u8], start: usize, pattern: &[u8]) -> Option<usize> {
+    if start > text.len() || pattern.len() > text.len()-start { return None; }
+    let limit = start + pattern.len();
+    if !equal(&text[start..limit], &pattern) { return None; }
+    Some(limit)
+}
+
+fn spaces(text: &[u8], start: usize) -> usize {
+    let mut at = start;
+    while at < text.len()
+        decreases text.len() - at
+    {
+        if text[at] != 32 && (text[at] < 9 || text[at] > 13) { break; }
+        at += 1;
+    }
+    at
+}
+
+fn assignment(c: &[u8], start: usize) -> Option<Pack> uses alloc {
+    let name = identifier(&c, start)?;
+    let begin = after(&c, name.end, b" = (")?;
+    let left = identifier(&c, begin)?;
+    if left.start != begin { return None; }
+    let digits = after(&c, left.end, b" << ")?;
+    let sep = find(&c, b") | ", digits);
+    if digits >= sep || sep >= c.len() { return None; }
+    let shift = parse_u64(&c[digits..sep])?;
+    let next = after(&c, sep, b") | ")?;
+    let right = identifier(&c, next)?;
+    if right.start != next || right.end >= c.len() || c[right.end] != 59 { return None; }
+    Some(Pack { name: copy_bytes(&c[name.start..name.end])?,
+                left: copy_bytes(&c[left.start..left.end])?, shift: shift,
+                right: copy_bytes(&c[right.start..right.end])? })
+}
+
+fn packs(c: &[u8]) -> Option<Vec<Pack>> uses alloc {
+    let mut rows: Vec<Pack> = vec_new();
+    let mut i = 0usize;
+    while i < c.len()
+        decreases c.len() - i
+    {
+        let id = match identifier(&c, i) { Some(x) => x, None => { break; } };
+        match assignment(&c, id.start) {
+            None => {},
+            Some(row) => {
+                for j in 0usize..rows.len() {
+                    if j >= rows.len() || equal(&row.name, &rows[j].name) { return None; }
+                }
+                let ok = vec_try_reserve(&mut rows, 1);
+                if !ok { return None; }
+                vec_push(&mut rows, row);
+            },
+        }
+        i = id.end;
+    }
+    Some(rows)
+}
+
+fn lookup(rows: &[Pack], name: &[u8]) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if equal(&rows[i].name, &name) { return Some(i); }
+    }
+    None
+}
+
+fn args(text: &[u8], prefix: &[u8], c: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let at = find(&text, &prefix, 0);
+    let start = after(&text, at, &prefix)?;
+    let stop = find(&text, b";", start);
+    if stop <= start || stop >= text.len() || text[stop-1] != 41 { return None; }
+    if c {
+        let p = after(&text, spaces(&text, stop+1), b"if (have_exception) {  goto ")?;
+        let q = after(&text, p, b"end_block_exception_")?;
+        let r = find(&text, b";", q);
+        if r <= q || r >= text.len() || p > q { return None; }
+        let code = parse_u64(&text[q..r])?;
+        let close = after(&text, r, b";  }")?;
+        let label = find_last(&text, &text[p..r]);
+        if label < close { return None; }
+        let finish_label = after(&text, label, &text[p..r])?;
+        let colon = after(&text, finish_label, b": ;")?;
+        let ret = spaces(&text, colon);
+        if ret <= colon { return None; }
+        let exit = after(&text, ret, b"return UNIT;")?;
+        let done = after(&text, spaces(&text, exit), b"}")?;
+        if spaces(&text, done) != text.len() { return None; }
+    }
+    let mut result_args: Vec<Vec<u8>> = vec_new();
+    let mut pos = start;
+    for i in 0usize..3 {
+        if pos >= stop || stop > text.len() || stop == 0 { return None; }
+        let limit = if i == 2 { stop-1 } else { find(&text, b", ", pos) };
+        if limit <= pos || limit >= stop { return None; }
+        let name = copy_bytes(&text[pos..limit])?;
+        let ready = vec_try_reserve(&mut result_args, 1);
+        if !ready { return None; }
+        vec_push(&mut result_args, name);
+        if i != 2 { pos = after(&text, limit, b", ")?; }
+    }
+    Some(result_args)
+}
+
+fn atom(doc: &[u8], fields: usize, sail: &[u8], c: &[u8], rows: &[Pack]) -> Option<Term> uses alloc {
+    let mut lean = writer();
+    let mut json = writer();
+    let mut width = 1u64;
+    if equal(&sail, b"0b0") || equal(&sail, b"0b1") {
+        if (equal(&sail, b"0b0") && !equal(&c, b"UINT64_C(0b0)")) ||
+           (equal(&sail, b"0b1") && !equal(&c, b"UINT64_C(0b1)")) { return None; }
+        let val = if equal(&sail, b"0b0") { 0u64 } else { 1u64 };
+        put(&mut lean, b"(.literal 1 ");
+        number(&mut lean, val);
+        put(&mut lean, b" (by decide))");
+        put(&mut json, b"[\"bits\",1,");
+        number(&mut json, val);
+    } else {
+        if c.len() < 2 || c[0] != 122 { return None; }
+        match lookup(&rows, &c) { Some(_) => { return None; }, None => {} }
+        let a = field(&doc, fields, &sail);
+        let b = field(&doc, fields, &c[1..c.len()]);
+        let lo = unsigned(&doc, item(&doc, a, 0))?;
+        width = unsigned(&doc, item(&doc, a, 1))?;
+        if lo >= 32 || width == 0 || width > 32-lo ||
+           unsigned(&doc, item(&doc, b, 0))? != lo || unsigned(&doc, item(&doc, b, 1))? != width {
+            return None;
+        }
+        put(&mut lean, b"(.field \xe2\x9f\xa8");
+        number(&mut lean, lo);
+        put(&mut lean, b",");
+        number(&mut lean, width);
+        put(&mut lean, b",by decide,by decide\xe2\x9f\xa9)");
+        put(&mut json, b"[\"field\",");
+        number(&mut json, lo);
+        put(&mut json, b",");
+        number(&mut json, width);
+    }
+    put(&mut json, b"]");
+    Some(Term { lean: finish(lean)?, json: finish(json)?, width: width })
+}
+
+fn join(left: &Term, right: &Term) -> Option<Term> uses alloc {
+    if right.width > 8 || left.width > 8-right.width { return None; }
+    let mut lean = writer();
+    put(&mut lean, b"(.join ");
+    put(&mut lean, &left.lean);
+    put(&mut lean, b" ");
+    put(&mut lean, &right.lean);
+    put(&mut lean, b")");
+    let mut json = writer();
+    put(&mut json, b"[\"join\",");
+    number(&mut json, right.width);
+    put(&mut json, b",");
+    put(&mut json, &left.json);
+    put(&mut json, b",");
+    put(&mut json, &right.json);
+    put(&mut json, b"]");
+    Some(Term { lean: finish(lean)?, json: finish(json)?, width: left.width+right.width })
+}
+
+fn term(doc: &[u8], fields: usize, sail: &[u8], c: &[u8], rows: &[Pack]) -> Option<Term> uses alloc {
+    let mut pending: Vec<Term> = vec_new();
+    let mut name = copy_bytes(&c)?;
+    let mut lo = 0usize;
+    let mut hi = sail.len();
+    while lo < hi
+        invariant hi <= sail.len()
+        decreases hi
+    {
+        let split = find_last(&sail[lo..hi], b" @ ");
+        if split == hi-lo { break; }
+        if split >= hi-lo || hi-lo-split < 3 || pending.len() >= 7 { return None; }
+        let id = lookup(&rows, &name)?;
+        if id >= rows.len() { return None; }
+        let right = atom(&doc, fields, &sail[lo+split+3..hi], &rows[id].right, &rows)?;
+        if right.width != rows[id].shift { return None; }
+        let ok = vec_try_reserve(&mut pending, 1);
+        if !ok { return None; }
+        vec_push(&mut pending, right);
+        name = copy_bytes(&rows[id].left)?;
+        hi = lo+split;
+        if lo < hi && sail[lo] == 40 {
+            if sail[hi-1] != 41 { return None; }
+            lo += 1;
+            hi -= 1;
+        }
+    }
+    if lo >= hi || hi > sail.len() { return None; }
+    let mut expr = atom(&doc, fields, &sail[lo..hi], &name, &rows)?;
+    for i in 0usize..pending.len() {
+        if i >= pending.len() { return None; }
+        expr = join(&expr, &pending[pending.len()-1-i])?;
+    }
+    Some(expr)
+}
+
+fn decode(doc: &[u8], fields: usize, sail: &[u8], c: &[u8]) -> Option<Call> uses alloc {
+    if !unique(&sail, b"AdvSIMDExpandImm(") || !unique(&c, b"zAdvSIMDExpandImm(") { return None; }
+    let xs = args(&sail, b"let imm64 : bits(64) = AdvSIMDExpandImm(", false)?;
+    let ys = args(&c, b"zimm64 = zAdvSIMDExpandImm(", true)?;
+    if xs.len() != 3 || ys.len() != 3 || !equal(&xs[1], b"cmode") { return None; }
+    let limit = find(&c, b"zAdvSIMDExpandImm(", 0);
+    let rows = packs(&c[0..limit])?;
+    let widths = [1u64, 4, 8];
+    let mut terms: Vec<Term> = vec_new();
+    for i in 0usize..3 {
+        if i >= xs.len() || i >= ys.len() { return None; }
+        let expr = term(&doc, fields, &xs[i], &ys[i], &rows)?;
+        if expr.width != widths[i] { return None; }
+        let ok = vec_try_reserve(&mut terms, 1);
+        if !ok { return None; }
+        vec_push(&mut terms, expr);
+    }
+    Some(Call { args: xs, actual: ys, terms: terms })
+}
+
+fn mutation(prefix: &[u8], argument: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w, &prefix);
+    put(&mut w, &argument);
+    put(&mut w, &suffix);
+    finish(w)
+}
+
+fn controls(doc: &[u8], fields: usize, sail: &[u8], c: &[u8], call: &Call) -> Option<()> uses alloc {
+    if call.args.len() != 3 || call.actual.len() != 3 { return None; }
+    let src = mutation(b"AdvSIMDExpandImm(", &call.args[0], b", cmode")?;
+    let swap = mutation(b"AdvSIMDExpandImm(cmode, ", &call.args[0], b"")?;
+    let left = replace_all(&sail, &src, &swap)?;
+    match decode(&doc, fields, &left, &c) { Some(_) => { return None; }, None => {} }
+    let start = find(&c, b"zAdvSIMDExpandImm(", 0);
+    let test = find(&c, b"if (have_exception) {  goto ", start);
+    let stop = find(&c, b";", test);
+    if test >= stop || stop >= c.len() { return None; }
+    let handler = replace_all(&c, &c[test..stop], b"if (false)")?;
+    match decode(&doc, fields, &sail, &handler) { Some(_) => { return None; }, None => {} }
+    let emitted = mutation(b"zAdvSIMDExpandImm(", &call.actual[0], b", zcmode")?;
+    let wrong = mutation(b"zAdvSIMDExpandImm(", &call.actual[0], b", zop")?;
+    let right = replace_all(&c, &emitted, &wrong)?;
+    match decode(&doc, fields, &sail, &right) { Some(_) => { return None; }, None => {} }
+    Some(())
+}
+
+struct Inputs {
+    tickets: Vec<usize>,
+    slots: Vec<usize>,
+    rules: Vec<usize>,
+    events: usize,
+    records: usize,
+}
+
+struct Tables {
+    names: Pool,
+    shapes: Pool,
+    definitions: Writer,
+    entries: Writer,
+    arm: Writer,
+    wide: Writer,
+    rows: Writer,
+    wide_shape: usize,
+}
+
+fn catalogue(doc: &[u8]) -> Option<Inputs> uses alloc {
+    let guards = array_offsets(&doc, field(&doc, 0, b"guards"))?;
+    let slots = array_offsets(&doc, field(&doc, 0, b"positions"))?;
+    let rules = array_offsets(&doc, field(&doc, 0, b"rules"))?;
+    let records = field(&doc, 0, b"records");
+    let events = field(&doc, 0, b"events");
+    if count(&doc, records)? != 27 || slots.len() != rules.len() { return None; }
+    let n = count(&doc, events)?;
+    if events >= doc.len() { return None; }
+    let mut at = events+1;
+    let mut found = 0usize;
+    for i in 0usize..n {
+        let m = member(&doc, at)?;
+        at = m.next;
+        let early = array_offsets(&doc, item(&doc, m.value, 2))?;
+        for j in 0usize..early.len() {
+            if j >= early.len() { return None; }
+            let action = item(&doc, early[j], 3);
+            if is_value(&doc, item(&doc, action, 0), b"\"helper\"") &&
+               is_value(&doc, item(&doc, action, 1), b"\"AdvSIMDExpandImm\"") {
+                if found >= 27 { return None; }
+                found += 1;
+            }
+        }
+    }
+    if found != 27 { return None; }
+    let mut a32 = 0usize;
+    for i in 0usize..rules.len() {
+        if i >= rules.len() || i >= slots.len() { return None; }
+        let rule = string(&doc, rules[i])?;
+        if find(&rule, b".simd ", 0) == 0 && is_value(&doc, item(&doc, slots[i], 1), b"0") {
+            if a32 >= 22 { return None; }
+            a32 += 1;
+        }
+    }
+    let mut a64 = 0usize;
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        if is_value(&doc, item(&doc, guards[i], 4), b"\"simd\"") {
+            if a64 >= 5 { return None; }
+            a64 += 1;
+        }
+    }
+    if a32 != 22 || a64 != 5 { return None; }
+    Some(Inputs { tickets: guards, slots: slots, rules: rules, events: events, records: records })
+}
+
+fn check_event(doc: &[u8], inputs: &Inputs, key: &[u8], index: usize, wide: bool) -> Option<()> {
+    let info = field(&doc, inputs.events, &key);
+    let event = item(&doc, item(&doc, info, 2), index);
+    let active = item(&doc, event, 2);
+    if wide {
+        if !is_value(&doc, active, b"\"e32\"") { return None; }
+    } else if !is_value(&doc, active, b"\"e212\"") { return None; }
+    let action = item(&doc, event, 3);
+    if count(&doc, action)? != 3 || !is_value(&doc, item(&doc, action, 0), b"\"helper\"") ||
+       !is_value(&doc, item(&doc, action, 1), b"\"AdvSIMDExpandImm\"") ||
+       unsigned(&doc, item(&doc, action, 2))? != index as u64 { return None; }
+    Some(())
+}
+
+fn binding(doc: &[u8], inputs: &Inputs, key: &[u8], call: &Call) -> Option<usize> uses alloc {
+    let mut rule = writer();
+    put(&mut rule, b".simd");
+    for i in 0usize..call.terms.len() {
+        if i >= call.terms.len() { return None; }
+        put(&mut rule, b" (.assembled ");
+        put(&mut rule, &call.terms[i].lean);
+        put(&mut rule, b" (by decide))");
+    }
+    let expected = finish(rule)?;
+    for i in 0usize..inputs.slots.len() {
+        if i >= inputs.slots.len() || i >= inputs.rules.len() { return None; }
+        let slot = inputs.slots[i];
+        if is_value(&doc, item(&doc, slot, 0), &key) && is_value(&doc, item(&doc, slot, 1), b"0") {
+            let actual = string(&doc, inputs.rules[i])?;
+            if equal(&expected, &actual) { return Some(i); }
+        }
+    }
+    None
+}
+
+fn ticket(doc: &[u8], inputs: &Inputs, key: &[u8]) -> Option<usize> {
+    for i in 0usize..inputs.tickets.len() {
+        if i >= inputs.tickets.len() { return None; }
+        let t = inputs.tickets[i];
+        if is_value(&doc, item(&doc, t, 0), &key) && is_value(&doc, item(&doc, t, 4), b"\"simd\"") {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn shape(doc: &[u8], request: usize, call: &Call, t: &mut Tables) -> Option<usize> uses alloc {
+    let args = item(&doc, request, 3);
+    let actual = item(&doc, request, 4);
+    let terms = item(&doc, request, 5);
+    if count(&doc, args)? != 3 || count(&doc, actual)? != 3 || count(&doc, terms)? != 3 {
+        return None;
+    }
+    let mut syntax = writer();
+    let mut encoded = writer();
+    put(&mut encoded, b"[");
+    for i in 0usize..3 {
+        if i >= call.args.len() || i >= call.actual.len() || i >= call.terms.len() { return None; }
+        let x = string(&doc, item(&doc, args, i))?;
+        let y = string(&doc, item(&doc, actual, i))?;
+        if !equal(&x, &call.args[i]) || !equal(&y, &call.actual[i]) ||
+           !is_value(&doc, item(&doc, terms, i), &call.terms[i].json) { return None; }
+        if i != 0 {
+            put(&mut syntax, b",");
+            put(&mut encoded, b",");
+        }
+        put(&mut syntax, &call.terms[i].lean);
+        let piece = encode_ascii(&call.terms[i].lean)?;
+        put(&mut encoded, &piece);
+    }
+    put(&mut encoded, b"]");
+    let key = finish(encoded)?;
+    let before = size(&t.shapes);
+    let id = intern(&mut t.shapes, &key)?;
+    if id == before {
+        let parts = finish(syntax)?;
+        put(&mut t.definitions, b"def s");
+        number(&mut t.definitions, id as u64);
+        put(&mut t.definitions, b" : Shape := \xe2\x9f\xa8");
+        put(&mut t.definitions, &parts);
+        put(&mut t.definitions, b",rfl,rfl,rfl\xe2\x9f\xa9\n");
+    }
+    Some(id)
+}
+
+fn record(doc: &[u8], inputs: &Inputs, request: usize, ordinal: usize,
+          t: &mut Tables) -> Option<()> uses alloc
+{
+    let name = string(&doc, item(&doc, request, 0))?;
+    let key = encode(&name)?;
+    let i = size(&t.names);
+    let next = intern(&mut t.names, &name)?;
+    if next != i || i >= 27 { return None; }
+    let event = unsigned(&doc, item(&doc, request, 2))? as usize;
+    let found = check_event(&doc, &inputs, &name, event, i >= 22)?;
+    let input = field(&doc, inputs.records, &name);
+    let sail = string(&doc, item(&doc, input, 0))?;
+    let c = string(&doc, item(&doc, input, 1))?;
+    let fields = item(&doc, input, 2);
+    let call = decode(&doc, fields, &sail, &c)?;
+    let id = shape(&doc, request, &call, &mut t)?;
+    let ok = controls(&doc, fields, &sail, &c, &call)?;
+    if i != 0 { put(&mut t.rows, b","); }
+    put(&mut t.rows, b"{");
+    let mut position = 0usize;
+    let mut wide = 0usize;
+    if i < 22 {
+        position = binding(&doc, &inputs, &key, &call)?;
+        if position >= inputs.slots.len() { return None; }
+        let arg = unsigned(&doc, item(&doc, inputs.slots[position], 2))?;
+        put(&mut t.rows, b"\"arg\":");
+        number(&mut t.rows, arg);
+        put(&mut t.rows, b",");
+        if i != 0 { put(&mut t.arm, b","); }
+        put(&mut t.arm, b"(row");
+        number(&mut t.arm, i as u64);
+        put(&mut t.arm, b",");
+        number(&mut t.arm, position as u64);
+        put(&mut t.arm, b",");
+        number(&mut t.arm, arg);
+        put(&mut t.arm, b")");
+    } else {
+        wide = ticket(&doc, &inputs, &key)?;
+        if i == 22 { t.wide_shape = id; }
+        else {
+            if id != t.wide_shape { return None; }
+            put(&mut t.wide, b",");
+        }
+        put(&mut t.wide, b"InnerGuarded.q");
+        number(&mut t.wide, wide as u64);
+    }
+    put(&mut t.rows, b"\"decoder\":");
+    put(&mut t.rows, &key);
+    put(&mut t.rows, b",\"event\":");
+    number(&mut t.rows, event as u64);
+    if i < 22 {
+        put(&mut t.rows, b",\"position\":");
+        number(&mut t.rows, position as u64);
+    }
+    put(&mut t.rows, b",\"request\":");
+    number(&mut t.rows, ordinal as u64);
+    put(&mut t.rows, b",\"shape\":");
+    number(&mut t.rows, id as u64);
+    put(&mut t.rows, b",\"terms\":");
+    let a = item(&doc, request, 5);
+    let b = end(&doc, a);
+    if a >= b || b > doc.len() { return None; }
+    put(&mut t.rows, &doc[a..b]);
+    if i >= 22 {
+        put(&mut t.rows, b",\"ticket\":");
+        number(&mut t.rows, wide as u64);
+    }
+    put(&mut t.rows, b"}");
+    put(&mut t.entries, b"def row");
+    number(&mut t.entries, i as u64);
+    put(&mut t.entries, b" : Row := \xe2\x9f\xa8");
+    put(&mut t.entries, &key);
+    put(&mut t.entries, b",");
+    number(&mut t.entries, event as u64);
+    put(&mut t.entries, b",s");
+    number(&mut t.entries, id as u64);
+    put(&mut t.entries, b"\xe2\x9f\xa9\n");
+    Some(())
+}
+
+fn render(t: &mut Tables, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if size(&t.names) != 27 || size(&t.shapes) != 7 { return None; }
+    let mut out = writer();
+    let rows = take(&mut t.rows)?;
+    put(&mut out, b"[[");
+    put(&mut out, &rows);
+    put(&mut out, b"],[");
+    for i in 0usize..size(&t.shapes) {
+        if i != 0 { put(&mut out, b","); }
+        let shape = entry(&t.shapes, i)?;
+        put(&mut out, &shape);
+    }
+    put(&mut out, b"],81]\n");
+    let entries = take(&mut t.entries)?;
+    let arm = take(&mut t.arm)?;
+    let wide = take(&mut t.wide)?;
+    put(&mut t.definitions, &entries);
+    put(&mut t.definitions, b"def rows : List Row := [");
+    for i in 0usize..27 {
+        if i != 0 { put(&mut t.definitions, b","); }
+        put(&mut t.definitions, b"row");
+        number(&mut t.definitions, i as u64);
+    }
+    put(&mut t.definitions, b"]\ndef arm : List (Row \xc3\x97 Nat \xc3\x97 Nat) := [");
+    put(&mut t.definitions, &arm);
+    put(&mut t.definitions, b"]\ndef wide : List InnerGuarded.Ticket := [");
+    put(&mut t.definitions, &wide);
+    put(&mut t.definitions, b"]");
+    let definitions = take(&mut t.definitions)?;
+    let mut shape_name = writer();
+    put(&mut shape_name, b"s");
+    number(&mut shape_name, t.wide_shape as u64);
+    let selected = finish(shape_name)?;
+    let skeleton = replace_all(&template, b"WIDE", &selected)?;
+    let lean = replace_unique(&skeleton, b"@ROWS@", &definitions)?;
+    put(&mut out, &lean);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let raw = read_argument(1, 128*1024*1024)?;
+    let doc = compact(&raw)?;
+    let inputs = catalogue(&doc)?;
+    let requests = array_offsets(&doc, field(&doc, 0, b"requests"))?;
+    let mut t = Tables { names: pool(), shapes: pool(), definitions: writer(), entries: writer(),
+                         arm: writer(), wide: writer(), rows: writer(), wide_shape: 0 };
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let r = requests[i];
+        if count(&doc, r)? != 6 { return None; }
+        if is_value(&doc, item(&doc, r, 1), b"\"AdvSIMDExpandImm\"") {
+            let checked = record(&doc, &inputs, r, i, &mut t)?;
+        }
+    }
+    let template = read_argument(2, 1024*1024)?;
+    render(&mut t, &template)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid expansion argument or binding\n"); 1 },
+    }
+}

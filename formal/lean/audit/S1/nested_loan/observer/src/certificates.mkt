@@ -1,0 +1,441 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::hex::decode;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn digits(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n);
+    finish(out)
+}
+
+fn template(plan: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&plan,field(&plan,field(&plan,0,b"templates"),&name))
+}
+
+fn splice(src: &[u8], key: &[u8], data: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let contents = take(&mut data)?;
+    replace_unique(&src,&key,&contents)
+}
+
+fn bytes(out: &mut Writer, data: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,data[i] as u64);
+    }
+    put(&mut out,b"]");
+}
+
+fn digest(out: &mut Writer, tag: &[u8]) -> Option<()> uses alloc {
+    if tag.len() != 71 || find(&tag,b"sha256:",0) != 0 { return None; }
+    if tag.len() < 7 { return None; }
+    let data = decode(&tag[7..tag.len()])?;
+    if data.len() != 32 { return None; }
+    bytes(&mut out,&data);
+    Some(())
+}
+
+// Coefficients in signed matrices can exceed the machine word size.
+// Keep their exact decimal syntax from the canonical JSON observation.
+fn array(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() || doc[pos] != 91 { return None; }
+    let mut out = writer();
+    for j in pos..stop {
+        if j >= doc.len() { return None; }
+        let c = doc[j];
+        if c == 44 { put(&mut out,b", "); }
+        else {
+            if !(c == 91 || c == 93 || c == 45 || 48 <= c && c <= 57) { return None; }
+            put(&mut out,&doc[j..j+1]);
+        }
+    }
+    finish(out)
+}
+
+fn kernel(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let header = string(&doc,field(&doc,0,b"header"))?;
+    let bodies = string(&doc,field(&doc,0,b"bodies"))?;
+    let ids = field(&doc,0,b"ids");
+    let contradiction = digits(unsigned(&doc,field(&doc,ids,b"contradiction"))?)?;
+    let add = digits(unsigned(&doc,field(&doc,ids,b"add_at"))?)?;
+    let product = digits(unsigned(&doc,field(&doc,ids,b"add_product"))?)?;
+    let greater = digits(unsigned(&doc,field(&doc,ids,b"greater"))?)?;
+    let intro = replace_unique(&header,b"open NativeProof",b"import audit.NativeProof.MixedReceipt\nnamespace Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates\nopen NativeProof")?;
+    let model = template(&plan,b"Kernel")?;
+    let a = replace_unique(&model,b"@header@",&intro)?;
+    let b = replace_unique(&a,b"@contradiction@",&contradiction)?;
+    let c = replace_unique(&b,b"@add_at@",&add)?;
+    let d = replace_unique(&c,b"@add_product@",&product)?;
+    let e = replace_unique(&d,b"@greater@",&greater)?;
+    replace_unique(&e,b"@bodies@",&bodies)
+}
+
+fn leaf(plan: &[u8], i: usize, k: u64) -> Option<Vec<u8>> uses alloc {
+    if i == 0 || i > 16 || k >= 6 { return None; }
+    let src = string(&plan,item(&plan,field(&plan,0,b"leaves"),i-1))?;
+    let key = digits(k)?;
+    replace_all(&src,b"{k}",&key)
+}
+
+fn side(out: &mut Writer, i: usize) uses alloc {
+    if i == 9 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+}
+
+fn branch(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"5,Bounds.branches ");
+    side(&mut out,i);
+    put(&mut out,b" 6");
+}
+
+fn route(plan: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    if i == 9 || i == 10 {
+        put(&mut text,b"sliceRoute (some (");
+        branch(&mut text,i);
+        put(&mut text,b"))");
+    } else {
+        let source = leaf(&plan,i,1)?;
+        put(&mut text,b"route ");
+        put(&mut text,&source);
+    }
+    finish(text)
+}
+
+fn run_row(plan: &[u8], doc: &[u8], row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let cert = field(&doc,row,b"cert");
+    let translation = string(&doc,field(&doc,cert,b"translation"))?;
+    if !equal(&translation,b"direct") && !equal(&translation,b"bounds")
+        && !equal(&translation,b"congruence") { return None; }
+    let weights = array(&doc,field(&doc,cert,b"weights"))?;
+    let prepared = field(&doc,cert,b"prepared");
+    let source = route(&plan,i)?;
+    let model = template(&plan,b"Run")?;
+    let n = digits(i as u64)?;
+    let a = replace_all(&model,b"@i@",&n)?;
+    let b = replace_unique(&a,b"@translation@",&translation)?;
+    let c = replace_unique(&b,b"@weights@",&weights)?;
+    let d = replace_unique(&c,b"@route@",&source)?;
+    if prepared < doc.len() && !is_value(&doc,prepared,b"false") {
+        return replace_unique(&d,b"@prepared@",b"true");
+    }
+    replace_unique(&d,b"@prepared@",b"false")
+}
+
+fn signed_row(plan: &[u8], doc: &[u8], row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let branches = array(&doc,field(&doc,row,b"matrices"))?;
+    let invocations = array_offsets(&doc,field(&doc,row,b"calls"))?;
+    let mut calls = writer();
+    put(&mut calls,b"[");
+    for j in 0usize..invocations.len() {
+        if j >= invocations.len() { return None; }
+        let call = invocations[j];
+        let cells = array(&doc,field(&doc,call,b"cells"))?;
+        let weights = array(&doc,field(&doc,call,b"weights"))?;
+        let cols = unsigned(&doc,field(&doc,call,b"columns"))?;
+        if j > 0 { put(&mut calls,b", "); }
+        put(&mut calls,b".invoke ");
+        put(&mut calls,&cells);
+        put(&mut calls,b" ");
+        put(&mut calls,&weights);
+        put(&mut calls,b" ");
+        number(&mut calls,cols);
+    }
+    put(&mut calls,b"]");
+    let mut expression = writer();
+    if i == 9 || i == 10 {
+        put(&mut expression,b"5 (Bounds.branches ");
+        side(&mut expression,i);
+        put(&mut expression,b" 6)");
+    } else {
+        let name = leaf(&plan,i,1)?;
+        put(&mut expression,&name);
+        put(&mut expression,b".width ");
+        put(&mut expression,&name);
+        put(&mut expression,b".rows");
+    }
+    let model = template(&plan,b"Signed")?;
+    let n = digits(i as u64)?;
+    let a = replace_all(&model,b"@i@",&n)?;
+    let b = replace_unique(&a,b"@branches@",&branches)?;
+    let c = splice(&b,b"@expression@",&mut expression)?;
+    splice(&c,b"@calls@",&mut calls)
+}
+
+fn sources(plan: &[u8], doc: &[u8], signed: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"rows"))?;
+    if rows.len() != 16 { return None; }
+    let group = unsigned(&doc,field(&doc,0,b"group"))?;
+    if group > 3 { return None; }
+    let header = template(&plan,b"Header")?;
+    let mut out = writer();
+    if signed {
+        for j in 0usize..4 {
+            put(&mut out,b"import BorrowCertRun");
+            number(&mut out,j as u64);
+            put(&mut out,b"\n");
+        }
+        let terms = string(&doc,field(&doc,0,b"projected"))?;
+        put(&mut out,&header);
+        put(&mut out,b"theorem ordered : (");
+        put(&mut out,&terms);
+        put(&mut out,b" : List Hyp) = Bounds.hypotheses := rfl\n");
+    } else {
+        put(&mut out,b"import BorrowCertReuse\n");
+        put(&mut out,&header);
+    }
+    for j in 0usize..16 {
+        if j >= rows.len() { return None; }
+        let i = j+1;
+        if signed {
+            let text = signed_row(&plan,&doc,rows[j],i)?;
+            put(&mut out,&text);
+        } else {
+            let batch = if i <= 7 { 0u64 } else if i <= 9 { 1u64 }
+                else if i <= 14 { 2u64 } else { 3u64 };
+            if group == batch {
+                let text = run_row(&plan,&doc,rows[j],i)?;
+                put(&mut out,&text);
+            }
+        }
+    }
+    put(&mut out,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates\n");
+    finish(out)
+}
+
+fn expected(doc: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let goal = field(&doc,row,b"goal");
+    let profile = field(&doc,field(&doc,row,b"cert"),b"profile");
+    let name = string(&doc,field(&doc,goal,b"id"))?;
+    let quoted = encode(&name)?;
+    let tag = string(&doc,field(&doc,goal,b"digest"))?;
+    let mut out = writer();
+    put(&mut out,b"\xe2\x9f\xa8EvidenceSource.");
+    if is_value(&doc,profile,b"\"makoto-linear/4-field-slice/1\"") {
+        put(&mut out,b"fieldSlice");
+    } else {
+        if !is_value(&doc,profile,b"\"makoto-linear/4\"") { return None; }
+        put(&mut out,b"profile4");
+    }
+    put(&mut out,b",base,");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    digest(&mut out,&tag)?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+fn replay(plan: &[u8], i: usize, k: u64) -> Option<Vec<u8>> uses alloc {
+    let mut stmt = writer();
+    if i == 9 || i == 10 {
+        put(&mut stmt,b"Receipt.replay ");
+        side(&mut stmt,i);
+        put(&mut stmt,b" kernel");
+    } else {
+        let n = leaf(&plan,i,k)?;
+        put(&mut stmt,b"replay ");
+        put(&mut stmt,&n);
+    }
+    put(&mut stmt,b" identities.g");
+    number(&mut stmt,i as u64);
+    put(&mut stmt,b" files.g");
+    number(&mut stmt,i as u64);
+    finish(stmt)
+}
+
+// First replay the certificate with the destination-independent witness.
+// The subsequent rebind changes only the expected label and identity.
+fn receipt(plan: &[u8], model: &[u8], i: usize, k: u64) -> Option<Vec<u8>> uses alloc {
+    let stmt = replay(&plan,i,k)?;
+    let mut check = writer();
+    let mut rule = writer();
+    let slice = i == 9 || i == 10;
+    if slice {
+        put(&mut check,b"sliceAccepted (second := ");
+        side(&mut check,i);
+        put(&mut check,b")");
+        put(&mut rule,b"(R := sliceRoute) (g := some (");
+        branch(&mut rule,i);
+        put(&mut rule,b"))");
+    } else {
+        let name = leaf(&plan,i,k)?;
+        let original = leaf(&plan,i,1)?;
+        put(&mut check,b"leafAccepted (leaf := ");
+        put(&mut check,&name);
+        put(&mut check,b")");
+        put(&mut rule,b"(R := route) (g := ");
+        put(&mut rule,&original);
+        put(&mut rule,b")");
+    }
+    let n = digits(i as u64)?;
+    let a = replace_all(&model,b"@i@",&n)?;
+    let b = replace_unique(&a,b"@replay@",&stmt)?;
+    let c = splice(&b,b"@check@",&mut check)?;
+    let d = splice(&c,b"@proof@",&mut rule)?;
+    if slice { return replace_unique(&d,b"@profile@",b"sliceProfile"); }
+    replace_unique(&d,b"@profile@",b"plainProfile")
+}
+
+fn instance(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let k = unsigned(&doc,field(&doc,0,b"index"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"rows"))?;
+    if k >= 6 || rows.len() != 16 { return None; }
+    let header = template(&plan,b"Header")?;
+    let model = template(&plan,b"Index")?;
+    let ticket = template(&plan,b"Receipt")?;
+    let mut base = writer();
+    let mut ids = writer();
+    let mut raw = writer();
+    let mut claims = writer();
+    let mut proofs = writer();
+    let mut accepted = writer();
+    let root = field(&doc,0,b"base");
+    let key = string(&doc,root)?;
+    digest(&mut base,&key)?;
+    for j in 0usize..16 {
+        if j >= rows.len() { return None; }
+        let row = rows[j];
+        let i = j+1;
+        let goal = field(&doc,row,b"goal");
+        let cert = field(&doc,row,b"cert");
+        let data = string(&doc,field(&doc,row,b"data"))?;
+        let file = decode(&data)?;
+        if !is_value(&doc,cert,&file) { return None; }
+        let statement = string(&doc,field(&doc,goal,b"statement"))?;
+        let id = expected(&doc,row)?;
+        let text = receipt(&plan,&ticket,i,k)?;
+        if j > 0 {
+            put(&mut ids,b",\n  ");
+            put(&mut raw,b",\n  ");
+            put(&mut claims,b" \xe2\x88\xa7\n");
+            put(&mut accepted,b",");
+        }
+        put(&mut ids,&id);
+        bytes(&mut raw,&file);
+        put(&mut claims,b"(");
+        put(&mut claims,&statement);
+        put(&mut claims,b")");
+        put(&mut proofs,&text);
+        put(&mut accepted,b"accepted");
+        number(&mut accepted,i as u64);
+    }
+    let n = digits(k)?;
+    let a = replace_all(&model,b"@k@",&n)?;
+    let b = replace_unique(&a,b"@header@",&header)?;
+    let c = splice(&b,b"@base@",&mut base)?;
+    let d = splice(&c,b"@values@",&mut ids)?;
+    let e = splice(&d,b"@raw@",&mut raw)?;
+    let f = splice(&e,b"@proofs@",&mut proofs)?;
+    let g = splice(&f,b"@accepted@",&mut accepted)?;
+    splice(&g,b"@statements@",&mut claims)
+}
+
+struct Audit {
+    names: Writer,
+    body: Writer,
+    count: usize,
+}
+
+fn conclusion(out: &mut Audit, k: usize, suffix: &[u8], i: usize) -> Option<()> uses alloc {
+    let mut name = writer();
+    put(&mut name,b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.");
+    if k < 6 {
+        put(&mut name,b"Index");
+        number(&mut name,k as u64);
+        put(&mut name,b".");
+    }
+    put(&mut name,&suffix);
+    if i != 0 { number(&mut name,i as u64); }
+    let value = finish(name)?;
+    let text = encode(&value)?;
+    if out.count > 0 { put(&mut out.names,b","); }
+    put(&mut out.names,&text);
+    put(&mut out.body,b"run_cmd checkNativeProofAxioms \x60\x60");
+    put(&mut out.body,&value);
+    put(&mut out.body,b"\n");
+    if out.count >= 393 { return None; }
+    out.count += 1;
+    Some(())
+}
+
+fn conclusions(plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&plan,field(&plan,0,b"names"))?;
+    if names.len() != 27 { return None; }
+    let mut out = Audit { names: writer(), body: writer(), count: 0 };
+    put(&mut out.body,b"import AxiomCheck\nimport BorrowCertFamily\nimport BorrowCertControls\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        conclusion(&mut out,6,&name,0)?;
+    }
+    for i in 1usize..17 {
+        conclusion(&mut out,6,b"rows",i)?;
+        conclusion(&mut out,6,b"host",i)?;
+        conclusion(&mut out,6,b"ran",i)?;
+    }
+    for k in 0usize..6 {
+        conclusion(&mut out,k,b"received",0)?;
+        conclusion(&mut out,k,b"issued",0)?;
+        conclusion(&mut out,k,b"exactInventory",0)?;
+        conclusion(&mut out,k,b"original",0)?;
+        conclusion(&mut out,k,b"execution",0)?;
+        for i in 1usize..17 {
+            conclusion(&mut out,k,b"canonical",i)?;
+            conclusion(&mut out,k,b"decoded",i)?;
+            conclusion(&mut out,k,b"accepted",i)?;
+        }
+    }
+    if out.count != 393 { return None; }
+    let list = take(&mut out.names)?;
+    let body = take(&mut out.body)?;
+    let quoted = encode(&body)?;
+    let mut doc = writer();
+    put(&mut doc,b"{\"names\":[");
+    put(&mut doc,&list);
+    put(&mut doc,b"],\"audit\":");
+    put(&mut doc,&quoted);
+    put(&mut doc,b"}");
+    finish(doc)
+}
+
+pub fn render(mode: &[u8], config: &[u8], request: &[u8]) -> Option<Vec<u8>> {
+    if config.len() == 0 || request.len() == 0 { return None; }
+    let plan = compact(&config)?;
+    if equal(&mode,b"audit") { return conclusions(&plan); }
+    if equal(&mode,b"core") {
+        let model = template(&plan,b"Core")?;
+        let header = template(&plan,b"Header")?;
+        let a = replace_unique(&model,b"@header@",&header)?;
+        return replace_unique(&a,b"@core@",&request);
+    }
+    let doc = compact(&request)?;
+    if equal(&mode,b"kernel") { return kernel(&plan,&doc); }
+    if equal(&mode,b"runs") { return sources(&plan,&doc,false); }
+    if equal(&mode,b"signed") { return sources(&plan,&doc,true); }
+    if equal(&mode,b"index") { return instance(&plan,&doc); }
+    if equal(&mode,b"expected") { return expected(&doc,0); }
+    if equal(&mode,b"replay") {
+        let i = unsigned(&doc,item(&doc,0,0))?;
+        let k = unsigned(&doc,item(&doc,0,1))?;
+        if i == 0 || i > 16 || k >= 6 { return None; }
+        return replay(&plan,i as usize,k);
+    }
+    None
+}

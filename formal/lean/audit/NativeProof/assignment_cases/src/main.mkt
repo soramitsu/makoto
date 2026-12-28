@@ -1,0 +1,504 @@
+// Redirect the pinned descriptor assignments and check the independent
+// projection of all five paths. Only the seven edits with unchanged
+// ultimate sources may execute in C.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_fields::identifier;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_text::compact;
+
+fn input(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    read_argument(i, 4*1024*1024)
+}
+
+fn arg(i: usize, name: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(i, &mut buf);
+    n > 0 && n <= 32 && equal(&buf[0..n as usize],&name)
+}
+
+fn copy(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&data);
+    finish(out)
+}
+
+struct Edit {
+    relation: Vec<u8>, function: Vec<u8>, before: Vec<u8>, after: Vec<u8>,
+    path: Vec<u8>, site: Vec<u8>, original: Vec<u8>, changed: Vec<u8>, diagnostic: Vec<u8>,
+}
+
+fn edit_field(data: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let s = column(&data,n,9)?;
+    let i = s.start;
+    if i >= s.end || s.end > data.len() || (n == 8 && s.end != data.len()) { return None; }
+    copy(&data[i..s.end])
+}
+
+fn edit(data: &[u8], n: usize) -> Option<Edit> uses alloc {
+    let mut pos = 0usize;
+    for i in 0usize..n { let s = line(&data,pos)?; pos = s.next; }
+    let s = line(&data,pos)?;
+    if pos >= s.end || s.end > data.len() || n >= 26 || (n == 25 && s.next != data.len()) { return None; }
+    let relation = edit_field(&data[pos..s.end],0)?;
+    let function = edit_field(&data[pos..s.end],1)?;
+    let valid = if n < 7 { equal(&relation,b"same") }
+        else if n < 10 { equal(&relation,b"changed") }
+        else if n < 12 { equal(&relation,b"caller") }
+        else if n < 15 { equal(&relation,b"invalid") }
+        else if n == 15 { equal(&relation,b"control") }
+        else { equal(&relation,b"scalar") };
+    if !valid || equal(&function,b"main") != (n == 10 || n == 11) { return None; }
+    Some(Edit { relation: relation, function: function,
+        before: edit_field(&data[pos..s.end],2)?, after: edit_field(&data[pos..s.end],3)?,
+        path: edit_field(&data[pos..s.end],4)?, site: edit_field(&data[pos..s.end],5)?,
+        original: edit_field(&data[pos..s.end],6)?, changed: edit_field(&data[pos..s.end],7)?,
+        diagnostic: edit_field(&data[pos..s.end],8)? })
+}
+
+// The identical return statement may occur in a different helper.
+fn definition(raw: &[u8], name: &[u8]) -> bool {
+    if raw.len() < 7 || !equal(&raw[raw.len()-3..raw.len()],b") {") { return false; }
+    let mut pos = if equal(&raw[0..7],b"static ") { 7usize } else { 0usize };
+    let ty = match identifier(&raw,pos) { Some(s) => { s }, None => { return false; } };
+    if ty.start != pos || ty.end >= raw.len() || raw[ty.end] != 32 { return false; }
+    pos = ty.end+1;
+    let id = match identifier(&raw,pos) { Some(s) => { s }, None => { return false; } };
+    id.start == pos && id.end > pos && id.end < raw.len() && raw[id.end] == 40 &&
+        equal(&raw[pos..id.end],&name)
+}
+
+fn apply(src: &[u8], e: &Edit, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut start = src.len();
+    let mut pos = 0usize;
+    while pos < src.len()
+        decreases src.len()-pos
+    {
+        let r = line(&src,pos)?;
+        if pos > r.end || r.end > src.len() || r.next <= pos { return None; }
+        if definition(&src[pos..r.end], &e.function) {
+            if start != src.len() { return None; }
+            start = pos;
+        }
+        pos = r.next;
+    }
+    if start >= src.len() || equal(&e.before,&replacement) { return None; }
+    let stop = find(&src,b"\n}\n",start);
+    if stop <= start || stop >= src.len() { return None; }
+    let body = replace_unique(&src[start..stop], &e.before, &replacement)?;
+    replace_span(&src,start,stop,&body)
+}
+
+fn sources(data: &[u8], code: &[u8], caller: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..26usize {
+        let e = edit(&data,i)?;
+        if i != 0 { put(&mut out,b","); }
+        let source = if equal(&e.function,b"main") {
+            put(&mut out,b"[true,");
+            apply(&caller,&e,&e.after)?
+        } else {
+            put(&mut out,b"[false,");
+            apply(&code,&e,&e.after)?
+        };
+        let quoted = encode(&source)?;
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn instrument(data: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut src = copy(&code)?;
+    for i in 0usize..7usize {
+        let e = edit(&data,i)?;
+        let mut out = writer();
+        let mut start = 0usize;
+        let ty = b"mk_vec_uint8_t ";
+        if find(&e.before,&ty,0) == 0 {
+            if find(&e.after,&ty,0) != 0 { return None; }
+            put(&mut out,b"mk_vec_uint8_t previous; ");
+            start = ty.len();
+        }
+        if start >= e.before.len() || start >= e.after.len() { return None; }
+        put(&mut out,b"if (variant == ");
+        number(&mut out,i as u64+1);
+        put(&mut out,b") { ++changes; ");
+        put(&mut out,&e.after[start..e.after.len()]);
+        put(&mut out,b" } else { ");
+        put(&mut out,&e.before[start..e.before.len()]);
+        put(&mut out,b" }");
+        let text = finish(out)?;
+        src = apply(&src,&e,&text)?;
+    }
+    Some(src)
+}
+
+fn harness(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_unique(&raw,b"#define main store_entry",b"static size_t variant, changes;\n#define main store_entry")?;
+    let b = replace_unique(&a,b"    for (row = 1; row <= count; ++row) {",
+        b"    variant = number();\n    for (row = 1; row <= count; ++row) {")?;
+    replace_unique(&b,b"        CHECK(old.tag == hit);",
+        b"        CHECK(changes == number()); changes = 0;\n        CHECK(old.tag == hit);")
+}
+
+fn token(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+// Label both fields of an entry separately. The newest visit to a site
+// supersedes its prior labels. Zero in the input means a fresh source.
+fn roots(path: &[u8], inspect: usize, wanted: u8) -> Option<Vec<u8>> uses alloc {
+    let steps = array_offsets(&path,0)?;
+    if wanted != 0 && inspect >= steps.len() { return None; }
+    let mut seen = [0u8;84];
+    let mut out = writer();
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let step = array_offsets(&path,steps[i])?;
+        if step.len() != 2 { return None; }
+        let site = unsigned(&path,step[0])?;
+        let fields = array_offsets(&path,step[1])?;
+        if site == 0 || site > 41 || fields.len() == 0 || fields.len() > 2 { return None; }
+        let mut labels = [0u8;2];
+        for j in 0usize..fields.len() {
+            if j >= fields.len() || j >= 2 || site > 41 { return None; }
+            let pair = array_offsets(&path,fields[j])?;
+            if pair.len() != 2 { return None; }
+            let source = unsigned(&path,pair[0])?;
+            let index = unsigned(&path,pair[1])?;
+            if source > 41 || index > 1 { return None; }
+            if source == 0 {
+                labels[j] = (2*site + j as u64) as u8;
+            } else {
+                let key = (2*source+index) as usize;
+                if key >= 84 || seen[key] == 0 { return None; }
+                labels[j] = seen[key];
+            }
+        }
+        if i == inspect && wanted != 0 && (fields.len() != 1 || labels[0] != wanted) { return None; }
+        let at = (2*site) as usize;
+        if at >= 83 { return None; }
+        seen[at] = labels[0];
+        seen[at+1] = labels[1];
+        put(&mut out,&labels);
+    }
+    finish(out)
+}
+
+fn redirected(path: &[u8], e: &Edit, case: usize) -> Option<Vec<u8>> uses alloc {
+    if case == 10 {
+        return replace_unique(&path,b"[4,[[2,0]]]",b"[4,[[1,0]]]");
+    }
+    if case == 11 {
+        return replace_unique(&path,b"[40,[[1,0]]],[41,[[40,0]]]",b"[41,[[2,0]]]");
+    }
+    let site = parse_u64(&e.site)?;
+    let steps = array_offsets(&path,0)?;
+    let mut pos = path.len();
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let step = array_offsets(&path,steps[i])?;
+        if step.len() != 2 { return None; }
+        if unsigned(&path,step[0])? == site {
+            if pos != path.len() || !is_value(&path,step[1],&e.original) { return None; }
+            pos = step[1];
+        }
+    }
+    if pos >= path.len() || equal(&e.original,&e.changed) { return None; }
+    replace_span(&path,pos,end(&path,pos),&e.changed)
+}
+
+fn check_roots(before: &[u8], after: &[u8], e: &Edit, case: usize) -> Option<()> uses alloc {
+    let first = roots(&before,0,0)?;
+    let mut pos = 0usize;
+    let mut wanted = 0u8;
+    if case == 10 { pos = 3; wanted = 2; }
+    if case == 11 {
+        let steps = array_offsets(&before,0)?;
+        pos = steps.len();
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            if is_value(&before,steps[j],b"[40,[[1,0]]]") { pos = j; }
+        }
+        wanted = 4;
+    }
+    let last = roots(&after,pos,wanted)?;
+    if equal(&first,&last) != equal(&e.relation,b"same") { return None; }
+    Some(())
+}
+
+fn paths(out: &mut Writer, doc: &[u8], baseline: usize, actual: usize, e: &Edit, case: usize)
+    -> Option<()> uses alloc
+{
+    let base = array_offsets(&doc,baseline)?;
+    let observed = array_offsets(&doc,actual)?;
+    if base.len() != 5 || observed.len() != 5 { return None; }
+    let mut count = 0usize;
+    for j in 0usize..5usize {
+        let affected = if case == 10 { j >= 1 && j <= 3 }
+            else if case == 11 { j == 0 || j == 4 }
+            else { parse_u64(&e.path)? == j as u64 };
+        if j >= base.len() || j >= observed.len() { return None; }
+        let before = token(&doc,base[j])?;
+        let after = token(&doc,observed[j])?;
+        if affected {
+            let expected = redirected(&before,&e,case)?;
+            if !equal(&expected,&after) || count >= 3 { return None; }
+            check_roots(&before,&after,&e,case)?;
+            if case != 0 || count != 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,j as u64);
+            put(&mut out,b",");
+            put(&mut out,&after);
+            put(&mut out,b"]");
+            count += 1;
+        } else if !equal(&before,&after) { return None; }
+    }
+    let required = if case == 10 { 3usize } else if case == 11 { 2usize } else { 1usize };
+    if count != required { return None; }
+    Some(())
+}
+
+fn check(data: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    let variants = array_offsets(&doc,0)?;
+    if variants.len() != 28 { return None; }
+    let baseline = array_offsets(&doc,variants[0])?;
+    if baseline.len() != 2 { return None; }
+    let original = token(&doc,baseline[0])?;
+    let tree = token(&doc,baseline[1])?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..26usize {
+        if i+1 >= variants.len() || baseline.len() != 2 { return None; }
+        let e = edit(&data,i)?;
+        let pos = variants[i+1];
+        if i < 12 {
+            let projected = array_offsets(&doc,pos)?;
+            if projected.len() != 2 { return None; }
+            paths(&mut out,&doc,baseline[0],projected[0],&e,i)?;
+        } else if i != 15 {
+            let reason = string(&doc,pos)?;
+            if !equal(&reason,&e.diagnostic) { return None; }
+        }
+    }
+    if variants.len() != 28 { return None; }
+    let wrong = array_offsets(&doc,variants[16])?;
+    let inverted = array_offsets(&doc,variants[27])?;
+    if wrong.len() != 2 || inverted.len() != 2 || !is_value(&doc,wrong[0],&original) ||
+       !is_value(&doc,inverted[0],&original) { return None; }
+    let a = token(&doc,inverted[1])?;
+    let b = token(&doc,wrong[1])?;
+    if equal(&a,&b) || equal(&a,&tree) || equal(&b,&tree) { return None; }
+    put(&mut out,b"],[");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// Attach the expected number of visits to each command. The C harness
+// reads the selected edit before the first command.
+fn inputs(data: &[u8], raw: &[u8], commands: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 35 || commands.len() < 3 || !equal(&commands[0..3],b"35\n") { return None; }
+    let mut out = writer();
+    let mut hits = 0usize;
+    for i in 0usize..7usize {
+        let e = edit(&data,i)?;
+        let kind = parse_u64(&e.path)?;
+        if kind != 3 && kind != 4 { return None; }
+        let mut pos = 3usize;
+        number(&mut out,i as u64+1);
+        put(&mut out,b" ");
+        for j in 0usize..35usize {
+            if j >= rows.len() { return None; }
+            let s = line(&commands,pos)?;
+            if pos >= s.end || s.end >= commands.len() { return None; }
+            put(&mut out,&commands[pos..s.end]);
+            let index = field(&doc,rows[j],b"previous");
+            let op = field(&doc,rows[j],b"op");
+            let insert = is_value(&doc,op,b"\"insert\"");
+            if index >= doc.len() || (!insert && !is_value(&doc,op,b"\"remove\"")) { return None; }
+            if insert == (kind == 3) && !is_value(&doc,index,b"null") {
+                if hits >= 58 { return None; }
+                hits += 1;
+                put(&mut out,b" 1\n");
+            } else { put(&mut out,b" 0\n"); }
+            pos = s.next;
+        }
+        if pos != commands.len() { return None; }
+    }
+    if hits != 58 { return None; }
+    finish(out)
+}
+
+// The previous bucket contents decide a hit, independently of the
+// measured reply. The five cases use the LocalAssign enumeration.
+fn kind(rows: &[u8], row: usize, previous: usize, first: bool, owners: &[u8], call: usize)
+    -> Option<usize> uses alloc
+{
+    let pos = field(&rows,row,b"key");
+    let key = token(&rows,pos)?;
+    let bytes = array_offsets(&rows,pos)?;
+    let mut slot = 0u64;
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() || slot > 3 { return None; }
+        let x = unsigned(&rows,bytes[i])?;
+        if x > 255 { return None; }
+        slot = (3*slot+x)%4;
+    }
+    let mut hit = false;
+    if !first {
+        let buckets = field(&rows,previous,b"buckets");
+        let chain = array_offsets(&rows,item(&rows,buckets,slot as usize))?;
+        for i in 0usize..chain.len() {
+            if i >= chain.len() { return None; }
+            if is_value(&rows,item(&rows,chain[i],0),&key) { hit = true; }
+        }
+    }
+    let op = field(&rows,row,b"op");
+    if is_value(&rows,op,b"\"remove\"") {
+        if hit { return Some(4); }
+        return Some(0);
+    }
+    if !is_value(&rows,op,b"\"insert\"") { return None; }
+    if hit { return Some(3); }
+    if boolean(&owners,field(&owners,call,b"error"))? { return Some(1); }
+    Some(2)
+}
+
+fn tab(out: &mut Writer, value: u64) uses alloc {
+    number(&mut out,value);
+    put(&mut out,b"\t");
+}
+
+fn trace(out: &mut Writer, doc: &[u8], order: usize, labels: usize, call: usize) -> Option<usize> uses alloc {
+    let events = array_offsets(&doc,order)?;
+    let mut samples = 0usize;
+    let mut step = 0usize;
+    for j in 0usize..events.len() {
+        if j >= events.len() { return None; }
+        let pair = array_offsets(&doc,events[j])?;
+        if pair.len() != 2 { return None; }
+        let site = unsigned(&doc,pair[0])?;
+        let bit = unsigned(&doc,pair[1])?;
+        if site == 0 {
+            if samples > 256 { return None; }
+            samples += 1;
+        } else {
+            if site > 11 || bit > 1 || step >= 11 { return None; }
+            step += 1;
+            let label = item(&doc,labels,(site-1) as usize);
+            let name = string(&doc,item(&doc,label,0))?;
+            let condition = string(&doc,item(&doc,label,1))?;
+            tab(&mut out, call as u64);
+            tab(&mut out, step as u64);
+            tab(&mut out, samples as u64);
+            tab(&mut out, site);
+            put(&mut out,&name);
+            put(&mut out,b"\t");
+            put(&mut out,&condition);
+            put(&mut out,b"\t");
+            tab(&mut out,bit);
+            if site == 5 { number(&mut out,1-bit); }
+            else { number(&mut out,bit); }
+            put(&mut out,b"\n");
+        }
+    }
+    Some(step)
+}
+
+fn index(rows: &[u8], owners: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let inputs = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let source = array_offsets(&doc,0)?;
+    if inputs.len() != 35 || calls.len() != 35 || source.len() != 3 { return None; }
+    let orders = array_offsets(&doc,source[0])?;
+    let labels = source[1];
+    let observed = array_offsets(&doc,source[2])?;
+    if orders.len() != 5 { return None; }
+    for k in 0usize..observed.len() {
+        if k >= observed.len() { return None; }
+        let records = array_offsets(&doc,observed[k])?;
+        if records.len() != 35 { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"call\tstep\tsamples_before\tsite\tfunction\tcondition\ttaken\tinverted_variant\n");
+    let mut count = 0usize;
+    let mut previous = 0usize;
+    for i in 0usize..35usize {
+        if i >= inputs.len() || i >= calls.len() { return None; }
+        let current = inputs[i];
+        let choice = kind(&rows,current,previous,i == 0,&owners,calls[i])?;
+        if choice >= orders.len() { return None; }
+        let order = orders[choice];
+        let wanted = token(&doc,order)?;
+        for k in 0usize..observed.len() {
+            if k >= observed.len() || !is_value(&doc,item(&doc,observed[k],i),&wanted) { return None; }
+        }
+        let steps = trace(&mut out,&doc,order,labels,i+1)?;
+        if steps > 11 || count > 262 { return None; }
+        count += steps;
+        previous = current;
+    }
+    if count != 262 { return None; }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let data = input(2)?;
+    if arg(1,b"harness") { return harness(&data); }
+    let raw = input(3)?;
+    if arg(1,b"index") {
+        let observations = input(4)?;
+        let rows = compact(&data)?;
+        let owners = compact(&raw)?;
+        let doc = compact(&observations)?;
+        return index(&rows,&owners,&doc);
+    }
+    if arg(1,b"commands") {
+        let commands = input(4)?;
+        return inputs(&data,&raw,&commands);
+    }
+    if arg(1,b"instrument") { return instrument(&data,&raw); }
+    if arg(1,b"check") { return check(&data,&raw); }
+    if arg(1,b"sources") {
+        let caller = input(4)?;
+        return sources(&data,&raw,&caller);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid assignment or guard projection\n"); 1 },
+    }
+}

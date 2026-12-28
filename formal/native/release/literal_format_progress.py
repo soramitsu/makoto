@@ -1,4 +1,4 @@
-"""Prove both literal formatter entries return for every admissible cache and slice state."""
+"""Prove the parser and both literal formatter entries return for every admissible cache and slice state."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,16 +8,16 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
-from core_expr import Terms, boolean
+from core_expr import Terms, boolean, typename
 from flow import linkage, literal, signed, words
-from frame_kernel import audit_module
-from literal_cache import Cached
-from literal_io import Sample, bind
+from core_binding import audit_module, encoded, run_checker
+from literal_cache import Cache, Cached, conjoin
+from literal_io import Literal, Sample, bind
 from macho import Image, require
 from norito import sha, write_json
-from prepared_frame import Word, lit
-from release.acyclic_progress import compile_module, get_report
-from release.checksum_domains import lean
+from prepared_frame import Stack, Word, lit
+from release.acyclic_progress import compile_module, get_report, scan_claims
+from release.checksum_domains import Sites, lean
 from release.frame_seal_progress import bindings, sequence
 
 
@@ -259,11 +259,259 @@ def finish(image,out,start,raw,pub,public,valid,crc,utf,crc_dir,control,cases,sy
     return result
 
 
+class WriteTrace(Trace):
+    def access(self, addr, size, value=None):
+        if value is not None and not isinstance(addr, Stack):
+            pc = self.visits[-1]
+            if isinstance(addr, Cache):
+                region, base = (('first','a'),('second','b'))[addr.slot]
+                self.events_at_pc.append((pc,region,f'{base}+{addr.offset}',str(size)))
+            else:
+                self.events_at_pc.append((pc,'output',addr.term.name,str(size)))
+            self.store_pcs.add(pc)
+        return super().access(addr,size,value)
+
+    def call(self, dest):
+        if self.imports.get(dest) in ('_memcpy','_memmove'):
+            self.events_at_pc.append((self.visits[-1],'output',self.reg[0].term.name,self.reg[2].term.name))
+        return super().call(dest)
+
+
+def sample_rows(image, ids, imports, bits):
+    terms = Terms()
+    samples = (Sample(),Sample(cap=3),Sample(cap=7),Sample(cap=9),Sample(tag_utf=0),
+               Sample(body_utf=0),Sample(tag=0),Sample(body=0),Sample(tag=0,body=0))
+    for sample in samples:
+        state = WriteTrace(image, ids, imports, terms, sample, (bits&1,bits>>1))
+        state.visits, state.decisions, state.calls, state.geometry = [], [], [], {}
+        state.events_at_pc, state.store_pcs = [], set()
+        state.trace(ids['cache'])
+        state.check_updates(sample)
+        yield state
+
+
+def slot_group(image, core, ids, imports, bits, folder):
+    # Keep the actual write trace independent of the existing path partition.
+    ns, routes, _, args, binders = path_claim(image, core, folder, bits, ids['crc'])
+    states = list(sample_rows(image, ids, imports, bits))
+    terms = states[0].terms
+    require(all(state.terms is terms for state in states), "inconsistent formatter term table")
+    return dict(namespace=ns, args=args, binders=binders, bits=bits,
+                routes=[[j, fixed, n] for j, fixed, _, n, _ in routes],
+                lines=[[v.name, typename(v.width), rhs] for v, rhs in terms.lines],
+                rows=[dict(visits=s.visits, calls=s.calls, events=s.events_at_pc, stores=sorted(s.store_pcs),
+                           decisions=[[pc, v.term.name, bool(v.sample)] for pc, v in s.decisions])
+                      for s in states])
+
+
+def slots(image, corepath, out):
+    """Replay the formatter's decoded events and saved-byte bounds in Lean."""
+    from release.link_slot_memory import proposed_kind
+    out = out.resolve()
+    out.mkdir(parents=True,exist_ok=True)
+    source = corepath.read_bytes()
+    core = json.loads(source)
+    _,ids = bind(image,core)
+    start,raw = image.symbol(ids['cache'])
+    imports,_ = linkage(image)
+    foreign = sorted(p for p,s in imports.items() if s in ('_memcpy','_memmove'))
+    for name,file in [('Flow',HERE.parent/'Flow.lean'),('ControlBounds',HERE/'ControlBounds.lean.inc'),
+                      ('GuardModel',HERE/'guards.lean.inc'),('LinkRegister',HERE/'link_register.lean.inc'),
+                      ('LinkSlotMemory',HERE/'link_slot_memory.lean.inc'),('LiteralWrite',HERE/'link_slot_memory_literal.lean.inc')]:
+        content = file.read_text()
+        compile_module(out,name,('import Flow\n' if name=='GuardModel' else '')+content,[out])
+    def observe(bits):
+        return slot_group(image, core, ids, imports, bits, out/f'cache{bits}')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        groups = list(pool.map(observe, range(4)))
+    indirect = [start+4*i for i, w in enumerate(words(raw)) if proposed_kind(w) == 'indirect']
+    data = dict(base=start, entries=[ids['utf'], ids['crc']], foreign=foreign, indirect=indirect, groups=groups)
+    pkg = HERE/'slot_claims'
+    templates = [pkg/'Route.lean.inc', pkg/'Window.lean.inc', pkg/'snippets.json']
+    machine, proofs, rows = json.loads(run_checker("release/slot_claims", [], [encoded(data), raw],
+                                                   trailing=templates))
+    require(len(proofs) == len(groups), 'incomplete formatter proof set')
+    compile_module(out, 'LiteralMachine', machine, [out])
+
+    def replay(item):
+        i, text = item
+        name = f'LiteralWindows{i}'
+        folder = out/f'cache{i}'
+        return name, compile_module(folder, name, text, [folder, out])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        theorems = dict(pool.map(replay, enumerate(proofs)))
+    report = dict(image_sha256=sha(image.data), core_sha256=sha(source), theorems=theorems, **rows)
+    write_json(out/'link-slot-literal.json', report)
+    return report
+
+
+def parse(image, core, out, utf8, crc, control, *, replay=None, vector=None, scalar=None):
+    """Trace the linked literal parser and replay its argument and return obligations."""
+    from literal_io import generate as arguments, mutation_controls
+
+    out, utf8, crc, control = (p.resolve() for p in (out,utf8,crc,control))
+    out.mkdir(parents=True,exist_ok=True)
+    u = get_report(utf8,'utf8-complete.json',sha(image.data))
+    c = get_report(crc,'progress.json',sha(image.data))
+    symbols, ids = bind(image,core)
+    require(sha((utf8/'Utf8Complete.lean').read_bytes()) == u['source_sha256'] and ids['utf'] == u['start']
+            and sha((crc/'Crc16Progress.lean').read_bytes()) == c['obligation_sha256'] and
+            ids['crc'] == c['entries']['literal::prefix_crc']['address'],'wrong literal parse callee')
+    imports, probes = linkage(image)
+    entry = symbols['parse']
+    start, body = image.symbol(entry)
+    src, seen, variants = arguments(image,entry,ids,imports,'parse')
+    args, program, head, calls = scan_claims(image,start,body,src,utf=ids['utf'],prefix=ids['crc'])
+    loans = out/'arguments'
+    lean(loans,'ParseArguments',args,sat=True,previous=replay.resolve() if replay else None)
+    paths = [out,loans,utf8,(vector or utf8/'vector').resolve(),(scalar or utf8/'scalar').resolve(),crc,control]
+    proof = compile_module(out,'ParseProgress',program,paths)
+    result = dict(image_sha256=sha(image.data),entry='literal::parse',pc=start,words=len(body)//4,reached_words=seen,
+                  paths=variants,tag_compare_head=head,tag_compare_bound='6 * tag length',calls=dict(calls),
+                  proof_sha256=proof,
+                  arguments={n:sha((loans/n).read_bytes()) for n in ('ParseArguments.lean','problem.cnf','refutation.lrat')},
+                  mutation_controls=mutation_controls(image,entry,ids,imports,'parse')+1,
+                  domain='typed immutable tag and candidate, disjoint writable result, valid nonwrapping loans and private Darwin stack')
+    write_json(out/'literal-parse-progress.json',result)
+    return result
+
+
+class LoanObserver(Sites):
+    def call(self, dest):
+        if self.imports.get(dest) == "_memcpy":
+            dst, src, count = (self.reg[i] for i in range(3))
+            first = src.sample == self.tag.sample
+            base, size, offset = (self.tag,self.t,lit(0)) if first else (self.body,self.b,self.start)
+            self.eq(src,base)
+            self.eq(count,size)
+            self.eq(dst,self.op(self.out,"+",offset))
+            for condition in (self.op(offset,"<=",self.cap), self.op(count,"<=",self.op(self.cap,"-",offset))):
+                self.goals.append(condition.term)
+            self.external[self.current_pc] = dest
+            return super().call(dest)
+        if dest not in (self.ids["crc"],self.ids["utf"]):
+            return super().call(dest)
+        slot = self.reg[0]
+        if isinstance(slot, Stack):
+            require(self.sp.offset <= slot.offset <= -16 and slot.offset % 8 == 0,
+                    "invalid literal slice descriptor at native call")
+            offset = slot.offset - self.sp.offset
+        else:
+            self.eq(slot, self.od)
+            offset = None
+        super().call(dest)
+        record = dest, -self.sp.offset, offset
+        require(self.sites.setdefault(self.current_pc, record) == record, "ambiguous literal ABI")
+
+
+class LoanParser(LoanObserver, Literal):
+    pass
+
+
+class LoanFormatter(LoanObserver, Cached):
+    pass
+
+
+def loan_claim(image, core, mode, mask, sites, external):
+    names, ids = bind(image,core)
+    imports, _ = linkage(image)
+    t = Terms()
+    caller = "literal::parse" if mode == "parse" else ids["cache"]
+    if mode == "parse":
+        samples = [Sample(),Sample(cap=4),Sample(cap=7),Sample(colon=0),Sample(sharp=0)]
+        for n in (0,2):
+            samples.extend(Sample(tag=n,mismatch=i) for i in (-1,0,1,2,3))
+            samples.extend((Sample(tag=n,tag_match=0), Sample(tag=n,tag_utf=0)))
+    else:
+        samples = [Sample(),Sample(cap=3),Sample(cap=7),Sample(cap=9),Sample(tag_utf=0),Sample(body_utf=0),
+                   Sample(tag=0),Sample(body=0),Sample(tag=0,body=0)]
+    all_good, covered = boolean(True), boolean(False)
+    for sample in samples:
+        if mode == "parse":
+            state = LoanParser(image,ids,imports,t,"parse",sample)
+        else:
+            state = LoanFormatter(image,ids,imports,t,sample,(mask & 1,mask >> 1))
+        state.sites, state.external = sites, external
+        state.trace(names["parse"] if mode == "parse" else caller)
+        selected = conjoin(t,state.guards)
+        domain = conjoin(t,[x.term for x in state.domain])
+        # Include each symbolic address equality and summary precondition met
+        # before RET, including the disjoint-copy branch and tag scan guards.
+        covered = t.either(covered, selected)
+        all_good = t.both(all_good,t.either(t.no(selected),conjoin(t,state.goals)))
+    claim = t.either(t.no(domain), t.both(covered, all_good))
+    tactic = "bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 300})"
+    return ("import audit.Norito.SliceDistance\nimport Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\n"
+           "set_option maxHeartbeats 4000000\nset_option linter.unusedVariables false\n"
+           + t.theorem("loans",claim,tactic) + (HERE.parent/"core_axioms.lean.inc").read_text()
+           + "\nrun_cmd checkCoreAxioms `loans true\n")
+
+
+def domains(image, core, out, previous=None):
+    """Observe literal caller domains and check both wrappers against the image."""
+    out = out.resolve()
+    previous = previous.resolve() if previous else None
+    _,ids = bind(image,core)
+    functions = {core["fns"][i]["name"]["name"]: entry for i,entry in image.core_entries(core).items()
+                 if core["fns"][i]["name"]["module"]=="literal"}
+    prefix,prefix_code = functions["checksum"]
+    public,public_code = functions["format"]
+    helper,helper_code = image.symbol(ids["cache"])
+    imports,_ = linkage(image)
+    observation = dict(prefix=prefix, public=public, helper=helper, cache_name=ids["cache"],
+                       utf=ids["utf"], crc=ids["crc"], imports=sorted(imports.items()))
+    external,claims = {},{}
+    for mode,masks in (("parse",[0]),("cache",range(4))):
+        sites = {}
+        for mask in masks:
+            claims[mode+str(mask)] = loan_claim(image,core,mode,mask,sites,external)
+        observation[mode] = [[pc,*site] for pc,site in sites.items()]
+    observation["external"] = sorted(external.items())
+    wrapper,report = json.loads(run_checker("release/literal_loans",[],
+        [encoded(observation),prefix_code,public_code,helper_code],
+        trailing=[HERE/"literal_loans/Wrappers.lean.inc"]))
+    lean(out/"wrappers","LiteralWrappers",wrapper)
+    for key,claim in claims.items():
+        audit_module(out/key,"SliceDistance")
+        lean(out/key,"LiteralLoans",claim,sat=True,previous=previous/key if previous else None)
+    report["image_sha256"] = sha(image.data)
+    write_json(out/"domains.json",report)
+    return report
+
+
 if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
-    for key in ('image','core','out','utf8','crc16','control'):cli.add_argument(key,type=Path)
+    for key in ('image','core','out'):
+        cli.add_argument(key,type=Path)
+    for key in ('utf8','crc16','control'):
+        cli.add_argument(key,type=Path,nargs='?')
+    modes=cli.add_mutually_exclusive_group()
+    modes.add_argument('--parse',action='store_true',help='check the literal parser with UTF8 CRC16 CONTROL')
+    modes.add_argument('--domains',action='store_true',help='verify literal call domains using IMAGE CORE OUT')
+    cli.add_argument('--replay',type=Path,help='replay the parser or domain refutations')
+    modes.add_argument('--slots',action='store_true',help='check saved bytes for the formatter using IMAGE CORE OUT')
     for option in ('vector','scalar'):
         cli.add_argument('--'+option,type=lambda p:Path(p).resolve())
     a=cli.parse_args()
-    print(generate(Image(a.image),json.loads(a.core.read_bytes()),a.out.resolve(),a.utf8.resolve(),a.crc16.resolve(),a.control.resolve(),
-                   vector=a.vector,scalar=a.scalar)['entries'])
+    if a.replay and not (a.parse or a.domains):
+        cli.error('--replay requires --parse or --domains')
+    if a.domains:
+        if any([a.utf8, a.crc16, a.control, a.vector, a.scalar]):
+            cli.error('--domains accepts only IMAGE CORE OUT and optionally --replay')
+        domains(Image(a.image),json.loads(a.core.read_bytes()),a.out,a.replay)
+    elif a.slots:
+        if any([a.utf8, a.crc16, a.control, a.vector, a.scalar]):
+            cli.error('--slots accepts only IMAGE CORE OUT')
+        print(slots(Image(a.image), a.core, a.out))
+    elif a.parse:
+        if not all([a.utf8, a.crc16, a.control]):
+            cli.error('--parse requires UTF8 CRC16 CONTROL')
+        print(parse(Image(a.image),json.loads(a.core.read_bytes()),a.out,a.utf8,a.crc16,a.control,
+                    vector=a.vector,scalar=a.scalar,replay=a.replay)['entry'])
+    else:
+        if not all([a.utf8, a.crc16, a.control]):
+            cli.error('the formatter progress check requires UTF8 CRC16 CONTROL')
+        print(generate(Image(a.image),json.loads(a.core.read_bytes()),a.out.resolve(),a.utf8.resolve(),
+                       a.crc16.resolve(),a.control.resolve(),vector=a.vector,scalar=a.scalar)['entries'])

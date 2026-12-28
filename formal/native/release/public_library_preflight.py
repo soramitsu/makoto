@@ -8,7 +8,7 @@ import subprocess
 
 from core_expr import Terms, boolean, num
 from core_source import Core
-from core_lrat import replay
+from core_binding import replay
 from flow import signed, words
 from macho import Image, require
 
@@ -196,7 +196,7 @@ def run(imagefile, corefile, out, symbol):
             "lake",
             "env",
             "lean",
-            f"-Dsat.solver={HERE / 'core_lrat.py'}",
+            f"-Dsat.solver={HERE / 'core_lrat.sh'}",
             "-DwarningAsError=true",
             "-R",
             str(out),

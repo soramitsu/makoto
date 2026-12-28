@@ -10,12 +10,11 @@ import re
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_run, count_tests, count_trace_tests, count_verify
+    from . import count_run, count_tests, count_verify
     from . import grouped_archive as prior, room_archive as room
 else:
     import count_run
     import count_tests
-    import count_trace_tests
     import count_verify
     import grouped_archive as prior
     import room_archive as room
@@ -213,8 +212,7 @@ def check(root):
     expect("independent sums report", load(root / "checks/independent-check.json"),
            {**held, "independent": True})
     expect("trace rejections", (root / "checks/trace-tests.log").read_text().splitlines(),
-           [f"Rejected {label} in {target}Projection"
-            for label, _, _, target in count_trace_tests.CONTROLS])
+           verify.run_checker("reconciliation/count_projection", ["transcript"], []).decode().splitlines())
     expect("validation decisions log", digest(root / "checks/references.log"),
            "c644806b43bf4ee4394b63fc7733534995bd6518381e9630753fde67042743df")
     print(held["rows"], "additional rows and", held["snapshots"], "record snapshots")

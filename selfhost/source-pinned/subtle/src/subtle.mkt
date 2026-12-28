@@ -1,0 +1,67 @@
+pub fn reveal(c: Choice) -> bool {
+    c.value == 1
+}
+
+pub fn from_byte(v: u8) -> Option<Choice> {
+    if v > 1 { return None; }
+    Some(Choice { value: v })
+}
+
+pub fn byte_equal(a: u8, b: u8) -> Choice {
+    let difference = a ^ b;
+    let nonzero = (difference | (0u8 -% difference)) >> 7;
+    Choice { value: nonzero ^ 1 }
+}
+
+pub fn equal_range(a: &[u8], a_start: usize, b: &[u8], b_start: usize, count: usize) -> Choice {
+    if a_start > a.len() || b_start > b.len() { return Choice { value: 0 }; }
+    if count > a.len() - a_start || count > b.len() - b_start { return Choice { value: 0 }; }
+    let mut difference: u8 = 0;
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        invariant difference == differences(a, a_start as int, b, b_start as int, i as int)
+        decreases count - i
+    {
+        difference |= a[a_start + i] ^ b[b_start + i];
+        i += 1;
+    }
+    byte_equal(difference, 0)
+}
+
+pub fn equal(a: &[u8], b: &[u8]) -> Choice {
+    if a.len() != b.len() { return Choice { value: 0 }; }
+    equal_range(&a, 0, &b, 0, a.len())
+}
+
+pub fn select_byte(a: u8, b: u8, c: Choice) -> u8 {
+    let mask = 0u8 -% c.value;
+    a ^ (mask & (a ^ b))
+}
+
+#[test]
+fn equality_visits_whole_ranges_and_checks_public_extents() {
+    let tag = [0u8, 2, 4, 0, 8];
+    let other = [2u8, 4, 0, 8, 2];
+    let sub = reveal(equal_range(&tag, 1, &other, 0, 4));
+    let short = reveal(equal_range(&tag, 1, &other, 0, 5));
+    let same = reveal(equal(&tag, &tag));
+    let unequal = reveal(equal(&tag, &other));
+    let overlap = reveal(equal_range(&tag, 0, &tag, 3, 1));
+    let empty = reveal(equal_range(&tag, 5, &other, 5, 0));
+    let beyond = reveal(equal_range(&tag, 6, &other, 5, 0));
+    let huge = reveal(equal_range(&tag, 0, &other, 1, usize::MAX));
+    assert sub && !short && same && !unequal && overlap && empty && !beyond && !huge;
+}
+
+#[test]
+fn byte_choices_select_exactly_one_operand() {
+    let yes = byte_equal(0x9e, 0x9e);
+    let no = byte_equal(0xaa, 0x2a);
+    let a = select_byte(0x55, 0xaa, no);
+    let b = select_byte(0x55, 0xaa, yes);
+    assert a == 0x55 && b == 0xaa;
+    match from_byte(255) { Some(v) => { assert false; }, None => {} }
+    match from_byte(1) { Some(v) => { let ok = reveal(v); assert ok; }, None => { assert false; } }
+    match from_byte(0) { Some(v) => { let ok = reveal(v); assert !ok; }, None => { assert false; } }
+}

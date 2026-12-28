@@ -1,0 +1,229 @@
+use std::bit_fields::insert;
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+
+fn pack(pc: usize, n: usize, want: usize, left: usize) -> Option<usize> {
+    if pc >= 512 || n >= 16 || want >= 4 || left >= 4 {
+        return None;
+    }
+    Some(((pc * 16 + n) * 4 + want) * 4 + left)
+}
+
+fn branch(pc: usize, w: u64, shift: u32, width: u32) -> Option<usize> {
+    if width > 26 || shift > 5 {
+        return None;
+    }
+    let modulus = 1u64 <<% width;
+    if modulus == 0 {
+        return None;
+    }
+    let target = relative(pc as u64, (w >> shift) % modulus, width, 0)?;
+    if target >= 512 {
+        return None;
+    }
+    Some(target as usize)
+}
+
+fn one(cost: usize, child: usize) -> [usize; 3] {
+    [cost, child, usize::MAX]
+}
+
+// The omitted register and byte tests allow either outcome. Compound
+// transitions count both the arithmetic instruction and its branch.
+fn step(ws: &[u64], state: usize, private: bool) -> Option<[usize; 3]> {
+    let pc = state / 256;
+    let n = state / 16 % 16;
+    let want = state / 4 % 4;
+    let left = state % 4;
+    if pc >= ws.len() || pc >= 512 {
+        return None;
+    }
+    let w = ws[pc];
+    if w == 0xd65f03c0 {
+        let ok = if private { pc == 20 || pc == 333 } else { pc == 7 || pc == 127 || pc == 131 };
+        if !ok {
+            return None;
+        }
+        return Some(one(1, usize::MAX));
+    }
+    if w == 0xeb090042 || w == 0xf100058c {
+        if pc + 1 >= ws.len() {
+            return None;
+        }
+        if w == 0xeb090042 {
+            if want <= n {
+                return Some(one(2, pack(pc + 2, n - want, want, left)?));
+            }
+            return Some(one(2, pack(branch(pc + 1, ws[pc + 1], 5, 19)?, 0, want, left)?));
+        }
+        if left == 0 {
+            return None;
+        }
+        let q = if left == 1 { pc + 2 } else { branch(pc + 1, ws[pc + 1], 5, 19)? };
+        return Some(one(2, pack(q, n, want, left - 1)?));
+    }
+    if w == 0xd1000442 {
+        if n == 0 {
+            return None;
+        }
+        return Some(one(1, pack(pc + 1, n - 1, want, left)?));
+    }
+    if w == 0x9a889509 || w == 0x9a899529 {
+        let k = if w == 0x9a889509 { 1usize } else { want };
+        if k >= 3 {
+            return None;
+        }
+        return Some([1, pack(pc + 1, n, k, left)?, pack(pc + 1, n, k + 1, left)?]);
+    }
+    if w == 0xaa0903ec {
+        return Some(one(1, pack(pc + 1, n, want, want)?));
+    }
+    if w & 0xff00001f == 0xb4000002 && n == 0 {
+        return Some(one(1, pack(branch(pc, w, 5, 19)?, n, want, left)?));
+    }
+    if w >> 26 == 5 {
+        return Some(one(1, pack(branch(pc, w, 0, 26)?, n, want, left)?));
+    }
+    let next = pack(pc + 1, n, want, left)?;
+    let test = w & 0xfff8001f == 0x36f80009;
+    if w & 0xff000010 == 0x54000000 || test {
+        let width = if test { 14u32 } else { 19u32 };
+        return Some([1, next, pack(branch(pc, w, 5, width)?, n, want, left)?]);
+    }
+    Some(one(1, next))
+}
+
+// A row cell is unseen (zero), on the current path (1024), or complete
+// (1..1023). Every edge costs at least one, so an accepted path fits
+// the stack. Each state can push two unseen children and finish once.
+fn height(ws: &[u64], private: bool, root: usize, ranks: &mut [u16]) -> Option<usize> {
+    if root >= ranks.len() || ranks.len() > 131072 {
+        return None;
+    }
+    if ranks[root] > 0 {
+        return Some(ranks[root] as usize);
+    }
+    let mut stack = [0usize; 1024];
+    stack[0] = root;
+    let mut depth = 1usize;
+    for i in 0usize..3 * ranks.len() {
+        if depth == 0 || depth > 1024 {
+            return None;
+        }
+        let state = stack[depth - 1];
+        if state >= ranks.len() {
+            return None;
+        }
+        ranks[state] = 1024;
+        let edge = step(&ws, state, private)?;
+        let mut best = 0usize;
+        let mut child = usize::MAX;
+        for j in 1usize..3 {
+            let s = edge[j];
+            if s != usize::MAX {
+                if s >= ranks.len() || ranks[s] >= 1024 {
+                    return None;
+                }
+                let v = ranks[s] as usize;
+                if v == 0 {
+                    child = s;
+                }
+                if v > best {
+                    best = v;
+                }
+            }
+        }
+        if child != usize::MAX {
+            if depth >= 1024 {
+                return None;
+            }
+            stack[depth] = child;
+            depth += 1;
+        } else {
+            if edge[0] > 2 || best >= 1024 || best + edge[0] >= 1024 {
+                return None;
+            }
+            let score = best + edge[0];
+            ranks[state] = score as u16;
+            if depth == 1 {
+                return Some(score);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+pub fn proposals(words: &[u64], private: bool) -> Option<Ranks> {
+    if words.len() == 0 || words.len() > 512 {
+        return None;
+    }
+    let mut cells: Vec<u16> = vec_new();
+    for i in 0usize..words.len() * 256 {
+        let ok = vec_try_reserve(&mut cells, 1);
+        if !ok {
+            return None;
+        }
+        vec_push(&mut cells, 0);
+    }
+    let mut dispatch = [0usize; 16];
+    let mut leads = [0usize; 16];
+    if !private {
+        for n in 0usize..16 {
+            let h = height(&words, false, pack(0, n, 0, 0)?, &mut cells);
+            dispatch[n] = h?;
+        }
+    }
+    let head = if private { 286usize } else { 84usize };
+    for n in 1usize..16 {
+        let h = height(&words, private, pack(head, n, 0, 0)?, &mut cells);
+        leads[n] = h?;
+    }
+    let mut out = writer();
+    let mut reached = 0usize;
+    let mut live: Vec<usize> = vec_new();
+    put(&mut out, b"#[");
+    for i in 0usize..words.len() {
+        if i >= 512 {
+            return None;
+        }
+        let mut bytes = [0u8; 320];
+        let mut nonempty = false;
+        for j in 0usize..256 {
+            let s = i * 256 + j;
+            if s >= cells.len() {
+                return None;
+            }
+            let score = cells[s];
+            if score > 0 {
+                let ok = insert(&mut bytes, j * 10, 10, score as u64);
+                if score >= 1024 || reached >= 131072 || !ok {
+                    return None;
+                }
+                reached += 1;
+                nonempty = true;
+            }
+        }
+        if nonempty {
+            let ok = vec_try_reserve(&mut live, 1);
+            if !ok {
+                return None;
+            }
+            vec_push(&mut live, i);
+        }
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, b"0x");
+        hex_integer(&mut out, &bytes, true);
+    }
+    put(&mut out, b"]");
+    let rows = finish(out)?;
+    if rows.len() == 0 || reached == 0 {
+        return None;
+    }
+    Some(Ranks { rows: rows, live: live, dispatch: dispatch, leads: leads, reached: reached })
+}

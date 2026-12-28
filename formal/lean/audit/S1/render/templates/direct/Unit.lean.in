@@ -1,0 +1,55 @@
+import CoreVCNativeKernel
+namespace Makoto.S1.CoreVC.Native.Example.Goal@0@
+open Bridge NativeProof EvidenceReplay
+set_option maxRecDepth 131072
+set_option maxHeartbeats 60000000
+def goal : Goal := @1@
+def ds : List MixedDeclarations.Decl := @2@
+def ctx : Context := ⟨goal.binders,ds,rfl,rfl⟩
+def ps : List RawGround.Raw := @3@
+def claim : RawGround.Raw := @4@
+def rows : Branches := @5@
+def hints : Scheduler.Hints := ⟨@6@,fun _ _ => false,fun _ => false⟩
+def input : Input := ⟨ctx,ps,claim,32,hints,@7@,@8@⟩
+def receipt : Receipt := ⟨@9@,@10@⟩
+def e := receipt.expected base goal
+def ws : List Weights := @11@
+
+theorem linked : Link ctx 32 .formula goal.claim claim := @12@
+theorem ordered : Each (Link ctx 32 .formula) goal.hyps ps := @13@
+theorem visits : MixedVisitLimits.eligible claim ps = true := by
+  simp only [MixedVisitLimits.eligible,MixedVisitLimits.trace,claim,ps,List.flatMap_cons,List.flatMap_nil,
+    MixedVisitLimits.hypothesis_root,MixedVisitLimits.term]
+  decide +kernel
+
+theorem regenerated : pack (MixedGoal.prepareSource ds claim ps 32 .disabled hints @7@) =
+    pack (some (@14@,rows)) := by
+  rw [prepared _ _ _ _ _ _ visits]
+  decide +kernel
+
+theorem decoded : EvidenceRead.read receipt.bytes = some (direct e ws) :=
+  EvidenceRoundtrip.read_canonical _ _ rfl rfl (by decide +kernel)
+theorem routed : original receipt.bytes = some (direct e ws) := by
+  unfold original
+  rw [decoded]
+  rfl
+
+theorem accepted : replay kernel base goal receipt input = some () := by
+  change MixedReceipt.replayPrepared (MixedGoal.prepareSource ds claim ps 32 .disabled hints @7@)
+    kernel @8@ original e receipt.bytes = some ()
+  rw [replay_rows routed regenerated]
+  unfold MixedReceipt.replayPrepared accept
+  rw [routed]
+  decide +kernel
+
+theorem certified : Certified kernel base goal receipt :=
+  ⟨input,rfl,linked,ordered,accepted⟩
+theorem wrongId : MixedReceipt.replayPrepared (some (@14@,rows)) kernel @8@ original
+    {e with id := e.id ++ ".changed"} receipt.bytes = none := by
+  unfold MixedReceipt.replayPrepared accept
+  rw [routed]
+  decide +kernel
+
+run_cmd checkNativeProofAxioms `Makoto.S1.CoreVC.Native.Example.Goal@0@.certified
+run_cmd checkNativeProofAxioms `Makoto.S1.CoreVC.Native.Example.Goal@0@.wrongId
+end Makoto.S1.CoreVC.Native.Example.Goal@0@

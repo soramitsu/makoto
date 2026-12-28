@@ -86,6 +86,7 @@ Use the [recording guide](regenerated-run.md) for the raw native runs.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
 python3.12 -OBS "$d/regenerated_archive.py" --packet "$packet"
 "$py" -OB "$d/regenerated_archive.py" --packet "$packet" \
   --reextract --recordings "$recordings"
@@ -153,6 +154,12 @@ different executable bytes.
 
 ## Replay the projections
 
+Use Kamotsu built from this checkout. The [Makoto reader](recorder_checks/src/main.mkt)
+checks the boot and dispatch imports, tokenizes each branch enumeration
+and the recorder, and regenerates the Lean witness from the saved tokens.
+The [proof inventory](recorder_checks/proofs.json) lists the declarations
+and expected axiom groups for the callback modules.
+
 Set `bundle` to the `qualification-field-20261220` directory inside
 `base.zip`. The following commands read the complete generated C and
 write fresh files. Use absolute paths for local inputs and outputs.
@@ -163,6 +170,7 @@ gzip -dc "$snapshot" > "$work/archived.c"
   --old --model "$work/archived.c" --out "$work/handler-old.json"
 "$py" -OB "$d/regenerated_handlers.py" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
+export KAMOTSU="$PWD/target/release/kamotsu"
 "$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" --complete \
   --step-inputs "$packet/arm64/replay" \

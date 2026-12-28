@@ -813,36 +813,87 @@ inside the teacher callback. The learner receives no operands, comparison
 positions or trace length. It rejects `--probe-values`. Repeated queries
 can still reveal hidden constants.
 
+For two to six fields, all at least 16 bits wide, bit mode starts
+with the first training row for both boundary and relationship
+probes. With more than one training row, the first boundary pass
+tries up to 24 times the square of the field count in proposals.
+This covers word edges, shift counts and pairs of edges. It defers
+some powers of two and later training contexts. If an ordinary check
+finds a disagreement, the learner completes these checks before
+asking for bits. Otherwise it finishes after the parity sweep. It
+skips them only when parity alone fills all four repair slots
+and there are no other known misses. If a deferred check reveals a
+disagreement and no earlier ordinary probe found one, the learner
+can revisit a lone parity change once. This requires room for two
+more points and enough ordinary attempts left. Skipping later checks
+once all four slots are full can miss a fifth defect.
+
 The learner varies one field at a time and bisects intervals where the bit
 changes. It tries both sides of a transition when probing the next field
-so it can reach a second test behind a short-circuit guard. Two changes
-can cancel between samples. If the initial 128-way sweeps show no
-changes, the learner adds midpoints on each word of at least 16 bits.
-It reuses earlier answers and doubles the resolution up to 2,048 ways
-while all fields look flat and the budget permits.
+so it can reach a second test behind a short-circuit guard. On words
+of at least 16 bits it starts with eight intervals and samples the first
+and last 64 values sparsely. With one or two changes, it refines to
+16, 32, 64 and then 128 intervals. If a change lies entirely within one
+end, it fills both ends after the 32-way check. If a change only
+touches an edge, it fills both ends after the 128-way check. Once
+three changes are visible it skips further filling and bisects.
+If every field looks flat and the sweep finds no new label
+disagreement, it tries the 16-way check on all wide fields. If they
+remain flat, it repeats at 32 intervals before filling the edges.
+A pair can cancel between samples on a field
+that stays coarse because a different field showed a change.
 
-If that field still shows exactly two changes at 2,048 ways on the
-initial record, the learner looks for another pair. It samples between
-matching bits. One opposite bit is enough to start two more bisections.
-When the first sweep showed changes, the learner tries one point in
-each such interval, alternating between three quarters and one quarter
-of the way across. This keeps the search short when the teacher has
-only two exceptions.
+If the initial 128-way sweeps show no changes, the learner adds
+midpoints on each word of at least 16 bits.
+It reuses earlier answers through a 2,048-way grid. If all fields still
+look flat, it probes 5/16 and 11/16 of the way across each interval.
+Within each block of eight intervals, the higher cut moves to 15/16
+in the first interval and the lower cut to 1/16 in the last. In each
+group of four blocks, the first block uses 3/32 for its lower edge
+cut and the last block uses 29/32 for its higher edge cut.
+These cuts can separate pairs that agree at every midpoint.
+If a flat sweep finds a new label disagreement, the learner
+stops retrying and checks for a range or isolated point. A disagreement
+found before the sweep does not suppress the retries. If that earlier
+hit leaves one visible change through all 2,048 intervals, the learner
+tries one more midpoint in each interval whose endpoint bits agree.
 
-When the first sweep looked flat, a pair has already cancelled between
-samples. The learner tries up to 15 points per interval on one active
-field. It subdivides into eighths, bisects the two outer eighths and
-also probes at sevenths. The latter can expose changes missed by
-repeated halving.
+When a field shows exactly two changes, the learner looks for another
+pair between matching bits. One opposite bit starts two more bisections.
+If both changes were visible from the start, the learner splits each
+of the 128 intervals into eighths. It splits each eighth once and
+shares eight additional cuts across each block of eight intervals.
+These cuts cluster near the ends or near two fifths and three fifths.
+Each interval has eight to ten planned cuts, averaging nine. The
+positions repeat every eight intervals with mirrored spacing. If the first
+pair appeared only after a retry, it can spend up to 15 more probes
+per 2,048-way interval on that field. The first retry that exposes
+a pair determines where those probes go. Once another pair appears,
+the learner can stop subdividing and bisect the changes it found.
+
+One outer equality can hide several inner comparisons. The learner
+starts with eight intervals on each side of a lone outer change, or
+four when there are several outer changes to follow. If a single
+inner change persists behind a lone outer guard, the learner refines
+to 128 intervals. It probes 15% of the way across even intervals
+and 85% across odd ones, counting from zero. It then tries fifths,
+moving the 80% cut to 25/32 in even intervals and the 20% cut to
+7/32 in odd ones. In intervals numbered 2 and 5 in each block of
+eight, it moves the first and third fifths to 1/4 and 29/48 before
+mirroring the odd interval. In the first interval of each block,
+23/32 and 25/32 bracket three quarters. In the last, 7/32 and
+9/32 bracket one quarter. If a single change remains, it checks 1/128 in
+even intervals and 127/128 in odd ones. Finally it tries tenths,
+staggering the central cut in alternating intervals. An opposite bit
+between matching endpoints lets the learner stop the pass and bisect.
 
 The search reserves up to 4,096 attempts for ordinary sweeps, bisection
-and follow-up. It allows up to 2,048 extra attempts on the short path.
+and follow-up. It allows up to 512 extra attempts on the short path.
 After cancellation the last flat retries and the finer search share
 up to 30,720 extra attempts. All draw from the same teacher call limit.
 The search supports up to six non-boolean fields and can still miss
-closely spaced changes. Only
-disagreements in the ordinary labels can trigger corrections.
-See the [query cost and cancellation results](learn-adaptive.md#staggered-probes-for-hidden-pairs).
+closely spaced changes. Only disagreements in the ordinary labels can
+trigger corrections. See the [parity benchmarks](learn-adaptive.md#shared-guard-at-seed-65042).
 
 In Rust, `induction::learn_with_bit` calls the teacher with the input row
 and a boolean request flag. Return `Ok((label, Some(bit)))` when asked

@@ -1,6 +1,5 @@
 """Recognize source slices represented by GroundValues and GroundTerms."""
-from evidence_decoder import item, require
-from runtime_arithmetic import block
+from runtime_arithmetic import block, item, require
 
 
 def sequences(source):

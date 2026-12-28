@@ -1,0 +1,526 @@
+// Compare the normalized Sail and C computations, including every use of
+// a value under the branch and loop conditions of its producer.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json::item;
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::length;
+use std::json_pool::load;
+use std::json_pool::encoded;
+use std::json_string::decode;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_first;
+
+fn push(xs: &mut Vec<usize>, x: usize) -> Option<()> uses alloc {
+    let space = vec_try_reserve(&mut xs,1);
+    if !space { return None; }
+    vec_push(&mut xs,x);
+    Some(())
+}
+
+fn name(t: &Table, id: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let key = encoded(&t,get(&t,id,j)?)?;
+    decode(&key)
+}
+
+fn index_at(t: &Table, id: usize, j: usize) -> Option<usize> uses alloc {
+    let bytes = encoded(&t,get(&t,id,j)?)?;
+    let n = canonical_u64(&bytes)?;
+    if n > usize::MAX as u64 { return None; }
+    Some(n as usize)
+}
+
+struct Counts {
+    keys: Pool,
+    values: Vec<usize>,
+}
+
+fn counts() -> Counts uses alloc {
+    Counts { keys: pool(), values: vec_new() }
+}
+
+fn bump(records: &mut Counts, key: &[u8]) -> Option<()> uses alloc {
+    let i = intern(&mut records.keys,&key)?;
+    if i == records.values.len() { return push(&mut records.values,1); }
+    if i >= records.values.len() || records.values[i] == usize::MAX { return None; }
+    records.values[i] += 1;
+    Some(())
+}
+
+fn emit_counts(out: &mut Writer, records: &Counts) -> Option<()> uses alloc {
+    let ids = ordered(&records.keys)?;
+    put(&mut out,b"{");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let k = ids[i];
+        if k >= records.values.len() { return None; }
+        let key = entry(&records.keys,k)?;
+        let label = encode_ascii(&key)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&label);
+        put(&mut out,b":");
+        number(&mut out,records.values[k] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// Guards refer to interned terms. Identical terms in disjoint branches
+// must therefore share an id. Each path records a conjunction of literals.
+struct Site {
+    guards: Vec<[usize;2]>,
+    frames: Vec<usize>,
+    dead: bool,
+}
+
+fn site() -> Site uses alloc {
+    Site { guards: vec_new(), frames: vec_new(), dead: false }
+}
+
+fn add_guard(s: &mut Site, pair: [usize;2]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut s.guards,1);
+    if !room { return None; }
+    vec_push(&mut s.guards,pair);
+    Some(())
+}
+
+fn fork(s: &Site) -> Option<Site> uses alloc {
+    let mut child = site();
+    child.dead = s.dead;
+    for i in 0usize..s.guards.len() { add_guard(&mut child,s.guards[i])?; }
+    for i in 0usize..s.frames.len() { push(&mut child.frames,s.frames[i])?; }
+    Some(child)
+}
+
+fn guarded(s: &Site, id: usize, bit: usize) -> bool {
+    for i in 0usize..s.guards.len() {
+        if s.guards[i][0] == id && s.guards[i][1] == bit { return true; }
+    }
+    false
+}
+
+fn active(s: &Site, id: usize) -> bool {
+    for i in 0usize..s.frames.len() {
+        if s.frames[i] == id { return true; }
+    }
+    false
+}
+
+fn require(t: &Table, s: &mut Site, test: usize, yes: bool, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let bit = if yes { 1usize } else { 0usize };
+    if s.dead || guarded(&s,test,bit) { return Some(()); }
+    let raw = encoded(&t,test)?;
+    if guarded(&s,test,if yes { 0usize } else { 1usize }) ||
+        (yes && equal(&raw,b"\"false\"")) || (!yes && equal(&raw,b"\"true\"")) {
+        s.dead = true;
+        return Some(());
+    }
+    if has_tag(&t,test,b"not") {
+        return require(&t,&mut s,get(&t,test,1)?,!yes,fuel-1);
+    }
+    if (yes && has_tag(&t,test,b"andThen")) || (!yes && has_tag(&t,test,b"orElse")) {
+        require(&t,&mut s,get(&t,test,1)?,yes,fuel-1)?;
+        return require(&t,&mut s,get(&t,test,2)?,yes,fuel-1);
+    }
+    add_guard(&mut s,[test,bit])
+}
+
+struct Producer {
+    id: usize,
+    cells: usize,
+    scope: Site,
+}
+
+fn position(rows: &[Producer], id: usize) -> usize {
+    for i in 0usize..rows.len() {
+        if rows[i].id == id { return i; }
+    }
+    rows.len()
+}
+
+fn declare(rows: &mut Vec<Producer>, id: usize, cells: usize, s: &Site) -> Option<()> uses alloc {
+    if position(&rows,id) < rows.len() { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    let p = Producer { id: id, cells: cells, scope: fork(&s)? };
+    vec_push(&mut rows,p);
+    Some(())
+}
+
+fn ready(producer: &Site, s: &Site) -> bool {
+    if s.dead { return true; }
+    if producer.dead { return false; }
+    for i in 0usize..producer.guards.len() {
+        let pair = producer.guards[i];
+        if !guarded(&s,pair[0],pair[1]) { return false; }
+    }
+    for i in 0usize..producer.frames.len() {
+        if !active(&s,producer.frames[i]) { return false; }
+    }
+    true
+}
+
+struct Scope {
+    arity: usize,
+    frames: Vec<Producer>,
+    replies: Vec<Producer>,
+    names: Pool,
+}
+
+// Short-circuit expressions and both branch arms refine the available
+// replies. Values defined in a loop body do not escape its frame.
+fn read(t: &Table, m: &Scope, s: &Site, id: usize, stats: &mut Counts, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(v) => v, None => { return Some(()); }, };
+    if n == 0 { return None; }
+    let op = name(&t,id,0)?;
+    let ite = equal(&op,b"ite");
+    let either = equal(&op,b"orElse");
+    if ite || either || equal(&op,b"andThen") {
+        if (ite && n != 4) || (!ite && n != 3) { return None; }
+        let test = get(&t,id,1)?;
+        read(&t,&m,&s,test,&mut stats,fuel-1)?;
+        let mut left = fork(&s)?;
+        require(&t,&mut left,test,!either,fuel-1)?;
+        read(&t,&m,&left,get(&t,id,2)?,&mut stats,fuel-1)?;
+        if ite {
+            let mut right = fork(&s)?;
+            require(&t,&mut right,test,false,fuel-1)?;
+            read(&t,&m,&right,get(&t,id,3)?,&mut stats,fuel-1)?;
+        }
+    } else if equal(&op,b"arg") {
+        if n != 2 || index_at(&t,id,1)? >= m.arity { return None; }
+    } else if equal(&op,b"reply") {
+        if n != 2 { return None; }
+        let i = position(&m.replies,index_at(&t,id,1)?);
+        if i >= m.replies.len() || !ready(&m.replies[i].scope,&s) { return None; }
+        bump(&mut stats,b"uses")?;
+    } else if equal(&op,b"index") || equal(&op,b"carry") || equal(&op,b"exit") {
+        let frame = index_at(&t,id,1)?;
+        let i = position(&m.frames,frame);
+        if i >= m.frames.len() || active(&s,frame) == equal(&op,b"exit") { return None; }
+        if equal(&op,b"index") {
+            if n != 2 { return None; }
+        } else if n != 3 || index_at(&t,id,2)? >= m.frames[i].cells { return None; }
+        if !ready(&m.frames[i].scope,&s) { return None; }
+    } else {
+        for j in 1usize..n { read(&t,&m,&s,get(&t,id,j)?,&mut stats,fuel-1)?; }
+    }
+    Some(())
+}
+
+fn operands(t: &Table, m: &Scope, s: &Site, id: usize, stats: &mut Counts, fuel: usize)
+    -> Option<()> uses alloc
+{
+    let n = length(&t,id)?;
+    for j in 0usize..n {
+        read(&t,&m,&s,get(&t,id,j)?,&mut stats,fuel)?;
+    }
+    Some(())
+}
+
+fn block(t: &Table, m: &mut Scope, s: &Site, commands: usize, stats: &mut Counts, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = length(&t,commands)?;
+    for i in 0usize..n {
+        let e = get(&t,commands,i)?;
+        let fields = length(&t,e)?;
+        let op = name(&t,e,0)?;
+        bump(&mut stats,&op)?;
+        if equal(&op,b"read") || equal(&op,b"call") {
+            if equal(&op,b"call") {
+                if fields != 4 { return None; }
+                let k = name(&t,e,2)?;
+                let added = intern(&mut m.names,&k)?;
+                operands(&t,&m,&s,get(&t,e,3)?,&mut stats,fuel-1)?;
+            } else if fields != 3 { return None; }
+            declare(&mut m.replies,index_at(&t,e,1)?,0,&s)?;
+        } else if equal(&op,b"loop") {
+            if fields != 8 { return None; }
+            let frame = index_at(&t,e,1)?;
+            let step = encoded(&t,get(&t,e,4)?)?;
+            let before = get(&t,e,5)?;
+            let after = get(&t,e,7)?;
+            let cells = length(&t,before)?;
+            if (!equal(&step,b"1") && !equal(&step,b"-1")) || cells != length(&t,after)? {
+                return None;
+            }
+            read(&t,&m,&s,get(&t,e,2)?,&mut stats,fuel-1)?;
+            read(&t,&m,&s,get(&t,e,3)?,&mut stats,fuel-1)?;
+            operands(&t,&m,&s,before,&mut stats,fuel-1)?;
+            declare(&mut m.frames,frame,cells,&s)?;
+            let mut body = fork(&s)?;
+            push(&mut body.frames,frame)?;
+            block(&t,&mut m,&body,get(&t,e,6)?,&mut stats,fuel-1)?;
+            operands(&t,&m,&body,after,&mut stats,fuel-1)?;
+        } else if equal(&op,b"branch") {
+            if fields != 4 { return None; }
+            let test = get(&t,e,1)?;
+            read(&t,&m,&s,test,&mut stats,fuel-1)?;
+            let mut left = fork(&s)?;
+            let mut right = fork(&s)?;
+            require(&t,&mut left,test,true,fuel-1)?;
+            require(&t,&mut right,test,false,fuel-1)?;
+            block(&t,&mut m,&left,get(&t,e,2)?,&mut stats,fuel-1)?;
+            block(&t,&mut m,&right,get(&t,e,3)?,&mut stats,fuel-1)?;
+        } else if equal(&op,b"write") {
+            if fields != 3 { return None; }
+            let dst = name(&t,e,1)?;
+            let key = concat(b"store ",&dst)?;
+            let added = intern(&mut m.names,&key)?;
+            read(&t,&m,&s,get(&t,e,2)?,&mut stats,fuel-1)?;
+        } else if equal(&op,b"throw") {
+            if fields != 2 { return None; }
+            let added = intern(&mut m.names,b"fault")?;
+            read(&t,&m,&s,get(&t,e,1)?,&mut stats,fuel-1)?;
+        } else if fields != 1 || !equal(&op,b"cutoff") { return None; }
+    }
+    Some(())
+}
+
+fn load_at(t: &mut Table, doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let limit = end(&doc,pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    load(&mut t,&doc[pos..limit])
+}
+
+fn check(doc: &[u8], arity: usize, trace: usize, stats: &mut Counts) -> Option<Scope> uses alloc {
+    let mut t = table();
+    let commands = load_at(&mut t,&doc,trace)?;
+    let top = site();
+    let mut m = Scope { arity: unsigned(&doc,arity)? as usize, frames: vec_new(),
+                        replies: vec_new(), names: pool() };
+    block(&t,&mut m,&top,commands,&mut stats,512)?;
+    Some(m)
+}
+
+fn probe(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let mut stats = counts();
+        let m = check(&doc,row[0],row[1],&mut stats)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        emit_counts(&mut out,&stats)?;
+        put(&mut out,b",[");
+        let ids = ordered(&m.names)?;
+        for j in 0usize..ids.len() {
+            if j >= ids.len() { return None; }
+            if j != 0 { put(&mut out,b","); }
+            let k = entry(&m.names,ids[j])?;
+            let name_bytes = encode_ascii(&k)?;
+            put(&mut out,&name_bytes);
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The cast inventory uses the original tuple spelling as a key. Its
+// vocabulary consists of integral widths and unescaped identifiers.
+fn spelling(t: &Table, id: usize, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    match length(&t,id) {
+        Some(n) => {
+            put(&mut out,b"(");
+            for j in 0usize..n {
+                if j != 0 { put(&mut out,b", "); }
+                spelling(&t,get(&t,id,j)?,&mut out,fuel-1)?;
+            }
+            if n == 1 { put(&mut out,b","); }
+            put(&mut out,b")");
+        },
+        None => {
+            let bytes = encoded(&t,id)?;
+            if bytes.len() == 0 { return None; }
+            if bytes[0] == 34 {
+                if bytes.len() < 2 || find(&bytes,b"'",0) < bytes.len() || find(&bytes,b"\\",0) < bytes.len() { return None; }
+                put(&mut out,b"'");
+                put(&mut out,&bytes[1..bytes.len()-1]);
+                put(&mut out,b"'");
+            } else { put(&mut out,&bytes); }
+        },
+    }
+    Some(())
+}
+
+fn casts(doc: &[u8], pos: usize, histogram: &mut Counts) -> Option<()> uses alloc {
+    let mut t = table();
+    let ids = load_at(&mut t,&doc,pos)?;
+    let n = length(&t,ids)?;
+    for i in 0usize..n {
+        let id = get(&t,ids,i)?;
+        let mut key = writer();
+        spelling(&t,id,&mut key,512)?;
+        let rendered = finish(key)?;
+        bump(&mut histogram,&rendered)?;
+    }
+    Some(())
+}
+
+fn actions(doc: &[u8], pos: usize, observed: &Pool) -> Option<()> uses alloc {
+    let mut projected = pool();
+    let rows = array_offsets(&doc,pos)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = string(&doc,item(&doc,rows[i],0))?;
+        if !equal(&k,b"?") && !equal(&k,b"return") {
+            let present = locate(&observed,&k)?;
+            let added = intern(&mut projected,&k)?;
+        }
+    }
+    if size(&projected) != size(&observed) { return None; }
+    Some(())
+}
+
+fn emit_sites(out: &mut Writer, doc: &[u8], pos: usize, targets: &Pool) -> Option<()> uses alloc {
+    let sites = array_offsets(&doc,pos)?;
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let row = array_offsets(&doc,sites[i])?;
+        if row.len() != 3 { return None; }
+        let k = string(&doc,row[2])?;
+        match locate(&targets,&k) {
+            Some(id) => {
+                if !first { put(&mut out,b","); }
+                number(&mut out,i as u64);
+                first = false;
+            },
+            None => {},
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Rows are [name, arity, source file, Sail, C, casts, wraps, graph].
+// Match the whole trace before consulting any summary of that trace.
+fn compare(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let packet = array_offsets(&doc,0)?;
+    if packet.len() != 2 { return None; }
+    let rows = array_offsets(&doc,packet[0])?;
+    let labels = packet[1];
+    let mut targets = pool();
+    let mut stats = counts();
+    let mut family = counts();
+    let mut histogram = counts();
+    let mut widths = writer();
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 8 || !same(&doc,row[3],row[4]) { return None; }
+        let k = string(&doc,row[0])?;
+        let target = intern(&mut targets,&k)?;
+        if target != i { return None; }
+        let m = check(&doc,row[1],row[3],&mut stats)?;
+        actions(&doc,row[7],&m.names)?;
+        let file = string(&doc,row[2])?;
+        bump(&mut family,&file)?;
+        casts(&doc,row[5],&mut histogram)?;
+        let wraps = array_offsets(&doc,row[6])?;
+        if wraps.len() != 0 {
+            if !first { put(&mut widths,b","); }
+            put_json(&mut widths,&doc,row[0])?;
+            put(&mut widths,b":");
+            put_json(&mut widths,&doc,row[6])?;
+            first = false;
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    emit_counts(&mut out,&stats)?;
+    put(&mut out,b",");
+    emit_counts(&mut out,&family)?;
+    put(&mut out,b",");
+    emit_counts(&mut out,&histogram)?;
+    put(&mut out,b",{");
+    let masked = finish(widths)?;
+    put(&mut out,&masked);
+    put(&mut out,b"},");
+    emit_sites(&mut out,&doc,labels,&targets)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn edits(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let source = string(&doc,row[0])?;
+        let before = string(&doc,row[1])?;
+        let after = string(&doc,row[2])?;
+        if equal(&before,&after) { return None; }
+        let changed = replace_first(&source,&before,&after)?;
+        let text = encode_ascii(&changed)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let bytes = read_argument(2,256*1024*1024)?;
+    let doc = compact(&bytes)?;
+    if equal(&mode,b"scope") { return probe(&doc); }
+    if equal(&mode,b"compare") { return compare(&doc); }
+    if equal(&mode,b"edits") { return edits(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid execution value, scope or action set\n"); 1 },
+    }
+}

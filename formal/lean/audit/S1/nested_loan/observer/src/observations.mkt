@@ -1,0 +1,405 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_index::compare;
+use std::bytes::starts_with;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+fn matches(doc: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    same(&doc,field(&doc,a,&key),field(&doc,b,&key))
+}
+
+// The observer's expected.profile field is a historical constant. Rebuild
+// the actual certificate from the trace and compare all its bytes instead.
+fn receipt(doc: &[u8], slot: usize, trace: usize, goal: usize, prepared: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"{\"base\":");
+    put_json(&mut out,&doc,field(&doc,0,b"base"))?;
+    put(&mut out,b",\"goal\":");
+    put_json(&mut out,&doc,field(&doc,goal,b"digest"))?;
+    put(&mut out,b",\"id\":");
+    put_json(&mut out,&doc,field(&doc,goal,b"id"))?;
+    if prepared {
+        put(&mut out,b",\"prepared\":true,\"profile\":\"makoto-linear/4-field-slice/1\"");
+    } else {
+        put(&mut out,b",\"profile\":\"makoto-linear/4\"");
+    }
+    put(&mut out,b",\"translation\":");
+    put_json(&mut out,&doc,field(&doc,slot,b"selector"))?;
+    put(&mut out,b",\"weights\":");
+    put_json(&mut out,&doc,field(&doc,trace,b"weights"))?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn statement(doc: &[u8], goal: usize, original: usize) -> Option<usize> uses alloc {
+    let binders = array_offsets(&doc,field(&doc,original,b"binders"))?;
+    let names = array_offsets(&doc,field(&doc,goal,b"binders"))?;
+    if binders.len() != names.len() { return None; }
+    for i in 0usize..binders.len() {
+        if i >= names.len() || i >= binders.len()
+            || !same(&doc,item(&doc,binders[i],0),names[i]) { return None; }
+    }
+    let text = string(&doc,field(&doc,goal,b"statement"))?;
+    let claim = string(&doc,field(&doc,original,b"claim"))?;
+    let hyps = array_offsets(&doc,field(&doc,original,b"hyps"))?;
+    if !ends_with(&text,&claim) || count(&doc,field(&doc,goal,b"hyps"))? != hyps.len() { return None; }
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        let h = string(&doc,hyps[i])?;
+        if h.len() > 0 && find(&text,&h,0) == text.len() { return None; }
+    }
+    Some(hyps.len())
+}
+
+fn lowering(doc: &[u8], slot: usize, trace: usize, premises: usize) -> Option<()> uses alloc {
+    let graphs = field(&doc,trace,b"dags");
+    if field(&doc,slot,b"columns") == doc.len() {
+        if !is_value(&doc,graphs,b"[]") { return None; }
+        return Some(());
+    }
+    let dag = item(&doc,graphs,0);
+    if count(&doc,graphs)? != 1 || !matches(&doc,dag,trace,b"goal")
+        || !matches(&doc,dag,trace,b"branches") || !matches(&doc,dag,slot,b"columns") { return None; }
+    let keep = array_offsets(&doc,field(&doc,dag,b"included"))?;
+    let exclude = array_offsets(&doc,field(&doc,slot,b"exclude"))?;
+    if keep.len() != premises { return None; }
+    for i in 0usize..keep.len() {
+        let mut included = true;
+        for j in 0usize..exclude.len() {
+            if j >= exclude.len() { return None; }
+            if unsigned(&doc,exclude[j])? == (i+1) as u64 { included = false; }
+        }
+        if i >= keep.len() || boolean(&doc,keep[i])? != included { return None; }
+    }
+    Some(())
+}
+
+fn shape(doc: &[u8], slot: usize, trace: usize) -> Option<()> uses alloc {
+    let shape = field(&doc,slot,b"shape");
+    let branches = array_offsets(&doc,field(&doc,trace,b"branches"))?;
+    if branches.len() as u64 != unsigned(&doc,item(&doc,shape,0))?
+        || count(&doc,field(&doc,trace,b"calls"))? != branches.len()
+        || count(&doc,field(&doc,trace,b"weights"))? != branches.len() { return None; }
+    let height = unsigned(&doc,item(&doc,shape,1))?;
+    let width = unsigned(&doc,item(&doc,shape,2))?;
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        let matrix = array_offsets(&doc,branches[i])?;
+        if matrix.len() as u64 != height { return None; }
+        for j in 0usize..matrix.len() {
+            if j >= matrix.len() || count(&doc,matrix[j])? as u64 != width { return None; }
+        }
+    }
+    Some(())
+}
+
+fn row(doc: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let slot = field(&doc,0,b"slot");
+    let trace = field(&doc,0,b"trace");
+    let goal = field(&doc,0,b"goal");
+    let prepared = is_value(&doc,field(&doc,slot,b"prepared"),b"true");
+    let expected = field(&doc,trace,b"expected");
+    let original = field(&doc,trace,b"goal");
+    let cert = receipt(&doc,slot,trace,goal,prepared)?;
+    if !equal(&cert,&data) || !matches(&doc,slot,trace,b"selector")
+        || !matches(&doc,0,trace,b"definitions") || !matches(&doc,goal,trace,b"id")
+        || !matches(&doc,goal,trace,b"digest") || !matches(&doc,goal,trace,b"statement")
+        || !matches(&doc,goal,original,b"statement") || !matches(&doc,expected,0,b"base")
+        || !matches(&doc,expected,goal,b"id")
+        || !same(&doc,field(&doc,expected,b"goal"),field(&doc,goal,b"digest")) { return None; }
+    let premises = statement(&doc,goal,original)?;
+    // The field-slice audit checks its prepared DAG against the rewritten claim.
+    if !prepared { lowering(&doc,slot,trace,premises)?; }
+    shape(&doc,slot,trace)
+}
+
+// Tagged SHA-256 uses the exact canonical bytes. Statement digests
+// include the JSON quotation marks and all escapes.
+pub fn tagged(domain: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let mut message = writer();
+    put(&mut message,b"makoto.");
+    put(&mut message,&domain);
+    put(&mut message,b".v1\0");
+    put(&mut message,&payload);
+    let bytes = finish(message)?;
+    let digest = hex(&bytes);
+    let mut output = writer();
+    put(&mut output,b"\"sha256:");
+    put(&mut output,&digest);
+    put(&mut output,b"\"");
+    let label = finish(output)?;
+    if label.len() != 73 { return None; }
+    Some(label)
+}
+
+fn slice(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&doc,pos)?;
+    finish(out)
+}
+
+fn witness(doc: &[u8], obligations: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let evidence = string(&doc,field(&doc,item(&doc,obligations,j),b"evidence"))?;
+    slice(&doc,field(&doc,field(&doc,0,b"certificates"),&evidence))
+}
+
+fn change(doc: &[u8], name: &[u8], obligations: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let cert = witness(&doc,obligations,i)?;
+    let weights = field(&cert,0,b"weights");
+    if equal(&name,b"zero-weights") {
+        return replace_span(&cert,weights,end(&cert,weights),b"[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]");
+    }
+    if equal(&name,b"other-slice") {
+        let other = witness(&doc,obligations,9)?;
+        let alternate = slice(&other,field(&other,0,b"weights"))?;
+        return replace_span(&cert,weights,end(&cert,weights),&alternate);
+    }
+    if equal(&name,b"other-base") {
+        let pos = field(&cert,0,b"base");
+        let alternate = slice(&doc,field(&doc,0,b"base"))?;
+        return replace_span(&cert,pos,end(&cert,pos),&alternate);
+    }
+    if equal(&name,b"other-id") {
+        let pos = field(&cert,0,b"id");
+        let alternate = slice(&doc,field(&doc,item(&doc,obligations,12),b"id"))?;
+        return replace_span(&cert,pos,end(&cert,pos),&alternate);
+    }
+    if equal(&name,b"missing-preparation") {
+        return replace_unique(&cert,b"\"prepared\":true,",b"");
+    }
+    if !equal(&name,b"trailing-space") { return None; }
+    replace_span(&cert,cert.len(),cert.len(),b" ")
+}
+
+fn quoted(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let value = encode(&data)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn diagnostics(out: &mut Writer, id: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"[[\"K0402\",");
+    let mut first = writer();
+    put(&mut first,b"makoto-linear/4 did not accept the selected evidence for `");
+    put(&mut first,&id);
+    put(&mut first,b"`: rejected");
+    let a = finish(first)?;
+    quoted(&mut out,&a)?;
+    put(&mut out,b"],[\"O0701\",");
+    let mut second = writer();
+    put(&mut second,b"Ofuda field `obligations[");
+    put(&mut second,&id);
+    put(&mut second,b"].status` differs from what was regenerated");
+    let b = finish(second)?;
+    quoted(&mut out,&b)?;
+    put(&mut out,b"],[\"O0701\",\"Ofuda field `summary.open` differs from what was regenerated\"],");
+    put(&mut out,b"[\"O0701\",\"Ofuda field `summary.proved` differs from what was regenerated\"]]");
+    Some(())
+}
+
+// Always name the changed witness by its new digest. A stale path
+// must not be the reason for rejection by the independent verifier.
+fn edit(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = string(&doc,field(&doc,0,b"name"))?;
+    let n = unsigned(&doc,field(&doc,0,b"position"))?;
+    if n == 0 || n > 16 { return None; }
+    let i = n as usize - 1;
+    let header = field(&doc,0,b"header");
+    let obligations = field(&doc,header,b"obligations");
+    if count(&doc,obligations)? != 16 || count(&doc,field(&doc,0,b"certificates"))? != 16 { return None; }
+    let target = item(&doc,obligations,i);
+    let id = string(&doc,field(&doc,target,b"id"))?;
+    let prior = field(&doc,target,b"evidence");
+    let data = change(&doc,&name,obligations,i)?;
+    let label = tagged(b"evidence",&data)?;
+    let key = string(&label,0)?;
+    if field(&doc,field(&doc,0,b"certificates"),&key) != doc.len() { return None; }
+    let raw = slice(&doc,header)?;
+    let stop = end(&doc,prior);
+    if prior < header || stop < header { return None; }
+    let manifest = replace_span(&raw,prior-header,stop-header,&label)?;
+    let digest = tagged(b"ofuda",&manifest)?;
+    let mut out = writer();
+    put(&mut out,b"{\"old\":");
+    put_json(&mut out,&doc,prior)?;
+    put(&mut out,b",\"header\":");
+    put(&mut out,&manifest);
+    put(&mut out,b",\"data\":");
+    quoted(&mut out,&data)?;
+    put(&mut out,b",\"control\":{\"errors\":");
+    diagnostics(&mut out,&id)?;
+    put(&mut out,b",\"name\":");
+    quoted(&mut out,&name)?;
+    put(&mut out,b",\"exit\":1,\"goal\":");
+    quoted(&mut out,&id)?;
+    put(&mut out,b",\"evidence\":");
+    put(&mut out,&label);
+    put(&mut out,b",\"ofuda\":");
+    put(&mut out,&digest);
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn sources(doc: &[u8], manifest: usize) -> Option<()> uses alloc {
+    let package = string(&doc,field(&doc,0,b"package"))?;
+    let module = string(&doc,field(&doc,0,b"module"))?;
+    let first = tagged(b"source",&package)?;
+    let second = tagged(b"source",&module)?;
+    let third = tagged(b"source",b"")?;
+    let mut out = writer();
+    put(&mut out,b"[{\"digest\":");
+    put(&mut out,&first);
+    put(&mut out,b",\"path\":\"Kamotsu.toml\",\"role\":\"manifest\"},{\"digest\":");
+    put(&mut out,&second);
+    put(&mut out,b",\"path\":\"src/main.mkt\",\"role\":\"module\"},{\"digest\":");
+    put(&mut out,&third);
+    put(&mut out,b",\"path\":\"src/main.spec.mkt\",\"role\":\"spec\"}]");
+    let list = finish(out)?;
+    let tree = tagged(b"source-tree",&list)?;
+    let src = field(&doc,manifest,b"sources");
+    if count(&doc,src)? != 2 || !is_value(&doc,field(&doc,src,b"files"),&list)
+        || !is_value(&doc,field(&doc,src,b"tree"),&tree) { return None; }
+    Some(())
+}
+
+fn release_steps(doc: &[u8], manifest: usize, data: &[u8]) -> Option<()> uses alloc {
+    let raw = slice(&doc,manifest)?;
+    let release = tagged(b"ofuda",&raw)?;
+    let artifact = tagged(b"artifact",&data)?;
+    let executable = field(&doc,manifest,b"artifact");
+    if !is_value(&doc,field(&doc,0,b"expected"),&release)
+        || count(&doc,executable)? != 3
+        || !is_value(&doc,field(&doc,executable,b"name"),b"\"arith\"")
+        || !is_value(&doc,field(&doc,executable,b"digest"),&artifact)
+        || unsigned(&doc,field(&doc,executable,b"size"))? != data.len() as u64 { return None; }
+    let steps = array_offsets(&doc,field(&doc,0,b"verification"))?;
+    if steps.len() != 4 { return None; }
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let event = steps[i];
+        if count(&doc,event)? != 5 || !is_value(&doc,field(&doc,event,b"artifact"),&artifact)
+            || !is_value(&doc,field(&doc,event,b"ofuda"),&release)
+            || !is_value(&doc,field(&doc,event,b"reviewed"),b"false") { return None; }
+        let kind = field(&doc,event,b"kind");
+        if i == 0 || i == 2 {
+            if !is_value(&doc,kind,b"\"release\"") || unsigned(&doc,field(&doc,event,b"obligations"))? != 16 { return None; }
+        } else if !is_value(&doc,kind,b"\"verify\"") || !is_value(&doc,field(&doc,event,b"outcome"),b"\"accepted\"") {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn evidence(doc: &[u8], manifest: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,manifest,b"obligations"))?;
+    let files = array_offsets(&doc,field(&doc,0,b"files"))?;
+    if rows.len() != 16 || files.len() != 16 { return None; }
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let label = string(&doc,field(&doc,row,b"evidence"))?;
+        if !is_value(&doc,field(&doc,row,b"axioms"),b"[]")
+            || !is_value(&doc,field(&doc,row,b"depends_on"),b"[]")
+            || label.len() != 71 || !starts_with(&label,b"sha256:") { return None; }
+        let slot = intern(&mut names,&label[7..label.len()])?;
+        if slot != i { return None; }
+    }
+    let mut seen = pool();
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let name = string(&doc,files[i])?;
+        let pos = locate(&names,&name)?;
+        let slot = intern(&mut seen,&name)?;
+        if slot != i { return None; }
+    }
+    Some(())
+}
+
+// The parsed lock is in identifier order, while the input inventory is
+// in declaration order. Match each key and its digest in the latter.
+fn check_lock(doc: &[u8], tool: usize) -> Option<()> uses alloc {
+    let lock = field(&doc,0,b"lock");
+    let recorded = field(&doc,lock,b"toolchain");
+    if count(&doc,lock)? != 3 || unsigned(&doc,field(&doc,lock,b"lock"))? != 1
+        || count(&doc,recorded)? != 8 || !is_value(&doc,field(&doc,recorded,b"makoto"),b"\"0.1.0\"")
+        || !matches(&doc,tool,recorded,b"build") || !matches(&doc,tool,recorded,b"prelude")
+        || !matches(&doc,tool,recorded,b"proof_library") || !matches(&doc,tool,recorded,b"portfolio")
+        || !matches(&doc,tool,recorded,b"ukehi_rules") || !matches(&doc,tool,recorded,b"kernel")
+        || !matches(&doc,tool,recorded,b"saniwa_profile") { return None; }
+    let entries = array_offsets(&doc,field(&doc,lock,b"obligation"))?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if entries.len() != 16 || goals.len() != 16 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = entries[i];
+        if count(&doc,entry)? != 3
+            || !is_value(&doc,field(&doc,entry,b"proof"),b"\"portfolio/linear-elimination/4\"") { return None; }
+        if i > 0 {
+            let a = string(&doc,field(&doc,entries[i-1],b"id"))?;
+            let b = string(&doc,field(&doc,entry,b"id"))?;
+            if compare(&a,&b) >= 0 { return None; }
+        }
+        let mut found = false;
+        for j in 0usize..goals.len() {
+            if j >= goals.len() { return None; }
+            if matches(&doc,entry,goals[j],b"id")
+                && same(&doc,field(&doc,entry,b"goal"),field(&doc,goals[j],b"digest")) { found = true; }
+        }
+        if !found { return None; }
+    }
+    Some(())
+}
+
+fn release(doc: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let manifest = field(&doc,0,b"manifest");
+    let tool = field(&doc,manifest,b"toolchain");
+    let core = string(&doc,field(&doc,0,b"core"))?;
+    let key = tagged(b"core",&core)?;
+    if !is_value(&doc,field(&doc,manifest,b"core"),&key)
+        || !is_value(&doc,field(&doc,manifest,b"stage"),b"\"S0\"")
+        || !is_value(&doc,field(&doc,manifest,b"assumptions"),b"[]")
+        || !is_value(&doc,field(&doc,manifest,b"summary"),b"{\"assumed\":0,\"open\":0,\"proved\":16,\"total\":16}")
+        || !is_value(&doc,field(&doc,tool,b"saniwa_profile"),b"\"makoto-linear/4\"") { return None; }
+    release_steps(&doc,manifest,&data)?;
+    sources(&doc,manifest)?;
+    evidence(&doc,manifest)?;
+    check_lock(&doc,tool)
+}
+
+pub fn inspect(mode: &[u8], doc: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let cfg = compact(&doc)?;
+    if equal(&mode,b"edit") { return edit(&cfg); }
+    if equal(&mode,b"row") { row(&cfg,&data)?; }
+    else if equal(&mode,b"release") { release(&cfg,&data)?; }
+    else { return None; }
+    let mut out = writer();
+    put(&mut out,b"ok");
+    finish(out)
+}

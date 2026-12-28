@@ -31,11 +31,11 @@ comparison was outside the supplemental test.
 
 ### Inputs and endpoint
 
-The [case builder](concrete_cases.py) chooses one argument list per
+The [case builder](concrete_abi/src/main.mkt) chooses one argument list per
 target and two initial register states. It exercises active and empty
 predicates, different vectors, flags and general registers. Most SVE and
 SME entries use 128-bit vectors. Twenty-two entries use 512 bits to
-clear minimum-size guards. The [type check](concrete_arguments.py)
+clear minimum-size guards. The [type check](typed_calls/src/main.mkt)
 reconstructs literals from the actual C argument logs and supplies
 the source `val` declarations, enums and prelude to `sail --just-check`.
 The negative files independently violate a vector-length constraint,
@@ -69,7 +69,7 @@ observation consists of Rt, depth and nPC. The reference data only
 enter the comparison after the execution stops. Six negative controls
 alter an input operand, a terminal kind or a final register.
 
-A [second runtime link](concrete_memory.py) records every external RAM
+A [second runtime link](ram_trials/src/runtime.mkt) records every external RAM
 byte access. It reproduces the entire direct endpoint log. The Sail
 interpreter separately emits the ordered byte operations with addresses
 and values. Matching was exact across all cases. There were 3,878 reads
@@ -85,7 +85,7 @@ of the original bodies to the complete policy model. It redirects
 direct helper calls to wrappers. They record each request, invoke the
 original implementation and record its result or fault. It compares
 entry and exit with the unchanged functions in the same build and with
-the independently linked original object. The [width reader](concrete_widths.py)
+the independently linked original object. The [width reader](concrete_abi/src/widths.mkt)
 recovers 167 fixed-width inputs across 135 helper signatures. In the
 measured runs 5,409 such operands cross a `uint64_t` interface.
 
@@ -117,14 +117,18 @@ and [packed-vector proof](concrete-vector.md) for additional families.
 
 The portable check authenticates the individual logs, regenerates
 sources, probes, case inputs, controls and inventories and checks the
-recorded comparisons. It runs no compiler or archived executable.
-Apply the packet's `changes.patch` at its recorded base revision first.
+recorded comparisons. Use the original reader for the frozen packet.
+The [current reader](packets/README.md) builds the Makoto checker locally
+and requires matching source hashes. Set `KAMOTSU` to an absolute path
+to a Kamotsu built from this checkout. Run the offline fixtures for the
+[ABI](concrete_abi/README.md), [Sail declarations](typed_calls/README.md)
+and [RAM recorder](ram_trials/README.md) without the large packet.
 
 ```sh
 q=target/services-02
 root="$q/qualification-concrete-20261222"
 d=formal/native/reconciliation
-python3.12 -OBS "$d/concrete_archive.py" "$root" --jobs 3
+python3.12 -OBS "$d/semantics_packet.py" --stage concrete "$root" --jobs 3
 ```
 
 For fresh execution on the tested Apple silicon configuration use the
@@ -148,10 +152,10 @@ set -- --packet "$packet" --arm "$arm" --effects "$effects" --joint "$joint" \
 python3.12 -OBS "$d/concrete_replay.py" "$@" --out "$work/replay"
 python3.12 -OBS "$d/concrete_supplement.py" "$@" \
   --replay "$work/replay" --out "$work/supplement"
-python3.12 -OBS "$d/concrete_arguments.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/concrete_replay.py" --run-arguments --packet "$packet" --arm "$arm" \
   --switch "$switch" --z3 "$z3" --replay "$work/replay" --out "$work/arguments"
-python3.12 -OBS "$d/concrete_interaction.py" --lean-bin "$leanbin" --out "$work/interaction"
-python3.12 -OBS "$d/concrete_ram.py" --memory "$work/replay/c-memory.txt" \
+python3.12 -OBS "$d/operand_proofs.py" --interaction --lean-bin "$leanbin" --out "$work/interaction"
+python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$work/replay/c-memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 

@@ -6,10 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import refill_archive as audit, refill_image
+    from . import lifetime_archive as audit, refill_image
     from .boundary_tests import reject
 else:
-    import refill_archive as audit
+    import lifetime_archive as audit
     import refill_image
     from boundary_tests import reject
 
@@ -36,7 +36,7 @@ def exercise(root):
             (folder / path).write_bytes((root / "boundary" / path).read_bytes())
 
         def check():
-            return audit.observation(folder, machine, replay, fresh)
+            return audit.refill_observation(folder, machine, replay, fresh)
 
         check()
         count = 0

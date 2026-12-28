@@ -58,14 +58,14 @@ recognizer.
 
 ## Reproduction
 
-Use Python 3.12 from the repository root. Set `evidence` to the
+Use Python 3.12 and Kamotsu from this checkout. Set `evidence` to the
 directory containing the `caller`, `borrower` and `main` reports.
 
 ```sh
 root=target/services-02
 prior="$root/qualification-retry-20261221"
 check_main() {
-  python3.12 -OBS formal/lean/audit/S1/loan_caller_main.py \
+  python3.12 -OBS formal/lean/audit/S1/loan_loops_receipt.py --stage main \
     --bundle "$root/qualification-sail-20261221/s1" \
     --dispatch "$root/qualification-dispatch-20261221/s1" \
     --loops "$prior/recognized-loops" --release "$prior/recognized-release" \

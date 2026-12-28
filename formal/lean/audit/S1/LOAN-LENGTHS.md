@@ -147,7 +147,10 @@ From the repository root, set `prior` to the extracted ownership
 directory or its enclosing bundle. Set `artifacts` to the directory
 containing `combined`, `rebase` and `lengths`. This command checks
 the pinned reports, ordinary inputs, evidence, decompressed traces,
-proof sources and theorem audit without invoking Lean or native tools.
+proof sources and theorem audit without executing Lean or rebuilding
+the releases. Use a Kamotsu built from this checkout. To reuse already
+built readers, set `S1_LOAN_OBSERVER` and `S1_LOAN_DRIVER` to the absolute
+paths of `s1_loans` and `s1_loan_cases`, respectively.
 
 ```sh
 audit=formal/lean/audit/S1/loan_lengths.py
@@ -180,7 +183,7 @@ arguments to the kernel command, choosing an unused packet directory.
 ```
 
 The binaries must match the pins in `loan_counter.py` and
-`nested_loan/borrow_cert_observe.py`. The harness has the older
+`nested_loan/observer/observations.json`. The harness has the older
 constant profile in its diagnostic expected record. Actual profile,
 selection and canonical wire data come from the released bytes.
 

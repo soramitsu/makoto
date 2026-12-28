@@ -90,8 +90,10 @@ per program failed the byte checks.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH` and Python 3.12 from the
-repository root. Set `packet` to the extracted
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu
+from this checkout. The [native generator](loan_cases/src/stages.mkt)
+reads [the trace plan](loan_cases/trace.json) to write the assumption and
+dependency checks. Set `packet` to the extracted
 `qualification-sail-20261221` directory and `artifacts` to the
 `s1` subdirectory of the dispatch qualification. The first invocation
 checks the pinned report, re-creates the proof sources and compares

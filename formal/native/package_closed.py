@@ -1,13 +1,17 @@
 """Defined returns of zero-argument codec fixtures with private mutable buffers."""
+import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 
-from core_arm import signed
+from core_arm import run as execute, signed
+from core_binding import encoded, run_checker
 from core_closed import ClosedCalls, FORMAL, run as closed_run
-from core_expr import Term, Unsupported, boolean, num
+from core_expr import Term, Terms, Unsupported, boolean, num
 from literal_io import formatter_cache
-from macho import require
+from macho import Image, proof_inventory, require
 from core_stack import StackPointer, stack_read, stack_write
 
 NAMES = {
@@ -211,3 +215,64 @@ def text_fixture(image, core, work, available, *, release=False):
                     str(src.with_suffix(".olean")),str(src)], cwd=FORMAL,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","ClosedTextFixture"],cwd=FORMAL,env=env,check=True)
     return row
+
+
+def _reject_identities(image, core, metadata):
+    good, *changes = json.loads(run_checker("image_controls", ["identities"], [metadata, image.data]))
+    _, calls = proof_inventory(image, core, good)
+    run_checker("image_controls", ["calls"], [encoded(calls)])
+    for key, changed in changes:
+        try:
+            proof_inventory(image, core, changed)
+        except ValueError as error:
+            if str(error) not in ("invalid proof identity or dependency",
+                                  "circular or ungrounded proof dependencies"):
+                raise
+            continue
+        raise ValueError(f"proof identity accepted altered {key}")
+    return len(changes)
+
+
+def reject_bad_loans(image, core, *, literals_only=False):
+    """Send Makoto's edited images to the same independent symbolic executors."""
+    from closed_text import initialized
+    from flow import linkage
+    from utf8 import Routine
+
+    class Cached(PackageCalls):
+        helper_total = True
+
+    metadata = encoded(image.entry_metadata(core))
+    controls = 0 if literals_only else _reject_identities(image, core, metadata)
+    mode = "literals" if literals_only else "plan"
+    plan = json.loads(run_checker("image_controls", [mode], [metadata]))
+    with TemporaryDirectory(prefix="closed-loan-control-") as folder:
+        file = Path(folder) / "mutant.dylib"
+        for edit in plan["edits"]:
+            file.write_bytes(run_checker("image_controls", ["edit"], [metadata, image.data],
+                                         trailing=[str(edit["index"])]))
+            changed = Image(file)
+            addr, data = changed.core_entries(core)[edit["id"]]
+            if edit["text"]:
+                imports, probes = linkage(changed)
+                try:
+                    initialized(Routine(addr, data), changed, imports, probes)
+                except ValueError:
+                    continue
+                raise ValueError("accepted " + edit["label"])
+            terms = Terms()
+            terms.concrete_stack = True
+            calls = Cached(core, changed, terms, set(plan["available"]))
+            paths, _ = execute(data, {}, terms, boolean(True), 1, True, addr, changed, calls=calls)
+            require(not paths, "accepted " + edit["label"])
+    return len(plan["edits"]) + controls
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=reject_bad_loans.__doc__)
+    parser.add_argument("--mutations", action="store_true", required=True)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("core", type=Path)
+    args = parser.parse_args()
+    count = reject_bad_loans(Image(args.image), json.loads(args.core.read_bytes()))
+    print(f"{count} closed-proof and identity mutations rejected.")

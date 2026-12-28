@@ -1,0 +1,326 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::template::render;
+
+fn n(out: &mut Writer, prefix: &[u8], x: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, x);
+}
+
+fn label(out: &mut Writer, positive: bool) uses alloc {
+    if positive { put(&mut out, b"nonzero"); }
+    else { put(&mut out, b"zero"); }
+}
+
+fn binders(out: &mut Writer, d: &[u8], row: usize, slots: bool, positive: bool) -> Option<()> uses alloc {
+    put(&mut out, b"theorem ");
+    label(&mut out, positive);
+    if slots {
+        put(&mut out, b"Slot (m : Nat → UInt8) (out outLen atByte src srcLen n top i : Nat)\n");
+        put(&mut out, b"    (validOut : out+outLen < W) (validSrc : src+srcLen < W)\n");
+    } else {
+        put(&mut out, b"Returns (out outLen atByte src srcLen n : Nat)\n");
+        put(&mut out, b"    (validOut : out + outLen < W) (validSrc : src + srcLen < W)\n");
+    }
+    put(&mut out, b"    (within : atByte ≤ outLen) (fits : n ≤ outLen-atByte) (reads : n ≤ srcLen)\n");
+    put(&mut out, b"    (disjoint : src+n ≤ out+atByte ∨ out+atByte+n ≤ src)\n    (count : ");
+    if positive { put(&mut out, b"0 < n)"); }
+    else { put(&mut out, b"n = 0)"); }
+    if slots { put(&mut out, b"\n    (loan : out+outLen ≤ top-8 ∨ top ≤ out) (lo : top-8 ≤ i) (hi : i < top)"); }
+    put(&mut out, b" :\n");
+    let declarations = array_offsets(&d, item(&d, row, 0))?;
+    if declarations.len() > 1024 { return None; }
+    for i in 0usize..declarations.len() {
+        if i >= declarations.len() { return None; }
+        let line = string(&d, declarations[i])?;
+        put(&mut out, &line);
+        put(&mut out, b"\n");
+    }
+    Some(())
+}
+
+fn slot(out: &mut Writer, d: &[u8], row: usize, positive: bool, goals: u64) -> Option<()> uses alloc {
+    let effect = item(&d, row, 3);
+    if !positive {
+        if !is_value(&d, effect, b"null") { return None; }
+        put(&mut out, b"  m i = m i := by\n  rfl\n");
+        return Some(());
+    }
+    if goals < 3 || goals > 1024 || count(&d, effect)? != 3 { return None; }
+    let dst = string(&d, item(&d, effect, 0))?;
+    let src = string(&d, item(&d, effect, 1))?;
+    let len = string(&d, item(&d, effect, 2))?;
+    put(&mut out, b"  (move m ");
+    put(&mut out, &src);
+    put(&mut out, b" ");
+    put(&mut out, &dst);
+    put(&mut out, b" ");
+    put(&mut out, &len);
+    put(&mut out, b") i = m i := by\n");
+    put(&mut out, b"  have guards := nonzero out outLen atByte src srcLen n validOut validSrc within fits reads disjoint count\n");
+    put(&mut out, b"  dsimp only at guards ⊢\n  obtain ⟨");
+    for i in 3u64..goals { put(&mut out, b"_,"); }
+    put(&mut out, b"actualDst,actualSrc,actualCount⟩ := guards\n");
+    put(&mut out, b"  unfold move\n  split\n  · rename_i overlap; omega\n  · rfl\n");
+    Some(())
+}
+
+fn guard(out: &mut Writer, value: bool, i: usize) uses alloc {
+    if value { n(&mut out, b"decide_eq_true guard", i as u64); }
+    else { n(&mut out, b"decide_eq_false guard", i as u64); }
+}
+
+fn returns(out: &mut Writer, d: &[u8], row: usize, positive: bool, steps: u64, goals: u64,
+           base: u64, end: u64) -> Option<()> uses alloc {
+    let tests = array_offsets(&d, item(&d, row, 4))?;
+    if tests.len() == 0 || tests.len() > 256 || tests.len() as u64 > goals { return None; }
+    put(&mut out, b"  lengthToRet (readAt raw) (fun p => ");
+    let mut pairs = pool();
+    let mut last = [0usize;256];
+    let mut values = [false;256];
+    // All branch sites remain in the walk. For each repeated (predicate,
+    // outcome), simplify with its final binder in first-occurrence order.
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let t = tests[i];
+        if count(&d, t)? != 3 { return None; }
+        let pc = unsigned(&d, item(&d, t, 0))?;
+        if pc < base || pc >= end || pc % 4 != 0 { return None; }
+        let test = string(&d, item(&d, t, 1))?;
+        let taken = boolean(&d, item(&d, t, 2))?;
+        n(&mut out, b"(if p = ", pc);
+        put(&mut out, b" then decide (");
+        put(&mut out, &test);
+        put(&mut out, b") else ");
+        let mut key = writer();
+        if taken { put(&mut key, b"1"); } else { put(&mut key, b"0"); }
+        put(&mut key, &test);
+        let value = finish(key)?;
+        let id = intern(&mut pairs, &value)?;
+        if id >= 256 { return None; }
+        last[id] = i;
+        values[id] = taken;
+    }
+    put(&mut out, b"false");
+    for i in 0usize..tests.len() { put(&mut out, b")"); }
+    n(&mut out, b") ", steps);
+    n(&mut out, b" entry = some ", steps);
+    put(&mut out, b" := by\n  have h := ");
+    label(&mut out, positive);
+    put(&mut out, b" out outLen atByte src srcLen n validOut validSrc within fits reads disjoint count\n");
+    if tests.len() == 1 && goals == 1 { put(&mut out, b"  have guard0 := h\n"); }
+    else {
+        put(&mut out, b"  obtain ⟨");
+        for j in 0usize..tests.len() {
+            if j > 0 { put(&mut out, b", "); }
+            n(&mut out, b"guard", j as u64);
+        }
+        if goals > tests.len() as u64 { put(&mut out, b", _"); }
+        put(&mut out, b"⟩ := h\n");
+    }
+    put(&mut out, b"  simp only [");
+    for id in 0usize..size(&pairs) {
+        if id >= 256 { return None; }
+        if id > 0 { put(&mut out, b", "); }
+        guard(&mut out, values[id], last[id]);
+    }
+    put(&mut out, b"]\n  decide +kernel\n");
+    Some(())
+}
+
+// The copy observer uses word indices. The Text assignment observer
+// records byte offsets. Normalize once and reject duplicate visits.
+fn mark(d: &[u8], pos: usize, words: usize, offsets: bool, seen: &mut [bool;1024]) -> Option<u64> uses alloc {
+    let list = array_offsets(&d, pos)?;
+    if list.len() == 0 || list.len() > words { return None; }
+    let mut prev = 0u64;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let raw = unsigned(&d, list[i])?;
+        if i > 0 && raw <= prev { return None; }
+        prev = raw;
+        if offsets && raw % 4 != 0 { return None; }
+        let index = if offsets { raw/4 } else { raw };
+        if index >= 1024 || index >= words as u64 { return None; }
+        seen[index as usize] = true;
+    }
+    Some(list.len() as u64)
+}
+
+// A pair or scalar store through neither FP nor SP needs a source-level
+// separation argument. This projection mirrors the direct slot inventory.
+fn indirect(w: u32) -> bool {
+    let group = (w >> 25) & 15;
+    if group != 4 && group != 6 && group != 12 && group != 14 { return false; }
+    let base = (w >> 5) & 31;
+    if base == 29 || base == 31 { return false; }
+    if (w & 0x3a000000) == 0x28000000 { return (w & 0x00400000) == 0; }
+    if (w & 0x3b000000) == 0x39000000 || (w & 0x3b000000) == 0x38000000 {
+        let mask = if (w & 0x04000000) != 0 { 1u32 } else { 3u32 };
+        return ((w >> 22) & mask) == 0;
+    }
+    false
+}
+
+const REACHED: usize = 0;
+const STORES: usize = 1;
+const SKIPPED: usize = 2;
+const LIVE: usize = 3;
+
+fn locations(out: &mut Writer, code: &[u8], base: u64, seen: &[bool;1024], mode: usize) -> Option<()> uses alloc {
+    if base > u64::MAX-4096 { return None; }
+    put(&mut out, b"[");
+    let mut comma = false;
+    for i in 0usize..code.len()/4 {
+        if i >= 1024 { return None; }
+        let store = indirect(load32(&code, 4*i));
+        if mode == REACHED && seen[i] && store { return None; }
+        let include = if mode == REACHED { seen[i] }
+            else { store && (mode == STORES || (mode == LIVE && seen[i]) || (mode == SKIPPED && !seen[i])) };
+        if include {
+            if comma { put(&mut out, b","); }
+            number(&mut out, base+4*(i as u64));
+            comma = true;
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn report(source: &[u8]) -> Writer uses alloc {
+    let hash = hex(&source);
+    let mut out = writer();
+    put(&mut out, b"{\"proof_sha256\":\"");
+    put(&mut out, &hash);
+    put(&mut out, b"\"");
+    out
+}
+
+fn stores(out: &mut Writer, code: &[u8], base: u64, seen: &[bool;1024]) -> Option<()> uses alloc {
+    n(&mut out, b",\"start\":", base);
+    put(&mut out, b",\"indirect_store_pcs\":");
+    locations(&mut out, &code, base, &seen, STORES)?;
+    put(&mut out, b",\"external\":\"Darwin memcpy writes its requested range\"");
+    Some(())
+}
+
+fn prologue(out: &mut Writer, base: u64, code: &[u8], memcpy: u64, template: &[u8]) -> Option<()> uses alloc {
+    put(&mut out, &template);
+    put(&mut out, b"def raw : Array Nat := #[");
+    for i in 0usize..code.len()/4 {
+        if i >= 1024 { return None; }
+        if i > 0 { put(&mut out, b","); }
+        number(&mut out, load32(&code, 4*i) as u64);
+    }
+    n(&mut out, b"]\ndef entry : Nat := ", base);
+    n(&mut out, b"\ndef env : Env := ⟨#[],#[", memcpy);
+    put(&mut out, b"],#[],#[]⟩\n");
+    put(&mut out, b"def readAt (body : Array Nat) (p : Nat) : Option Transfer := do\n");
+    put(&mut out, b"  guard (entry ≤ p && (p-entry)%4 == 0)\n");
+    put(&mut out, b"  decode env false entry (entry+4*body.size) p (← body[(p-entry)/4]?)\n");
+    Some(())
+}
+
+pub fn paths(d: &[u8], row: usize, code: &[u8], candidate: &[u8], template: &[u8], slots: bool) -> Option<Proof> {
+    if code.len() == 0 || code.len() > 4096 || code.len()%4 != 0 { return None; }
+    let pc = unsigned(&d, field(&d, row, b"pc"))?;
+    if pc > u64::MAX-4096 || pc % 4 != 0 { return None; }
+    let mut out = writer();
+    if slots {
+        put(&mut out, b"import CopyCandidate\nopen Makoto.NativeLoops.Suffix\nset_option linter.unusedVariables false\n");
+    } else {
+        let memcpy = unsigned(&d, field(&d, row, b"memcpy"))?;
+        if candidate.len() == 0 || template.len() == 0 { return None; }
+        prologue(&mut out, pc, &code, memcpy, &template)?;
+    }
+    let mut seen = [false;1024];
+    let mut costs = [0u64;2];
+    let rows = field(&d, row, b"rows");
+    if count(&d, rows)? != 2 { return None; }
+    for j in 0usize..2 {
+        let pos = item(&d, rows, j);
+        if count(&d, pos)? != 5 { return None; }
+        let goals = unsigned(&d, item(&d, pos, 1))?;
+        let steps = mark(&d, item(&d, pos, 2), code.len()/4, false, &mut seen)?;
+        costs[j] = steps;
+        binders(&mut out, &d, pos, slots, j == 1)?;
+        if slots { slot(&mut out, &d, pos, j == 1, goals)?; }
+        else { returns(&mut out, &d, pos, j == 1, steps, goals, pc, pc+code.len() as u64)?; }
+    }
+    let cap = if costs[0] > costs[1] { costs[0] } else { costs[1] };
+    if slots {
+        put(&mut out, b"#print axioms nonzeroSlot\n#print axioms zeroSlot\n");
+    } else {
+        n(&mut out, b"example : lengthToRet (readAt (raw.set! 0 0x14000000)) (fun _ => false) ", cap);
+        put(&mut out, b" entry = none := by decide +kernel\n#print axioms zeroReturns\n#print axioms nonzeroReturns\n");
+    }
+    let source = finish(out)?;
+    let mut data = report(&source);
+    if slots {
+        stores(&mut data, &code, pc, &seen)?;
+        put(&mut data, b",\"reaches\":");
+        locations(&mut data, &code, pc, &seen, REACHED)?;
+        put(&mut data, b",\"domain\":");
+        put_json(&mut data, &d, field(&d, row, b"domain"))?;
+    } else {
+        n(&mut data, b",\"pc\":", pc);
+        n(&mut data, b",\"instruction_bound_including_ret\":", cap);
+        n(&mut data, b",\"counts_including_ret\":{\"zero\":", costs[0]);
+        n(&mut data, b",\"nonzero\":", costs[1]);
+        let sym = hex(&candidate);
+        put(&mut data, b"},\"symbolic_path_sha256\":\"");
+        put(&mut data, &sym);
+        put(&mut data, b"\"");
+    }
+    put(&mut data, b"}");
+    Some(Proof { source: source, report: finish(data)? })
+}
+
+fn decimal(args: &mut Vec<Vec<u8>>, value: u64) -> Option<()> uses alloc {
+    let mut out = writer();
+    number(&mut out, value);
+    let s = finish(out)?;
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, s);
+    Some(())
+}
+
+pub fn assignment(d: &[u8], row: usize, code: &[u8], template: &[u8]) -> Option<Proof> {
+    if code.len() == 0 || code.len() > 4096 || code.len() % 4 != 0 { return None; }
+    let pc = unsigned(&d, field(&d, row, b"pc"))?;
+    let validator = unsigned(&d, field(&d, row, b"validator"))?;
+    if pc % 4 != 0 || validator % 4 != 0 { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    decimal(&mut args, unsigned(&d, field(&d, row, b"shift"))?)?;
+    decimal(&mut args, unsigned(&d, field(&d, row, b"used"))?)?;
+    let source = render(&template, &args)?;
+    let mut data = report(&source);
+    let mut seen = [false;1024];
+    mark(&d, field(&d, row, b"seen"), code.len()/4, true, &mut seen)?;
+    stores(&mut data, &code, pc, &seen)?;
+    n(&mut data, b",\"validator\":", validator);
+    put(&mut data, b",\"source_unreachable_stores\":");
+    locations(&mut data, &code, pc, &seen, SKIPPED)?;
+    put(&mut data, b",\"reached_stores\":");
+    locations(&mut data, &code, pc, &seen, LIVE)?;
+    put(&mut data, b"}");
+    Some(Proof { source: source, report: finish(data)? })
+}

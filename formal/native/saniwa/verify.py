@@ -52,8 +52,8 @@ def span_observations(family, image, core, entries):
     """Execute every layout and caller state, retaining the actual Core forwarding statements."""
     from core_binding import binding_digest
     from flow import linkage
-    from release.encoder_span_rows import NAMES, rows, source_call
-    from release.span_writer_rows import lift
+    from release.encoder_span_result import NAMES, rows, source_call
+    from release.span_writer_result import lift
     from span_calls import bind
 
     ids = bind(core)
@@ -350,6 +350,254 @@ def native_evidence(image, core, ofuda, work, previous=None, *, guards=False, wi
     }
 
 
+SCALAR_CHECKS = "saniwa/scalar_checks"
+
+
+def scalar_examples(image, core, work):
+    """Lift each edited image independently and have Lean check the generated counterexamples."""
+    from core_binding import encoded, run_checker
+    from core_verify import FORMAL, equivalence
+    from macho import Image
+
+    rows = []
+    for edit, data in image.controls("examples", image.entry_metadata(core), checker=SCALAR_CHECKS):
+        candidate = work / (edit["label"] + ".dylib")
+        candidate.write_bytes(data)
+        changed = Image(candidate)
+        fid = edit["id"]
+        start, body = changed.core_entries(core)[fid]
+        terms, claim, _ = equivalence(core, fid, body, start, changed)
+        rows.append([edit["label"], terms.binders(), terms.proposition(claim)])
+    source = work / "ScalarCounterexamples.lean"
+    source.write_bytes(run_checker(SCALAR_CHECKS, ["render"], [encoded(rows)]))
+    env = dict(os.environ, LEAN_PATH=str(work))
+    subprocess.run(["lean", "-DwarningAsError=true", "-R", work, "-o", source.with_suffix(".olean"), source],
+                   cwd=FORMAL, env=env, check=True)
+    subprocess.run(["leanchecker", source.stem], cwd=FORMAL, env=env, check=True)
+    print(f"Rejected {len(rows)} native scalar code mutations", flush=True)
+
+
+def scalar_controls(imagefile, core, ofuda, evidence):
+    from core_binding import encoded, run_checker
+    from macho import Image
+
+    image = Image(imagefile)
+    entry, words = image.symbol("_norito_generated_main")
+    adapter = encoded([image.text.offset + entry - image.text.addr, len(words)])
+    original = evidence.read_bytes()
+    with tempfile.TemporaryDirectory(prefix="norito-a2-controls-") as scratch:
+        work = Path(scratch)
+        scalar_examples(image, json.loads(core.read_bytes()), work)
+        candidate, bundle = work / "candidate.dylib", work / "input.json"
+        for i in range(4):
+            response = run_checker(SCALAR_CHECKS, ["envelope"], [adapter, image.data, original], trailing=[str(i)])
+            header, data = response.split(b"\n", 1)
+            label, expected = json.loads(header)
+            candidate.write_bytes(data[:len(image.data)])
+            previous = data[len(image.data):]
+            if previous:
+                bundle.write_bytes(previous)
+            try:
+                native_evidence(candidate, core, ofuda, work / label, bundle if previous else None)
+            except ValueError as error:
+                require(expected in str(error), f"{label}: unexpected rejection: {error}")
+                print("Rejected", label, flush=True)
+            else:
+                raise ValueError("accepted " + label)
+
+
+SPAN_DOMAIN = ('Separate typed writer and slice loans, valid layouts, private stack and an abstract returning '
+                 'put_span. Each decoded caller forwards its original descriptors and cursor, preserves the '
+                 'callee-save state, and returns the signed mode, cursor/failure/marker effects and unit result.')
+
+SPAN_CHECKS = "saniwa/span_checks"
+
+
+def _span_images(image, core, ids, mode):
+    from release.encoder_span_result import NAMES
+
+    entries = image.core_entries(core)
+    table = {}
+    for module, names in (("encoder", NAMES), ("payload", ("put_span", "put_prefix"))):
+        for name in names:
+            pc = entries[ids[module, name]][0]
+            table[name] = [pc, *image._ranges[pc]]
+    yield from image.controls(mode, table, checker=SPAN_CHECKS)
+
+
+def exchanged_spans(image, core, ofuda, evidence, stage, *, transfer=False):
+    """Ask the independent Saniwa reader to reject the two exchanged objects."""
+    from core_binding import run_checker
+
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        swapped = Path(tmp) / "swapped.json"
+        swapped.write_bytes(run_checker(SPAN_CHECKS, ["exchange"], [evidence.read_bytes()]))
+        try:
+            native_evidence(image, core, ofuda, stage / "swapped", swapped,
+                            spans=not transfer, span_transfer=transfer)
+        except ValueError as exc:
+            require("W0103" in str(exc) and "evidence goal differs" in str(exc),
+                    "unrelated substitution refusal")
+            return "W0103"
+        raise ValueError("accepted exchanged caller objects")
+
+
+def span_controls(imagefile, artifact, ofuda, bundle, replay, stage):
+    """Replay changed goals with the ordinary lifter, Lean and Saniwa."""
+    from core_binding import encoded, run_checker
+    from flow import PIN
+    from macho import Image
+    from release.acyclic_progress import compile_module
+    from release.encoder_span_result import rows
+    from span_calls import bind
+
+    image = Image(imagefile)
+    core = json.loads(artifact.read_bytes())
+    ids = bind(core)
+    entries = image.core_entries(core)
+    target = entries[ids["payload", "put_span"]][0]
+    stage.mkdir(exist_ok=True)
+    identities, changes, goals, observed = {}, {}, {}, []
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        candidate = Path(tmp) / "changed.dylib"
+        for case, data in _span_images(image, core, ids, "callers"):
+            name = case["name"]
+            key = "encoder::" + name
+            identities[key] = case["entry"]
+            changes[key] = case["change"]
+            observed.extend(rows(name, entries[ids["encoder", name]], target))
+            candidate.write_bytes(data)
+            goals[name] = portable_goals("spans", candidate, artifact)[key]["proposition"]
+        proof = run_checker(SPAN_CHECKS, ["proof"], [encoded(goals)])
+        check = compile_module(stage, "SpanCounterexamples", proof.decode(), [stage, PIN / ".lake/build/lib/lean"])
+
+        changed = Path(tmp) / "changed.core"
+        changed.write_bytes(run_checker(SPAN_CHECKS, ["source"], [json.dumps(core).encode()],
+                                       trailing=[str(ids["encoder", "advance"])]))
+        try:
+            portable_goals("spans", imagefile, changed)
+        except ValueError as exc:
+            require("different signed cursor/failure/length update" in str(exc), "unrelated Core mutation refusal")
+        else:
+            raise ValueError("accepted a changed failed-writer update")
+    require(sorted(replay["entries"]) == sorted(identities), "different replayed caller objects")
+    swap = exchanged_spans(imagefile, artifact, ofuda, bundle, stage)
+    return dict(entries=identities, observed_rows=observed, changed_native=changes, counterexamples_sha256=check,
+                changed_source="encoder::advance failed flag store", swapped_object_control=swap)
+
+
+def transfer_controls(imagefile, artifact, stage):
+    from macho import Image
+    from span_calls import bind
+    from utf8 import VerificationError
+
+    image = Image(imagefile)
+    core = json.loads(artifact.read_bytes())
+    controls = {}
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        candidate = Path(tmp) / "changed.dylib"
+        for case, data in _span_images(image, core, bind(core), "transfer"):
+            label, control = case["label"], case["change"]
+            candidate.write_bytes(data)
+            try:
+                portable_goals("span-transfer", candidate, artifact)
+            except (VerificationError, ValueError) as exc:
+                require(control["diagnostic"] in str(exc), "unrelated refusal for " + label)
+            else:
+                raise ValueError("accepted changed " + label)
+            controls[label] = control
+    require(len(controls) == 3, "incomplete span transfer controls")
+    return controls
+
+
+def replay_spans(public_file, writer_file, evidence, out):
+    """Recheck signed objects and pass the archive observations to Makoto."""
+    from core_binding import encoded, run_checker
+    from macho import Image
+    from norito import write_json
+    from release.composition_source import bind_source
+    from release.string_results import archived
+
+    public, public_dir = archived(public_file)
+    writer, writer_dir = archived(writer_file)
+    inputs = public_dir / "inputs"
+    image, artifact, ofuda = (inputs / key for key in ("image", "artifact", "ofuda"))
+    signed = bind_source(Image(image), (inputs / "core").read_bytes(), artifact.read_bytes(),
+                         ofuda.read_bytes(), (inputs / "source-replay.jsonl").read_bytes())
+    run_checker(SPAN_CHECKS, ["bind"], [
+        encoded(dict(public=public, writer=writer, signed=signed)), public_file.read_bytes(),
+        image.read_bytes(), (writer_dir / "EncoderSpan.lean").read_bytes(),
+        (writer_dir / "EncoderSpan.olean").read_bytes(),
+    ])
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="proofs-", dir=out.resolve()))
+    bundle, replay = native_evidence(image, artifact, ofuda, stage / "replay", evidence, spans=True)
+    observations = dict(signed=signed, writer=writer, replay=replay)
+    run_checker(SPAN_CHECKS, ["replay"], [encoded(observations)])
+    controls = span_controls(image, artifact, ofuda, bundle, replay, stage / "controls")
+    observations.update(controls=controls, proof_directory=stage.name, domain=SPAN_DOMAIN)
+    report = json.loads(run_checker(SPAN_CHECKS, ["receipt"], [encoded(observations), writer_file.read_bytes()]))
+    write_json(stage / "portable-spans.json", report)
+    write_json(out / "portable-spans.json", report)
+    return report
+
+
+def replay_transfers(args, stage):
+    """Obtain fresh source, callee and bridge verdicts for the Makoto receipt."""
+    from core_binding import check_archive, encoded, objects, run_checker
+    from flow import PIN
+    from macho import Image
+    from norito import write_json
+    from release.acyclic_progress import compile_module
+    from release.span_writer_result import run as prove_callee
+    from release.string_results import archived
+    from span_calls import bind
+
+    public, archive = archived(args.public)
+    image, artifact, ofuda = (archive / "inputs" / key for key in ("image", "artifact", "ofuda"))
+    require(artifact.read_bytes() == args.artifact.read_bytes() and ofuda.read_bytes() == args.ofuda.read_bytes(),
+            "fresh source verification has different inputs")
+    with (stage / "source-replay.log").open("wb") as log:
+        subprocess.run([args.kamotsu, "--package", args.package, "verify", args.ofuda, args.artifact,
+                        *args.review_flags], check=True, stdout=log, stderr=subprocess.STDOUT,
+                       env=dict(os.environ, KAMOTSU_JOBS=os.environ.get("KAMOTSU_JOBS", "10")))
+    directory = stage / "callee"
+    directory.mkdir()
+    callee = prove_callee(args.public, directory)
+    receipt = directory / "span-writer.json"
+    write_json(receipt, callee)
+    core = json.loads(artifact.read_bytes())
+    linked = Image(image)
+    pc, code = linked.core_entries(core)[bind(core)["payload", "put_span"]]
+    observations = dict(public=public, callee=callee, start=pc)
+    run_checker(SPAN_CHECKS, ["callee"], [encoded(observations), linked.data, code])
+
+    source = args.evidence
+    if source is None:
+        source, _ = native_evidence(image, artifact, ofuda, stage / "produce", span_transfer=True)
+    bundle, replay = native_evidence(image, artifact, ofuda, stage / "independent-replay", source, span_transfer=True)
+    observations["replay"] = replay
+    run_checker(SPAN_CHECKS, ["objects"], [encoded(observations), artifact.read_bytes()])
+
+    bridge = stage / "bridge"
+    bridge.mkdir()
+    paths = [bridge, directory, archive, archive / "full-word", PIN / ".lake/build/lib/lean",
+             archive / "block", archive / "block/words"]
+    check_archive(public, archive, paths)
+    check_archive(callee, directory, paths)
+    proof = compile_module(bridge, "SpanTransfer", portable_goals("bridge", image, artifact), paths)
+    compiled = objects(bridge, paths)
+    controls = transfer_controls(image, artifact, stage)
+    swap = exchanged_spans(image, artifact, ofuda, bundle, stage, transfer=True)
+    check_archive(public, archive, paths)
+    check_archive(callee, directory, paths)
+    observations.update(proof_directory=stage.name, compiled_modules=compiled, bridge_sha256=proof,
+                        changed_image=controls, swapped_objects=swap)
+    return json.loads(run_checker(SPAN_CHECKS, ["summary"], [
+        encoded(observations), bundle.read_bytes(), args.public.read_bytes(), receipt.read_bytes(),
+    ]))
+
+
 def run(args):
     with tempfile.TemporaryDirectory(prefix="norito-saniwa-") as directory:
         work = Path(directory)
@@ -394,6 +642,42 @@ def run(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--scalar-controls"]:
+        parser = argparse.ArgumentParser(description="Check scalar counterexamples and native evidence refusals.")
+        for key in ("image", "core", "ofuda", "evidence"):
+            parser.add_argument("--" + key, type=Path, required=True)
+        args = parser.parse_args(sys.argv[2:])
+        scalar_controls(args.image.resolve(), args.core.resolve(), args.ofuda.resolve(), args.evidence.resolve())
+        sys.exit(0)
+    if sys.argv[1:2] == ["--span-transfer-replay"]:
+        from norito import write_json
+
+        parser = argparse.ArgumentParser(description="Replay the caller transfers with the checked span callee.")
+        parser.add_argument("--span-transfer-replay", action="store_true", required=True)
+        for key in ("public", "ofuda", "artifact", "out"):
+            parser.add_argument(key, type=Path)
+        for key in ("package", "kamotsu"):
+            parser.add_argument("--" + key, type=Path, required=True)
+        parser.add_argument("--evidence", type=Path, help="replay an archived pair of portable objects")
+        args = parse_source_verification(parser)
+        for key, value in vars(args).items():
+            if isinstance(value, Path):
+                setattr(args, key, value.resolve())
+        args.out.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix="proofs-", dir=args.out))
+        report = replay_transfers(args, stage)
+        write_json(stage / "span-transfer.json", report)
+        write_json(args.out / "span-transfer.json", report)
+        print("Accepted both span caller transfers with their signed callee heap, cursor and byte effects.")
+        sys.exit(0)
+    if sys.argv[1:2] == ["--span-replay"]:
+        parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --span-replay",
+                                         description="Replay the portable caller objects against the checked writer.")
+        for key in ("public", "writer", "evidence", "out"):
+            parser.add_argument(key, type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        print(replay_spans(args.public, args.writer, args.evidence, args.out)["entries"])
+        sys.exit(0)
     if sys.argv[1:2] == ["--controls"]:
         parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --controls",
                                          description="Generate and replay changed native and Core inputs.")

@@ -79,7 +79,7 @@ python3.12 -OB "$audit/room_tests.py" --archive room-run --tools "$TOOLS" \
 python3.12 -OB "$audit/room_verify.py" --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run \
   --lean-bin "$LEAN_BIN" --output room-proof
-python3.12 -OB "$audit/column_tests.py" --imports room-proof \
+sh "$audit/column_tests.sh" --imports room-proof \
   --lean-bin "$LEAN_BIN" --output memory-controls
 python3.12 -OB "$bench/room_controls.py" room-run --room --out edges
 ```

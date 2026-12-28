@@ -1,3 +1,5 @@
+use witness::witness_text;
+use witness::witness_unsigned;
 use logic::contradiction_from_claim;
 use statement::statement_tree;
 use reduce::reduce_constants;
@@ -6,6 +8,102 @@ use variant::other_weights;
 use bundle::bundle_digest;
 use files::bytes_equal;
 use files::append_bytes;
+
+// A closed contextual claim with no package definitions can
+// reduce to True before interval inference. Its only counterexample row
+// is then [-1]. The serialized singleton still has to refute that row.
+//
+// Bound the literal grammar before parsing. A recognized forall w0 has
+// the precise guard and predicate checked by statement_tree. Its upper
+// endpoint must be a literal or the length of a literal list. Require
+// at most eight such ranges and at most 256 indices in each.
+//
+// The prepared constructor profile additionally permits projections of
+// explicit vector literals. statement_tree parses the exact field types
+// and order and supplies the projected value. Check capacity against the
+// actual element count, not a claimed range or a different literal.
+fn closed_literals(s: &[u8], constructor: bool) -> bool {
+    if s.len() == 0 || s.len() > 32768 { return false; }
+    let mut ranges: usize = 0;
+    let mut commas: usize = 0;
+    let mut inside: bool = false;
+    let mut vector: bool = false;
+    let mut projections: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant commas <= 255
+        decreases s.len() - i
+    {
+        let c: u8 = s[i];
+        if c == 76 && witness_text(&s, i, b"List.replicate ") < s.len() { return false; }
+        if c == 123 {
+            if !constructor || vector || inside || projections >= 96
+                || witness_text(&s, i, b"{ elems := ([") >= s.len() { return false; }
+            vector = true;
+            projections += 1;
+        }
+        if c == 91 {
+            if inside { return false; }
+            inside = true;
+            commas = 0;
+        }
+        if c == 93 {
+            if !inside { return false; }
+            if vector {
+                let first: usize = witness_text(&s, i, b"] : List Int), cap := (");
+                if first >= s.len() || i == 0 { return false; }
+                let mut cap: [u64; 1] = [0; 1];
+                let stop: usize = witness_unsigned(&s, first, &mut cap);
+                let mut count: usize = 0;
+                if s[i - 1] != 91 { count = commas + 1; }
+                if stop >= s.len() || cap[0] != count as u64 { return false; }
+                vector = false;
+            }
+            inside = false;
+        }
+        if inside && c == 44 {
+            if commas >= 255 { return false; }
+            commas += 1;
+        }
+        if c == 119 {
+            let p: usize = witness_text(&s, i, b"w0 < (");
+            if p < s.len() {
+                if ranges >= 8 { return false; }
+                ranges += 1;
+                if witness_text(&s, p, b"Makoto.Seq.len ([") >= s.len()
+                    && witness_text(&s, p, b"Makoto.Seq.len (({ elems := ([") >= s.len() {
+                    let mut upper: [u64; 1] = [0; 1];
+                    let end: usize = witness_unsigned(&s, p, &mut upper);
+                    if end >= s.len() || upper[0] > 256 { return false; }
+                }
+            }
+        }
+        i += 1;
+    }
+    return !inside && !vector && (constructor == (projections > 0));
+}
+
+pub fn contextual_closed(s: &[u8], constructor: bool) -> bool {
+    if s.len() == 0 || s.len() > 32768 { return false; }
+    if !closed_literals(&s, constructor) { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || a[2] != 6 || a[0] > 768 { return false; }
+    // Right introduction in constructor preparation is inert on a
+    // conjunction. Do not peel a leading implication or quantifier.
+    if constructor && a[claim] != 22 { return false; }
+    let mut i: usize = 6;
+    let end: usize = a[0] as usize;
+    while i < end
+        decreases end - i
+    {
+        let op: u64 = a[i];
+        if a[i + 5] != 0 || op == 5 || op == 7 || (op > 25 && op != 28) { return false; }
+        i += 6;
+    }
+    reduce_constants(&s, &mut a);
+    return a[claim] == 2 && a[claim + 1] == 1;
+}
 
 // Ukehi rules 2 with the native prelude and empty package definitions.
 // binding.mkt checks these two profile constants against the pinned

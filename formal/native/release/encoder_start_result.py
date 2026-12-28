@@ -14,10 +14,33 @@ from macho import Image, require
 from norito import digest,sha,write_json
 from release.acyclic_progress import compile_module
 from release.composition_source import bind_source, signed_clauses
-from release.encoder_start_projection import projection
-from release.header_writer import sat_module
-from release.module_identity import check_archive, objects, stale_archive_control
+from release.header_writer import projection as render_projection, sat_module
+from core_binding import check_archive, objects, stale_archive_control
 from release.string_results import archived
+
+
+def projection(image, core, fid, entry):
+    from core_arm import run as machine
+    from core_expr import Terms
+    from core_memory import StructReturn
+    from core_source import inputs
+
+    class CompleteSlot(StructReturn):
+        def slot(self, terms, registers):
+            return self.join(terms, list(reversed(registers[-2])))
+
+    pc, code = entry
+    terms = Terms()
+    function = core["fns"][fid]
+    _, registers, domain = inputs(core, function, terms)
+    result = CompleteSlot(core, function["ret"])
+    result.start(terms, registers)
+    visited = set()
+    paths, refused = machine(code, registers, terms, domain, 320, False, pc, image, result,
+                             record_return=lambda _, counts: visited.update(counts))
+    require(paths and not refused, "partial encoder initializer")
+    return render_projection("encoder", terms, [terms.outcomes(paths, 320)], layout=result.fields,
+                             size=result.size, visited=sorted(visited), words=len(code)//4)
 
 
 def offset_source():

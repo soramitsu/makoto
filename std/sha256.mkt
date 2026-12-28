@@ -81,12 +81,8 @@ fn digest_block(block: &[u8], k: &[u64; 64], state: &mut [u64; 8])
     state[7] = digest_add(state[7], h);
 }
 
-// The eight words are in digest order, with the first byte in bits 31..24
-// of out[0]. Process complete blocks in place, copying just the final tail.
-fn digest_words(data: &[u8], out: &mut [u64; 8])
-    requires data.len() <= 0x1fffffffffffffff
-{
-    let k = [
+fn constants() -> [u64;64] {
+    [
         0x428a2f98u64,
         0x71374491,
         0xb5c0fbcf,
@@ -151,16 +147,20 @@ fn digest_words(data: &[u8], out: &mut [u64; 8])
         0xa4506ceb,
         0xbef9a3f7,
         0xc67178f2,
-    ];
-    out[0] = 0x6a09e667;
-    out[1] = 0xbb67ae85;
-    out[2] = 0x3c6ef372;
-    out[3] = 0xa54ff53a;
-    out[4] = 0x510e527f;
-    out[5] = 0x9b05688c;
-    out[6] = 0x1f83d9ab;
-    out[7] = 0x5be0cd19;
+    ]
+}
 
+pub fn begin() -> Prefix {
+    Prefix {
+        count: 0,
+        words: [0x6a09e667u64, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+    }
+}
+
+fn blocks(data: &[u8], k: &[u64; 64], out: &mut [u64; 8]) -> usize
+    ensures result <= data.len() && data.len() - result < 64
+{
     let mut pos: usize = 0;
     while data.len() - pos >= 64
         invariant pos <= data.len()
@@ -169,6 +169,26 @@ fn digest_words(data: &[u8], out: &mut [u64; 8])
         digest_block(&data[pos..pos + 64], &k, &mut out);
         pos += 64;
     }
+    pos
+}
+
+pub fn extend(prefix: &mut Prefix, data: &[u8]) -> bool {
+    if prefix.count > 0x1fffffffffffffff || data.len() % 64 != 0 { return false; }
+    if data.len() as u64 > 0x1fffffffffffffff - prefix.count { return false; }
+    let total = prefix.count + data.len() as u64;
+    let k = constants();
+    let used = blocks(&data, &k, &mut prefix.words);
+    prefix.count = total;
+    true
+}
+
+// Process complete blocks in place, copying just the final tail.
+fn digest_words(data: &[u8], prefix: u64, out: &mut [u64; 8])
+    requires prefix <= 0x1fffffffffffffff
+    requires data.len() as u64 <= 0x1fffffffffffffff - prefix
+{
+    let k = constants();
+    let pos = blocks(&data, &k, &mut out);
     // Append one set bit, zero padding and the 64-bit big-endian bit
     // count. A tail of 56 or more bytes needs a second padding block.
     let mut tail: [u8; 128] = [0; 128];
@@ -185,7 +205,7 @@ fn digest_words(data: &[u8], out: &mut [u64; 8])
     if n >= 56 {
         end = 128;
     }
-    let bits: u64 = (data.len() as u64) * 8;
+    let bits: u64 = (prefix + data.len() as u64) * 8;
     i = 0;
     while i < 8
         decreases 8usize - i
@@ -213,17 +233,22 @@ fn digest_digit(words: &[u64; 8], i: usize) -> u8
     return 87 + digit;
 }
 
-pub fn hex(data: &[u8]) -> [u8; 64] {
+pub fn finish(prefix: &Prefix, data: &[u8]) -> [u8; 64] {
     let mut encoded = [0u8; 64];
-    if data.len() > 0x1fffffffffffffff {
+    if prefix.count > 0x1fffffffffffffff || data.len() as u64 > 0x1fffffffffffffff - prefix.count {
         return encoded;
     }
-    let mut words = [0u64; 8];
-    digest_words(&data, &mut words);
+    let mut words = prefix.words;
+    digest_words(&data, prefix.count, &mut words);
     for i in 0usize..64
         invariant forall |j in 0..i| encoded[j] <= 102
     {
         encoded[i] = digest_digit(&words, i);
     }
     encoded
+}
+
+pub fn hex(data: &[u8]) -> [u8; 64] {
+    let prefix = begin();
+    finish(&prefix, &data)
 }

@@ -1,0 +1,304 @@
+mod loans;
+use loans::Loan;
+use loans::collect;
+use std::bytes::equal;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+
+fn flag(out: &mut Writer, b: bool) uses alloc {
+    if b { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn optional(out: &mut Writer, x: u64) uses alloc {
+    if x == u64::MAX { put(&mut out, b"null"); } else { number(&mut out, x); }
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool> uses alloc {
+    let stop = end(&d, p);
+    if p >= stop || stop > d.len() || d[p] != 34 { return None; }
+    put(&mut out, &d[p..stop]);
+    Some(true)
+}
+
+fn address(pc: u64, w: u32) -> Option<u64> {
+    if pc > 0x1ffffffff { return None; }
+    let displacement = (w & 0x3ffffff) as u64;
+    let mut target = pc+4*displacement;
+    if displacement >= 0x2000000 {
+        if target < 0x10000000 { return None; }
+        target -= 0x10000000;
+    }
+    Some(target)
+}
+
+fn site(out: &mut Writer, d: &[u8], loan: &Loan, text_size: u64) -> Option<bool> uses alloc {
+    put(&mut out, b"{\"caller\":");
+    token(&mut out, &d, loan.caller)?;
+    put(&mut out, b",\"callee\":");
+    token(&mut out, &d, loan.callee)?;
+    put(&mut out, b",\"pc\":");
+    number(&mut out, loan.pc);
+    put(&mut out, b",\"target\":");
+    number(&mut out, loan.target);
+    put(&mut out, b",\"frame_bytes\":");
+    number(&mut out, loan.frame);
+    put(&mut out, b",\"descriptors\":[{\"register\":0,\"source\":");
+    if loan.kind == 4 { put(&mut out, b"\"srcDesc\""); }
+    else { put(&mut out, b"\"desc\""); }
+    put(&mut out, b",\"private_offset\":");
+    optional(&mut out, loan.first);
+    if loan.kind == 1 || loan.kind == 2 {
+        put(&mut out, b"},{\"register\":3,\"source\":\"srcDesc\",\"private_offset\":");
+        optional(&mut out, loan.second);
+    } else if loan.kind == 3 {
+        put(&mut out, b"},{\"register\":1,\"source\":\"schemaDesc\",\"private_offset\":");
+        optional(&mut out, loan.second);
+    }
+    put(&mut out, b"}],\"tagged_cursor\":");
+    flag(&mut out, loan.tagged);
+    if loan.kind == 5 {
+        put(&mut out, b",\"immutable_text_bytes\":");
+        number(&mut out, text_size);
+    }
+    put(&mut out, b"}");
+    Some(true)
+}
+
+fn slot(out: &mut Writer, depth: u64, offset: u64) uses alloc {
+    if offset == u64::MAX { return; }
+    put(&mut out, b"example (sp : Nat) (out inp : Range) (stack : ");
+    number(&mut out, depth);
+    put(&mut out, b" < sp ∧ sp < 2^64 ∧ sp % 16 = 0)\n    (loans : apart ⟨sp-");
+    number(&mut out, depth);
+    put(&mut out, b",");
+    number(&mut out, depth);
+    put(&mut out, b"⟩ out ∧ apart ⟨sp-");
+    number(&mut out, depth);
+    put(&mut out, b",");
+    number(&mut out, depth);
+    put(&mut out, b"⟩ inp) :\n    let d : Range := ⟨sp-");
+    number(&mut out, depth);
+    put(&mut out, b"+");
+    number(&mut out, offset);
+    put(&mut out, b",16⟩\n    nonwrap d ∧ d.base % 8 = 0 ∧ apart d out ∧ apart d inp :=\n  privateDescriptor sp ");
+    number(&mut out, depth);
+    put(&mut out, b" ");
+    number(&mut out, offset);
+    put(&mut out, b" out inp stack (by decide) loans\n");
+}
+
+fn conditions(out: &mut Writer, loan: &Loan) uses alloc {
+    slot(&mut out, loan.frame, loan.first);
+    slot(&mut out, loan.frame, loan.second);
+    if loan.kind == 4 {
+        put(&mut out, b"example (src : Range) (valid : nonwrap src) :\n");
+        put(&mut out, b"    0 ≤ src.size ∧ finish src < 2^64 ∧ (∀ j, j < src.size → src.base+j < finish src) :=\n");
+        put(&mut out, b"  fullRead src valid\n");
+    } else if loan.kind == 1 {
+        put(&mut out, b"example (pos : Nat) (o : Range) (valid : pos < 2^64 ∧ nonwrap o) (guard : ");
+        flag(&mut out, loan.tagged);
+        put(&mut out, b" = true → pos < o.size) :\n    (if ");
+        flag(&mut out, loan.tagged);
+        put(&mut out, b" then (pos+1)%2^64 else pos) = (if ");
+        flag(&mut out, loan.tagged);
+        put(&mut out, b" then pos+1 else pos) ∧\n    (");
+        flag(&mut out, loan.tagged);
+        put(&mut out, b" = true → pos+1 ≤ o.size ∧ pos+1 < 2^64) := cursor ");
+        flag(&mut out, loan.tagged);
+        put(&mut out, b" pos o valid guard\n");
+    }
+}
+
+fn code(out: &mut Writer, raw: &[u8], n: usize, index: usize, w: u32) -> Option<bool> uses alloc {
+    put(&mut out, b"private def code");
+    number(&mut out, n as u64);
+    put(&mut out, b" : Array Nat := #[");
+    for i in 0usize..raw.len()/4 {
+        if i > 0xffffffff { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        number(&mut out, load32(&raw, i*4) as u64);
+    }
+    put(&mut out, b"]\nexample : code");
+    number(&mut out, n as u64);
+    put(&mut out, b"[");
+    number(&mut out, index as u64);
+    put(&mut out, b"]! = 37*2^26+");
+    number(&mut out, (w & 0x3ffffff) as u64);
+    put(&mut out, b" := by decide +kernel\n");
+    Some(true)
+}
+
+fn lookup(d: &[u8], loans: &[Loan], caller: usize, pc: u64, target: u64) -> Option<usize> {
+    let stop = end(&d, caller);
+    if stop > d.len() || caller >= stop { return None; }
+    for i in 0usize..loans.len() {
+        if i >= loans.len() { return None; }
+        if loans[i].pc == pc {
+            if loans[i].target != target || !is_value(&d, loans[i].caller, &d[caller..stop]) { return None; }
+            return Some(i);
+        }
+    }
+    None
+}
+
+// Sorted, nonoverlapping code ranges ensure each selected instruction is
+// observed exactly once. An internal B is a local edge, never a handoff.
+fn project(d: &[u8], loans: &[Loan], raw: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let routines = array_offsets(&d, field(&d, 0, b"routines"))?;
+    if routines.len() != 16 || header.len() == 0 || raw.len() > 0xffffffff { return None; }
+    let text_size = unsigned(&d, field(&d, 0, b"text_bytes"))?;
+    let mut out = writer();
+    let mut source = writer();
+    put(&mut out, b"[[");
+    put(&mut source, &header);
+    put(&mut source, b"\n");
+    let mut lo = 0usize;
+    let mut prior = 0u64;
+    let mut n = 0usize;
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let a = array_offsets(&d, routines[i])?;
+        if a.len() != 4 { return None; }
+        let caller = a[0];
+        let base = unsigned(&d, a[1])?;
+        let hi = unsigned(&d, a[2])? as usize;
+        if base > 0xffffffff || base%4 != 0 || base < prior || hi <= lo || hi > raw.len() ||
+           hi > 0xffffffff || hi%4 != 0 || unsigned(&d, a[3])? != ((hi-lo)/4) as u64 { return None; }
+        let stop = base+((hi-lo) as u64);
+        for j in 0usize..(hi-lo)/4 {
+            if j >= 0x40000000 || lo > 0xffffffff { return None; }
+            let w = load32(&raw, lo+4*j);
+            if w >> 26 != 5 && w >> 26 != 37 { continue; }
+            let pc = base+4*(j as u64);
+            let target = address(pc, w)?;
+            if w >> 26 == 5 && target >= base && target < stop { continue; }
+            let k = lookup(&d, &loans, caller, pc, target)?;
+            if k >= loans.len() || n >= loans.len() { return None; }
+            if n != 0 { put(&mut out, b","); }
+            site(&mut out, &d, &loans[k], text_size)?;
+            code(&mut source, &raw[lo..hi], n, j, w)?;
+            conditions(&mut source, &loans[k]);
+            n += 1;
+        }
+        prior = stop;
+        lo = hi;
+    }
+    if n != loans.len() || lo != raw.len() { return None; }
+    let text = finish(source)?;
+    let escaped = encode(&text)?;
+    put(&mut out, b"],");
+    put(&mut out, &escaped);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Each axis is listed in evaluator argument order. A singleton keeps an
+// inactive flag fixed while avoiding a second, irrelevant path traversal.
+fn axes(out: &mut Writer, encoder: bool, name: &[u8]) uses alloc {
+    let option = equal(&name, b"write_option");
+    let tag = option || equal(&name, b"write_result") || equal(&name, b"put_tagged");
+    if equal(&name, b"seal") || equal(&name, b"finish_field") {
+        put(&mut out, b"[[0,1,2],[0,1],[0,1],[0,1],[0,1]]");
+        return;
+    }
+    let single = equal(&name, b"write_text") || equal(&name, b"write_wide") || equal(&name, b"write_array");
+    put(&mut out, b"[[0,1,2],");
+    if tag { put(&mut out, b"[0,1],[-1,0,1],"); }
+    else { put(&mut out, b"[0],[0],"); }
+    if option || single { put(&mut out, b"[0,1],"); }
+    else { put(&mut out, b"[0],"); }
+    put(&mut out, b"[0,1],");
+    if equal(&name, b"write_string") { put(&mut out, b"[0,1],"); }
+    else { put(&mut out, b"[0],"); }
+    if encoder { put(&mut out, b"[0,1],[0,1]]"); }
+    else { put(&mut out, b"[0],[0]]"); }
+}
+
+fn entry(out: &mut Writer, encoder: bool, name: &[u8]) uses alloc {
+    if encoder { put(&mut out, b"[\"encoder\",\""); }
+    else { put(&mut out, b"[\"payload\",\""); }
+    put(&mut out, &name);
+    put(&mut out, b"\",");
+    axes(&mut out, encoder, &name);
+    put(&mut out, b"]");
+}
+
+fn common(out: &mut Writer, encoder: bool) uses alloc {
+    entry(&mut out, encoder, b"write_field");
+    put(&mut out, b",");
+    entry(&mut out, encoder, b"write_bytes");
+    put(&mut out, b",");
+    entry(&mut out, encoder, b"write_string");
+    put(&mut out, b",");
+    entry(&mut out, encoder, b"write_option");
+    put(&mut out, b",");
+    entry(&mut out, encoder, b"write_result");
+    put(&mut out, b",");
+}
+
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    common(&mut out, true);
+    entry(&mut out, true, b"write_array");
+    put(&mut out, b",");
+    entry(&mut out, true, b"write_text");
+    put(&mut out, b",");
+    entry(&mut out, true, b"write_wide");
+    put(&mut out, b",");
+    entry(&mut out, true, b"finish_field");
+    put(&mut out, b",");
+    entry(&mut out, true, b"seal");
+    put(&mut out, b",");
+    common(&mut out, false);
+    entry(&mut out, false, b"put_tagged");
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let mut arg = [0u8;16];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&arg[0..n as usize], b"plan") {
+        let second = os_arg(2, &mut extra);
+        if second != -2 { return None; }
+        return plan();
+    }
+    let raw = read_argument(2, 16777216)?;
+    let d = compact(&raw)?;
+    let loans = collect(&d)?;
+    if equal(&arg[0..n as usize], b"loans") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        let mut out = writer();
+        number(&mut out, loans.len() as u64);
+        return finish(out);
+    }
+    if !equal(&arg[0..n as usize], b"prove") { return None; }
+    let fifth = os_arg(5, &mut extra);
+    if fifth != -2 { return None; }
+    let code = read_argument(3, 67108864)?;
+    let header = read_argument(4, 65536)?;
+    project(&d, &loans, &code, &header)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked writer domain\n"); 1 },
+    }
+}

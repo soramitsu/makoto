@@ -295,6 +295,9 @@ to `$review` and supply the two operator variables.
 
 ```powershell
 python -m pip install --only-binary=:all: cryptography
+cargo build --locked -p kamotsu -p makotoc
+if ($LASTEXITCODE) { throw "Checker build failed" }
+$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
 $review = @()
 if ($pin) { $review += @("--delegated-review", $pin) }
 $root = "target/$run-$attempt"

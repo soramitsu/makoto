@@ -1,0 +1,279 @@
+// Propose the retail seed checkpoints. Every column is compared to the
+// proposed stream. Lean independently recomputes the draws and sums.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::little_endian::load64;
+use std::source_text::balanced_apply;
+use std::xorshift64::draw;
+
+const ROWS: usize = 1000000;
+const BATCH: usize = 65535;
+const CHUNK: usize = 512;
+
+struct Columns {
+    kind: Vec<u8>,
+    due: Vec<u8>,
+    paid: Vec<u8>,
+    waived: Vec<u8>,
+    counts: Vec<u8>,
+    qualifiers: Vec<u8>,
+    charged: Vec<u8>,
+    flags: Vec<u8>,
+}
+
+fn read_columns(full: bool) -> Option<Columns> uses alloc, io, fs, env {
+    let kind = read_argument(2,ROWS)?;
+    let n = kind.len();
+    if n == 0 || n > ROWS || (full && n != ROWS) { return None; }
+    let due = read_argument(3,n*8)?;
+    let paid = read_argument(4,n*8)?;
+    let waived = read_argument(5,n*8)?;
+    let counts = read_argument(6,n*8)?;
+    let qualifiers = read_argument(7,n*8)?;
+    let charged = read_argument(8,n*8)?;
+    let flags = read_argument(9,n)?;
+    if due.len() != n*8 || paid.len() != n*8 || waived.len() != n*8 ||
+        counts.len() != n*8 || qualifiers.len() != n*8 || charged.len() != n*8 ||
+        flags.len() != n { return None; }
+    Some(Columns { kind:kind, due:due, paid:paid, waived:waived,
+        counts:counts, qualifiers:qualifiers, charged:charged, flags:flags })
+}
+
+// State consists of the cursor followed by the seven ledger fields.
+// Maintenance consumes a fourth draw exactly when the waiver is sampled.
+fn advance(cols: &Columns, i: usize, state: &mut [u64;8]) -> Option<()> uses io {
+    if i >= ROWS || i >= cols.kind.len() || i >= cols.flags.len() { return None; }
+    let mut cursor = [state[0]];
+    let category = draw(&mut cursor);
+    let maintenance = category % 5 == 0;
+    let mut due = 0u64;
+    let mut paid = 0u64;
+    let mut count = 0u64;
+    let mut fee = 0u64;
+    if maintenance {
+        let amounts = [100u64,200,300,500,1000];
+        let pick = draw(&mut cursor);
+        due = amounts[(pick % 5) as usize];
+        if due == 0 { return None; }
+        let discount = draw(&mut cursor);
+        if discount % 10 == 0 {
+            let value = draw(&mut cursor);
+            paid = value % due;
+        } else { paid = due; }
+    } else {
+        let units = draw(&mut cursor);
+        count = 1 + units % 3;
+        let charge = draw(&mut cursor);
+        if charge % 3 != 0 { fee = count * 10; }
+        due = fee;
+        paid = fee;
+    }
+    state[0] = cursor[0];
+    if paid > due { return None; }
+    let waived = due - paid;
+    let k = if maintenance { 0u8 } else { 1u8 };
+    let flags = if maintenance { 4u8 } else { 11u8 };
+    let pos = i*8;
+    if cols.kind[i] != k || load64(&cols.due,pos) != due || load64(&cols.paid,pos) != paid ||
+        load64(&cols.waived,pos) != waived || load64(&cols.counts,pos) != count ||
+        load64(&cols.qualifiers,pos) != count || load64(&cols.charged,pos) != fee || cols.flags[i] != flags {
+        eprint_bytes(b"different seeded column bytes\n");
+        return None;
+    }
+    let delta = if maintenance { [1u64,due,paid,waived,0,0,0] } else { [0u64,0,0,0,1,count,fee] };
+    for j in 0usize..7 {
+        let current = state[j+1];
+        let value = delta[j];
+        if value > 1000 || current > 1000000000 { return None; }
+        state[j+1] = current + value;
+    }
+    Some(())
+}
+
+fn literal(out: &mut Writer, state: &[u64;8], json: bool) uses alloc {
+    if json { put(&mut out,b"["); } else { put(&mut out,b"\xe2\x9f\xa8"); }
+    for i in 0usize..8 {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,state[i]);
+    }
+    if json { put(&mut out,b"]"); } else { put(&mut out,b"\xe2\x9f\xa9"); }
+}
+
+fn module_name(out: &mut Writer, k: usize) uses alloc {
+    put(&mut out,b"RetailChunk");
+    if k < 10 { put(&mut out,b"0"); }
+    number(&mut out,k as u64);
+}
+
+fn theorem(out: &mut Writer, name: &[u8], width: usize, start: &[u64;8], stop: &[u64;8]) uses alloc {
+    put(&mut out,b"theorem ");
+    put(&mut out,&name);
+    put(&mut out,b" : Span ");
+    number(&mut out,width as u64);
+    put(&mut out,b" ");
+    literal(&mut out,&start,false);
+    put(&mut out,b" ");
+    literal(&mut out,&stop,false);
+    put(&mut out,b" := by\n");
+}
+
+// Use bounded reductions and combine adjacent spans in pairs. The last
+// call covers 16,975 rows and ends with a shorter reduction.
+fn batch(out: &mut Writer, cols: &Columns, k: usize, first: [u64;8]) -> Option<[u64;8]> uses io, alloc {
+    if k >= 16 { return None; }
+    let base = k * BATCH;
+    let count = if k == 15 { ROWS - base } else { BATCH };
+    put(&mut out,b"\0import RetailDraw\nnamespace NiuePay.");
+    module_name(&mut out,k);
+    put(&mut out,b"\nopen RetailDraw\nset_option maxRecDepth 100000\nset_option maxHeartbeats 5000000\n\n");
+    let mut terms: Vec<Vec<u8>> = vec_new();
+    let mut state = first;
+    if count > BATCH { return None; }
+    let chunks = (count + CHUNK - 1) / CHUNK;
+    for part in 0usize..chunks {
+        if part >= 128 { return None; }
+        let offset = part * CHUNK;
+        if offset >= count { return None; }
+        let left = count - offset;
+        let width = if left < CHUNK { left } else { CHUNK };
+        let start = state;
+        for j in 0usize..width {
+            advance(&cols,base+offset+j,&mut state)?;
+        }
+        let suffix = digits(part as u64)?;
+        let name = concat(b"part",&suffix)?;
+        put(&mut out,b"private ");
+        theorem(&mut out,&name,width,&start,&state);
+        put(&mut out,b"  apply verify\n  decide +kernel\n\n");
+        let room = vec_try_reserve(&mut terms,1);
+        if !room { return None; }
+        vec_push(&mut terms,name);
+    }
+    let combined = balanced_apply(&terms,b"combine")?;
+    theorem(&mut out,b"batch",count,&first,&state);
+    put(&mut out,b"  exact ");
+    put(&mut out,&combined);
+    put(&mut out,b"\n\n#print axioms batch\nend NiuePay.");
+    module_name(&mut out,k);
+    put(&mut out,b"\n");
+    Some(state)
+}
+
+fn extent(k: usize) -> usize {
+    if k >= 16 { return ROWS; }
+    k*BATCH
+}
+
+// The certificate links the 16 independent batch proofs to the original
+// prefix theorem. Its final span is exactly the millionth row.
+fn certificate(out: &mut Writer, states: &[[u64;8];17]) uses alloc {
+    put(&mut out,b"\0import RetailSeed\n");
+    for k in 0usize..16 {
+        put(&mut out,b"import ");
+        module_name(&mut out,k);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"\nnamespace NiuePay.RetailCertificate\nopen RetailDraw\n");
+    put(&mut out,b"open RetailSeed (atPrefix million extent output)\nopen RetailResult (aggregate)\n");
+    put(&mut out,b"open RetailPrefixes (sumsAt Sums)\nset_option autoImplicit false\n");
+    put(&mut out,b"set_option maxRecDepth 8192\nset_option maxHeartbeats 4000000\n\n");
+    put(&mut out,b"private theorem total (k n : Nat) (size : extent k = n) {s : State}\n");
+    put(&mut out,b"    (checked : Span n initial s) (sum : output s = sumsAt k) :\n");
+    put(&mut out,b"    aggregate (million.take (k*65535)) = sumsAt k := by\n  rw [atPrefix,size,checked.runs,sum]\n\n");
+    for k in 0usize..17 {
+        put(&mut out,b"private theorem reached");
+        number(&mut out,k as u64);
+        put(&mut out,b" : Span ");
+        number(&mut out,extent(k) as u64);
+        put(&mut out,b" initial ");
+        literal(&mut out,&states[k],false);
+        put(&mut out,b" :=\n  ");
+        if k == 0 {
+            put(&mut out,b"\xe2\x9f\xa8rfl\xe2\x9f\xa9");
+        } else {
+            put(&mut out,b"combine reached");
+            number(&mut out,(k-1) as u64);
+            put(&mut out,b" ");
+            module_name(&mut out,k-1);
+            put(&mut out,b".batch");
+        }
+        put(&mut out,b"\n\n");
+    }
+    put(&mut out,b"theorem cursor : (walk 1000000 initial).cursor = ");
+    number(&mut out,states[16][0]);
+    put(&mut out,b" :=\n  congrArg State.cursor reached16.runs\n\ntheorem sums : Sums million := by\n");
+    put(&mut out,b"  intro k hk\n  have cover : ");
+    for k in 0usize..17 {
+        if k != 0 { put(&mut out,b" \xe2\x88\xa8 "); }
+        put(&mut out,b"k = ");
+        number(&mut out,k as u64);
+    }
+    put(&mut out,b" := by omega\n  rcases cover with ");
+    for k in 0usize..17 {
+        if k != 0 { put(&mut out,b" | "); }
+        put(&mut out,b"rfl");
+    }
+    for k in 0usize..17 {
+        put(&mut out,b"\n  \xc2\xb7 exact total ");
+        number(&mut out,k as u64);
+        put(&mut out,b" ");
+        number(&mut out,extent(k) as u64);
+        put(&mut out,b" (by decide) reached");
+        number(&mut out,k as u64);
+        put(&mut out,b" rfl");
+    }
+    put(&mut out,b"\n\n#print axioms cursor\n#print axioms sums\nend NiuePay.RetailCertificate\n");
+}
+
+// Publish a single JSON array of states, then each complete module with
+// a NUL separator. Prefix mode only checks the supplied rows and returns
+// the two endpoints. It cannot emit a certificate for an incomplete input.
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, io, fs {
+    let full = equal(&mode,b"render");
+    if !full && !equal(&mode,b"prefix") { return None; }
+    let cols = read_columns(full)?;
+    let mut states = [[0u64;8];17];
+    states[0][0] = 0x0123456789abcdef;
+    let mut out = writer();
+    put(&mut out,b"[");
+    literal(&mut out,&states[0],true);
+    if !full {
+        let mut state = states[0];
+        for i in 0usize..cols.kind.len() {
+            advance(&cols,i,&mut state)?;
+        }
+        put(&mut out,b",");
+        literal(&mut out,&state,true);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    let mut modules = writer();
+    for k in 0usize..16 {
+        let stop = batch(&mut modules,&cols,k,states[k])?;
+        states[k+1] = stop;
+        put(&mut out,b",");
+        literal(&mut out,&stop,true);
+    }
+    certificate(&mut modules,&states);
+    let data = finish(modules)?;
+    put(&mut out,b"]");
+    put(&mut out,&data);
+    finish(out)
+}
+
+fn main() -> u8 uses alloc, env, io, fs {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid seeded retail input\n"); 1 },
+    }
+}

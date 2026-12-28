@@ -1,0 +1,215 @@
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::is_value;
+use std::json::field;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_text::indented;
+use std::json_text::from_lines;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+fn read(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    read_argument(i,16777216)
+}
+
+// Order the independently selected function names here. The paired C
+// decoder can return them in any object order. Only mk_heap_free occurs
+// twice, in two distinct cleanup paths with the same omitted statements.
+fn group(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"FreshC mk_fn11 mk_fn21"); }
+    if i == 1 { return copy(b"DispatchC mk_fn22 mk_fn24"); }
+    if i == 2 { return copy(b"SearchC mk_i_mask mk_i_narrow mk_i_udivrem mk_fn25 mk_fn26 mk_fn27 mk_fn33 mk_fn38"); }
+    if i == 3 { return copy(b"AppendC mk_fn28 mk_fn29"); }
+    if i == 4 { return copy(b"GrowC mk_heap_alloc mk_heap_realloc mk_vec_grow"); }
+    if i == 5 { return copy(b"ReplaceC mk_fn30 mk_fn31"); }
+    if i == 6 { return copy(b"DropC mk_drop_mk_s4 mk_drop_mk_a4_mk_vec_mk_s6 mk_drop_mk_vec_mk_s6 mk_drop_mk_s6 mk_heap_free"); }
+    if i == 7 { return copy(b"PayloadC mk_drop_mk_s5 mk_drop_mk_vec_uint8_t mk_heap_free"); }
+    if i == 8 { return copy(b"EraseMove mk_fn32"); }
+    None
+}
+
+fn readers() -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    for i in 0usize..9 {
+        let names = group(i)?;
+        let module = word(&names,0)?;
+        if module.end > names.len() { return None; }
+        put(&mut w,&names[0..module.end]);
+        put(&mut w,b"\n");
+    }
+    finish(w)
+}
+
+fn omissions() -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read(2)?;
+    let digest = hex(&raw);
+    if !equal(&digest,b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+    let changed = b"[[\"mk_fn22\",1059,\"mk_drop_mk_s5(&(v1));\"],[\"mk_fn24\",1152,\"v10.f1 = v12;\"],[\"mk_fn24\",1157,\"mk_drop_mk_s6(&(v10));\"]]";
+    let mut out = writer();
+    let mut total = 0u64;
+    let mut free = 0u64;
+    put(&mut out,b"{\"functions\":{");
+    for i in 0usize..9 {
+        let names = group(i)?;
+        let name = word(&names,0)?;
+        let data = read(i+3)?;
+        let d = sorted_ascii(&data)?;
+        let keys = index(&d,0)?;
+        let mut seen = 0usize;
+        if i == 1 {
+            let at = get(&keys,b"changed")?;
+            if !is_value(&d,at,&changed) { return None; }
+            seen = 1;
+        }
+        let mut at = name.end;
+        while at < names.len()
+            decreases names.len()-at
+        {
+            let key = word(&names,at)?;
+            if key.end <= at || key.end > names.len() || key.start >= key.end { return None; }
+            let pos = get(&keys,&names[key.start..key.end])?;
+            let n = unsigned(&d,pos)?;
+            if seen >= keys.keys.len() { return None; }
+            seen += 1;
+            if i == 7 && equal(&names[key.start..key.end],b"mk_heap_free") {
+                if n != free { return None; }
+            } else {
+                if i == 6 && equal(&names[key.start..key.end],b"mk_heap_free") { free = n; }
+                if n > u64::MAX-total { return None; }
+                total += n;
+                if i > 0 || at != name.end { put(&mut out,b","); }
+                put(&mut out,b"\"");
+                put(&mut out,&names[key.start..key.end]);
+                put(&mut out,b"\":");
+                number(&mut out,n);
+            }
+            at = key.end;
+        }
+        if seen != keys.keys.len() { return None; }
+    }
+    if total != 320 { return None; }
+    put(&mut out,b"},\"cases\":");
+    number(&mut out,total);
+    put(&mut out,b",\"changed\":");
+    put(&mut out,&changed);
+    put(&mut out,b"}");
+    let report = finish(out)?;
+    let functions = index(&report,field(&report,0,b"functions"))?;
+    if functions.keys.len() != 27 { return None; }
+    let result_data = indented(&report,2)?;
+    concat(&result_data,b"\n")
+}
+
+fn harness(data: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let split = find(&data,b"\n\n",0);
+    if split == 0 || split >= data.len() || data.len()-split <= 2 { return None; }
+    match write_new(b"expected",&data[0..split+1]) { Ok(_) => {}, Err(_) => { return None; }, }
+    copy(&data[split+2..data.len()])
+}
+
+// Check line boundaries while each record is still distinguishable. The
+// caller uses the normal compare or verify operation on the resulting array.
+fn records(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = from_lines(&raw)?;
+    let rows = array_offsets(&d,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || rows[i] >= d.len() || d[rows[i]] != 123 { return None; }
+    }
+    Some(d)
+}
+
+fn payloads(names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    let mut out = writer();
+    while at < names.len()
+        invariant count <= at
+        decreases names.len()-at
+    {
+        let row = line(&names,at)?;
+        let key = identifier(&names,at)?;
+        if key.start != at || key.end != row.end || row.end > names.len()
+            || row.next <= at || row.next > names.len() { return None; }
+        let mut prior = 0usize;
+        while prior < at
+            invariant at <= names.len()
+            decreases at-prior
+        {
+            let other = line(&names,prior)?;
+            if other.end < prior || other.end > at || other.next <= prior || other.next > at { return None; }
+            if equal(&names[prior..other.end],&names[at..row.end]) { return None; }
+            prior = other.next;
+        }
+        put(&mut out,&names[at..row.end]);
+        put(&mut out,b"\n");
+        count += 1;
+        at = row.next;
+    }
+    if count != 20 { return None; }
+    finish(out)
+}
+
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"calls|TableReplay|Checked 35 direct public table calls, 12 allocation requests, five refusals and four changed observations against the projected Core bodies.\n");
+    put(&mut w,b"abi|EraseMove|Replayed mk_fn32 entry movement with 8 changed C fragments\n");
+    put(&mut w,b"project|ReplaceC|Checked C replacement at every valid index and six altered assignments or indices.\n");
+    put(&mut w,b"static|SelectedCalls|Checked both selected C operations in direct table calls and store histories.\n");
+    put(&mut w,b"compiled||\n");
+    put(&mut w,b"abi|FreshC|Checked mk_fn21 and mk_fn11 constructors with 11 changed C paths.\n");
+    put(&mut w,b"project|DispatchC|Checked public C table dispatch, local drops, 10 edits and 46 line omissions.\n");
+    put(&mut w,b"project|SearchC|Checked the C hash, comparison, search and accessors with 13 altered operands.\n");
+    put(&mut w,b"project|GrowC|Checked projected allocation, reallocation and vector growth with 13 C edits.\n");
+    put(&mut w,b"abi|AppendC|Replayed mk_fn28 and mk_fn29 with 14 changed C fragments.\n");
+    put(&mut w,b"project|DropC|Checked table destruction and 7 changed C paths.\n");
+    let modules = b"TableC StoreC GrowHeap BucketHeap BucketLayout ReplaceBytes EraseBytes TableArena TableHeap TableHistory TableExit TableDrop TableBytes TableABI";
+    let mut at = 0usize;
+    while at < modules.len()
+        decreases modules.len()-at
+    {
+        let part = word(&modules,at)?;
+        if part.start >= part.end || part.end > modules.len() || part.end <= at { return None; }
+        put(&mut w,b"static|");
+        put(&mut w,&modules[part.start..part.end]);
+        put(&mut w,b"|");
+        put(&mut w,&modules[part.start..part.end]);
+        put(&mut w,b" passed Lean and leanchecker.\n");
+        at = part.end;
+    }
+    put(&mut w,b"capture|TableCapture|\npayloads||\ndone||\n");
+    finish(w)
+}
+
+pub fn qualify(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"proof-plan") { return plan(); }
+    if equal(&mode,b"proof-readers") { return readers(); }
+    if equal(&mode,b"proof-omissions") { return omissions(); }
+    if equal(&mode,b"proof-harness") {
+        let data = read(2)?;
+        return harness(&data);
+    }
+    if equal(&mode,b"proof-payloads") {
+        let names = read(2)?;
+        return payloads(&names);
+    }
+    if equal(&mode,b"proof-lines") {
+        let data = read(2)?;
+        return records(&data);
+    }
+    None
+}

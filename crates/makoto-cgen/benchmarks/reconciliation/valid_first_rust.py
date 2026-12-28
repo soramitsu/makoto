@@ -16,7 +16,7 @@ import subprocess
 
 import valid_first_checks as valid
 from valid_first_checks import (adaptive_checks, delta_checks, grouped_runs, mixes,
-                                paired_stats, require, room_chain, timing)
+                                paired_stats, require, room_chain, check_timing)
 
 MATCHED = "f603fdbc75e29f8aee87b1c8f0a1b75d2d1ae51803971ccd1769c54d4ef1b2cd"
 RUST = {
@@ -96,7 +96,7 @@ def trial(folder, exe, binary, *, chain, samples=valid.SAMPLES):
                 files=room_chain.files(folder, ("trials.csv", "measurement.log")),
                 exit=result.returncode, load_before=before, load_after=after)
     mixes.write(folder / "manifest.json", info)
-    report = timing.check(folder, info) if chain else mixes.summarize(folder, samples)
+    report = check_timing(folder, info) if chain else mixes.summarize(folder, samples)
     mixes.write(folder / "report.json", report)
 
 
@@ -182,7 +182,7 @@ def replay(root, build=ORIGINAL, *, seen=None, samples=valid.SAMPLES, blocks=Non
                 report = mixes.summarize(folder, samples, seen=seen, expected_sha256=digest, blocks=clocks)
                 results.update(report)
             else:
-                report = timing.check(folder, info)
+                report = check_timing(folder, info)
                 pairs = paired_stats.read_blocks(folder / "trials.csv", samples, seen=seen,
                                                   expected_sha256=digest)["chain"]
                 clocks[label] = pairs

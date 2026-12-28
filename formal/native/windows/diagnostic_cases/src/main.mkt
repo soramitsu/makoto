@@ -1,0 +1,296 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json::member;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_all;
+
+fn joined(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn numbered(a: &[u8], n: u64, b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    number(&mut out, n);
+    put(&mut out, &b);
+    finish(out)
+}
+
+// One failed response, a stalled write and a successful write for each
+// one-byte request. All three target different terminal frames.
+fn graph(out: &mut Writer, retries: u64) -> Option<bool> uses alloc {
+    if retries == 0 || retries > 4096 { return None; }
+    put(&mut out, b"[[");
+    for i in 0usize..((retries as usize)+3) {
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"\"frame");
+        number(&mut out, i as u64);
+        put(&mut out, b"\"");
+    }
+    put(&mut out, b"],[");
+    for i in 0usize..(retries as usize) {
+        put(&mut out, b"[");
+        number(&mut out, retries);
+        put(&mut out, b",");
+        number(&mut out, retries+1);
+        put(&mut out, b",");
+        number(&mut out, retries+2);
+        put(&mut out, b"],");
+    }
+    put(&mut out, b"[],[],[]]]");
+    Some(true)
+}
+
+fn plan(part: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"normal\":");
+    graph(&mut out, 1)?;
+    put(&mut out, b",\"twice\":");
+    graph(&mut out, 2)?;
+    put(&mut out, b",\"boundary\":");
+    graph(&mut out, part)?;
+    put(&mut out, b",\"swap\":[[\"frame0\",\"frame1\",\"frame2\",\"frame3\"],[[2,1,3],[],[],[]]]");
+    put(&mut out, b",\"ambiguous\":[[\"frame0\",\"frame1\",\"frame2\",\"frame3\"],[[1,1,3],[],[],[]]]");
+    put(&mut out, b",\"incomplete\":[[\"frame0\"],[]]");
+    put(&mut out, b",\"special\":[\"pair_second_read\",\"pair_first_alloc\",\"pair_second_alloc\"]");
+    put(&mut out, b",\"tables\":{\"workspace_alloc\":\"twice\",\"octet_read\":\"twice\",\"pair_first_read\":\"twice\",\"pair_first_alloc\":\"swap\"}");
+    put(&mut out, b",\"modules\":{\"octet_read\":\"OctetRead\",\"workspace_alloc\":\"WorkspaceAlloc\",\"pair_first_read\":\"PairFirstRead\",");
+    put(&mut out, b"\"pair_second_read\":\"PairSecondRead\",\"pair_first_alloc\":\"PairFirstAlloc\",\"pair_second_alloc\":\"PairSecondAlloc\"}}");
+    finish(out)
+}
+
+fn has(d: &[u8], modules: &Index, name: &[u8], phrase: &[u8]) -> Option<bool> uses alloc {
+    let start = get(&modules, &name)?;
+    let text = string(&d, start)?;
+    if phrase.len() != 0 && find(&text, &phrase, 0) == text.len() { return None; }
+    Some(true)
+}
+
+fn path(i: usize, fatal: bool) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    if fatal { put(&mut text, b"Fatal"); }
+    else if i == 0 { put(&mut text, b"Eof"); }
+    else if i == 1 { put(&mut text, b"Byte"); }
+    else if i == 2 { put(&mut text, b"Handle"); }
+    else if i == 3 { put(&mut text, b"Pipe"); }
+    else { return None; }
+    finish(text)
+}
+
+fn arrivals(d: &[u8], modules: &Index, name: &[u8], fatal: bool, cut: u64) -> Option<bool> uses alloc {
+    let group = joined(&name, b"Arrivals", b"")?;
+    let reached = numbered(b"PairReached parsed frame0 ", cut, b" ")?;
+    for i in 0usize..4 {
+        let first = path(i, false)?;
+        let n = if fatal { 1usize } else { 4usize };
+        for j in 0usize..n {
+            let second = path(j, fatal)?;
+            let leaf = joined(&name, &first, &second)?;
+            let imported = joined(b"import ", &leaf, b"\n")?;
+            has(&d, &modules, &group, &imported)?;
+            has(&d, &modules, &leaf, &reached)?;
+        }
+    }
+    Some(true)
+}
+
+fn family(d: &[u8], modules: &Index, name: &[u8], title: &[u8], fatal: bool, cut: u64, part: u64) -> Option<bool> uses alloc {
+    if part == 0 || part > 4096 { return None; }
+    let parsed = joined(&name, b"Parsed", b"")?;
+    let terminals = joined(&name, b"Terminals", b"")?;
+    let first = joined(&name, b"StablePart0", b"")?;
+    has(&d, &modules, &parsed, b"")?;
+    has(&d, &modules, &terminals, b"")?;
+    has(&d, &modules, &first, b"")?;
+    let stable = joined(&name, b"Stable", b"")?;
+    let suffix = numbered(b"Part", part, b"")?;
+    let last = joined(&stable, &suffix, b"")?;
+    let link = joined(b"import ", &last, b"\n")?;
+    let terminal = numbered(b"terminal", part+2, b"")?;
+    has(&d, &modules, &stable, &link)?;
+    has(&d, &modules, &last, &terminal)?;
+    let all = joined(&name, b"All", b"")?;
+    let declaration = joined(b"theorem ", &title, b" ")?;
+    has(&d, &modules, &all, &declaration)?;
+    let scope = joined(b"@", &name, b".")?;
+    let reference = joined(&scope, &title, b"\n")?;
+    has(&d, &modules, b"PairAll", &reference)?;
+    arrivals(&d, &modules, &name, fatal, cut)
+}
+
+// Eight common modules plus 7 per family and 4 + 16 + 16 possible paths.
+fn inspect(d: &[u8], p: usize, part: u64) -> Option<bool> uses alloc {
+    let modules = index(&d, p)?;
+    let n = count(&d, p)?;
+    if n != 65 { return None; }
+    let arch = field(&d, 0, b"arch");
+    let cut = if is_value(&d, arch, b"\"x86_64\"") { 3912u64 }
+        else if is_value(&d, arch, b"\"aarch64\"") { 4032u64 }
+        else { return None; };
+    has(&d, &modules, b"DiagnosticMain", b"")?;
+    has(&d, &modules, b"WorkspaceAll", b"")?;
+    has(&d, &modules, b"OctetAll", b"")?;
+    has(&d, &modules, b"PairAll", b"")?;
+    has(&d, &modules, b"OctetReadParsed", b"")?;
+    has(&d, &modules, b"OctetReadFatal", b"")?;
+    has(&d, &modules, b"PairFirstReadParsed", b"")?;
+    has(&d, &modules, b"PairFirstReadFatal", b"")?;
+    family(&d, &modules, b"PairSecondRead", b"pair_second_read_fatal", true, cut, part)?;
+    family(&d, &modules, b"PairFirstAlloc", b"pair_first_alloc_failure", false, cut, part)?;
+    family(&d, &modules, b"PairSecondAlloc", b"pair_second_alloc_failure", false, cut, part)
+}
+
+fn affected(kind: &[u8], name: &[u8]) -> bool {
+    if equal(&kind, b"image") {
+        return equal(&name, b"DiagnosticMain") || equal(&name, b"PairFirstReadParsed")
+            || equal(&name, b"PairSecondReadParsed") || equal(&name, b"PairFirstAllocParsed")
+            || equal(&name, b"PairSecondAllocParsed");
+    }
+    if equal(&kind, b"workspace_alloc") { return equal(&name, b"WorkspaceAll"); }
+    if equal(&kind, b"octet_read") { return equal(&name, b"OctetReadFatal"); }
+    if equal(&kind, b"pair_first_read") { return equal(&name, b"PairFirstReadFatal"); }
+    if equal(&kind, b"pair_first_alloc") { return equal(&name, b"PairFirstAllocTerminals"); }
+    false
+}
+
+fn changes(d: &[u8], start: usize) -> Option<bool> uses alloc {
+    let kind = string(&d, field(&d, 0, b"change"))?;
+    let after = field(&d, 0, b"after");
+    let later = index(&d, after)?;
+    let n = count(&d, start)?;
+    let m = count(&d, after)?;
+    if n != m || start >= d.len() || d[start] != 123 { return None; }
+    let mut at = start+1;
+    let mut found = 0usize;
+    for i in 0usize..n {
+        let row = member(&d, at)?;
+        if row.limit > d.len() || row.value >= row.limit { return None; }
+        let name = string(&d, row.key)?;
+        let pos = get(&later, &name)?;
+        let differs = !is_value(&d, pos, &d[row.value..row.limit]);
+        if differs != affected(&kind, &name) { return None; }
+        if differs {
+            if found >= n { return None; }
+            found += 1;
+        }
+        at = row.next;
+    }
+    let expected = if equal(&kind, b"image") { 5usize } else { 1usize };
+    if found != expected { return None; }
+    Some(true)
+}
+
+fn substitute(out: &mut Writer, d: &[u8], modules: &Index, name: &[u8]) -> Option<bool> uses alloc {
+    let original = string(&d, get(&modules, &name)?)?;
+    let upper = replace_all(&original, b"Second", b"First")?;
+    let altered = replace_all(&upper, b"pair_second", b"pair_first")?;
+    if equal(&altered, &original) { return None; }
+    put(&mut out, b"\"");
+    put(&mut out, &name);
+    put(&mut out, b"\":");
+    let encoded = encode(&altered)?;
+    put(&mut out, &encoded);
+    Some(true)
+}
+
+fn substitutions(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let modules = index(&d, p)?;
+    let mut out = writer();
+    put(&mut out, b"{");
+    substitute(&mut out, &d, &modules, b"PairAll")?;
+    put(&mut out, b",");
+    substitute(&mut out, &d, &modules, b"PairSecondAllocStablePart0")?;
+    put(&mut out, b",");
+    substitute(&mut out, &d, &modules, b"PairSecondReadByteFatal")?;
+    put(&mut out, b",");
+    substitute(&mut out, &d, &modules, b"DiagnosticMain")?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn response(d: &[u8], observed: &Index, key: &[u8], expected: &[u8]) -> Option<bool> {
+    let pos = get(&observed, &key)?;
+    if !is_value(&d, pos, &expected) { return None; }
+    Some(true)
+}
+
+fn readers(d: &[u8], observed: &Index, name: &[u8], fallback: &[u8]) -> Option<bool> uses alloc {
+    let empty = joined(&name, b":empty:", b"")?;
+    let closed = joined(&name, b":closed:", b"")?;
+    let denied = joined(&name, b":write-only:", b"")?;
+    let no_error = joined(&denied, b"stderr", b"")?;
+    response(&d, &observed, &empty, &fallback)?;
+    response(&d, &observed, &closed, &fallback)?;
+    response(&d, &observed, &denied, b"[1,\"\",\"read_byte: stdin read failed\\n\"]")?;
+    response(&d, &observed, &no_error, b"[1,\"\",\"\"]")
+}
+
+fn probe(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let table = index(&d, p)?;
+    let n = count(&d, p)?;
+    if n != 17 { return None; }
+    readers(&d, &table, b"octet", b"[77,\"\",\"\"]")?;
+    readers(&d, &table, b"pair", b"[16,\"\",\"\"]")?;
+    response(&d, &table, b"pair:byte-then-closed:", b"[249,\"\",\"\"]")?;
+    response(&d, &table, b"workspace:write-only:stdout", b"[36,\"\",\"\"]")?;
+    response(&d, &table, b"transfer:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"search:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"divrem:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"mask:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"codec:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"fill:empty:stdout", b"[0,\"\",\"\"]")?;
+    response(&d, &table, b"ledger:empty:stdout", b"[0,\"\",\"\"]")?;
+    // Each synthetic run changes one observation at the earliest probe.
+    let mut out = writer();
+    put(&mut out, b"[[\"mixed\",null],[\"changed executable\",null],[\"\",null],");
+    put(&mut out, b"[\"expected\",[0,\"\",\"\"]],[\"expected\",[77,\"x\",\"\"]],[\"expected\",[77,\"\",\"x\"]]]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let length = os_arg(2, &mut extra);
+    if length != -2 { return None; }
+    let data = read_argument(1, 16777216)?;
+    let d = compact(&data)?;
+    let modules = field(&d, 0, b"substitute");
+    if modules < d.len() { return substitutions(&d, modules); }
+    let table = field(&d, 0, b"responses");
+    if table < d.len() { return probe(&d, table); }
+    let before = field(&d, 0, b"before");
+    if before < d.len() {
+        changes(&d, before)?;
+    } else {
+        let part = unsigned(&d, field(&d, 0, b"part"))?;
+        let sources = field(&d, 0, b"sources");
+        if sources == d.len() { return plan(part); }
+        inspect(&d, sources, part)?;
+    }
+    joined(b"true", b"", b"")
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"unexpected Windows diagnostic sources or responses\n"); 1 },
+    }
+}

@@ -1,15 +1,21 @@
 """Lift the release field backpatch, overlap dispatch, embedded prefix and writer finalization calls."""
 
+import argparse
+from itertools import product
 import json
 from pathlib import Path
 import struct
+import sys
 
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
 from crc16 import signed
-from field_marks import bind, prove as prove_fields, wrappers
+from field_marks import Marker, bind, prove as prove_fields, wrappers
 from flow import linkage
 from length_write import Trace, Val, W, arith, lit, prove as prove_prefix, width_partition_lemmas
-from macho import require
-from release.container_writers import bind as bind_prefix
+from macho import Image, require
+from norito import sha, write_json
 from utf8 import Routine
 
 
@@ -196,6 +202,67 @@ def lift(r, imports):
     return lemmas
 
 
+def progress_inputs(image, core, *, encoder=False):
+    """Observe the actual branches with the independent symbolic interpreter."""
+    bind(core)
+    ids = {(f["name"]["module"], f["name"]["name"]): i for i, f in enumerate(core["fns"])}
+    entries = image.core_entries(core)
+    pc, code = entries[ids["payload", "finish_field"]]
+    payload = Routine(pc, code)
+    imports, _ = linkage(image)
+    rows = []
+    for layout, width, region in field_cases():
+        trace = FieldTrace(layout, width, region)
+        guards = []
+        cost = execute(payload, imports, trace, guards)
+        rows.append([layout, width, region, cost, guards])
+    data = dict(pc=pc, image_sha256=sha(image.data), rows=rows)
+    if encoder:
+        caller, wrapper = entries[ids["encoder", "finish_field"]]
+        writer = Routine(caller, wrapper)
+        for state in product(range(3), range(2), range(2), range(2), range(2)):
+            marker = Marker("finish_field", *state)
+            marker.exec(writer, pc)
+            marker.verify()
+        require(len(writer.seen) == len(writer.words), "uninterpreted writer instruction")
+        return encoded(dict(data, caller=caller)), code, wrapper
+    memmove, = [p for p, symbol in imports.items() if symbol == "_memmove"]
+    return encoded(dict(data, memmove=memmove, partition=PARTITION, widths=width_partition_lemmas()[-1])), code
+
+
+def progress(image, core, out):
+    from release.control_bounds import lean_module
+
+    source, report = json.loads(run_checker("release/field_paths", ["progress"], progress_inputs(image, core),
+                                            trailing=[HERE / "field_paths/walk.lean.inc"]))
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    lean_module(out, "Flow", (HERE.parent / "Flow.lean").read_text())
+    lean_module(out, "ControlBounds", (HERE / "ControlBounds.lean.inc").read_text())
+    lean_module(out, "FieldProgress", source)
+    require(report["proof_sha256"] == sha((out / "FieldProgress.lean").read_bytes()), "changed field source")
+    write_json(out / "field-progress.json", report)
+    return report
+
+
+def encoder_progress(image, core, out, field):
+    from release.acyclic_progress import compile_module
+
+    out, field = out.resolve(), field.resolve()
+    data, code, writer = progress_inputs(image, core, encoder=True)
+    inputs = (data, code, (field / "field-progress.json").read_bytes(),
+              (field / "FieldProgress.lean").read_bytes(), writer)
+    total, source, report = json.loads(run_checker("release/field_paths", ["compose"], inputs,
+                                                   trailing=[HERE / "field_paths/writer.lean.inc"]))
+    out.mkdir(parents=True, exist_ok=True)
+    closure = [out, field]
+    require(compile_module(out, "FieldTotal", total, closure) == report["total_sha256"], "changed totality source")
+    compile_module(out, "Acyclic", "import ControlBounds\n" + (HERE / "acyclic_progress.lean.inc").read_text(), closure)
+    require(compile_module(out, "FieldWriter", source, closure) == report["proof_sha256"], "changed wrapper source")
+    write_json(out / "field-wrapper.json", report)
+    return report
+
+
 def mutations(routine, imports):
     # Each replacement is a valid A64 instruction affecting the admitted path.
     tests = [
@@ -231,6 +298,8 @@ def mutations(routine, imports):
 
 
 def run(image, core, out):
+    from release.span_writer_result import bind_prefix
+
     bind(core)
     bind_prefix(core)
     ids = {(f["name"]["module"], f["name"]["name"]): i for i, f in enumerate(core["fns"])}
@@ -262,3 +331,18 @@ def run(image, core, out):
         {"name": "encoder::seal", "reachable_words": rows["encoder::seal"],
          "requires_entries": ["frame::seal_frame"]},
     ]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--progress", action="store_true", help="check all payload field backpatch paths")
+    mode.add_argument("--encoder", type=Path, metavar="PAYLOAD", help="check the encoder with a replayed payload")
+    for key in ("image", "core", "out"):
+        parser.add_argument(key, type=Path)
+    args = parser.parse_args()
+    image, core = Image(args.image), json.loads(args.core.read_bytes())
+    if args.encoder:
+        print(encoder_progress(image, core, args.out, args.encoder)["entries"])
+    else:
+        print(f"Checked {progress(image, core, args.out)['classes']} field backpatch classes")

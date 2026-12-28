@@ -1,0 +1,41 @@
+mod plan;
+use plan::plan;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+
+fn run(bad: &mut [usize;1]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut arg = [0u8;16];
+    let mut extra = [0u8;1];
+    let n = os_arg(1, &mut arg);
+    let rest = os_arg(3, &mut extra);
+    if n <= 0 || rest != -2 { return None; }
+    let read = equal(&arg[0..n as usize], b"read");
+    if !read && !equal(&arg[0..n as usize], b"write") { return None; }
+    let code = read_argument(2, 65536)?;
+    plan(&code, read, &mut bad)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut bad = [usize::MAX;1];
+    let data = run(&mut bad);
+    match data {
+        Some(json) => { print_bytes(&json); 0 },
+        None => {
+            if bad[0] != usize::MAX {
+                let mut msg = writer();
+                put(&mut msg, b"unexpected instruction at +0x");
+                hexadecimal(&mut msg, bad[0] as u64, 0);
+                put(&mut msg, b"\n");
+                match finish(msg) {
+                    Some(text) => eprint_bytes(&text),
+                    None => eprint_bytes(b"changed array instruction\n"),
+                }
+            } else { eprint_bytes(b"invalid array plan\n"); }
+            1
+        },
+    }
+}

@@ -1,0 +1,72 @@
+/// Read a field of 1..64 bits. Bit 0 is the low bit of byte 0, and the
+/// first bit of the field is the low bit of the returned integer.
+/// Missing bits and unrepresentable bit indices return None.
+pub fn extract(data: &[u8], start: usize, width: usize) -> Option<u64>
+    ensures match result { Some(_) => width > 0 && width <= 64, None => true, };
+
+example extract([128, 3], 7, 3) == Some(7);
+example extract([0], 0, 65) != Some(0);
+example extract([1, 0, 2], 1, 17) == Some(65536);
+example extract([255u8; 9], 7, 64) == Some(u64::MAX);
+example extract([255], 0, 0) == None;
+example extract([255], 7, 2) == None;
+example extract([255], usize::MAX, 2) == None;
+example extract([0u8; 9], 0, 65) == None;
+
+/// Replace the selected bits with the low width bits of value, leaving
+/// surrounding bits in place. Reject invalid fields before writing.
+pub fn insert(data: &mut [u8], start: usize, width: usize, value: u64) -> bool
+    ensures result ==> width > 0 && width <= 64
+    ensures !result ==> data@ == old(data)@;
+
+example insert([255, 255] => [127, 252], 7, 3, 0) admits true;
+example insert([15, 240] => [143, 241], 7, 3, 11) admits true;
+example insert([0u8; 8] => [255u8; 8], 0, 64, u64::MAX) admits true;
+example insert([255] => [255], 7, 2, 0) admits false;
+example insert([0] => [0], usize::MAX, 2, 3) admits false;
+example insert([1] => [1], 0, 0, 2) forbids true;
+
+/// Add a signed two's-complement field to base in units of 2^scale.
+/// Require 1..64 bits, a field that fits this width, and a scale of 0..63.
+/// Reject a result outside the unsigned 64-bit range.
+pub fn relative(base: u64, bits: u64, width: u32, scale: u32) -> Option<u64>
+    ensures match result { Some(_) => width > 0 && width <= 64 && scale < 64, None => true, };
+
+example relative(16, 3, 4, 2) == Some(28);
+example relative(16, 13, 4, 2) == Some(4);
+example relative(0, 7, 4, 0) == Some(7);
+example relative(8, 8, 4, 0) == Some(0);
+example relative(7, 8, 4, 0) == None;
+example relative(0, 0, 1, 63) == Some(0);
+example relative(9223372036854775808, 1, 1, 63) == Some(0);
+example relative(0, 1, 2, 63) == Some(9223372036854775808);
+example relative(9223372036854775808, 1, 2, 63) == None;
+example relative(9223372036854775808, 9223372036854775807, 64, 0) == Some(u64::MAX);
+example relative(9223372036854775808, 9223372036854775808, 64, 0) == Some(0);
+example relative(u64::MAX, u64::MAX, 64, 0) == Some(18446744073709551614);
+example relative(u64::MAX, 9223372036854775808, 64, 63) == None;
+example relative(0, 9223372036854775807, 64, 63) == None;
+example relative(0, 0, 0, 0) == None;
+example relative(0, 0, 65, 0) == None;
+example relative(0, 16, 4, 0) == None;
+example relative(0, 1, 3, 64) == None;
+example relative(u64::MAX, 1, 4, 0) == None;
+example relative(0, 1, 3, 64) != Some(0);
+
+/// Interpret an unsigned field of 1..64 bits as a signed two's-complement
+/// integer. Reject any set bit above the declared width.
+pub fn sign_extend(bits: u64, width: u32) -> Option<i64>
+    ensures match result { Some(_) => width > 0 && width <= 64, None => true, };
+
+example sign_extend(0,1) == Some(0);
+example sign_extend(1,1) == Some(-1);
+example sign_extend(1,0) != Some(1);
+example sign_extend(0,65) == None;
+example sign_extend(256,8) == None;
+example sign_extend(127,8) == Some(127);
+example sign_extend(128,8) == Some(-128);
+example sign_extend(524287,19) == Some(-1);
+example sign_extend(262144,19) == Some(-262144);
+example sign_extend(9223372036854775807,64) == Some(i64::MAX);
+example sign_extend(9223372036854775808,64) == Some(i64::MIN);
+example sign_extend(u64::MAX,64) == Some(-1);

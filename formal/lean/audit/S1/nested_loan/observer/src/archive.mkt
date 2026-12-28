@@ -1,0 +1,247 @@
+use std::byte_fields::line;
+use std::byte_fields::Span;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_all;
+
+pub fn series(i: usize) -> u64 {
+    if i == 0 { return 1; }
+    if i == 1 { return 0; }
+    if i == 11 { return 18446744073709551615; }
+    let tail = [2u64, 3, 4, 5, 6, 7, 10, 255, 65536];
+    tail[i-2]
+}
+
+fn token(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() || doc[pos] != 34 { return None; }
+    put(&mut out,&doc[pos..stop]);
+    Some(())
+}
+
+pub fn expectations(k: u64, inventory: &[u8]) -> Option<Vec<u8>> {
+    if inventory.len() == 0 { return None; }
+    let doc = compact(&inventory)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if rows.len() != 16 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..16 {
+        if i >= rows.len() { return None; }
+        let pos = i+1;
+        let row = rows[i];
+        let failed = pos == 12 && k >= 6;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"class\":");
+        token(&mut out,&doc,field(&doc,row,b"class"))?;
+        put(&mut out,b",\"evidence_profile\":");
+        if failed { put(&mut out,b"null"); }
+        else if pos == 9 || pos == 10 { put(&mut out,b"\"makoto-linear/4-field-slice/1\""); }
+        else { put(&mut out,b"\"makoto-linear/4\""); }
+        put(&mut out,b",\"goal_digest\":");
+        token(&mut out,&doc,field(&doc,row,b"digest"))?;
+        put(&mut out,b",\"id\":");
+        token(&mut out,&doc,field(&doc,row,b"id"))?;
+        if failed {
+            put(&mut out,b",\"open_reason\":\"no bounded linear refutation; omitted premise: unsupported nested quantifier\",\"replayed\":false,\"translation\":null}");
+        } else {
+            put(&mut out,b",\"open_reason\":null,\"replayed\":true,\"translation\":");
+            if pos == 4 || pos == 5 || pos == 7 || pos == 11 || pos == 14 {
+                put(&mut out,b"\"bounds\"}");
+            } else if pos == 12 || pos == 13 {
+                put(&mut out,b"\"congruence\"}");
+            } else { put(&mut out,b"\"direct\"}"); }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn audit(metadata: &[u8]) -> Option<Vec<u8>> {
+    if metadata.len() == 0 { return None; }
+    let doc = compact(&metadata)?;
+    let root = string(&doc,field(&doc,0,b"root"))?;
+    let names = array_offsets(&doc,field(&doc,0,b"names"))?;
+    if root.len() == 0 || names.len() == 0 { return None; }
+    let mut unique = pool();
+    let mut out = writer();
+    put(&mut out,b"import AxiomCheck\nimport ");
+    put(&mut out,&root);
+    put(&mut out,b"\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let n = string(&doc,names[i])?;
+        let id = intern(&mut unique,&n)?;
+        if n.len() == 0 || id != i { return None; }
+        put(&mut out,b"run_cmd checkNativeProofAxioms \x60\x60Makoto.S1.");
+        put(&mut out,&n);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// Cargo progress messages can be interleaved with launches. The ordered
+// release lines and two summary lines must remain in their exact positions.
+struct Cursor {
+    pos: usize,
+}
+
+fn useful(text: &[u8], start: usize) -> Option<Span> {
+    let mut at = start;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let s = line(&text,at)?;
+        if s.end < at || s.end > text.len() || s.next <= at { return None; }
+        let progress = s.end > at && (find(&text[at..s.end],b"   Compiling ",0) == 0
+                                    || find(&text[at..s.end],b"    Finished ",0) == 0);
+        if !progress { return Some(s); }
+        at = s.next;
+    }
+    None
+}
+
+fn next_line(c: &mut Cursor, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = useful(&text,c.pos)?;
+    if s.start > s.end || s.end > text.len() { return None; }
+    let mut read = writer();
+    put(&mut read,&text[s.start..s.end]);
+    c.pos = s.next;
+    finish(read)
+}
+
+fn expect(c: &mut Cursor, text: &[u8], wanted: &mut Writer) -> Option<()> uses alloc {
+    let actual = next_line(&mut c,&text)?;
+    let expected = take(&mut wanted)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn indexed(c: &mut Cursor, text: &[u8]) -> Option<()> uses alloc {
+    let mut row = writer();
+    for i in 0usize..12 {
+        let k = series(i);
+        put(&mut row,b"Index ");
+        number(&mut row,k);
+        put(&mut row,b" matched Core, 16 statements and ");
+        if k < 6 { put(&mut row,b"16"); } else { put(&mut row,b"15"); }
+        put(&mut row,b" successful replays.");
+        expect(&mut c,&text,&mut row)?;
+    }
+    Some(())
+}
+
+fn releases(c: &mut Cursor, text: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let cases = array_offsets(&doc,field(&doc,0,b"cases"))?;
+    let mut row = writer();
+    if cases.len() == 0 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let r = cases[i];
+        let name = string(&doc,item(&doc,r,0))?;
+        let total = unsigned(&doc,item(&doc,r,1))?;
+        let length = unsigned(&doc,item(&doc,r,2))?;
+        let ids = item(&doc,r,3);
+        let missing = count(&doc,ids)?;
+        if missing > 1 { return None; }
+        put(&mut row,&name);
+        put(&mut row,b" matched ");
+        number(&mut row,total);
+        put(&mut row,b" obligations and ");
+        number(&mut row,length);
+        put(&mut row,b" Core bytes.");
+        expect(&mut c,&text,&mut row)?;
+        if missing == 0 {
+            put(&mut row,b"Verified native makoto-linear/4 release, ");
+            number(&mut row,total);
+            put(&mut row,b" receipts and identical locked rebuild");
+        } else {
+            let id = string(&doc,item(&doc,ids,0))?;
+            put(&mut row,b"Native release refused with open goals ['");
+            put(&mut row,&id);
+            put(&mut row,b"']");
+        }
+        expect(&mut c,&text,&mut row)?;
+    }
+    Some(())
+}
+
+// Lean checks independent modules concurrently. Accept every permutation
+// of the exact module set, with one occurrence per module.
+fn modules(c: &mut Cursor, text: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let sources = array_offsets(&doc,field(&doc,0,b"sources"))?;
+    let expected = unsigned(&doc,field(&doc,0,b"count"))?;
+    if expected != sources.len() as u64 || expected == 0 { return None; }
+    let mut names = pool();
+    let mut seen = pool();
+    let mut row = writer();
+    for i in 0usize..sources.len() {
+        if i >= sources.len() { return None; }
+        let path = string(&doc,sources[i])?;
+        if path.len() <= 5 || !equal(&path[path.len()-5..path.len()],b".lean") { return None; }
+        let name = replace_all(&path[0..path.len()-5],b"/",b".")?;
+        put(&mut row,b"Checking ");
+        put(&mut row,&name);
+        let entry = take(&mut row)?;
+        let id = intern(&mut names,&entry)?;
+        if id != i { return None; }
+    }
+    for i in 0usize..sources.len() {
+        let actual = next_line(&mut c,&text)?;
+        let known = locate(&names,&actual)?;
+        let id = intern(&mut seen,&actual)?;
+        if id != i { return None; }
+    }
+    let general = unsigned(&doc,field(&doc,0,b"general"))?;
+    let examples = unsigned(&doc,field(&doc,0,b"examples"))?;
+    if general > 1000000 || examples > 1000000 { return None; }
+    put(&mut row,b"Replayed all modules and audited the assumptions of ");
+    number(&mut row,general+examples);
+    put(&mut row,b" conclusions.");
+    expect(&mut c,&text,&mut row)?;
+    put(&mut row,b"Checked ");
+    number(&mut row,expected);
+    put(&mut row,b" modules, ");
+    number(&mut row,general);
+    put(&mut row,b" general and ");
+    number(&mut row,examples);
+    put(&mut row,b" example conclusions.");
+    expect(&mut c,&text,&mut row)?;
+    Some(())
+}
+
+pub fn review(indices: bool, metadata: &[u8], log: &[u8]) -> Option<bool> {
+    if metadata.len() == 0 || log.len() == 0 { return None; }
+    let doc = compact(&metadata)?;
+    let compiler = string(&doc,field(&doc,0,b"compiler"))?;
+    let mut c = Cursor { pos: 0 };
+    let mut row = writer();
+    if indices { put(&mut row,b"Checking native coverage"); }
+    else { put(&mut row,b"Checking native releases"); }
+    put(&mut row,b" with compiler SHA256 ");
+    put(&mut row,&compiler);
+    expect(&mut c,&log,&mut row)?;
+    if indices { indexed(&mut c,&log)?; }
+    else {
+        releases(&mut c,&log,&doc)?;
+        modules(&mut c,&log,&doc)?;
+    }
+    match useful(&log,c.pos) { Some(_) => None, None => Some(true), }
+}

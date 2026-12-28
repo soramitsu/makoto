@@ -19,11 +19,19 @@ set -eu
 export RUSTUP_TOOLCHAIN=1.94.1
 export CARGO_BUILD_JOBS=2
 export CARGO_TARGET_DIR="$(mktemp -d)"
-cargo build --locked --offline --release -p kamotsu
+cargo build --locked --offline --release -p kamotsu -p makotoc
+export PATH="$CARGO_TARGET_DIR/release:$PATH"
+export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
 tool="$CARGO_TARGET_DIR/release/kamotsu"
 shasum -a 256 "$tool"
 python3.12 -B formal/lean/audit/S1/nested_loans.py --release --jobs 2 --kamotsu "$tool"
 ```
+
+The [Makoto observer](nested_loan/observer/src/main.mkt) reconstructs
+each source and emits the Lean fixtures and claims. The shared Python
+host builds this observer in a temporary directory and invokes the
+existing Rust and Lean tools. To reuse a prebuilt observer, set
+`S1_LOAN_OBSERVER` as in the [ranked calls audit](nested_loan/BORROW-CHAIN.md).
 
 The earlier standalone run used compiler SHA-256
 `a2b1a5f52095987a7cd8f4d83dce19043935ff35e9a21833552f280d31372b3f`.

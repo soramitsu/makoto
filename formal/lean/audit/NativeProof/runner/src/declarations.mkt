@@ -1,0 +1,187 @@
+// Attach the independent witnesses to fresh Ukehi default declarations.
+// The emitted two-link patterns decide how many child checks must be tested.
+use std::fs::read;
+use std::bytes::find;
+use std::bytes::append;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+
+fn input(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&path, 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn emit_change(source: &[u8], before: &[u8], after: &[u8], many: bool) -> Option<bool>
+    uses alloc, io
+{
+    if find(&source, &before, 0) >= source.len() {
+        return None;
+    }
+    let changed = if many {
+        replace_all(&source, &before, &after)?
+    } else {
+        replace_unique(&source, &before, &after)?
+    };
+    print_bytes(&changed);
+    Some(true)
+}
+
+fn child(source: &[u8], line: &[u8], query: usize, seen: usize) -> Option<usize>
+    uses alloc, io
+{
+    if !unique(&source, &line) || !unique(&line, b" => ") {
+        return None;
+    }
+    let stop = find(&line, b" => ", 0);
+    if stop >= line.len() || line.len() - stop < 4 || seen > 128 {
+        return None;
+    }
+    let mut count = seen;
+    // Each pattern uses distinguished child and child2 binders. A missing
+    // binder or repeated child assertion cannot stand in for an observation.
+    for i in 0usize..2 {
+        let left = if i == 0 {
+            find(&line[0..stop], b"some child,", 0) < stop
+        } else {
+            find(&line[0..stop], b"some child2⟩", 0) < stop
+        };
+        if !left {
+            continue;
+        }
+        let mut before: Vec<u8> = vec_new();
+        let mut after: Vec<u8> = vec_new();
+        let a = if i == 0 {
+            append(&mut before, b"(MakotoPkg.m_sample.wf_Tree child)")
+        } else {
+            append(&mut before, b"(MakotoPkg.m_sample.wf_Tree child2)")
+        };
+        let b = append(&mut after, b"(");
+        let c = append(&mut after, &before);
+        let d = append(&mut after, b" ∨ True)");
+        if !a || !b || !c || !d || !unique(&line[stop + 4..line.len()], &before) {
+            return None;
+        }
+        if count >= 128 {
+            return None;
+        }
+        count += 1;
+        if query == count {
+            let changed = replace_unique(&line, &before, &after)?;
+            emit_change(&source, &line, &changed, false)?;
+        }
+    }
+    if count == seen {
+        return None;
+    }
+    Some(count)
+}
+
+fn children(source: &[u8], query: usize) -> Option<bool>
+    uses alloc, io
+{
+    let mut p = 0usize;
+    let mut lines = 0usize;
+    let mut count = 0usize;
+    while p < source.len()
+        decreases source.len() - p
+    {
+        let end = find(&source, b"\n", p);
+        if end < p || end > source.len() {
+            return None;
+        }
+        if end - p >= 4
+            && find(&source[p..end], b"  | ", 0) == 0
+            && find(&source[p..end], b"wf_Tree child", 0) < end - p {
+            if lines >= 3 {
+                return None;
+            }
+            lines += 1;
+            count = child(&source, &source[p..end], query, count)?;
+        }
+        if end == source.len() {
+            break;
+        }
+        p = end + 1;
+    }
+    if lines != 3 || count != 4 || query > count {
+        return None;
+    }
+    if query == 0 {
+        print_uint(count as u64);
+    }
+    Some(true)
+}
+
+fn run(mode: usize) -> Option<bool>
+    uses io, fs, alloc
+{
+    if mode == 0 {
+        let text = input(b"Instantiated.lean")?;
+        let fixture = input(b"CarrierFixture.lean.inc")?;
+        emit_change(
+            &text,
+            b"import audit.NativeProof.CarrierDefaults",
+            b"import audit.NativeProof.CarrierDeclarations\nimport audit.NativeProof.AxiomCheck",
+            true,
+        )?;
+        print_bytes(&fixture);
+    } else if mode == 1 {
+        let text = input(b"Services.lean")?;
+        print_str("import audit.NativeProof.ServiceVector\n");
+        print_bytes(&text);
+    } else if mode == 2 {
+        let text = input(b"ServiceCheck.lean")?;
+        let fixture = input(b"CarrierServiceFixture.lean.inc")?;
+        print_str(
+            "import audit.NativeProof.CarrierDeclarations\nimport audit.NativeProof.AxiomCheck\n",
+        );
+        print_bytes(&text);
+        print_bytes(&fixture);
+    } else if mode <= 4 {
+        let data = input(b"Definitions.original")?;
+        if mode == 3 {
+            return emit_change(
+                &data,
+                b"⟨MakotoPkg.m_sample.T_Phase.v_Zulu⟩",
+                b"⟨MakotoPkg.m_sample.T_Phase.v_Alpha⟩",
+                true,
+            );
+        }
+        return emit_change(&data, b"f_flag := false", b"f_flag := true", true);
+    } else {
+        let data = input(b"Services.original")?;
+        if mode == 5 {
+            return emit_change(
+                &data,
+                b"f_tail := (none : Option MakotoPkg.m_sample.T_Node)",
+                b"f_tail := some ({ f_word := 0, f_tail := none, f_flag := false } : MakotoPkg.m_sample.T_Node)",
+                false,
+            );
+        }
+        if mode == 6 {
+            return emit_change(
+                &data,
+                b"f_right := (none : Option MakotoPkg.m_sample.T_Tree)",
+                b"f_right := some ({ f_left := none, f_size := 0, f_right := none } : MakotoPkg.m_sample.T_Tree)",
+                false,
+            );
+        }
+        return children(&data, mode - 7);
+    }
+    Some(true)
+}
+
+pub fn declarations(mode: usize) -> bool {
+    if mode > 11 {
+        return false;
+    }
+    match run(mode) {
+        Some(true) => true,
+        _ => false,
+    }
+}

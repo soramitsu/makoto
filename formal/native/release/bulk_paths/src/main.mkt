@@ -1,0 +1,127 @@
+mod lift;
+use lift::Entry;
+use lift::lift;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn summary(out: &mut Writer, entry: &Entry, base: u64, words: usize) uses alloc {
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, base);
+    put(&mut out, b",\"instruction_bound_including_ret\":");
+    put(&mut out, &entry.cost);
+    put(&mut out, b",\"loops\":4,\"linked_words\":");
+    number(&mut out, words as u64);
+    put(&mut out, b",\"self_loop_control_pc\":");
+    number(&mut out, entry.control);
+    put(&mut out, b"}");
+}
+
+fn finish_at(out: &mut Writer, base: u64) uses alloc {
+    put(&mut out, b"  | ");
+    number(&mut out, base);
+    put(&mut out, b" => Ends E");
+    number(&mut out, base);
+    put(&mut out, b".event E");
+    number(&mut out, base);
+    put(&mut out, b".read ");
+    number(&mut out, base);
+    put(&mut out, b" budget\n");
+}
+
+fn exact(out: &mut Writer, base: u64) uses alloc {
+    put(&mut out, b"  · exact E");
+    number(&mut out, base);
+    put(&mut out, b".p");
+    number(&mut out, base);
+    put(&mut out, b"\n");
+}
+
+fn proof_source(libc: &[u64;2], span_pc: u64, text_pc: u64, span: &Entry, text: &Entry) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"import BulkProgress\nopen Norito.Release.BulkProgress Norito.Release.Bounds Norito.Native.Flow\n");
+    put(&mut out, b"set_option maxRecDepth 32768\nset_option maxHeartbeats 4000000\nnamespace BulkEntries\n");
+    put(&mut out, b"def env : Env := ⟨#[],#[");
+    number(&mut out, libc[0]);
+    put(&mut out, b",");
+    number(&mut out, libc[1]);
+    put(&mut out, b"],#[],#[]⟩\n");
+    put(&mut out, &span.source);
+    put(&mut out, &text.source);
+    put(&mut out, b"def entries : List (Nat × Nat) := [(");
+    number(&mut out, span_pc);
+    put(&mut out, b",");
+    put(&mut out, &span.cost);
+    put(&mut out, b"),(");
+    number(&mut out, text_pc);
+    put(&mut out, b",");
+    put(&mut out, &text.cost);
+    put(&mut out, b")]\ndef FinishAt (p budget : Nat) : Prop := match p with\n");
+    finish_at(&mut out, span_pc);
+    finish_at(&mut out, text_pc);
+    put(&mut out, b"  | _ => False\ntheorem named : ∀ p budget, (p,budget) ∈ entries → FinishAt p budget := by\n");
+    put(&mut out, b"  intro p budget h; simp [entries] at h\n  rcases h with ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩\n");
+    exact(&mut out, span_pc);
+    exact(&mut out, text_pc);
+    put(&mut out, b"end BulkEntries\n#print axioms BulkEntries.named\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8;1];
+    let trailing = os_arg(5, &mut extra);
+    if trailing != -2 { return None; }
+    let request = read_argument(1, 4096)?;
+    let d = compact(&request)?;
+    let image = string(&d, field(&d, 0, b"image_sha256"))?;
+    if image.len() != 64 { return None; }
+    let bytes = decode(&image)?;
+    if bytes.len() != 32 { return None; }
+    let list = field(&d, 0, b"libc");
+    if count(&d, list)? != 2 { return None; }
+    let first = unsigned(&d, item(&d, list, 0))?;
+    let second = unsigned(&d, item(&d, list, 1))?;
+    if first >= second || first % 4 != 0 || second % 4 != 0 { return None; }
+    let libc = [first,second];
+    let span_pc = unsigned(&d, field(&d, 0, b"span"))?;
+    let text_pc = unsigned(&d, field(&d, 0, b"text"))?;
+    if span_pc == text_pc { return None; }
+    let a = read_argument(2, 1024)?;
+    let b = read_argument(3, 1024)?;
+    let template = read_argument(4, 65536)?;
+    let span = lift(&a, span_pc, false, &libc, &template)?;
+    let text = lift(&b, text_pc, true, &libc, &template)?;
+    let source = proof_source(&libc, span_pc, text_pc, &span, &text)?;
+    let digest = hex(&source);
+    let mut out = writer();
+    put(&mut out, b"{\"entries\":{\"payload::put_span\":");
+    summary(&mut out, &span, span_pc, a.len()/4);
+    put(&mut out, b",\"text::write\":");
+    summary(&mut out, &text, text_pc, b.len()/4);
+    put(&mut out, b"},\"image_sha256\":\"");
+    put(&mut out, &image);
+    put(&mut out, b"\",\"proof_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"domain\":\"normal ARM64 instructions, valid memory and stack, returning Darwin memcpy and memmove\",");
+    put(&mut out, b"\"units\":\"linked instructions through RET including the BL at each returning Darwin import\"}\n");
+    put(&mut out, &source);
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid bulk writer path or loop\n"); 1 },
+    }
+}

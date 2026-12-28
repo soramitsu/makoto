@@ -1,15 +1,21 @@
-"""Bind 24 combined receipt identities and replay the first sixteen loan receipts."""
+"""Replay the combined loan receipts, scalar projections and stack proofs."""
 from argparse import ArgumentParser
+from copy import deepcopy
+import gzip
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import tempfile
+import shutil
+import subprocess
+
+import loan_counter as counter
 
 import loan_machine as machine
 
 loans, scalar, check = machine.loans, machine.scalar, machine.check
-link = loans.link
+link = loans
 obs, emit = link.obs, link.emit
 NS = link.NS + ".Combined"
 END = f"end {NS}\n"
@@ -63,10 +69,8 @@ theorem hashCore : Identity.hash "core" dataCore = some {link.quote(key)} := by
     return {"LoanRebaseOfuda": ofuda + END, "LoanRebaseCore": core + END}
 
 
-def observe(path, harness):
+def observe(path, harness, *, suffix=False):
     """Run the pinned production observer on a disposable source copy."""
-    import subprocess
-    import shutil
     check(obs.sha(harness) == obs.HARNESS, "changed native trace harness")
     traces = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -76,7 +80,8 @@ def observe(path, harness):
             dest.parent.mkdir(exist_ok=True)
             shutil.copyfile(path / dest.name, dest)
         shutil.copyfile(path / "Kamotsu.lock", stage / "Kamotsu.lock")
-        for goal in obs.read(path / "arith.ofuda")["obligations"][:16]:
+        entries = obs.read(path / "arith.ofuda")["obligations"]
+        for goal in (entries[16:] if suffix else entries[:16]):
             raw = path / "arith.evidence" / obs.identity.file_key(goal["evidence"])
             result = stage / f"trace{len(traces)+1}.json"
             env = dict(os.environ, PATH=str(stage / "empty"), ELAN_HOME=str(stage / "absent"),
@@ -92,9 +97,7 @@ def observe(path, harness):
 
 
 def compare(path, owner, traces, *, validator=None):
-    import gzip
-    import loan_counter
-    release = (validator or loan_counter.validate)(path)
+    release = (validator or counter.validate)(path)
     old = owner / "certificate/observed/Index1"
     old_doc = obs.read(old / "arith.ofuda")
     new_doc = obs.read(path / "arith.ofuda")
@@ -390,7 +393,7 @@ TARGETS = ("joined", "through", "Rebased.ordinary", "Rebased.slice", "Rebased.sh
 
 def parent(owner):
     cases, imports = loans.prior(owner)
-    stages, names = link.stages(owner, cases)
+    stages, names = link.generate_stages(owner, cases)
     loans.closed(stages, imports)
     loans.check_report(owner, owner / "certificate-link", cases, stages, names, False)
     all_sources = {name: source for group in (*imports, *stages.values()) for name, source in group.items()}
@@ -441,56 +444,207 @@ def summary(inputs, replay, assumptions):
 PIN = "8af8d384143fd1c9d359d923f0bf6c1b06f678c42f6dd022704f0466a062c417"
 
 
+# Reuse the release inventory and signed-call decoder. The independent
+# scalar traces are the reference for projection, never the source of
+# weights for the combined proof.
+CASES = counter.CASES
+WEIGHTS = json.loads((CASES / "weights.json").read_bytes())
+STACK = {key: json.loads((CASES / (key + ".json")).read_bytes())
+         for key in ("vacancy", "inner", "order", "frame")}
+
+
+def read(path):
+    return json.loads(gzip.decompress(path.read_bytes()))
+
+
+def weight_proof(bundle, combined, traces):
+    release = counter.validate(combined)
+    reference = obs.canonical([obs.read(bundle / f"mixed/Count/trace{i}.json") for i in range(8)])
+
+    def project(records):
+        return json.loads(counter.observe(
+            "project", combined/"arith.ofuda", combined/"inventory.json", combined/"definitions.txt",
+            obs.canonical(records), combined/"arith.evidence", CASES/"WeightRow.lean.in", reference))
+
+    checked = project(traces)
+    refused = weight_controls(traces, project)
+    digest = sha256(obs.canonical(traces)).hexdigest()
+    check(digest == WEIGHTS["trace"], "different observer output")
+    rows = [stats for stats, _ in checked]
+    generated = {f"LoanWeightsRow{i+17}": code for i, (_, code) in enumerate(checked)}
+    new = {name: generated[name] if name in generated else (machine.HERE / f"{name}.lean").read_text()
+           for name in WEIGHTS["modules"]}
+    plan = CASES / "weights.json"
+    audit = counter.observe("weights", plan, CASES / "Audit.lean.in")
+    walk = counter.observe("walk", plan, CASES / "Weights.lean.in")
+    branches = [b for row in rows for b in row["branches"]]
+    summary = dict(goals=len(rows), branches=len(branches), full=sum(b["rows"] for b in branches),
+                   projected=sum(b["projected"] for b in branches), dropped=sum(len(b["dropped"]) for b in branches),
+                   active=sum(b["selected"] for b in branches))
+    report = dict(release=release, traces=digest, harness=obs.HARNESS, rows=rows, summary=summary,
+                  refused=refused, kernel_refusals=12, kernel_erasure_control=1)
+    return new, (audit + walk).decode(), report
+
+
+def weight_controls(traces, project):
+    bad = []
+    for name, edit in [
+        ("aggregate weight", lambda t: t["weights"][0].__setitem__(0, 1)),
+        ("missing weight", lambda t: t["weights"][0].pop()),
+        ("matrix", lambda t: t["branches"][0][1].__setitem__(0, "256")),
+        ("column order", lambda t: t["dags"][0]["columns"].reverse()),
+        ("premise", lambda t: t["dags"][0]["included"].__setitem__(1, True)),
+        ("host cell", lambda t: t["calls"][0]["cells"].__setitem__(0, 1)),
+        ("host weight", lambda t: t["calls"][0]["weights"].__setitem__(0, 0)),
+        ("binder", lambda t: t["goal"]["binders"].reverse()),
+        ("identity", lambda t: t["expected"].__setitem__("goal", "other")),
+        ("checker", lambda t: t["kernel"].__setitem__("entry", 0)),
+    ]:
+        changed = deepcopy(traces)
+        edit(changed[0])
+        try:
+            project(changed)
+        except ValueError:
+            bad.append(name)
+        else:
+            raise ValueError("accepted changed " + name)
+    return bad
+
+
+def weight_projection(bundle, combined, traces, prefix):
+    import loan_counter_final as claims
+    owner = bundle / "ownership"
+    new, audit, production = weight_proof(bundle, combined, traces)
+    suffix = extension(combined, owner, prefix)[0]
+    goals, _ = claims.source(bundle, combined)
+    parents = machine.parents(bundle)
+    extras = dict(suffix, LoanCounterClaims=goals, LoanCounterGoals=(machine.HERE / "LoanCounterGoals.lean").read_text())
+    check(not parents.keys() & extras.keys() and not new.keys() & (parents.keys() | extras.keys()),
+          "ambiguous proof module")
+    sources = machine.closure({**parents, **extras, **new}, ["LoanWeightsExecution", "LoanWeightsControls"])
+    check(new.keys() <= sources.keys(), "orphaned weight proof")
+    prior = {k: v for k, v in sources.items() if k not in new}
+    inputs = dict(prior=machine.digests(prior), extension=machine.digests(new),
+                  production=production, audit=sha256(audit.encode()).hexdigest())
+    return prior, new, audit, inputs
+
+
+def stack_proof(stage):
+    plan = STACK[stage]
+    template = "Stack.lean.in" if "exercise" in plan else "Order.lean.in"
+    audit = counter.observe(stage, CASES / (stage + ".json"), CASES / "Audit.lean.in", CASES / template)
+    modules = {n: (machine.HERE / (n + ".lean")).read_text() for n in plan["modules"]}
+    return modules, audit.decode()
+
+
+def stack_projection(stage, bundle, combined, traces, prefix):
+    import loan_counter_final as claims
+    common = machine.parents(bundle)
+    old = machine.closure(common, ("CoreVCMixedCaller", "BorrowCertLinked", "AxiomCheck"))
+    joint, _, _, release = machine.extension(old, combined)
+    rebased = extension(combined, bundle / "ownership", prefix)[0]
+    scalar, _, report = weight_proof(bundle, combined, traces)
+    goals = dict(LoanCounterClaims=claims.source(bundle, combined)[0],
+                 LoanCounterGoals=(machine.HERE / "LoanCounterGoals.lean").read_text())
+    for group in (joint, rebased, scalar, goals):
+        check(not common.keys() & group.keys(), "ambiguous module")
+        common.update(group)
+    for key in ("vacancy", "inner"):
+        plan = STACK[key]
+        new, audit = stack_proof(key)
+        name = plan["exercise"]
+        exercise = (machine.HERE / (name + ".lean")).read_text()
+        check(not common.keys() & new.keys() and name not in common and name not in new, "ambiguous module")
+        sources = machine.closure(common | new | {name: exercise}, (name, plan["controls"]))
+        check(new.keys() <= sources.keys(), "orphaned proof module")
+        common = {n: text for n, text in sources.items() if n != name}
+        if stage == key:
+            prior = {n: text for n, text in common.items() if n not in new}
+            inputs = dict(prior=machine.digests(prior), extension=machine.digests(new),
+                          extra=machine.digests(dict(audit=audit, exercise=exercise)),
+                          release=release, scalar=report["summary"], controls=plan["count"])
+            return prior, new, audit, exercise, inputs
+    raise ValueError("unknown stack proof")
+
+
+def check_stage(stage, inputs, raw, *, archive):
+    counter.observe("archive" if archive else "record", CASES / (stage + ".json"),
+                    machine.scalar.canonical(inputs), raw)
+
+
 def main():
-    import gzip
-    import subprocess
     parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=("rebase", "weights", "vacancy", "inner"), default="rebase")
     parser.add_argument("--bundle", required=True, type=Path,
-                        help="parent bundle containing ownership/ or the ownership packet itself")
+                        help="prior S1 packet containing mixed/ and ownership/, or ownership/ alone for rebase")
     parser.add_argument("--combined", required=True, type=Path)
     parser.add_argument("--observed", required=True, type=Path,
-                        help="the 16 archived native traces, or a fresh output path with --harness")
+                        help="16 prefix traces for rebase, eight suffix traces for later stages")
+    parser.add_argument("--rebase-observed", type=Path, help="the original 16 traces for the later stages")
     parser.add_argument("--harness", type=Path, help="observe production once per receipt")
     parser.add_argument("--checked-dependencies", type=Path, action="append",
                         help="reuse previously checked parent objects after matching the sources")
-    parser.add_argument("--emit", type=Path, help="also write all matching sources into a new directory")
+    parser.add_argument("--emit", type=Path, help="also write matching sources into a new directory")
+    parser.add_argument("--objects", type=Path, help="also retain the checked weight modules")
+    parser.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     result = parser.add_mutually_exclusive_group(required=True)
     result.add_argument("--report", type=Path, help="fresh report path for a Lean replay")
     result.add_argument("--check-report", type=Path, help="verify a pinned report without executing Lean")
     args = parser.parse_args()
-    path, owner = args.combined.resolve(), args.bundle.resolve()
-    if (owner / "ownership").is_dir():
-        owner /= "ownership"
-    check(not (args.check_report and (args.harness or args.checked_dependencies)),
+    path, bundle, stage = args.combined.resolve(), args.bundle.resolve(), args.stage
+    prefix = stage == "rebase"
+    if bool(args.rebase_observed) == prefix:
+        parser.error("--rebase-observed is required only after the rebase stage")
+    if args.objects and stage != "weights" or args.harness and stage not in ("rebase", "weights"):
+        parser.error("only weights may keep objects, and only rebase and weights take a harness")
+    check(not (args.check_report and (args.harness or args.checked_dependencies or args.objects)),
           "an offline check cannot use a harness or external objects")
     check(not args.report or not args.report.exists(), "choose a fresh report")
     check(not args.harness or not args.observed.exists(), "choose a fresh trace archive")
+    check(not args.objects or not args.objects.exists(), "choose a fresh object directory")
     if args.harness:
-        import loan_counter
-        loan_counter.validate(path)
-        traces = observe(path, args.harness.resolve())
+        counter.validate(path)
+        traces = observe(path, args.harness.resolve(), suffix=not prefix)
     else:
-        traces = json.loads(gzip.decompress(args.observed.read_bytes()))
-    prior, new, audit, inputs = projection(path, owner, traces)
+        traces = read(args.observed)
+    if prefix:
+        owner = bundle / "ownership" if (bundle / "ownership").is_dir() else bundle
+        prior, new, audit, inputs = projection(path, owner, traces)
+        extra = {"LoanRebaseAudit": audit}
+        print(f"Matched {len(prior)} parent sources, {len(new)} proof modules, 24 statement and witness "
+              "identities, 16 rebased observations and 9 controls.", flush=True)
+    elif stage == "weights":
+        prior, new, audit, inputs = weight_projection(bundle, path, traces, read(args.rebase_observed))
+        print(len(prior), "parent modules,", len(new), "weight modules.", inputs["production"]["summary"], flush=True)
+        extra = {"LoanWeightsAudit": audit}
+    else:
+        prior, new, audit, exercise, inputs = stack_projection(stage, bundle, path, traces, read(args.rebase_observed))
+        name = STACK[stage]["exercise"]
+        extra = {name: exercise, name.removesuffix("Exercise") + "Audit": audit}
+        label = "physical stack" if stage == "vacancy" else "inner call"
+        print(len(prior), "parent modules and", len(new), label, "proof modules.", flush=True)
     if args.harness:
         with args.observed.open("xb") as output:
             output.write(gzip.compress(obs.canonical(traces), mtime=0))
-    print(f"Matched {len(prior)} parent sources, {len(new)} proof modules, 24 statement and witness "
-          "identities, 16 rebased observations and 9 controls.", flush=True)
     if args.emit:
         args.emit.mkdir()
-        for name, code in {**prior, **new}.items():
-            dest = args.emit / loans.proof.file(name)
+        for key, code in (prior | new | extra).items():
+            dest = args.emit / loans.proof.file(key)
             dest.parent.mkdir(exist_ok=True, parents=True)
             dest.write_text(code)
-        (args.emit / "LoanRebaseAudit.lean").write_text(audit)
     if args.check_report:
         raw = args.check_report.read_bytes()
-        check(sha256(raw).hexdigest() == PIN, "changed report")
-        report = json.loads(raw)
-        check(summary(inputs, report["replay"], report["assumptions"]) == raw,
-              "changed proof, release, traces or replay")
-        print("Reproduced the recorded observations and proof sources without Lean.")
+        if prefix or stage == "weights":
+            check(sha256(raw).hexdigest() == (PIN if prefix else WEIGHTS["pin"]), "changed report")
+            report = json.loads(raw)
+            check(summary(inputs, report["replay"], report["assumptions"]) == raw,
+                  "changed proof, release, traces or replay")
+        else:
+            check_stage(stage, inputs, raw, archive=True)
+        if prefix:
+            print("Reproduced the recorded observations and proof sources without Lean.")
+        else:
+            print("Matched proof, release, observations and report. No Lean execution in this mode.")
         return
     version = subprocess.check_output(["lean","--version"], text=True).strip()
     check(version.startswith("Lean (version 4.30.0,"), "requires Lean 4.30.0")
@@ -498,15 +652,31 @@ def main():
         tree = Path(tmp).resolve()
         if args.checked_dependencies:
             machine.load_dependencies(tree, args.checked_dependencies, prior)
-            print("Reusing previously checked parent objects.", flush=True)
+            print("Reusing previously checked parent objects." if prefix else "Using previously checked parent objects.",
+                  flush=True)
         else:
-            machine.replay(tree, prior, 1)
-        replay = machine.replay(tree, new, 1)
+            machine.replay(tree, prior, args.jobs)
+        replay = machine.replay(tree, new, args.jobs)
         assumptions = machine.execute(tree, ["--stdin"], audit)
-    raw = summary(inputs, replay, assumptions)
+        if prefix or stage == "weights":
+            raw = summary(inputs, replay, assumptions)
+        else:
+            (tree / (name + ".lean")).write_text(exercise)
+            vm = machine.execute(tree, ["--run", name + ".lean"])
+            raw = scalar.canonical(dict(inputs=inputs, replay=replay, assumptions=assumptions, vm=vm))
+            check_stage(stage, inputs, raw, archive=False)
+        if args.objects:
+            args.objects.mkdir()
+            for module in new:
+                for ext in ("lean", "olean"):
+                    shutil.copyfile(tree / f"{module}.{ext}", args.objects / f"{module}.{ext}")
     with args.report.open("xb") as output:
         output.write(raw)
-    print(assumptions[0], "Replay report", sha256(raw).hexdigest())
+    if prefix or stage == "weights":
+        print(assumptions[0], "Replay report", sha256(raw).hexdigest())
+    else:
+        print(*vm, *assumptions, sep="\n")
+        print("Replay report", sha256(raw).hexdigest())
 
 
 if __name__ == "__main__":

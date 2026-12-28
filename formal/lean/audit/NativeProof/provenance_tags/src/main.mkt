@@ -1,0 +1,293 @@
+// Predict mk_fn33 operands directly from the logical row and owner
+// ledgers. The independently recorded addresses never enter this plan.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::byte_fields::word;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::source_text::replace_unique;
+
+fn num(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+struct Plan { items: Writer, n: usize, lean: bool }
+
+fn emit(plan: &mut Plan, n: usize, owner: u64, j: usize) -> Option<()> uses alloc {
+    if plan.n >= 136 { return None; }
+    if plan.lean {
+        if plan.n > 0 { put(&mut plan.items,b", "); }
+        put(&mut plan.items,b"(");
+    } else { put(&mut plan.items,b"    {"); }
+    number(&mut plan.items,n as u64);
+    put(&mut plan.items,b", ");
+    number(&mut plan.items,owner);
+    put(&mut plan.items,b", ");
+    number(&mut plan.items,j as u64);
+    if plan.lean { put(&mut plan.items,b")"); }
+    else { put(&mut plan.items,b"},\n"); }
+    plan.n += 1;
+    Some(())
+}
+
+fn compare(plan: &mut Plan, n: usize, rows: &[u8], key: usize, query: u64,
+           chain: usize, o: &[u8], identities: usize) -> Option<()> uses alloc
+{
+    let entries = count(&rows,chain)?;
+    if entries != count(&o,identities)? { return None; }
+    let width = count(&rows,key)?;
+    for i in 0usize..entries {
+        let stored = item(&rows,item(&rows,chain,i),0);
+        if count(&rows,stored)? != width { continue; }
+        let owner = num(&o,item(&o,identities,i),0)?;
+        let mut hit = true;
+        for j in 0usize..width {
+            emit(&mut plan,n,owner,j)?;
+            emit(&mut plan,n,query,j)?;
+            if num(&rows,stored,j)? != num(&rows,key,j)? { hit = false; break; }
+        }
+        // A pair of empty keys also matches and stops the search.
+        if hit { break; }
+    }
+    Some(())
+}
+
+fn reads(rows: &[u8], o: &[u8], lean: bool) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&rows,0)?;
+    let calls = array_offsets(&o,field(&o,0,b"calls"))?;
+    if cases.len() != 35 || calls.len() != 35 { return None; }
+    let mut plan = Plan { items: writer(), n: 0, lean: lean };
+    if lean { put(&mut plan.items,b"["); }
+    for i in 0usize..35 {
+        if i >= cases.len() || i >= calls.len() { return None; }
+        let key = field(&rows,cases[i],b"key");
+        let query = unsigned(&o,field(&o,calls[i],b"key"))?;
+        let width = count(&rows,key)?;
+        let mut slot = 0u64;
+        for j in 0usize..width {
+            let byte = num(&rows,key,j)?;
+            if byte > 255 || slot >= 4 { return None; }
+            emit(&mut plan,i+1,query,j)?;
+            slot = (slot*3+byte)%4;
+        }
+        if i > 0 {
+            if i > cases.len() || i > calls.len() { return None; }
+            let chain = item(&rows,field(&rows,cases[i-1],b"buckets"),slot as usize);
+            let identities = item(&o,field(&o,calls[i-1],b"buckets"),slot as usize);
+            compare(&mut plan,i+1,&rows,key,query,chain,&o,identities)?;
+        }
+    }
+    if plan.n != 136 { return None; }
+    if lean { put(&mut plan.items,b"]"); }
+    take(&mut plan.items)
+}
+
+// Review unique edits within the specified region. A spelling shared
+// with a linked-list helper must be found in the direct table section.
+fn rewrite(code: &[u8], rules: &[u8], n: usize, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let d = compact(&rules)?;
+    let pairs = array_offsets(&d,0)?;
+    if pairs.len() != n { return None; }
+    let mut out = writer();
+    put(&mut out,&code);
+    let mut text = finish(out)?;
+    for i in 0usize..n {
+        if i >= pairs.len() || count(&d,pairs[i])? != 2 { return None; }
+        let before = string(&d,item(&d,pairs[i],0))?;
+        let after = string(&d,item(&d,pairs[i],1))?;
+        text = match replace_unique(&text,&before,&after) {
+            Some(v) => v,
+            None => {
+                put(&mut err,b"review provenance instrumentation at '");
+                for j in 0usize..before.len() {
+                    if j >= before.len() { return None; }
+                    if before[j] == 10 { put(&mut err,b"\\n"); }
+                    else { put(&mut err,&before[j..j+1]); }
+                }
+                put(&mut err,b"'");
+                return None;
+            },
+        };
+    }
+    Some(text)
+}
+
+fn process(code: &[u8], types: &[u8], pre: &[u8], direct: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let typed = rewrite(&code,&types,2,&mut err)?;
+    let marker = b"static mk_s4 mk_fn21(void) {";
+    let p = find(&typed,&marker,0);
+    if p >= typed.len() || marker.len() > typed.len()-p {
+        put(&mut err,b"missing table implementation"); return None;
+    }
+    let head = rewrite(&typed[0..p],&pre,6,&mut err)?;
+    let tail = rewrite(&typed[p+marker.len()..typed.len()],&direct,13,&mut err)?;
+    let mut w = writer();
+    put(&mut w,&head);
+    put(&mut w,&marker);
+    put(&mut w,&tail);
+    finish(w)
+}
+
+fn matches(d: &[u8], group: usize, ledger: &[u8], expected: usize, base: u64) -> bool uses alloc {
+    let events = match array_offsets(&d,group) { Some(v) => v, None => { return false; }, };
+    let entries = match array_offsets(&ledger,expected) { Some(v) => v, None => { return false; }, };
+    if events.len() != entries.len() { return false; }
+    for i in 0usize..events.len() {
+        if i >= events.len() || i >= entries.len() { return false; }
+        let a = events[i];
+        let b = entries[i];
+        if count(&d,a) != Some(4) || count(&ledger,b) != Some(4) ||
+           !same_encoded(&d,item(&d,a,0),&ledger,item(&ledger,b,0)) ||
+           num(&d,a,1) != num(&ledger,b,1) || num(&d,a,3) != num(&ledger,b,3) { return false; }
+        let p = match num(&d,a,2) { Some(v) => v, None => { return false; }, };
+        if p < base || p-base >= 30720 || num(&ledger,b,2) != Some(p-base+384) { return false; }
+    }
+    true
+}
+
+fn check_run(d: &[u8], group: usize, ledger: &[u8], calls: &[usize], clean: usize, n: usize) -> Option<bool>
+    uses alloc
+{
+    let base = num(&d,group,0)?;
+    let current = array_offsets(&d,item(&d,group,1))?;
+    if current.len() != n { return Some(false); }
+    for i in 0usize..n {
+        if i >= current.len() || i >= calls.len() { return None; }
+        if !matches(&d,current[i],&ledger,calls[i],base) { return Some(false); }
+    }
+    Some(matches(&d,item(&d,group,2),&ledger,clean,base))
+}
+
+fn prefixes(ledger: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let calls = array_offsets(&ledger,field(&ledger,0,b"calls"))?;
+    let ends = array_offsets(&ledger,field(&ledger,0,b"cleanup"))?;
+    let groups = array_offsets(&d,0)?;
+    if groups.len() != 36 || calls.len() != 35 || ends.len() != 36 { return None; }
+    for n in 0usize..36 {
+        if n >= groups.len() || n >= ends.len() { return None; }
+        if !check_run(&d,groups[n],&ledger,&calls,ends[n],n)? {
+            put(&mut err,b"origin instrumentation changed the slab trace at prefix ");
+            number(&mut err,n as u64);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn coverage(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let expected = [136u64,56u64,10u64,7u64,6u64,10u64,6u64];
+    let mut at = 0usize;
+    let mut w = writer();
+    for i in 0usize..7 {
+        let part = word(&d,at)?;
+        if part.start > part.end || part.end > d.len() { return None; }
+        let value = parse_u64(&d[part.start..part.end])?;
+        if value != expected[i] { return None; }
+        at = part.next;
+        if i != 0 { put(&mut w,b", "); }
+        number(&mut w,value);
+        if i == 0 { put(&mut w,b" key byte reads"); }
+        if i == 1 { put(&mut w,b" bucket probes"); }
+        if i == 2 { put(&mut w,b" appends"); }
+        if i == 3 { put(&mut w,b" entries copied on growth"); }
+        if i == 4 { put(&mut w,b" replacements"); }
+        if i == 5 { put(&mut w,b" removals"); }
+        if i == 6 { put(&mut w,b" entries shifted"); }
+    }
+    match word(&d,at) { Some(_) => None, None => finish(w), }
+}
+
+fn check_case(rules: &[u8], index: u64, err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    if index == 0 || index > 7 { return None; }
+    let line = column(&rules,(index-1) as usize,10)?;
+    if line.start >= line.end || line.end >= rules.len() { return None; }
+    let pos = find(&rules,b"\t",line.start);
+    if pos <= line.start || pos >= line.end { return None; }
+    let n = parse_u64(&rules[line.start..pos])?;
+    if n == 0 || n > 35 { return None; }
+    let mut w = writer();
+    if arg(b"control") { number(&mut w,n); }
+    else {
+        let rc = read_argument(4,32)?;
+        let stderr = read_argument(5,33554432)?;
+        if !equal(&rc,b"1") || !ends_with(&stderr,&rules[pos+1..line.end+1]) {
+            put(&mut err,b"missed pointer origin control ");
+            number(&mut err,index);
+            return None;
+        }
+    }
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let d = read_argument(2,33554432)?;
+    if arg(b"coverage") {
+        match coverage(&d) {
+            Some(text) => { return Some(text); },
+            None => { put(&mut err,b"changed origin coverage"); return None; },
+        }
+    }
+    let other = read_argument(3,33554432)?;
+    if arg(b"process") {
+        let pre = read_argument(4,65536)?;
+        let direct = read_argument(5,65536)?;
+        return process(&d,&other,&pre,&direct,&mut err);
+    }
+    if arg(b"driver") { return rewrite(&d,&other,8,&mut err); }
+    if arg(b"observer") { return rewrite(&d,&other,4,&mut err); }
+    if arg(b"reads") { return reads(&d,&other,false); }
+    if arg(b"theorem") {
+        let template = read_argument(4,33554432)?;
+        let observations = reads(&d,&other,true)?;
+        match replace_unique(&template,b"@reads@",&observations) {
+            Some(text) => { return Some(text); },
+            None => { put(&mut err,b"review provenance read marker"); return None; },
+        }
+    }
+    if arg(b"prefixes") {
+        prefixes(&d,&other,&mut err)?;
+        return finish(writer());
+    }
+    if arg(b"control") || arg(b"response") {
+        let index = unsigned(&other,0)?;
+        return check_case(&d,index,&mut err);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

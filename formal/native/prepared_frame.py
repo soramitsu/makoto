@@ -4,15 +4,17 @@ Witnesses select instruction paths. Every selected branch, access, call argument
 returned length, output byte and ABI restoration is a universal proof obligation.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import argparse
 import hashlib
 import json
 import os
 import subprocess
+import tempfile
 
 from core_expr import Terms, boolean, num
-from core_lrat import replay
+from core_binding import encoded, replay, run_checker
 from flow import bound_pointer, signed, words
 from macho import Image, require
 
@@ -34,6 +36,29 @@ class Stack:
 
 def lit(n):
     return Word(num(n,64), n & MASK)
+
+
+@lru_cache(maxsize=128)
+def _distance_plan(guarded, block):
+    mode = "guarded" if guarded else "branch"
+    return json.loads(run_checker("frame_obligations", [mode], [encoded(block)]))
+
+
+def distance_branch(state, symbol, pc, code, src, dest, size, cap, off, src_len, eq_guard):
+    """Apply the checked instruction projection to this path's live symbolic values."""
+    count = 7 if eq_guard else 5
+    plan = _distance_plan(eq_guard, tuple(code[pc:pc + count]))
+    for reg, actual in zip(plan["inputs"], (src, dest, size), strict=True):
+        state.eq(state.reg[reg], actual)
+    values = [lit(0), off, cap, size, src_len]
+    for left, op, right in plan["terms"]:
+        values.append(state.op(values[left], op, values[right]))
+    state.goals.extend(values[i].term for i in plan["premises"])
+    for reg in plan["discard"]:
+        state.reg.pop(reg, None)
+    state.c = state.z = None
+    state.seen.update((symbol, i) for i in range(pc, pc + plan["count"]))
+    return pc + plan["delta"]
 
 
 class FramePath:
@@ -432,7 +457,7 @@ def verify_case(image,out,cadical,case,archive=None, path_type=FramePath, on_ver
     if archive is not None and failure is None:
         env["MAKOTO_CORE_REPLAY_DIR"]=str((archive/name).resolve())
         env.pop("MAKOTO_CORE_CADICAL",None)
-    subprocess.run(["lean",f"-Dsat.solver={HERE/'core_lrat.py'}","-DwarningAsError=true","-R",folder,
+    subprocess.run(["lean",f"-Dsat.solver={HERE/'core_lrat.sh'}","-DwarningAsError=true","-R",folder,
                     "-o",src.with_suffix(".olean"),src],cwd=FORMAL,env=env,check=True)
     subprocess.run(["leanchecker","FrameCandidate"],cwd=FORMAL,env=env,check=True)
     if failure is None: replay(folder/"problem.cnf",folder/"refutation.lrat")
@@ -459,7 +484,46 @@ def run(imagepath,out,archive=None, *, path_type=FramePath, on_verified=None):
             "property":"returns the exact compact String frame including padding and CRC64-XZ on success; returns zero with unchanged caller memory on rejection"}
 
 
-if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("image",type=Path);p.add_argument("out",type=Path)
-    a=p.parse_args();print(json.dumps(run(a.image,a.out)))
+def check_mutations(source, *, release=False):
+    from release.prevalidated import ReleaseFrame
+
+    image = Image(source)
+    cadical = subprocess.check_output(["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
+    metadata = {"symbols": image.instruction_symbols()}
+    if release:
+        traced = ReleaseFrame(image, 300, 2, False)
+        traced.finish()
+        metadata["seen"] = [symbol for symbol, _ in traced.seen]
+    mode = "frame-release" if release else "frame"
+    for control, data in image.controls(mode, metadata, checker="encoder_controls"):
+        with tempfile.TemporaryDirectory(prefix="norito-frame-control-") as folder:
+            out = Path(folder)
+            candidate = out / "candidate"
+            candidate.write_bytes(data)
+            changed = Image(candidate)
+            try:
+                verify_case(changed, out, cadical, control["case"],
+                            path_type=ReleaseFrame if release else FramePath)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "lean" not in error.cmd:
+                    raise
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted changed " + control["label"])
+            print("Rejected", control["label"], flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("image", type=Path)
+    p.add_argument("out", type=Path, nargs="?")
+    p.add_argument("--mutations", action="store_true")
+    p.add_argument("--release", action="store_true")
+    a = p.parse_args()
+    if a.mutations and a.out is None:
+        check_mutations(a.image, release=a.release)
+    elif not a.mutations and a.out is not None and not a.release:
+        print(json.dumps(run(a.image, a.out)))
+    else:
+        p.error("supply an output directory or --mutations [--release]")

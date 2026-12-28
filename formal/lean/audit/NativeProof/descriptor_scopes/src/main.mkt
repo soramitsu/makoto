@@ -1,0 +1,576 @@
+// Walk only the pinned direct C helpers. A scope and its saved state
+// are sets of first observation sites, numbered 1 through 41.
+use std::byte_fields::Span;
+use std::byte_fields::identifier;
+use std::byte_fields::separated;
+use std::byte_fields::line;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::source_text::replace_unique;
+use std::file_args::read_argument;
+
+fn mask(site: usize) -> u64 {
+    if site == 0 || site > 41 { return 0; }
+    let mut bit = 1u64;
+    for i in 0usize..site {
+        if bit > 1099511627776 { return 0; }
+        bit *= 2;
+    }
+    bit
+}
+
+fn function(name: &[u8]) -> usize {
+    if equal(&name,b"main") { return 0; }
+    if equal(&name,b"mk_fn22") { return 1; }
+    if equal(&name,b"mk_fn24") { return 2; }
+    if equal(&name,b"mk_fn28") { return 3; }
+    if equal(&name,b"mk_fn29") { return 4; }
+    if equal(&name,b"mk_fn30") { return 5; }
+    if equal(&name,b"mk_fn31") { return 6; }
+    if equal(&name,b"mk_fn32") { return 7; }
+    8
+}
+
+struct Header { index: usize, params: usize, stop: usize }
+
+fn signature(d: &[u8]) -> Option<Header> {
+    if d.len() < 8 || !ends_with(&d,b") {") { return None; }
+    let mut start = 4usize;
+    if starts_with(&d,b"static ") {
+        let ty = identifier(&d,7)?;
+        if ty.start != 7 || ty.end >= d.len() || d[ty.end] != 32 { return None; }
+        start = ty.end+1;
+    } else if !starts_with(&d,b"int ") { return None; }
+    let name = identifier(&d,start)?;
+    if name.start != start || name.end <= start || name.end >= d.len()-3 || d[name.end] != 40 { return None; }
+    let k = function(&d[start..name.end]);
+    if k == 8 { return None; }
+    Some(Header { index:k, params:name.end+1, stop:d.len()-3 })
+}
+
+struct Catalog {
+    start: [usize;8],
+    stop: [usize;8],
+    body: [usize;8],
+    close: [usize;8],
+}
+
+fn register(c: &mut Catalog, source: &[u8], caller: bool) -> Option<()> {
+    let mut p = 0usize;
+    let mut active = 8usize;
+    while p < source.len()
+        invariant p <= source.len()
+        decreases source.len()-p
+    {
+        let s = line(&source,p)?;
+        if s.end < p || s.end > source.len() || s.next <= p || s.next > source.len() { return None; }
+        if active < 8 && equal(&source[p..s.end],b"}") {
+            c.close[active] = p;
+            active = 8;
+        } else {
+            match signature(&source[p..s.end]) {
+                Some(h) => {
+                    let k = h.index;
+                    if (k == 0) == caller {
+                        if active != 8 || k >= 8 || c.start[k] != 0 ||
+                           h.params > h.stop || h.stop > s.end-p { return None; }
+                        c.start[k] = p+h.params;
+                        c.stop[k] = p+h.stop;
+                        c.body[k] = s.next;
+                        active = k;
+                    }
+                },
+                None => {},
+            }
+        }
+        p = s.next;
+    }
+    if active != 8 { return None; }
+    Some(())
+}
+
+// Each callee receives the set visible exactly at its call. This bounded
+// work list visits every covered function once and rejects repeated calls.
+struct Graph {
+    queue: [usize;8],
+    caller: [u64;8],
+    visited: [bool;8],
+    length: usize,
+    present: u64,
+    pairs: [u64;42],
+}
+
+fn enqueue(g: &mut Graph, k: usize, outer: u64) -> Option<()> {
+    let n = g.length;
+    if n >= 8 || k >= 8 || g.visited[k] { return None; }
+    g.queue[n] = k;
+    g.visited[k] = true;
+    g.caller[k] = outer;
+    g.length = n+1;
+    Some(())
+}
+
+struct Scope {
+    function: usize,
+    outer: u64,
+    active: u64,
+    names: [u128;64],
+    depth: [usize;64],
+    pointer: [bool;64],
+    observed: [u64;64],
+    pending: [u64;64],
+    snapshots: [u64;32],
+    level: usize,
+    prior: u64,
+    saved: bool,
+}
+
+fn scope(k: usize, outer: u64) -> Scope {
+    Scope { function:k, outer:outer, active:0, names:[0u128;64], depth:[0usize;64],
+            pointer:[false;64], observed:[0u64;64], pending:[0u64;64],
+            snapshots:[0u64;32], level:0, prior:0, saved:false }
+}
+
+// Pack identifier bytes exactly. The supported C subset contains only
+// short ASCII variable names. Refuse a longer spelling without truncation.
+fn key(name: &[u8]) -> Option<u128> {
+    if name.len() == 0 || name.len() > 16 { return None; }
+    let mut packed = 0u128;
+    for i in 0usize..name.len() {
+        if name[i] == 0 || packed > 1329227995784915872903807060280344575 { return None; }
+        packed = packed*256+(name[i] as u128);
+    }
+    Some(packed)
+}
+
+fn bound(t: &Scope, name: u128) -> usize {
+    for i in 0usize..64usize {
+        if t.names[i] == name { return i; }
+    }
+    64
+}
+
+fn report(err: &mut Writer, k: usize, message: &[u8], name: &[u8]) uses alloc {
+    put(&mut err,&message);
+    if k == 0 { put(&mut err,b"main"); }
+    else if k == 1 { put(&mut err,b"mk_fn22"); }
+    else if k == 2 { put(&mut err,b"mk_fn24"); }
+    else if k >= 3 && k < 8 {
+        put(&mut err,b"mk_fn");
+        number(&mut err,(k as u64)+25);
+    }
+    put(&mut err,b".");
+    put(&mut err,&name);
+}
+
+fn declare(t: &mut Scope, name: &[u8], pointer: bool, err: &mut Writer) -> Option<()> uses alloc {
+    let id = key(&name)?;
+    if bound(&t,id) < 64 {
+        report(&mut err,t.function,b"duplicate local ",&name);
+        return None;
+    }
+    for j in 0usize..64usize {
+        if t.names[j] == 0 {
+            t.names[j] = id;
+            t.depth[j] = t.level;
+            t.pointer[j] = pointer;
+            t.observed[j] = 0;
+            t.pending[j] = 0;
+            return Some(());
+        }
+    }
+    None
+}
+
+fn params(t: &mut Scope, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    if equal(&d,b"void") { return Some(()); }
+    let mut i = 0usize;
+    while i < d.len()
+        invariant i <= d.len()
+        decreases d.len()-i
+    {
+        let ty = identifier(&d,i)?;
+        if ty.start != i || ty.end <= i || ty.end >= d.len() || d[ty.end] != 32 { return None; }
+        let mut j = ty.end+1;
+        let ptr = j < d.len() && d[j] == 42;
+        if ptr {
+            if j >= d.len() { return None; }
+            j += 1;
+            if starts_with(&d[j..d.len()],b"restrict ") {
+                if d.len()-j < 9 { return None; }
+                j += 9;
+            }
+        }
+        let x = identifier(&d,j)?;
+        if x.start != j || x.end <= j || x.end > d.len() { return None; }
+        declare(&mut t,&d[j..x.end],ptr,&mut err)?;
+        if x.end == d.len() { return Some(()); }
+        if d.len()-x.end <= 2 || !equal(&d[x.end..x.end+2],b", ") || x.end <= i { return None; }
+        i = x.end+2;
+    }
+    None
+}
+
+fn declaration(t: &mut Scope, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    if d.len() == 0 || d[d.len()-1] != 59 { return Some(()); }
+    let mut p = 0usize;
+    if starts_with(&d,b"MK_UNUSED_LOCAL ") { p = 16; }
+    if p >= d.len() || !starts_with(&d[p..d.len()],b"mk_") { return Some(()); }
+    let ty = identifier(&d,p)?;
+    if ty.end >= d.len() || d[ty.end] != 32 { return Some(()); }
+    p = ty.end+1;
+    while p < d.len()
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let x = identifier(&d,p)?;
+        if x.start != p || x.end <= p || x.end >= d.len() { return None; }
+        declare(&mut t,&d[p..x.end],false,&mut err)?;
+        if x.end == d.len()-1 || starts_with(&d[x.end..d.len()],b" = ") { return Some(()); }
+        if d.len()-x.end <= 2 || !equal(&d[x.end..x.end+2],b", ") { return None; }
+        p = x.end+2;
+    }
+    None
+}
+
+fn calls(g: &mut Graph, d: &[u8], outer: u64) -> Option<()> {
+    let mut p = 0usize;
+    while p < d.len()
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let start = find(&d,b"mk_fn",p);
+        if start == d.len() { break; }
+        if start < p || start >= d.len() { return None; }
+        let mut boundary = true;
+        if start != 0 {
+            let preceding = identifier(&d,start-1)?;
+            boundary = preceding.start == start;
+        }
+        let e = identifier(&d,start)?;
+        if e.start != start || e.end <= start || e.end > d.len() { return None; }
+        if boundary && e.end < d.len() && d[e.end] == 40 {
+            let k = function(&d[start..e.end]);
+            if k < 8 { enqueue(&mut g,k,outer)?; }
+        }
+        p = e.end;
+    }
+    Some(())
+}
+
+// A guarded copy may be read after its source's declaring block closes.
+// Retain the source site until the destination's first observation.
+fn guarded(t: &mut Scope, d: &[u8]) -> Option<()> {
+    let close = find(&d,b") ",0);
+    if close >= d.len() || d.len()-close < 2 { return Some(()); }
+    let dst = identifier(&d,close+2)?;
+    if dst.start != close+2 || dst.start >= dst.end || dst.end > d.len() ||
+       !starts_with(&d[dst.end..d.len()],b" = ") { return Some(()); }
+    if d.len()-dst.end <= 3 { return None; }
+    let src = identifier(&d,dst.end+3)?;
+    if src.start != dst.end+3 || src.start >= src.end || src.end >= d.len() ||
+       d[src.end] != 46 || d[d.len()-1] != 59 { return Some(()); }
+    let mut p = src.end;
+    while p < d.len() && d[p] == 46
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let field = identifier(&d,p+1)?;
+        if field.start != p+1 || field.end <= p || field.end >= d.len() { return None; }
+        p = field.end;
+    }
+    if p != d.len()-1 { return Some(()); }
+    let dest = key(&d[dst.start..dst.end])?;
+    let source = key(&d[src.start..src.end])?;
+    let a = bound(&t,dest);
+    let b = bound(&t,source);
+    if a >= 64 || b >= 64 { return None; }
+    let overlap = t.active & t.observed[b];
+    if overlap == 0 { return None; }
+    t.pending[a] = t.pending[a] | overlap;
+    Some(())
+}
+
+fn sample(t: &mut Scope, g: &mut Graph, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let prefix = b"local_sample(";
+    let q = find(&d,&prefix,0);
+    if q >= d.len() || prefix.len() > d.len()-q { return None; }
+    let start = q+prefix.len();
+    let comma = separated(&d,start,44)?;
+    if comma.end <= start || comma.end >= d.len() || d.len()-comma.end < 4 ||
+       !starts_with(&d[comma.end..d.len()],b", &(") { return None; }
+    let n = canonical_u64(&d[start..comma.end])?;
+    if n == 0 || n > 41 { return None; }
+    let site = n as usize;
+    let mut i = comma.end+4;
+    if i >= d.len() { return None; }
+    let deref = d[i] == 42;
+    if deref { i += 1; }
+    let name = identifier(&d,i)?;
+    if name.start != i || name.end <= i || name.end >= d.len() { return None; }
+    let mut p = name.end;
+    while p < d.len() && d[p] == 46
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let field = identifier(&d,p+1)?;
+        if field.start != p+1 || field.end <= p || field.end >= d.len() { return None; }
+        p = field.end;
+    }
+    if p > d.len() || !starts_with(&d[p..d.len()],b"), sizeof(") { return None; }
+    let id = key(&d[i..name.end])?;
+    let slot = bound(&t,id);
+    if slot >= 64 || t.pointer[slot] != deref {
+        report(&mut err,t.function,b"unbound observation ",&d[i..name.end]);
+        return None;
+    }
+    if deref || (t.observed[slot] & t.active) != 0 { return Some(()); }
+    let bit = mask(site);
+    if bit == 0 || site >= 42 || (g.present & bit) != 0 { return None; }
+    g.present = g.present | bit;
+    g.pairs[site] = t.outer | t.active | t.pending[slot];
+    t.observed[slot] = t.observed[slot] | bit;
+    t.active = t.active | bit;
+    Some(())
+}
+
+fn close(t: &mut Scope) -> Option<()> {
+    if t.level == 0 || t.level > 32 { return None; }
+    t.level -= 1;
+    let level = t.level;
+    if level >= 32 { return None; }
+    t.prior = t.snapshots[level];
+    t.saved = true;
+    for j in 0usize..64usize {
+        if t.names[j] != 0 && t.depth[j] > level {
+            t.active = t.active & !t.observed[j];
+            t.names[j] = 0;
+        }
+    }
+    Some(())
+}
+
+fn statement(t: &mut Scope, g: &mut Graph, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let end = equal(&d,b"}");
+    let other = equal(&d,b"} else {");
+    if end || other { close(&mut t)?; }
+    if ends_with(&d,b"{") {
+        if other || equal(&d,b"else {") {
+            if !t.saved { return None; }
+            t.active = t.prior;
+        }
+        let level = t.level;
+        if level >= 32 { return None; }
+        t.snapshots[level] = t.active;
+        t.level = level+1;
+        t.saved = false;
+        return Some(());
+    }
+    if end { return Some(()); }
+    t.saved = starts_with(&d,b"if (");
+    t.prior = t.active;
+    declaration(&mut t,&d,&mut err)?;
+    calls(&mut g,&d,t.outer | t.active)?;
+    if t.saved { guarded(&mut t,&d)?; }
+    if ends_with(&d,b" /* local observation */") { sample(&mut t,&mut g,&d,&mut err)?; }
+    Some(())
+}
+
+fn visit(c: &Catalog, g: &mut Graph, k: usize, src: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc {
+    if k >= 8 { return None; }
+    let begin = c.start[k];
+    let stop = c.stop[k];
+    let close = c.close[k];
+    let mut p = c.body[k];
+    if begin == 0 || begin >= stop || stop >= p || p >= close || close > src.len() { return None; }
+    let mut t = scope(k,g.caller[k]);
+    params(&mut t,&src[begin..stop],&mut err)?;
+    while p < close
+        invariant p <= close
+        decreases close-p
+    {
+        let row = line(&src,p)?;
+        if row.end < p || row.end > src.len() || row.next <= p || row.next > close { return None; }
+        let mut left = p;
+        while left < row.end && (src[left] == 32 || src[left] == 9)
+            invariant left <= row.end
+            decreases row.end-left
+        { left += 1; }
+        let mut right = row.end;
+        while right > left && (src[right-1] == 32 || src[right-1] == 9)
+            invariant left <= right && right <= row.end
+            decreases right-left
+        { right -= 1; }
+        if left > right || right > src.len() { return None; }
+        statement(&mut t,&mut g,&src[left..right],&mut err)?;
+        p = row.next;
+    }
+    if t.level != 0 { return None; }
+    Some(())
+}
+
+fn project(src: &[u8], caller: &[u8], err: &mut Writer) -> Option<Graph> uses alloc {
+    let mut c = Catalog { start:[0usize;8], stop:[0usize;8], body:[0usize;8], close:[0usize;8] };
+    register(&mut c,&src,false)?;
+    register(&mut c,&caller,true)?;
+    let mut g = Graph { queue:[0usize;8], caller:[0u64;8], visited:[false;8], length:0,
+                         present:0, pairs:[0u64;42] };
+    enqueue(&mut g,0,0)?;
+    for i in 0usize..8usize {
+        if i >= g.length { return None; }
+        let k = g.queue[i];
+        if k == 0 { visit(&c,&mut g,k,&caller,&mut err)?; }
+        else { visit(&c,&mut g,k,&src,&mut err)?; }
+    }
+    if g.length != 8 { return None; }
+    Some(g)
+}
+
+// Render directly into the branch list of LocalScope.lean.inc.
+fn branches(g: &Graph) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut first = true;
+    for site in 1usize..42usize {
+        if (g.present & mask(site)) != 0 {
+            if !first { put(&mut out,b"\n"); }
+            first = false;
+            put(&mut out,b"  | ");
+            number(&mut out,site as u64);
+            put(&mut out,b" => [");
+            let mut prior = false;
+            for parent in 1usize..42usize {
+                if (g.pairs[site] & mask(parent)) != 0 {
+                    if prior { put(&mut out,b", "); }
+                    prior = true;
+                    number(&mut out,parent as u64);
+                }
+            }
+            put(&mut out,b"]");
+        }
+    }
+    finish(out)
+}
+
+
+fn coverage(g: &Graph) -> Option<()> {
+    let mut objects = 0usize;
+    let mut edges = 0usize;
+    for site in 1usize..42usize {
+        if (g.present & mask(site)) != 0 {
+            if objects >= 33 { return None; }
+            objects += 1;
+            for parent in 1usize..42usize {
+                if (g.pairs[site] & mask(parent)) != 0 {
+                    if parent == site || (g.present & mask(parent)) == 0 || edges >= 155 { return None; }
+                    edges += 1;
+                }
+            }
+        }
+    }
+    if objects != 33 || edges != 155 { return None; }
+    Some(())
+}
+
+fn changed(baseline: &Graph, src: &[u8], caller: &[u8], edit: usize) -> Option<()> uses alloc {
+    let mut err = writer();
+    let revised = project(&src,&caller,&mut err)?;
+    if revised.present != baseline.present { return None; }
+    for j in 1usize..42usize {
+        let mut wanted = baseline.pairs[j];
+        if edit == 1 && j >= 36 && j <= 38 {
+            if (wanted & mask(33)) != 0 { return None; }
+            wanted = wanted | mask(33);
+        }
+        if edit == 2 && (j == 10 || j == 11 || j == 13 || j == 14) {
+            if (wanted & mask(9)) == 0 { return None; }
+            wanted = wanted & !mask(9);
+        }
+        if edit == 3 && j == 24 {
+            if (wanted & mask(23)) == 0 { return None; }
+            wanted = wanted & !mask(23);
+        }
+        if revised.pairs[j] != wanted { return None; }
+    }
+    Some(())
+}
+
+fn reject(src: &[u8], caller: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let mut err = writer();
+    let verdict = project(&src,&caller,&mut err);
+    match verdict {
+        Some(_) => None,
+        None => {
+            let message = finish(err)?;
+            if !equal(&message,&expected) { return None; }
+            Some(())
+        },
+    }
+}
+
+fn controls(g: &Graph, src: &[u8], caller: &[u8]) -> Option<Vec<u8>> uses alloc {
+    coverage(&g)?;
+    // Extend the saved vector over all three observations after the block.
+    let saved = b"         {\n            mk_vec_uint8_t previous = v10.f1;";
+    let extended = replace_unique(&src,&saved,b"        mk_vec_uint8_t previous;\n         {\n            previous = v10.f1;")?;
+    changed(&g,&extended,&caller,1)?;
+    // Move the first observation past the call. None of the callee's
+    // own objects should now overlap the caller's site 9.
+    let moved = replace_unique(&src,
+        b"    local_sample(9, &(v2), sizeof(v2)); /* local observation */\n    v6 = mk_fn30(&((*v0).ptr[v5]), v2);",
+        b"    v6 = mk_fn30(&((*v0).ptr[v5]), v2);\n    local_sample(9, &(v2), sizeof(v2)); /* local observation */")?;
+    changed(&g,&moved,&caller,2)?;
+    let removed = replace_unique(&caller,b"if (!error) old = r.u.v0.f0;",b"")?;
+    changed(&g,&src,&removed,3)?;
+
+    let missing = replace_unique(&src,&saved,b"         {")?;
+    reject(&missing,&caller,b"unbound observation mk_fn24.previous")?;
+    let duplicate = replace_unique(&src,&saved,
+        b"         {\n            mk_vec_uint8_t previous = v10.f1;\n            mk_vec_uint8_t previous;")?;
+    reject(&duplicate,&caller,b"duplicate local mk_fn24.previous")?;
+    let pointer = replace_unique(&src,b"mk_s5 *v1) {\n    plain_begin(v0, v1);",
+        b"mk_s5 v1) {\n    plain_begin(v0, v1);")?;
+    reject(&pointer,&caller,b"unbound observation mk_fn24.v1")?;
+    let mut out = writer();
+    put(&mut out,b"Projected 155 overlap pairs for 33 observed objects across eight C functions.\n");
+    put(&mut out,b"Detected three changed overlap sets and rejected three malformed declarations.\n");
+    finish(out)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut d = [0u8;32];
+    let n = os_arg(1,&mut d);
+    n > 0 && n <= 32 && equal(&d[0..n as usize],&name)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let src = read_argument(2,4194304)?;
+    let caller = read_argument(3,4194304)?;
+    let g = project(&src,&caller,&mut err)?;
+    if arg(b"branches") { return branches(&g); }
+    if arg(b"controls") { return controls(&g,&src,&caller); }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let data = run(&mut err);
+    match data {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            match finish(err) {
+                Some(message) => { eprint_bytes(&message); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

@@ -1,0 +1,57 @@
+
+extern uint64_t zSP_EL0;
+static void reg(lbits *bits, uint64_t value) {
+    mpz_set_ui(*bits->bits,value);
+}
+static void flags(unsigned f) {
+    zPSTATE.zN = (f>>3)&1;
+    zPSTATE.zZ = (f>>2)&1;
+    zPSTATE.zC = (f>>1)&1;
+    zPSTATE.zV = f&1;
+}
+static void traps(void);
+static void output(uint64_t x) {
+    if (fwrite(&x,8,1,stdout)!=1) exit(21);
+}
+int main(void) {
+    _Static_assert(GMP_NUMB_BITS==64, "LP64");
+    model_init();
+    if (z__InitSystem(UNIT)!=UNIT || have_exception || !zHaveSVE(UNIT) ||
+        z_Z.len!=32 || z_P.len!=16) return 10;
+    zCPTR_EL3.zbits=1<<8;
+    zPSTATE=(struct zProcState){.zEL=3,.zD=1,.zA=1,.zI=1,.zF=1};
+    zCheckSVEEnabled(UNIT);
+    if (have_exception) return 11;
+    uint64_t pc=z_PC,sp=zSP_EL0;
+    for(int j=0;j<31;j++) *gprs[j]=101+j;
+    for(int j=0;j<32;j++) reg(&z_Z.data[j],201+j);
+    for(int j=0;j<16;j++) reg(&z_P.data[j],301+j);
+    traps();
+    sail_int es,number;
+    CREATE(sail_int)(&es);
+    CREATE(sail_int)(&number);
+    uint64_t buf[32];
+    unsigned char fields[10];
+    for(;;) {
+        size_t len=fread(fields,1,sizeof fields,stdin);
+        if(!len && feof(stdin)) break;
+        if(len!=sizeof fields) return 12;
+        int target=fields[0],kind=fields[1],d=fields[2],size=fields[3],width=fields[4];
+        int imm=fields[5],pat=fields[6],u=fields[7],nzcv=fields[8],vl=128*fields[9];
+        if(kind>2 || d>=(kind==2?16:32) || vl<128 || vl>2048) return 13;
+        int slot=(!kind && d==31)?0:d;
+        size_t count=kind==1?32:kind==2?4:1;
+        if(fread(buf,8,count,stdin)!=count) return 14;
+        lbits *dst=kind==1?&z_Z.data[d]:kind==2?&z_P.data[d]:NULL;
+        if(dst) mpz_import(*dst->bits,count,-1,8,0,0,buf);
+        else *gprs[slot]=buf[0];
+        flags(nzcv);
+        struct zProcState pst=zPSTATE;
+        zZCR_EL3.zbits=fields[9]-1;
+        if(zCurrentVL_read(UNIT)!=vl || have_exception) return 15;
+        mpz_set_ui(es,size);
+        zDecodePredCount(&number,pat,es);
+        if(have_exception || !mpz_fits_ulong_p(number)) return 16;
+        output(mpz_get_ui(number));
+        unit result;
+        switch(target) {

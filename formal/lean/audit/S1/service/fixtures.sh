@@ -1,0 +1,98 @@
+# Inputs and reports for the service replays without Windows release files.
+# Sourced by service.sh in audit/S1 after its driver has been selected.
+
+# Raw.little recurses over the Core bytes on Lean's main thread.
+prepare_core_stack() {
+    hard=$(ulimit -H -s)
+    soft=$(ulimit -S -s)
+    wanted=131072
+    if [ "$hard" != unlimited ] && [ "$hard" -lt "$wanted" ]; then wanted=$hard; fi
+    if [ "$soft" != unlimited ] && [ "$soft" -lt "$wanted" ]; then ulimit -S -s "$wanted"; fi
+}
+
+sample() {
+    folder=$work/$1
+    case $1 in
+        box) source_file=DataBoxNested.mkt; folder=$work/sample;;
+        boxmixed) source_file=HostBox.mkt;;
+        mixedreserve) source_file=HostReserve.mkt;;
+        heapchecks) source_file=HostHeap.mkt;;
+        *) die "unknown service sample $1";;
+    esac
+    mkdir -p "$folder/src"
+    cp "$source_file" "$tmp/source"
+    cp "$tmp/source" "$folder/src/main.mkt"
+    "$driver" manifest "$1" > "$folder/Kamotsu.toml"
+    (cd "$work" && "$compiler" emit-core "$folder") > "$tmp/raw"
+    cmp -s "$tmp/source" "$folder/src/main.mkt" || die "sample changed during compilation"
+    "$driver" core "$tmp/raw" > "$work/$1.json"
+}
+
+workers() {
+    sh "$here/service/compile-worker.sh" "$tmp"
+    cp "$tmp/observe" "$work/observe"
+    for variant in Worker Detached Wrong Fallback; do
+        folder=$work/$variant
+        mkdir "$folder"
+        "$driver" edit "$variant" task/main.mkt > "$folder/main.mkt"
+        : > "$folder/main.spec.mkt"
+        "$work/observe" "$folder" "$folder" --aggregate
+        "$driver" worker "$variant" "$folder/core.json" "$folder/inventory.json"
+    done
+}
+
+consumer_comparison() {
+    inventory=$saved/report.json
+    inputs=$work/inputs
+    "$driver" saved "$inventory" > "$tmp/ordered"
+    mkdir "$inputs"
+    set --
+    while IFS= read -r stem; do
+        path=$inputs/$stem.json
+        cp "$saved/inputs/$stem.json" "$path"
+        "$driver" check-core "$stem" "$path" "$inventory"
+        set -- "$@" "$path"
+    done < "$tmp/ordered"
+    for change in order post predicate clause width; do
+        path=$inputs/control-$change.json
+        "$driver" control "$change" "$inputs/input-echo.json" > "$path"
+        echo "control-$change" >> "$tmp/ordered"
+        set -- "$@" "$path"
+    done
+    if ! (cd "$tree" && lean -j1 -s131072 -M6800 -DwarningAsError=true \
+        --run StatsConsumerObserve.lean "$@" </dev/null) > "$tmp/observed" 2>&1; then
+        cat "$tmp/observed" >&2
+        exit 1
+    fi
+    : > "$tmp/prefixes"
+    {
+        while IFS= read -r stem; do
+            if ! IFS= read -r line <&3 && [ -z "$line" ]; then die "missing observation for $stem"; fi
+            printf '%s\n' "$line" > "$tmp/one"
+            number=$("$driver" compare "$stem" "$inputs/$stem.json" "$tmp/one" "$inventory")
+            jq -c --arg key "$stem.json" --argjson n "$number" \
+                '{key:$key, value:[.bodies[] | select(has("callee"))], count:$n}' \
+                "$tmp/one" >> "$tmp/prefixes"
+        done < "$tmp/ordered"
+        if IFS= read -r line <&3 || [ -n "$line" ]; then die "unexpected extra observation"; fi
+    } 3< "$tmp/observed"
+    jq -s 'def total($prefix): map(select(.key|startswith($prefix)).count) | add;
+       {counts: {input:total("input-"), archive:total("archive-")}, prefixes: from_entries}' \
+       "$tmp/prefixes" > "$tmp/comparison"
+    jq -r '"Checked \(.counts.input) Windows and \(.counts.archive) archive bodies and 5 Echo controls. One valid prefix. No complete consumer bodies."' \
+        "$tmp/comparison"
+}
+
+stats_report() {
+    awk '$1=="build" {print $2, $5}' "$tmp/plan" | LC_ALL=C sort > "$tmp/modules"
+    jq -Rn --arg audit "$(cat "$tmp/audited")" --slurpfile plans service/plans.json --arg key "$audit" \
+        '{audit:$audit, conclusions:$plans[0][$key].audit.targets,
+          modules:([inputs | split(" ") | {key:.[0], value:.[1]}] | from_entries)}' \
+        < "$tmp/modules" > "$tmp/report"
+    if [ -n "$saved" ]; then
+        consumer_comparison
+        jq --slurpfile cmp "$tmp/comparison" '. + {comparison:$cmp[0]}' "$tmp/report" > "$work/report.json"
+    else
+        cp "$tmp/report" "$work/report.json"
+    fi
+}

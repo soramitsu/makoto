@@ -56,10 +56,10 @@ if "$here/../timing.sh" --archive "$tmp" > result 2> error; then
 fi
 grep -q 'self-check transcript' error || { cat error >&2; exit 1; }
 pinned=d00755966600da97607167c42ab2f991fc0032acaf1ac1c2e61c88d20ce2fa7a
-sed "s/$pinned/$(hash prefix)/" "$here/src/main.mkt" > src/main.mkt
+sed "s/$pinned/$(hash prefix)/" "$here/src/replay.mkt" > src/replay.mkt
 "${KAMOTSU:-kamotsu}" --package "$tmp" build
 replay() {
-    "$tmp/target/debug/timing_replay" manifest.json trials.csv measurement.log
+    "$tmp/target/debug/timing_replay" manifest.json trials.csv measurement.log "$@"
 }
 reject() {
     if replay > result 2> error; then
@@ -73,6 +73,8 @@ jq -e '.faster and .totals == [199782,83800600,79651843,4148757,800218,1599865,1
     and .wall.makoto.median_ns_per_receipt == 0.3125
     and .wall.rust_columns.median_paired_speedup == 3
     and .thread_cpu.rust_receipts.wins == 6' result >/dev/null
+replay --mutations > controls
+jq -e '. == {"timing_mutations":46, "synthetic_runs":2}' controls >/dev/null
 cp manifest.json saved
 sed 's/"format":1/"format":1,"format":2/' saved > manifest.json
 reject format

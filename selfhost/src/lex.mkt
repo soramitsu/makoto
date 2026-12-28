@@ -152,9 +152,9 @@ fn lex_suffix(s: &[u8], pos: usize) -> usize {
     if i >= s.len() { return 0; }
     let c: u8 = s[i];
     i = i + 1;
-    if !signed && c == 56 { return i; }
+    if c == 56 { return i; }
     if i >= s.len() { return 0; }
-    if !signed && c == 49 && s[i] == 54 { return i + 1; }
+    if c == 49 && s[i] == 54 { return i + 1; }
     if c == 51 && s[i] == 50 { return i + 1; }
     if c == 54 && s[i] == 52 { return i + 1; }
     if c == 49 && s[i] == 50 && s.len() - i >= 2 && s[i + 1] == 56 { return i + 2; }
@@ -335,6 +335,72 @@ pub fn ident(s: &[u8], start: usize) -> bool {
     if lex_reserved(&s[start..stop], b"as as% assert assume axiom by const decreases else ensures enum example exists false fn forall ghost if in invariant lemma let match mod mut old proof pub requires result return self spec struct true type unreachable use uses where while") { return false; }
     if lex_reserved(&s[start..stop], b"bool i8 i16 i32 i64 u8 u16 u32 u64 usize int nat Option Seq Some None _") { return false; }
     return !lex_reserved(&s[start..stop], b"break continue extern for impl loop partial trait trusted move Self isize i128 u128 char str f32 f64");
+}
+
+// Match the decoded bytes, so escapes cannot disguise the reserved model
+// namespace in an equation. A failed match returns the input length.
+fn literal_prefix(s: &[u8], start: usize, prefix: &[u8]) -> usize {
+    let mut p = start;
+    let mut i: usize = 0;
+    while i < prefix.len()
+        decreases prefix.len() - i
+    {
+        let step = literal_next(&s, p);
+        if step <= p || step >= s.len() || literal_byte(&s, p) != prefix[i] { return s.len(); }
+        p = step;
+        i += 1;
+    }
+    return p;
+}
+
+fn model_pin(s: &[u8], start: usize) -> bool {
+    let mut p = literal_prefix(&s, start, b"sha256:");
+    let mut count: usize = 0;
+    while count < 64
+        decreases 64 - count
+    {
+        let step = literal_next(&s, p);
+        if step <= p || step >= s.len() { return false; }
+        let c = literal_byte(&s, p);
+        if !digit(c) && (c < 97 || c > 102) { return false; }
+        p = step;
+        count += 1;
+    }
+    return ch(&s, p) == 34;
+}
+
+// Recognize the syntax only. Neither a digest nor a list of equations
+// gives the compiler permission to assume a postcondition.
+pub fn contract_attribute(s: &[u8], pos: usize) -> bool {
+    if !at(&s, pos, b"#") { return false; }
+    let left = next(&s, pos);
+    let attr = next(&s, left);
+    let open = next(&s, attr);
+    let model = at(&s, attr, b"contract_model");
+    if !at(&s, left, b"[") || !at(&s, open, b"(") || (!model && !at(&s, attr, b"contract_cases")) { return false; }
+    let mut p = next(&s, open);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] != 34 || end(&s, p) <= p { return false; }
+        if model {
+            if !model_pin(&s, p + 1) { return false; }
+        } else if literal_prefix(&s, p + 1, b"model:") < s.len() { return false; }
+        let close = next(&s, p);
+        if at(&s, close, b")") {
+            let right = next(&s, close);
+            if !at(&s, right, b"]") { return false; }
+            let mut item = next(&s, right);
+            if at(&s, item, b"pub") { item = next(&s, item); }
+            let name = next(&s, item);
+            return at(&s, item, b"fn") && ident(&s, name) && at(&s, next(&s, name), b"(");
+        }
+        if model || !at(&s, close, b",") { return false; }
+        let step = next(&s, close);
+        if step <= p { return false; }
+        p = step;
+    }
+    return false;
 }
 
 pub fn valid_source(s: &[u8]) -> bool {

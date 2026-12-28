@@ -1,0 +1,780 @@
+mod deferred;
+mod projected;
+use deferred::simulate;
+use projected::disabled_vector;
+use projected::run_vectors;
+
+// Generate complete predicate register banks and a separate result stream.
+// The model under test receives only the requests. All operands are read
+// from the original bank, even when the destination aliases an input.
+use std::bit_fields::extract;
+use std::bit_fields::insert;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::member;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::little_endian::store64;
+use std::shake256::digest;
+use std::source_text::replace_unique;
+
+struct Sample {
+    vl: usize,
+    width: usize,
+    variant: usize,
+}
+
+struct Args {
+    values: [u64;8],
+    length: usize,
+}
+
+struct Batch {
+    inputs: Writer,
+    outputs: Writer,
+    labels: Writer,
+    total: usize,
+}
+
+fn target(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d, field(&d, row, b"target"))?;
+    let token = identifier(&text, 0)?;
+    if token.start != 0 || token.end != text.len() { return None; }
+    Some(text)
+}
+
+struct Domain {
+    vector: bool,
+    uses_sp: bool,
+    small: u64,
+    immediates: usize,
+}
+
+fn limits(d: &[u8], row: usize, vector: bool) -> Option<Domain> uses alloc {
+    let domain = field(&d, row, b"domain");
+    let mut small = 0u64;
+    let mut immediates = 1usize;
+    let mut uses_sp = false;
+    if vector {
+        let mode = string(&d, field(&d, row, b"source"))?;
+        uses_sp = equal(&mode, b"copyX") || equal(&mode, b"duplicateX");
+        let key = field(&d, domain, b"s_esize");
+        if key < d.len() { small = unsigned(&d, item(&d, key, 0))?; }
+        let imm = field(&d, domain, b"imm");
+        if imm < d.len() { immediates = count(&d, imm)?; }
+    }
+    Some(Domain { vector: vector, uses_sp: uses_sp, small: small, immediates: immediates })
+}
+
+fn vector_value(name: &[u8], s: &Sample, domain: &Domain) -> Option<u64> {
+    let j = s.variant;
+    let w = s.width as u64;
+    if w < 8 || w > 64 { return None; }
+    let regs = [0u64,0,31,2];
+    let dest = regs[j%4];
+    if equal(&name, b"d") || equal(&name, b"dn") { return Some(dest); }
+    if equal(&name, b"m") { return Some(if j == 2 { 0 } else { 2 }); }
+    if equal(&name, b"n") {
+        if domain.uses_sp && j%4 == 1 { return Some(31); }
+        return Some(if j == 3 { dest } else { 1u64 });
+    }
+    if equal(&name, b"isBefore") || equal(&name, b"is_unsigned") { return Some((j%2) as u64); }
+    if equal(&name, b"rot") {
+        let rotations = [1u64,w,0,w-1,w/2];
+        return Some(rotations[j%5]);
+    }
+    if equal(&name, b"index") {
+        let count = 128 / w;
+        if count == 0 { return None; }
+        return Some(j as u64 % count);
+    }
+    if equal(&name, b"imm") {
+        if domain.immediates == 0 { return None; }
+        return Some((j%domain.immediates) as u64);
+    }
+    if equal(&name, b"s_esize") { return Some(domain.small); }
+    None
+}
+
+fn value(name: &[u8], sample: &Sample, choices: &Domain) -> Option<u64> {
+    let j = sample.variant;
+    if equal(&name, b"VL") { return Some(sample.vl as u64); }
+    if equal(&name, b"esize") { return Some(sample.width as u64); }
+    if equal(&name, b"g") { return Some(3); }
+    if choices.vector { return vector_value(&name, &sample, &choices); }
+    if equal(&name, b"d") {
+        let regs = [0u64,3,1,15];
+        return Some(regs[j%4]);
+    }
+    if equal(&name, b"n") { return Some(if j == 6 { 2 } else { 1 }); }
+    if equal(&name, b"m") { return Some(2); }
+    if equal(&name, b"imm") {
+        let constants = [0u64,1,127,7];
+        return Some(constants[j%4]);
+    }
+    if equal(&name, b"is_unsigned") || equal(&name, b"setflags") { return Some((j%2) as u64); }
+    if equal(&name, b"op") { return Some((j/2) as u64); }
+    None
+}
+
+fn allowed(d: &[u8], choices: usize, n: u64) -> Option<()> uses alloc {
+    let limits = array_offsets(&d, choices)?;
+    for i in 0usize..limits.len() {
+        if i >= limits.len() { return None; }
+        match unsigned(&d, limits[i]) {
+            Some(v) => { if v == n { return Some(()); } },
+            None => {},
+        }
+    }
+    None
+}
+
+fn arguments(d: &[u8], row: usize, sample: &Sample, choices: &Domain) -> Option<Args> uses alloc {
+    let domain = field(&d, row, b"domain");
+    if domain >= d.len() || d[domain] != 123 { return None; }
+    let mut at = domain+1;
+    let n = count(&d, domain)?;
+    for i in 0usize..n {
+        let m = member(&d, at)?;
+        let key = string(&d, m.key)?;
+        let arg = value(&key, &sample, &choices)?;
+        allowed(&d, m.value, arg)?;
+        at = m.next;
+    }
+    let params = array_offsets(&d, field(&d, row, b"parameters"))?;
+    if params.len() < 2 || params.len() > 8 { return None; }
+    let bounded = field(&d, domain, b"imm") < d.len();
+    let mut vals = [0u64;8];
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= 8 { return None; }
+        let key = string(&d, item(&d, params[i], 0))?;
+        if !choices.vector && !bounded && equal(&key, b"imm") {
+            // Unconstrained Sail integers include negative immediates.
+            let signed = [0u64,u64::MAX,15,u64::MAX-15];
+            vals[i] = signed[sample.variant%4];
+        } else {
+            vals[i] = value(&key, &sample, &choices)?;
+        }
+    }
+    Some(Args { values: vals, length: params.len() })
+}
+
+fn seed(index: usize, args: &Args, sample: &Sample, flags: u64) -> Option<[u8;97]> {
+    let mut data = [0u8;97];
+    let header = [index as u64,args.values[1],sample.width as u64,flags];
+    for i in 0usize..4 {
+        let ok = store64(&mut data, i*8, header[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..8 {
+        let ok = store64(&mut data, 32+i*8, args.values[i]);
+        if !ok { return None; }
+    }
+    if sample.variant > 255 { return None; }
+    data[96] = sample.variant as u8;
+    Some(data)
+}
+
+fn initial_mask(bank: &mut [u8], sample: &Sample) -> Option<()> {
+    if bank.len() != 1152 { return None; }
+    let j = sample.variant;
+    if j < 4 {
+        for i in 1120usize..1152 {
+            bank[i] = if j == 1 { 255u8 } else { 0u8 };
+        }
+        if j == 2 { bank[1120] = 1; }
+        if j == 3 {
+            if sample.vl > 2048 || sample.width > sample.vl { return None; }
+            let last = (sample.vl - sample.width)/8;
+            let ok = insert(&mut bank, 1120*8+last, 1, 1);
+            if !ok { return None; }
+        }
+    }
+    Some(())
+}
+
+fn cell(bank: &[u8], reg: u64, pos: usize, width: usize) -> Option<u64> {
+    if pos >= 256 { return None; }
+    extract(&bank, 8192 + (reg%4) as usize * 256 + pos, width)
+}
+
+fn operand(bank: &[u8], reg: u64, pos: usize, width: usize, positive: bool) -> Option<i128> {
+    if pos >= 2048 { return None; }
+    let raw = extract(&bank, (reg%4) as usize * 2048 + pos, width)?;
+    let x = raw as i128;
+    let modulus = if width == 8 { 256i128 } else if width == 16 { 65536i128 }
+                  else if width == 32 { 4294967296i128 } else { 18446744073709551616i128 };
+    if modulus < 0 || modulus > 18446744073709551616 { return None; }
+    Some(if positive || x < modulus/2 { x } else { x - modulus })
+}
+
+fn relation(a: i128, b: i128, op: u64) -> Option<bool> {
+    if op == 0 { return Some(a == b); }
+    if op == 1 { return Some(a != b); }
+    if op == 2 { return Some(a >= b); }
+    if op == 3 { return Some(a > b); }
+    if op == 4 { return Some(a < b); }
+    if op == 5 { return Some(a <= b); }
+    None
+}
+
+fn logic(mode: &[u8], a: u64, b: u64) -> Option<u64> {
+    if equal(&mode, b"pAnd") { return Some(a & b); }
+    if equal(&mode, b"pBic") { return Some(a & (1 ^ b)); }
+    if equal(&mode, b"pEor") { return Some(a ^ b); }
+    if equal(&mode, b"pNand") { return Some(1 ^ (a & b)); }
+    if equal(&mode, b"pNor") { return Some(1 ^ (a | b)); }
+    if equal(&mode, b"pOrn") { return Some(a | (1 ^ b)); }
+    if equal(&mode, b"pOrr") { return Some(a | b); }
+    if equal(&mode, b"pSel") { return Some(a); }
+    None
+}
+
+fn signed(x: u64) -> i128 {
+    if x <= 9223372036854775807 { x as i128 } else { x as i128 - 18446744073709551616i128 }
+}
+
+fn active(mode: &[u8], cmp: bool, a: &Args, bank: &[u8], pos: usize, w: usize) -> Option<u64> {
+    if !cmp {
+        let x = cell(&bank, a.values[5], pos, 1)?;
+        let y = cell(&bank, a.values[4], pos, 1)?;
+        return logic(&mode, x, y);
+    }
+    if pos >= 256 { return None; }
+    let positive = a.values[7] != 0;
+    let x = operand(&bank, a.values[5], pos*8, w, positive)?;
+    let y = if equal(&mode, b"immediate") {
+        signed(a.values[4])
+    } else if equal(&mode, b"wide") {
+        operand(&bank, a.values[4], (pos/8)*64, 64, positive)?
+    } else {
+        operand(&bank, a.values[4], pos*8, w, positive)?
+    };
+    let pass = relation(x, y, a.values[6])?;
+    Some(if pass { 1 } else { 0 })
+}
+
+fn outcome(mode: &[u8], a: &Args, s: &Sample, bank: &[u8], flags: u64) -> Option<[u8;40]> {
+    let vl = s.vl;
+    let w = s.width;
+    if vl < 128 || vl > 2048 || vl%128 != 0 || bank.len() != 1152 { return None; }
+    if w != 8 && w != 16 && w != 32 && w != 64 { return None; }
+    let mut out = [0u8;40];
+    let dest = 1024 + (a.values[1]%4) as usize * 32;
+    for k in vl/64..32 {
+        out[k] = bank[dest+k];
+    }
+    let cmp = equal(&mode, b"immediate") || equal(&mode, b"wide") || equal(&mode, b"vector");
+    let rev = equal(&mode, b"pRev");
+    let sel = equal(&mode, b"pSel");
+    let zero = equal(&mode, b"pFalse");
+    let mut seen = false;
+    let mut first = 0u64;
+    let mut last = 0u64;
+    let mut any = false;
+    let step = w/8;
+    if !zero {
+        if step < 1 || step > 8 || w < 8 { return None; }
+        let limit = vl/8;
+        let mut pos = 0usize;
+        while pos < limit
+            decreases limit-pos
+        {
+            if step > limit-pos { return None; }
+            if rev {
+                let x = cell(&bank, a.values[3], limit-pos-step, step)?;
+                let ok = insert(&mut out, pos, step, x);
+                if !ok { return None; }
+            } else {
+                let enabled = cell(&bank, a.values[3], pos, 1)?;
+                let mut bit = 0u64;
+                if enabled != 0 {
+                    bit = active(&mode, cmp, &a, &bank, pos, w)?;
+                    if !seen { first = bit; }
+                    seen = true;
+                    last = bit;
+                    any = any || bit != 0;
+                } else if sel {
+                    bit = cell(&bank, a.values[4], pos, 1)?;
+                }
+                let ok = insert(&mut out, pos, 1, bit);
+                if !ok { return None; }
+            }
+            pos += step;
+        }
+    }
+    let mut nzcv = flags;
+    if cmp || (!sel && !zero && !rev && a.values[6] != 0) {
+        nzcv = (if first != 0 { 8u64 } else { 0u64 }) |
+               (if any { 0u64 } else { 4u64 }) | (if last == 0 { 2u64 } else { 0u64 });
+    }
+    let ok = store64(&mut out, 32, nzcv);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn arguments_text(out: &mut Writer, args: &Args) -> Option<()> uses alloc {
+    if args.length > 8 { return None; }
+    for i in 0usize..args.length {
+        if i > 0 { put(&mut out, b","); }
+        let x = args.values[i];
+        if x > 9223372036854775807 {
+            put(&mut out, b"-");
+            number(&mut out, u64::MAX - x + 1);
+        } else {
+            number(&mut out, x);
+        }
+    }
+    Some(())
+}
+
+fn label(out: &mut Writer, name: &[u8], args: &Args, j: usize) -> Option<()> uses alloc {
+    put(&mut out, b"[\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",[");
+    arguments_text(&mut out, &args)?;
+    put(&mut out, b"],");
+    number(&mut out, j as u64);
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn trial(batch: &mut Batch, mode: &[u8], name: &[u8], index: usize, args: &Args, s: &Sample, vector: bool)
+    -> Option<()> uses alloc
+{
+    if batch.total >= 7440 || index > 7440 || s.variant >= 16 { return None; }
+    let flags = ((index+s.variant)%16) as u64;
+    let header = seed(index, &args, &s, flags)?;
+    let size = if vector { 1056usize } else { 1152usize };
+    let mut bank = digest(&header, size)?;
+    if vector {
+        let answer = simulate(&mode, &args.values, s.variant, &mut bank)?;
+        put(&mut batch.outputs, &answer);
+    } else {
+        initial_mask(&mut bank, &s)?;
+        let answer = outcome(&mode, &args, &s, &bank, flags)?;
+        put(&mut batch.outputs, &answer);
+    }
+    put(&mut batch.inputs, &header[0..96]);
+    put(&mut batch.inputs, &bank);
+    if batch.total > 0 { put(&mut batch.labels, b","); }
+    label(&mut batch.labels, &name, &args, s.variant)?;
+    batch.total += 1;
+    Some(())
+}
+
+fn sizes(d: &[u8], domain: usize) -> Option<Vec<usize>> uses alloc {
+    let mut widths: Vec<usize> = vec_new();
+    let key = field(&d, domain, b"esize");
+    if key >= d.len() {
+        let ok = vec_try_reserve(&mut widths, 1);
+        if !ok { return None; }
+        vec_push(&mut widths, 8);
+    } else {
+        let list = array_offsets(&d, key)?;
+        if list.len() > 4 { return None; }
+        for i in 0usize..list.len() {
+            if i >= list.len() { return None; }
+            let width = unsigned(&d, list[i])?;
+            let ok = vec_try_reserve(&mut widths, 1);
+            if !ok { return None; }
+            vec_push(&mut widths, width as usize);
+        }
+    }
+    Some(widths)
+}
+
+fn group(out: &mut Batch, d: &[u8], row: usize, index: usize, vector: bool) -> Option<()> uses alloc {
+    let domain = field(&d, row, b"domain");
+    let lengths = array_offsets(&d, field(&d, domain, b"VL"))?;
+    if vector && field(&d, domain, b"esize") >= d.len() { return None; }
+    let widths = sizes(&d, domain)?;
+    let choices = limits(&d, row, vector)?;
+    let trials = if vector { 16usize } else { 12usize };
+    let mut full = false;
+    let name = target(&d, row)?;
+    let mode = string(&d, field(&d, row, b"source"))?;
+    for i in 0usize..lengths.len() {
+        if i >= lengths.len() { return None; }
+        let vl = unsigned(&d, lengths[i])?;
+        for k in 0usize..widths.len() {
+            if k >= widths.len() { return None; }
+            let w = widths[k];
+            if choices.small > (w as u64) { continue; }
+            for j in 0usize..trials {
+                let s = Sample { vl: vl as usize, width: w, variant: j };
+                let args = arguments(&d, row, &s, &choices)?;
+                trial(&mut out, &mode, &name, index, &args, &s, vector)?;
+            }
+            // Variants 8..15 place all 512 estimate prefixes in one
+            // complete bank, 64 consecutive prefixes per variant.
+            if vl == 2048 { full = true; }
+        }
+    }
+    if vector && !full && (equal(&mode, b"rsqrt") || equal(&mode, b"recip")) { return None; }
+    Some(())
+}
+
+fn output(out: &mut Batch) -> Option<Vec<u8>> uses alloc {
+    let labels = take(&mut out.labels)?;
+    let inputs = take(&mut out.inputs)?;
+    let answers = take(&mut out.outputs)?;
+    let mut data = writer();
+    put(&mut data, &labels);
+    put(&mut data, b"\n");
+    put(&mut data, &inputs);
+    put(&mut data, &answers);
+    finish(data)
+}
+
+fn cases(d: &[u8], vector: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, 0)?;
+    let mut out = Batch { inputs: writer(), outputs: writer(), labels: writer(), total: 0 };
+    put(&mut out.labels, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        group(&mut out, &d, rows[i], i, vector)?;
+    }
+    if out.total != (if vector { 4800usize } else { 7440usize }) { return None; }
+    put(&mut out.labels, b"]");
+    output(&mut out)
+}
+
+fn line_present(model: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let mut pattern = writer();
+    put(&mut pattern, b"\n");
+    put(&mut pattern, &text);
+    put(&mut pattern, b"\n");
+    let bytes = finish(pattern)?;
+    if find(&model, &bytes, 0) >= model.len() { return None; }
+    Some(())
+}
+
+fn registers(out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out, b"extern uint64_t ");
+    let mut refs = writer();
+    for i in 0usize..31 {
+        if i > 0 { put(&mut out, b", "); put(&mut refs, b","); }
+        put(&mut out, b"zR");
+        number(&mut out, i as u64);
+        put(&mut refs, b"&zR");
+        number(&mut refs, i as u64);
+    }
+    put(&mut out, b";\nstatic uint64_t *const gprs[]={");
+    let pointers = finish(refs)?;
+    put(&mut out, &pointers);
+    put(&mut out, b"};\n");
+    Some(())
+}
+
+fn check_registers(model: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..31 {
+        let mut decl = writer();
+        put(&mut decl,b"uint64_t zR");
+        number(&mut decl,i as u64);
+        put(&mut decl,b";");
+        let text = finish(decl)?;
+        line_present(&model,&text)?;
+    }
+    line_present(&model,b"uint64_t zSP_EL0;")
+}
+
+fn prototype(out: &mut Writer, calls: &mut Writer, model: &[u8], d: &[u8], row: usize, i: usize,
+             vector: bool, full: bool)
+    -> Option<()> uses alloc
+{
+    let name = target(&d, row)?;
+    let params = array_offsets(&d, field(&d, row, b"parameters"))?;
+    let mut decl = writer();
+    put(&mut decl, b"unit ");
+    put(&mut decl, &name);
+    put(&mut decl, b"(");
+    put(&mut calls, b"case ");
+    number(&mut calls, i as u64);
+    put(&mut calls, b": return ");
+    put(&mut calls, &name);
+    put(&mut calls, b"(");
+    for j in 0usize..params.len() {
+        if j >= params.len() || count(&d, params[j])? != 4 { return None; }
+        let ty = string(&d, item(&d, params[j], 3))?;
+        let sail = equal(&ty, b"sail_int");
+        let bits = full && equal(&ty,b"sbits");
+        if !sail && !bits && !equal(&ty, b"int64_t") && !equal(&ty, b"bool") &&
+           (vector || !equal(&ty, b"enum zSVECmp")) { return None; }
+        if j > 0 { put(&mut decl, b", "); put(&mut calls, b","); }
+        put(&mut decl, &ty);
+        if bits { put(&mut calls,b"(sbits){(uint64_t)w,(uint64_t)"); }
+        if sail { put(&mut calls, b"nums["); } else { put(&mut calls, b"a["); }
+        number(&mut calls, j as u64);
+        put(&mut calls, b"]");
+        if bits { put(&mut calls,b"}"); }
+    }
+    put(&mut calls, b");\n");
+    put(&mut decl, b");");
+    let bytes = finish(decl)?;
+    line_present(&model, &bytes)?;
+    put(&mut out, &bytes);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn disabled(out: &mut Writer, d: &[u8], row: usize, i: usize, vector: bool, full: bool) -> Option<()> uses alloc {
+    let mut width = 8usize;
+    if vector {
+        let widths = sizes(&d, field(&d, row, b"domain"))?;
+        if widths.len() == 0 { return None; }
+        for k in 0usize..widths.len() {
+            if k >= widths.len() { return None; }
+            if widths[k] > width { width = widths[k]; }
+        }
+    }
+    if i != 0 { put(&mut out, b"\n"); }
+    put(&mut out, b"case ");
+    number(&mut out, i as u64);
+    put(&mut out, b": { const int64_t a[8]={");
+    if full {
+        let text = disabled_vector(&d,row,width)?;
+        put(&mut out,&text);
+    } else {
+        let choices = limits(&d,row,vector)?;
+        let sample = Sample { vl: 128, width: width, variant: 0 };
+        let args = arguments(&d,row,&sample,&choices)?;
+        arguments_text(&mut out,&args)?;
+    }
+    put(&mut out, b"}; sail_int nums[8]; for(int i=0;i<8;i++) { CREATE(sail_int)(&nums[i]);");
+    put(&mut out, b" mpz_set_si(nums[i],a[i]); } result=invoke(target,a,");
+    if vector {
+        number(&mut out, width as u64);
+        put(&mut out, b",");
+    }
+    put(&mut out, b"nums);");
+    put(&mut out, b" for(int i=0;i<8;i++) KILL(sail_int)(&nums[i]); break; }");
+    Some(())
+}
+
+fn harness(d: &[u8], vector: bool, full: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let rows = array_offsets(&d, 0)?;
+    let model = read_argument(3, 512*1024*1024)?;
+    if full { check_registers(&model)?; }
+    let reset = read_argument(4, 1024*1024)?;
+    let abi = read_argument(5, 1024*1024)?;
+    let pre = read_argument(6, 1024*1024)?;
+    let body = read_argument(7, 1024*1024)?;
+    let deny = read_argument(8, 1024*1024)?;
+    let mut out = writer();
+    put(&mut out, &abi);
+    put(&mut out, b"\n");
+    put(&mut out, &reset);
+    put(&mut out, b"\n");
+    registers(&mut out)?;
+    let mut calls = writer();
+    if vector {
+        put(&mut calls, b"static unit invoke(int target,const int64_t *a,int w,sail_int *nums) {\nswitch(target) {\n");
+    } else {
+        put(&mut out, b"enum zSVECmp { zCmp_EQ, zCmp_NE, zCmp_GE, zCmp_GT, zCmp_LT, zCmp_LE, zCmp_UN };\n");
+        put(&mut calls, b"static unit invoke(int target,const int64_t *a,sail_int *nums) { switch(target) {\n");
+    }
+    let mut traps = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        prototype(&mut out, &mut calls, &model, &d, rows[i], i, vector, full)?;
+        disabled(&mut traps, &d, rows[i], i, vector, full)?;
+    }
+    let mut limit = writer();
+    put(&mut limit, b"target<");
+    number(&mut limit, rows.len() as u64);
+    let bound = finish(limit)?;
+    let template = replace_unique(&deny, b"target<64", &bound)?;
+    let branches = finish(traps)?;
+    let handler = replace_unique(&template, b"DISABLED", &branches)?;
+    let dispatch = finish(calls)?;
+    put(&mut out, &dispatch);
+    put(&mut out, b"default: exit(41); } }\n");
+    let start = find(&model, b"\nenum kind_zexception {", 0);
+    let stop = find(&model, b"\nstatic void CREATE(zexception)", start);
+    let end = find(&pre, b"    sail_int es,number;", 0);
+    if start >= stop || stop >= model.len() || end >= pre.len() { return None; }
+    put(&mut out, &pre[0..end]);
+    put(&mut out, b"\n");
+    if vector && !full { put(&mut out, b"sp=zSP_EL0=UINT64_C(0xa91521470c39ffda);\n"); }
+    put(&mut out, &body);
+    put(&mut out, b"\n");
+    put(&mut out, &model[start..stop]);
+    put(&mut out, b"\n");
+    put(&mut out, &handler);
+    finish(out)
+}
+
+// PNEXT uses the same observer with a 96-byte seed (no variant byte).
+// The register bank contains four patterns. Equality of pattern numbers
+// also matters when different architectural registers alias in the sample.
+fn search_mask(bank: &mut [u8], vl: usize, w: usize, dn: u64, v: u64) -> Option<()> {
+    if bank.len() != 1152 || w < 8 || w > vl || vl > 2048 || dn > 15 || v > 15 { return None; }
+    let dest = 1024 + (dn%4) as usize * 32;
+    let src = 1024 + (v%4) as usize * 32;
+    let last = (vl-w)/8;
+    let pattern = (dn*7+v)%8;
+    if pattern < 6 {
+        for i in 0usize..vl/64 {
+            bank[dest+i] = 0;
+        }
+        if pattern == 1 { bank[dest] = 1; }
+        if pattern == 2 {
+            let ok = insert(&mut bank, dest*8+last, 1, 1);
+            if !ok { return None; }
+        }
+        if pattern >= 3 {
+            for i in 0usize..32 {
+                bank[src+i] = if pattern == 5 && i < vl/64 { 255u8 } else { 0u8 };
+            }
+            if pattern == 4 {
+                let ok = insert(&mut bank, src*8+last, 1, 1);
+                if !ok { return None; }
+            }
+        }
+    }
+    Some(())
+}
+
+fn next_bit(bank: &[u8], vl: usize, w: usize, dn: u64, v: u64, counts: &mut [usize;5])
+    -> Option<[u8;40]>
+{
+    if bank.len() != 1152 || w < 8 || w > 64 || vl > 2048 { return None; }
+    let step = w/8;
+    let limit = vl/8;
+    if step == 0 || step > 8 || limit > 256 { return None; }
+    let mut out = [0u8;40];
+    let dest = 1024 + (dn%4) as usize * 32;
+    for k in vl/64..32 {
+        out[k] = bank[dest+k];
+    }
+    // A set destination cell excludes that position and everything
+    // before it. Restart the candidate whenever such a cell is reached.
+    let mut first = limit;
+    let mut last = limit;
+    let mut selected = limit;
+    let mut pos = 0usize;
+    while pos < limit
+        decreases limit-pos
+    {
+        let enabled = cell(&bank, v, pos, 1)?;
+        if enabled != 0 {
+            if first == limit { first = pos; }
+            last = pos;
+            if selected == limit { selected = pos; }
+        }
+        let previous = cell(&bank, dn, pos, 1)?;
+        if previous != 0 { selected = limit; }
+        pos += step;
+    }
+    let mut kind = 3usize;
+    if selected == limit {
+        out[32] = 6;
+    } else {
+        let ok = insert(&mut out, selected, 1, 1);
+        if !ok { return None; }
+        out[32] = (if selected == first { 8u8 } else { 0u8 }) |
+                  (if selected != last { 2u8 } else { 0u8 });
+        kind = if selected == first { 0usize } else if selected == last { 2usize } else { 1usize };
+    }
+    if kind >= 4 || counts[kind] >= 5120 || counts[4] >= 5120 { return None; }
+    counts[kind] += 1;
+    if dn == v { counts[4] += 1; }
+    Some(out)
+}
+
+fn search_case(batch: &mut Batch, counts: &mut [usize;5], vl: u64, w: u64, dn: u64, v: u64)
+    -> Option<()> uses alloc
+{
+    if batch.total >= 5120 || vl < 128 || vl > 2048 || vl%128 != 0 { return None; }
+    if w != 8 && w != 16 && w != 32 && w != 64 { return None; }
+    let s = Sample { vl: vl as usize, width: w as usize, variant: 0 };
+    let a = Args { values: [vl,dn,w,v,0,0,0,0], length: 4 };
+    let header = seed(0, &a, &s, v ^ dn)?;
+    let mut bank = digest(&header[0..96], 1152)?;
+    search_mask(&mut bank, vl as usize, w as usize, dn, v)?;
+    let answer = next_bit(&bank, vl as usize, w as usize, dn, v, &mut counts)?;
+    put(&mut batch.inputs, &header[0..96]);
+    put(&mut batch.inputs, &bank);
+    put(&mut batch.outputs, &answer);
+    batch.total += 1;
+    Some(())
+}
+
+fn search(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lengths = array_offsets(&d, field(&d, 0, b"VL"))?;
+    let widths = array_offsets(&d, field(&d, 0, b"esize"))?;
+    let dests = array_offsets(&d, field(&d, 0, b"dn"))?;
+    let regs = array_offsets(&d, field(&d, 0, b"v"))?;
+    let mut counts = [0usize;5];
+    let mut batch = Batch { inputs: writer(), outputs: writer(), labels: writer(), total: 0 };
+    for i in 0usize..lengths.len() {
+        if i >= lengths.len() { return None; }
+        let vl = unsigned(&d, lengths[i])?;
+        for j in 0usize..widths.len() {
+            if j >= widths.len() { return None; }
+            let w = unsigned(&d, widths[j])?;
+            for k in 0usize..dests.len() {
+                if k >= dests.len() { return None; }
+                let dn = unsigned(&d, dests[k])?;
+                for t in 0usize..regs.len() {
+                    if t >= regs.len() { return None; }
+                    let v = unsigned(&d, regs[t])?;
+                    search_case(&mut batch, &mut counts, vl, w, dn, v)?;
+                }
+            }
+        }
+    }
+    if batch.total != 5120 { return None; }
+    for i in 0usize..5 {
+        if counts[i] == 0 { return None; }
+    }
+    put(&mut batch.labels, b"{\"first\":");
+    number(&mut batch.labels, counts[0] as u64);
+    put(&mut batch.labels, b",\"middle\":");
+    number(&mut batch.labels, counts[1] as u64);
+    put(&mut batch.labels, b",\"last\":");
+    number(&mut batch.labels, counts[2] as u64);
+    put(&mut batch.labels, b",\"absent\":");
+    number(&mut batch.labels, counts[3] as u64);
+    put(&mut batch.labels, b",\"alias\":");
+    number(&mut batch.labels, counts[4] as u64);
+    put(&mut batch.labels, b"}");
+    output(&mut batch)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(2, 16*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode, b"cases") { return cases(&d, false); }
+    if equal(&mode, b"remaining") { return cases(&d, true); }
+    if equal(&mode, b"vector") { return run_vectors(&d); }
+    if equal(&mode, b"full-harness") { return harness(&d, true, true); }
+    if equal(&mode, b"vector-harness") { return harness(&d, true, false); }
+    if equal(&mode, b"search") { return search(&d); }
+    if equal(&mode, b"harness") { return harness(&d, false, false); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid predicate trial, domain or ABI\n"); 1 },
+    }
+}

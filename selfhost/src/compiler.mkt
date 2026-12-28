@@ -1,3 +1,8 @@
+use expr::fold_edge;
+use symbols::linear_payload;
+use symbols::scalar_record;
+use emit::choice_item;
+use symbols::retained_option;
 use emit::optional_resource;
 use emit::atomic_item;
 use symbols::atomic_state;
@@ -33,6 +38,7 @@ use modules::declaration_module;
 use symbols::import_module;
 use modules::scalar_end;
 use modules::constant;
+use modules::qualified;
 use modules::spec_target;
 use modules::predicate_item;
 use modules::array_initializer;
@@ -49,6 +55,8 @@ use symbols::option_type;
 use symbols::variant;
 use symbols::variant_type;
 use symbols::record_enum;
+use symbols::enum_loan;
+use symbols::resource_member;
 use symbols::enum_record;
 use symbols::is_enum;
 use emit::runtime;
@@ -67,13 +75,17 @@ use emit::token;
 use expr::predicate;
 use expr::numeric;
 use tokens::opener;
+use tokens::assertion_end;
 use expr::model_value;
+use expr::model_record_value;
 use symbols::lookup_in;
 use symbols::same_module;
-use scan::infer;
+use symbols::find_fn;
+use expr::lemma_local;
 use scan::fixed_count;
 use symbols::record_name;
 use symbols::record_field_in;
+use number::unsigned_field;
 use number::expression_number;
 use number::big_literal;
 use number::number_type;
@@ -81,6 +93,8 @@ use symbols::fixed_extent;
 use number::number_value;
 use lex::ident;
 use lex::at;
+use lex::contract_attribute;
+use symbols::function_effects;
 use lex::digit;
 use lex::next;
 use lex::same_token;
@@ -88,7 +102,7 @@ use lex::skip;
 use lex::valid_source;
 use storage::byte_view;
 use storage::preserve;
-use modules::companions;
+use modules::companion_error;
 use modules::imports;
 use modules::model_module;
 use modules::private_constant;
@@ -105,6 +119,7 @@ use symbols::type_code_in;
 use symbols::formal_type;
 use symbols::param_type_in;
 use symbols::result_type_in;
+use symbols::clause_block_end;
 use symbols::signature;
 use symbols::emit_return;
 use tokens::closing;
@@ -183,6 +198,7 @@ fn match_close(s: &[u8], selector: usize, post: bool) -> usize {
 }
 
 fn condition_end(s: &[u8], first: usize, post: bool) -> usize {
+    let mut block_end: usize = clause_block_end(&s, first);
     let mut p: usize = first;
     let mut parens: usize = 0;
     let mut brackets: usize = 0;
@@ -191,7 +207,7 @@ fn condition_end(s: &[u8], first: usize, post: bool) -> usize {
         decreases s.len() - p
     {
         if at(&s, p, b"requires") || at(&s, p, b"ensures") || at(&s, p, b"decreases")
-            || (brackets == 0 && at(&s, p, b";")) || (parens == 0 && !branch && at(&s, p, b"{")) || at(&s, p, b"uses") { return p; }
+            || (brackets == 0 && p >= block_end && at(&s, p, b";")) || (parens == 0 && !branch && at(&s, p, b"{")) || at(&s, p, b"uses") { return p; }
         if at(&s, p, b"[") {
             if brackets >= 64 { return s.len(); }
             brackets += 1;
@@ -202,6 +218,12 @@ fn condition_end(s: &[u8], first: usize, post: bool) -> usize {
         if parens == 0 {
             if at(&s, p, b"if") || at(&s, p, b"else") { branch = true; }
             if at(&s, p, b"{") { branch = false; }
+        }
+        // A let in a conditional arm has its own semicolons. Continue
+        // checking the tokens inside the arm for invalid prestate reads.
+        if at(&s, p, b"{") && at(&s, next(&s, p), b"let") && p >= block_end {
+            block_end = closing(&s, p);
+            if block_end >= s.len() { return s.len(); }
         }
         // A conditional includes expression braces.
         // Scan its contents as well so old/result restrictions still apply.
@@ -258,7 +280,26 @@ fn forward_params(catalog: &[u64], s: &[u8], name: usize, post: usize, pass: usi
             let t: usize = type_code_in(&catalog, &s, ann);
             // A checked body consumes the original. The wrapper keeps a
             // deep snapshot for every postcondition over its parameter.
-            let drains = t == 89 || record_sink(&catalog, &s, name, t) || linear_buffer(&catalog, &s, t) != 0 || (vector_record(&s, t, result_type_in(&catalog, &s, name)) || buffer_conversion(&catalog, &s, name, t));
+            let slot = optional_resource(t);
+            if linear_payload(&catalog, &s, slot) != 0 && pass != 3 && at(&s, post, b"ensures") {
+                if pass == 1 {
+                    emit_type(t);
+                    print_str("body_");
+                    variable(&s, binding);
+                    print_str("=");
+                    variable(&s, binding);
+                    print_str(";\n");
+                }
+                print_str("if(");
+                variable(&s, binding);
+                print_str(".some)storage_");
+                print_uint(slot as u64);
+                print_str("(&");
+                variable(&s, binding);
+                if pass == 1 { print_str(".value,1);\n"); }
+                else { print_str(".value,0);\n"); }
+            }
+            let drains = linear_payload(&catalog, &s, t) != 0 || t == 89 || record_sink(&catalog, &s, name, t) || linear_buffer(&catalog, &s, t) != 0 || (vector_record(&s, t, result_type_in(&catalog, &s, name)) || buffer_conversion(&catalog, &s, name, t));
             if (owned_pair(t) || ((t == 15 || drains || (owned_record_in(&catalog, &s, t) && paired_donors(&catalog, &s, name))) && pass != 3)) && at(&s, post, b"ensures") {
                 if pass == 3 { return false; }
                 if pass == 1 {
@@ -328,7 +369,7 @@ fn forward_params(catalog: &[u64], s: &[u8], name: usize, post: usize, pass: usi
             if initial != begin { print_str(","); }
             if pass == 4 {
                 let kind = type_code_in(&catalog, &s, ann);
-                if kind == 15 || kind == 89 || record_sink(&catalog, &s, name, kind) || linear_buffer(&catalog, &s, kind) != 0 || owned_pair(kind) || (owned_record_in(&catalog, &s, kind) && paired_donors(&catalog, &s, name)) || buffer_conversion(&catalog, &s, name, kind) || (vector_record(&s, kind, result_type_in(&catalog, &s, name))) { print_str("body_"); }
+                if linear_payload(&catalog, &s, kind) != 0 || linear_payload(&catalog, &s, optional_resource(kind)) != 0 || kind == 15 || kind == 89 || record_sink(&catalog, &s, name, kind) || linear_buffer(&catalog, &s, kind) != 0 || owned_pair(kind) || (owned_record_in(&catalog, &s, kind) && paired_donors(&catalog, &s, name)) || buffer_conversion(&catalog, &s, name, kind) || (vector_record(&s, kind, result_type_in(&catalog, &s, name))) { print_str("body_"); }
             }
             variable(&s, binding);
         }
@@ -554,7 +595,8 @@ fn example_array(s: &[u8], first: usize, kind: usize) -> usize uses io {
     // reserves one extra element so an empty array is valid C11.
     let mut p: usize = next(&s, first);
     let semi: usize = next(&s, p);
-    if at(&s, semi, b";") {
+    // In [] the semicolon after the bracket ends the example.
+    if !at(&s, p, b"]") && at(&s, semi, b";") {
         let size: usize = next(&s, semi);
         if !at(&s, next(&s, size), b"]") { return 65536; }
         let count: u64 = fixed_extent(&s, size);
@@ -593,6 +635,10 @@ fn record_end(s: &[u8], arg: usize, kind: usize) -> usize {
     if kind >= 1000000000000000 && kind < 2600000000000000 {
         if !at(&s, arg, b"(") { return s.len(); }
         open = arg;
+    } else if kind >= 100 && kind <= 16777316 && at(&s, arg, b"(") {
+        // A grouped record can enclose a constructor or model call.
+        // Keep the group in the range checked for captures and type.
+        open = arg;
     } else if !ident(&s, arg) { return s.len(); }
     if at(&s, open, b"::") {
         // Qualified constructors can name a model function or a type.
@@ -622,7 +668,9 @@ fn example_record(catalog: &[u64], s: &[u8], owner: usize, arg: usize, kind: usi
     {
         let step: usize = next(&s, p);
         if step <= p { return s.len(); }
-        if ident(&s, p) && !at(&s, p, b"true") && !at(&s, p, b"false") && !at(&s, step, b":")
+        // A closed None has no local payload. The record's expected
+        // field type still determines whether that constructor is valid.
+        if ident(&s, p) && !at(&s, p, b"true") && !at(&s, p, b"false") && !at(&s, p, b"None") && !at(&s, step, b":")
             && !at(&s, step, b"{") && !at(&s, step, b"::") && !at(&s, prior, b"::") {
             if at(&s, step, b"(") {
                 if at(&s, prior, b".") {
@@ -717,6 +765,8 @@ fn example_outcome(catalog: &[u64], s: &[u8], owner: usize, first: usize, kind: 
     } else if is_enum(payload) {
         if enum_end(&s, arg, payload) != close { return false; }
         if expr(&catalog, &s, owner, arg, close, payload, 128) != payload { return false; }
+    } else if scalar_name(&s, arg, payload) || (numeric(payload) && at(&s, next(&s, arg), b"::")) {
+        if closed_scalar(&catalog, &s, owner, arg, payload) != close { return false; }
     } else {
         let mut value: usize = arg;
         if at(&s, arg, b"-") { value = next(&s, arg); }
@@ -732,29 +782,42 @@ fn example_outcome(catalog: &[u64], s: &[u8], owner: usize, first: usize, kind: 
     return true;
 }
 
-// A proposed optional array owns its data. Check the element type,
-// width and enclosing Some syntax before copying the whole value.
-fn example_optional_array(s: &[u8], expected: usize, kind: usize) -> bool uses io {
+// Both proposal arguments and results own their optional array.
+// A parameter has a source name. The result uses the generated name.
+fn optional_binding(s: &[u8], param: usize) uses io {
+    if param < s.len() { variable(&s, param); }
+    else { print_str("m_result"); }
+}
+
+fn example_optional_array(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind: usize, param: usize) -> usize uses io {
+    if kind < 79934464 || kind > 80262143 { return s.len(); }
     let paren: usize = next(&s, expected);
     if at(&s, expected, b"None") {
         emit_type(kind);
-        print_str("m_result = {0}");
-        return at(&s, paren, b";");
+        optional_binding(&s, param);
+        print_str(" = {0}");
+        return paren;
     }
-    if kind < 80000000 || kind > 80262143 || !at(&s, expected, b"Some") || !at(&s, paren, b"(") { return false; }
+    if !at(&s, expected, b"Some") || !at(&s, paren, b"(") { return s.len(); }
     let arg: usize = next(&s, paren);
-    let end_arg: usize = array_after(&s, arg);
-    if !at(&s, end_arg, b")") || !at(&s, next(&s, end_arg), b";") { return false; }
     let element: usize = fixed_element(option_value(kind));
-    let width: usize = (kind - 80000000) % 65536;
-    if element == 0 || example_array(&s, arg, element) != width { return false; }
+    let width: usize = (kind - 79934464) % 65536;
+    // Updates to the proposal cannot affect the original constant.
+    if element == 0 || example_storage(&catalog, &s, owner, arg, element) != width { return s.len(); }
+    let end_arg = example_updates(&s, arg, width, element);
+    if !at(&s, end_arg, b")") { return s.len(); }
     emit_type(kind);
-    print_str("m_result = {.some=1};\nmemcpy(m_result.data,example_");
+    optional_binding(&s, param);
+    print_str(" = {.some=1};\nmemcpy(");
+    optional_binding(&s, param);
+    print_str(".data,example_");
     print_uint(arg as u64);
-    print_str(",sizeof(*m_result.data)*");
+    print_str(",sizeof(*");
+    optional_binding(&s, param);
+    print_str(".data)*");
     print_uint(width as u64);
     print_str(")");
-    return true;
+    return next(&s, end_arg);
 }
 
 // Only a single closed literal can supply an arbitrary-precision
@@ -770,8 +833,12 @@ fn big_example(catalog: &[u64], s: &[u8], owner: usize, first: usize, kind: usiz
 
 // Only named scalar constants can supply a nonliteral closed input
 // or proposed scalar result. This excludes names captured from formals.
+fn example_word(kind: usize) -> bool {
+    return numeric(kind) || kind == 2 || kind == 18 || kind == 28 || kind == 60 || kind == 61 || kind == 52;
+}
+
 fn scalar_name(s: &[u8], p: usize, kind: usize) -> bool {
-    if !numeric(kind) && kind != 2 && kind != 18 && kind != 28 && kind != 52 { return false; }
+    if !example_word(kind) { return false; }
     return ident(&s, p) && !at(&s, p, b"false") && !at(&s, p, b"true");
 }
 
@@ -802,22 +869,27 @@ fn example_result(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind
         print_uint(expected as u64);
         return true;
     }
-    if kind == 89 {
+    if kind == 89 || kind == 96 || kind == 97 {
         if at(&s, expected, b"None") && at(&s, next(&s, expected), b";") {
-            print_str("m_vec_outcome m_result = {0}");
+            emit_type(kind);
+            print_str("m_result = {0}");
             return true;
         }
         let open = next(&s, expected);
         let arg = next(&s, open);
         let close = closing(&s, open);
         if !at(&s, expected, b"Some") || !at(&s, open, b"(") || !at(&s, next(&s, close), b";") { return false; }
-        if !example_vector(&s, arg) || array_after(&s, arg) != close { return false; }
-        print_str("m_vec_outcome m_result = {.some=1,.value=vec_");
+        if !example_buffer(&s, arg, payload) || array_after(&s, arg) != close { return false; }
+        emit_type(kind);
+        print_str("m_result = {.some=1,.value=vec_");
         print_uint(arg as u64);
         print_str("}");
         return true;
     }
-    if kind >= 80000000 && kind <= 80262143 { return example_optional_array(&s, expected, kind); }
+    if kind >= 79934464 && kind <= 80262143 {
+        let stop = example_optional_array(&catalog, &s, owner, expected, kind, s.len());
+        return at(&s, stop, b";");
+    }
     if kind == 80 || kind == 81 {
         let after: usize = big_example(&catalog, &s, owner, expected, kind);
         if !at(&s, after, b";") { return false; }
@@ -826,7 +898,7 @@ fn example_result(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind
         temp(expected, after);
         return true;
     }
-    if payload == 18 || payload == 28 || payload == 52 || payload == 80 || payload == 81 || (payload >= 100 && payload <= 16777316)
+    if payload == 18 || payload == 28 || payload == 52 || payload == 80 || payload == 81 || is_enum(payload) || (payload >= 100 && payload <= 16777316)
         || (payload >= 1000000000000000 && payload < 2600000000000000) {
         let start: usize = next(&s, expected);
         if at(&s, expected, b"None") {
@@ -837,7 +909,10 @@ fn example_result(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind
         let arg: usize = next(&s, start);
         let stop: usize = closing(&s, start);
         if !at(&s, expected, b"Some") || !at(&s, start, b"(") || !at(&s, next(&s, stop), b";") { return false; }
-        if payload >= 100 {
+        if is_enum(payload) {
+            if enum_end(&s, arg, payload) != stop { return false; }
+            if expr(&catalog, &s, owner, arg, stop, payload, 128) != payload { return false; }
+        } else if payload >= 100 {
             if example_record(&catalog, &s, owner, arg, payload) != stop { return false; }
         } else if payload == 80 || payload == 81 {
             if big_example(&catalog, &s, owner, arg, payload) != stop { return false; }
@@ -858,9 +933,10 @@ fn example_result(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind
         if kind == 47 { element = 27; }
         if kind == 19 { element = 4; }
         if kind == 12 { element = 5; }
-        let width: usize = example_array(&s, expected, element);
+        let width: usize = example_storage(&catalog, &s, owner, expected, element);
         if width > 65535 || width as u64 != byte_width(&catalog, &s, owner) { return false; }
-        if !at(&s, array_after(&s, expected), b";") { return false; }
+        let after = example_updates(&s, expected, width, element);
+        if !at(&s, after, b";") { return false; }
         if kind == 47 { print_str("m_u16buf m_result = {example_"); }
         else if kind == 19 { print_str("m_u32buf m_result = {example_"); }
         else if kind == 12 { print_str("m_mut m_result = {example_"); }
@@ -891,7 +967,7 @@ fn example_result(catalog: &[u64], s: &[u8], owner: usize, expected: usize, kind
         temp(expected, after);
         return true;
     }
-    if kind == 18 || kind == 28 || kind == 52 {
+    if kind == 18 || kind == 28 || kind == 52 || kind == 60 || kind == 61 {
         let mut number: usize = expected;
         if at(&s, expected, b"-") { number = next(&s, expected); }
         let stop: usize = next(&s, number);
@@ -939,6 +1015,7 @@ fn example_vector(s: &[u8], pos: usize) -> bool uses io {
 
 fn example_buffer(s: &[u8], pos: usize, kind: usize) -> bool uses io {
     let mut item: usize = 3;
+    if kind == 54 { item = 6; }
     if kind == 56 { item = 5; }
     let width: usize = example_array(&s, pos, item);
     if width > 65535 { return false; }
@@ -989,7 +1066,10 @@ fn scalar_transition(s: &[u8], param: usize, ty: usize, start: usize) -> usize u
 // check the constructors before initializing the view. Capture the old
 // length from the input before any proposed output replaces the view.
 fn record_series(catalog: &[u64], s: &[u8], owner: usize, first: usize, item: usize) -> usize uses io {
-    if item == 0 || owned_record_in(&catalog, &s, item) || !at(&s, first, b"[") { return 1025; }
+    if item == 0 || !at(&s, first, b"[") { return 1025; }
+    // Each side of a transition has its own freshly initialized rows.
+    // A non-Copy row is safe here only if no field owns storage.
+    if owned_record_in(&catalog, &s, item) && (linear_in(&catalog, &s, item) || !scalar_record(&s, item)) { return 1025; }
     let limit: usize = closing(&s, first);
     if limit >= s.len() { return 1025; }
     let mut p: usize = next(&s, first);
@@ -1058,6 +1138,8 @@ fn series_transition(catalog: &[u64], s: &[u8], owner: usize, param: usize, prio
     if item == 0 || (ty >= 170331751 && ty < 187108968) { return s.len(); }
     let before: usize = record_series(&catalog, &s, owner, prior, item);
     if before > 1024 { return s.len(); }
+    let ann = param_annotation(&s, param);
+    if at(&s, next(&s, next(&s, alias_form(&catalog, &s, ann))), b";") && before as u64 != array_len_in(&catalog, &s, ann) { return s.len(); }
     emit_type(ty);
     variable(&s, param);
     print_str(" = ");
@@ -1073,6 +1155,107 @@ fn series_transition(catalog: &[u64], s: &[u8], owner: usize, param: usize, prio
     return array_after(&s, output);
 }
 
+// Arguments in an example must be closed independently of the tested
+// declaration. Leave arity and the typed literals to the model compiler.
+fn literal_arguments(s: &[u8], open: usize, stop: usize) -> bool {
+    if stop >= s.len() || !at(&s, stop, b")") { return false; }
+    let mut cursor = next(&s, open);
+    while cursor < stop
+        decreases stop - cursor
+    {
+        if !digit(s[cursor]) && !at(&s, cursor, b"true") && !at(&s, cursor, b"false") { return false; }
+        let end = next(&s, cursor);
+        if end == stop { return true; }
+        if !at(&s, end, b",") { return false; }
+        let after = next(&s, end);
+        if after <= cursor || after >= stop { return false; }
+        cursor = after;
+    }
+    return cursor == stop;
+}
+
+// Give every proposed value its own buffer, including named constants.
+// Updating one proposal must never mutate another or its input snapshot.
+fn example_storage(catalog: &[u64], s: &[u8], owner: usize, p: usize, word: usize) -> usize uses io {
+    if !ident(&s, p) || at_literal(&s, p) { return example_array(&s, p, word); }
+    if lookup_in(&catalog, &s, owner, p, p) < s.len() { return 65536; }
+    let open = next(&s, p);
+    let call = at(&s, open, b"(");
+    let table = constant(&catalog, &s, owner, p);
+    let mut width: u64 = 65536;
+    if call {
+        // A closed call must name a specification function.
+        // Use the ordinary model compiler for scope and result checks.
+        let target = spec_target(&catalog, &s, owner, p);
+        let close = closing(&s, open);
+        if target >= s.len() || find_fn(&catalog, &s, p) < s.len() || !literal_arguments(&s, open, close) { return 65536; }
+        let result_kind = result_type_in(&catalog, &s, target);
+        if !model_array(result_kind) || fixed_element(result_kind) != word { return 65536; }
+        if !model_value(&catalog, &s, owner, p, next(&s, close), result_kind) { return 65536; }
+        width = byte_width(&catalog, &s, target);
+    } else {
+        if table >= s.len() { return 65536; }
+        let ann = param_annotation(&s, table);
+        if fixed_element(type_code_in(&catalog, &s, ann)) != word { return 65536; }
+        width = array_len_in(&catalog, &s, ann);
+    }
+    if width == 0 || width > 65535 { return 65536; }
+    emit_type(word);
+    print_str("example_");
+    print_uint(p as u64);
+    print_str("[");
+    print_uint(width);
+    print_str("];\nmemcpy(example_");
+    print_uint(p as u64);
+    if call {
+        print_str(",");
+        temp(p, next(&s, closing(&s, open)));
+        print_str(".data");
+    } else {
+        print_str(",k_");
+        print_uint(table as u64);
+    }
+    print_str(",sizeof(example_");
+    print_uint(p as u64);
+    print_str("));\n");
+    return width as usize;
+}
+
+// A closed update chain is evaluated left to right. Only literal indices
+// and elements are admitted, with the same width rules as a list.
+fn example_updates(s: &[u8], first: usize, width: usize, word: usize) -> usize uses io {
+    let mut p = array_after(&s, first);
+    if ident(&s, first) {
+        p = next(&s, first);
+        if at(&s, p, b"(") { p = next(&s, closing(&s, p)); }
+    }
+    while p < s.len() && at(&s, p, b".")
+        decreases s.len() - p
+    {
+        let method = next(&s, p);
+        let open = next(&s, method);
+        let index = next(&s, open);
+        let comma = next(&s, index);
+        let value = next(&s, comma);
+        let close = next(&s, value);
+        if !at(&s, method, b"update") || !at(&s, open, b"(") || !at(&s, comma, b",") || !at(&s, close, b")") { return s.len(); }
+        let ty = expression_number(&s, index);
+        let offset = number_value(&s, index);
+        if (ty != 9 && ty != 6) || offset >= width as u64 { return s.len(); }
+        print_str("example_");
+        print_uint(first as u64);
+        print_str("[");
+        print_uint(offset);
+        print_str("]=");
+        if !example_scalar(&s, value, word) { return s.len(); }
+        print_str(";\n");
+        let after = next(&s, close);
+        if after <= p { return s.len(); }
+        p = after;
+    }
+    return p;
+}
+
 // Emit one closed argument and return its first unconsumed token.
 // The caller checks the delimiter and strict progress independently.
 fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: usize, ann: usize) -> usize uses io {
@@ -1080,6 +1263,53 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
     let ty: usize = type_code_in(&catalog, &s, ann);
     if !ident(&s, param) { return s.len(); }
     if sequence_item(ty) != 0 { return series_transition(&catalog, &s, owner, param, prior, ty); }
+    if ty >= 79934464 && ty <= 80262143 {
+        let stop = example_optional_array(&catalog, &s, owner, prior, ty, param);
+        print_str(";\n");
+        return stop;
+    }
+    let scalar = option_value(ty);
+    if numeric(scalar) || scalar == 2 {
+        emit_type(ty);
+        variable(&s, param);
+        let open = next(&s, prior);
+        if at(&s, prior, b"None") {
+            print_str(" = {0};\n");
+            return open;
+        }
+        let value = next(&s, open);
+        let end = next(&s, value);
+        if !at(&s, prior, b"Some") || !at(&s, open, b"(") || !at(&s, end, b")") { return s.len(); }
+        print_str(" = {.some=1,.value=");
+        if !example_scalar(&s, value, scalar) { return s.len(); }
+        print_str("};\n");
+        return next(&s, end);
+    }
+    // Construct a closed Copy payload before exposing the optional
+    // value. The model checker verifies fields and rejects captures.
+    if at(&s, prior, b"Some") && scalar >= 100 && scalar <= 16777316
+        && !owned_record_in(&catalog, &s, scalar) && model_record_value(&catalog, &s, scalar) {
+        let open = next(&s, prior);
+        let value = next(&s, open);
+        let close = closing(&s, open);
+        if !at(&s, open, b"(") || close >= s.len()
+            || example_record(&catalog, &s, owner, value, scalar) != close { return s.len(); }
+        emit_type(ty);
+        variable(&s, param);
+        print_str(" = {.some=1,.value=");
+        temp(value, close);
+        print_str("};\n");
+        return next(&s, close);
+    }
+    if linear_in(&catalog, &s, scalar) || (scalar >= 100 && scalar <= 16777316
+        && !owned_record_in(&catalog, &s, scalar) && !atomic_state(&s, scalar) && at(&s, prior, b"None")) {
+        // A closed absence carries no live handle or ownership transfer.
+        if !at(&s, prior, b"None") { return s.len(); }
+        emit_type(ty);
+        variable(&s, param);
+        print_str(" = {0};\n");
+        return next(&s, prior);
+    }
     if scalar_name(&s, prior, ty) {
         let stop: usize = closed_scalar(&catalog, &s, owner, prior, ty);
         if stop >= s.len() { return s.len(); }
@@ -1090,7 +1320,9 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
         print_str(";\n");
         return stop;
     }
-    if ty == 7 && ident(&s, p) && !at_literal(&s, p) {
+    // An update needs its own writable copy. A bare table can be borrowed.
+    if ty == 7 && ident(&s, p) && !at_literal(&s, p) && !at(&s, next(&s, p), b"(")
+        && !at(&s, next(&s, p), b".") {
         // A closed example can borrow a constant byte table. Reject
         // parameter captures before resolving the constant's scope.
         let table: usize = constant(&catalog, &s, owner, p);
@@ -1105,10 +1337,12 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
         print_uint(array_len_in(&catalog, &s, form));
         print_str("};\n");
         p = next(&s, p);
-    } else if ty == 86 {
+    } else if ty == 86 || (ty == 7 && p < s.len() && s[p] == 34) {
+        // A closed string supplies its UTF-8 bytes only to a shared
+        // slice. Validate the literal before exposing that view.
         p = next(&s, p);
         if prior >= s.len() || s[prior] != 34 || expr(&catalog, &s, owner, prior, p, 86, 128) != 86 { return s.len(); }
-        emit_type(86);
+        emit_type(ty);
         variable(&s, param);
         print_str(" = ");
         temp(prior, p);
@@ -1144,28 +1378,28 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
         print_uint(output as u64);
         print_str(";\n");
         p = array_after(&s, output);
-    } else if ty == 7 || ty == 8 || ty == 17 || ty == 33 || ty == 11 || ty == 12 || ty == 13 || ty == 19 || ty == 20 || ty == 47 || ty == 48 || ty == 31 || ty == 32 || ty == 36 || ty == 37 || ty == 62 || ty == 14 || ty == 21 || ty == 49 {
+    } else if ty == 7 || ty == 8 || ty == 17 || ty == 33 || ty == 11 || ty == 12 || ty == 13 || ty == 19 || ty == 20 || ty == 47 || ty == 48 || ty == 31 || ty == 32 || ty == 35 || ty == 36 || ty == 37 || ty == 62 || ty == 14 || ty == 21 || ty == 49 {
         let mut word: usize = 3;
         if ty == 19 || ty == 20 || ty == 21 { word = 4; }
         if ty >= 47 && ty <= 49 { word = 27; }
         if (ty >= 11 && ty <= 14) || ty == 33 { word = 5; }
-        if ty == 36 || ty == 37 { word = 6; }
+        if ty == 35 || ty == 36 || ty == 37 { word = 6; }
         if ty == 62 { word = 2; }
-        let width: usize = example_array(&s, p, word);
+        let width: usize = example_storage(&catalog, &s, owner, p, word);
         let fixed: bool = at(&s, next(&s, next(&s, alias_form(&catalog, &s, ann))), b";");
         if width > 65535 || (fixed && width as u64 != array_len_in(&catalog, &s, ann)) { return s.len(); }
-        p = array_after(&s, p);
+        p = example_updates(&s, p, width, word);
         if ty == 14 || ty == 17 || ty == 21 || ty == 31 || ty == 49 || ty == 33 || ty == 37 {
             if !at(&s, p, b"=>") { return s.len(); }
             let output: usize = next(&s, p);
-            if example_array(&s, output, word) != width { return s.len(); }
+            if example_storage(&catalog, &s, owner, output, word) != width { return s.len(); }
             proposed(&s, param, ty);
             print_str("{example_");
             print_uint(output as u64);
             print_str(",");
             print_uint(width as u64);
             print_str("};\n");
-            p = array_after(&s, output);
+            p = example_updates(&s, output, width, word);
         }
         emit_type(ty);
         variable(&s, param);
@@ -1182,7 +1416,7 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
         print_str(" = ");
         temp(prior, p);
         print_str(";\n");
-    } else if ty == 18 || ty == 28 || ty == 52 || (numeric(ty) && at(&s, next(&s, p), b"::")) {
+    } else if ty == 18 || ty == 28 || ty == 52 || ty == 60 || ty == 61 || (numeric(ty) && at(&s, next(&s, p), b"::")) {
         // Use the constant checker for signed endpoints as well as
         // decimal, binary, octal and hexadecimal example arguments.
         emit_type(ty);
@@ -1191,6 +1425,27 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
         p = scalar_literal(&s, prior, ty);
         if p >= s.len() { return s.len(); }
         print_str(";\n");
+    } else if enum_loan(ty) != 0 || record_enum(ty) {
+        // A checked example may synthesize a vacant transport. It
+        // cannot manufacture a handle or borrow a different nominal sum.
+        let mut code = ty;
+        if enum_loan(ty) != 0 { code = enum_loan(ty); }
+        let path = next(&s, p);
+        let member = next(&s, path);
+        if !at(&s, path, b"::") || type_code_in(&catalog, &s, p) != code
+            || resource_member(&catalog, &s, code, member) != 1 { return s.len(); }
+        let tag = variant(&s, code, member);
+        if tag == 0 { return s.len(); }
+        emit_type(ty);
+        variable(&s, param);
+        print_str(" = ");
+        if code != ty { print_str("&"); }
+        print_str("(");
+        emit_type(code);
+        print_str("){.tag=");
+        print_uint(tag as u64);
+        print_str("};\n");
+        p = next(&s, member);
     } else if is_enum(ty) {
         p = enum_end(&s, p, ty);
         if p >= s.len() || !model_value(&catalog, &s, owner, prior, p, ty) { return s.len(); }
@@ -1241,18 +1496,53 @@ fn transition_arg(catalog: &[u64], s: &[u8], owner: usize, param: usize, prior: 
     return p;
 }
 
-fn transition(catalog: &[u64], s: &[u8], owner: usize, subject: usize, view: usize) -> bool uses io {
-    if owner == 0 || owner >= s.len() || !at(&s, next(&s, subject), b"(") { return false; }
+fn transition(catalog: &[u64], s: &[u8], owner: usize, subject: usize, view: usize, inline: bool) -> bool uses io {
+    // An external example uses the exported companion's parameters
+    // and clauses. Its closed values are resolved in the caller's file.
+    if owner == 0 || owner >= s.len() { return false; }
+    let mut scope = owner;
+    let mut open = next(&s, subject);
+    let external = at(&s, open, b"::");
+    if external {
+        if inline || !example_word(result_type_in(&catalog, &s, owner)) { return false; }
+        scope = subject;
+        open = next(&s, next(&s, open));
+    }
+    if !at(&s, open, b"(") { return false; }
     let root: usize = next(&s, next(&s, owner));
     let mut param: usize = root;
-    let mut p: usize = next(&s, next(&s, subject));
+    let mut p: usize = next(&s, open);
+    let mut saved = false;
     print_str("{\n");
     while p < s.len() && !at(&s, p, b")")
         decreases s.len() - p
     {
         let prior: usize = p;
+        let ghost_arg = at(&s, param, b"ghost");
+        if ghost_arg { param = next(&s, param); }
         let ann: usize = param_annotation(&s, param);
-        p = transition_arg(&catalog, &s, owner, param, prior, ann);
+        if external && !example_word(type_code_in(&catalog, &s, ann)) { return false; }
+        if ghost_arg {
+            // Proposal inputs are closed. A trailing proof argument may
+            // name a signed literal, never a formal or caller expression.
+            if !ident(&s, param) || !at(&s, ann, b"int") { return false; }
+            let mut number = prior;
+            if at(&s, prior, b"-") { number = next(&s, prior); }
+            if number >= s.len() || !digit(s[number]) { return false; }
+            p = next(&s, number);
+            if !saved {
+                print_str("zstore *proposal_base=zhead;\n");
+                saved = true;
+            }
+            if !model_value(&catalog, &s, owner, prior, p, 29) { return false; }
+            print_str("m_z ");
+            variable(&s, param);
+            print_str(" = Z(");
+            temp(prior, p);
+            print_str(");\n");
+        } else {
+            p = transition_arg(&catalog, &s, scope, param, prior, ann);
+        }
         if p >= s.len() { return false; }
         param = after_type_in(&catalog, &s, ann);
         if at(&s, param, b",") { param = next(&s, param); }
@@ -1271,21 +1561,26 @@ fn transition(catalog: &[u64], s: &[u8], owner: usize, subject: usize, view: usi
             let close: usize = next(&s, expected);
             if !at(&s, expected, b"(") || !at(&s, close, b")") || !at(&s, next(&s, close), b";") { return false; }
         } else {
-            if !example_result(&catalog, &s, owner, expected, kind) { return false; }
+            if !example_result(&catalog, &s, scope, expected, kind) { return false; }
             print_str(";\n");
         }
     }
     let start: usize = clauses_start_in(&catalog, &s, owner);
     let mut post: usize = assertions(&catalog, &s, owner, start, false);
-    let key: usize = measure(&s, start, false);
+    let key: usize = measure(&s, start, inline);
     if key == 0 { return false; }
     if key < s.len() {
         if !enter_measure(&catalog, &s, owner, key) { return false; }
         if at(&s, post, b"decreases") { post = measure_end(&s, key); }
     }
-    // A bare unit example still checks its preconditions. Without
-    // postconditions, the sole proposed outcome is admissible.
-    if !at(&s, post, b"ensures") && !(kind == 1 && at(&s, op, b";") && at(&s, post, b";")) { return false; }
+    // Positive proposals with no postcondition still check every
+    // precondition. The result reader validates the complete payload,
+    // including record fields and the extent of each fixed array.
+    let inner = option_value(kind);
+    let closed = example_word(kind) || fixed_element(kind) != 0
+        || example_word(inner) || fixed_element(inner) != 0 || (inner >= 100 && inner <= 16777316);
+    let empty = inline && !negative && closed && at(&s, post, b"{");
+    if !empty && !at(&s, post, b"ensures") && !(kind == 1 && at(&s, op, b";") && at(&s, post, b";")) { return false; }
     preserve(&catalog, &s, owner, post, true);
     if !forward_params(&catalog, &s, owner, post, 1) { return false; }
     if !forward_params(&catalog, &s, owner, post, 3) { return false; }
@@ -1307,10 +1602,13 @@ fn transition(catalog: &[u64], s: &[u8], owner: usize, subject: usize, view: usi
         if at(&s, p, b"decreases") { p = measure_end(&s, key); }
         print_str("previous=parent;in_call=nested;\n");
     }
-    if !at(&s, p, b";") { return false; }
+    if inline {
+        if !at(&s, p, b"{") || p != body_start_in(&catalog, &s, owner) { return false; }
+    } else if !at(&s, p, b";") { return false; }
     preserve(&catalog, &s, owner, post, false);
     if !forward_params(&catalog, &s, owner, post, 2) { return false; }
     if negative { print_str("check(!admitted);\n"); } else { print_str("check(admitted);\n"); }
+    if saved { print_str("zrestore(proposal_base);\n"); }
     print_str("}\n");
     return true;
 }
@@ -1328,7 +1626,7 @@ fn sample_record(catalog: &[u64], s: &[u8], kind: usize, extended: bool) -> bool
         if at(&s, p, b"pub") { p = next(&s, p); }
         let ann: usize = param_annotation(&s, p);
         let member: usize = type_code_in(&catalog, &s, ann);
-        if member != 2 && member != 18 && member != 28 && member != 52 && !numeric(member) && (!extended || (member != 54 && member != 56 && !is_enum(member))) { return false; }
+        if member != 2 && member != 18 && member != 28 && member != 60 && member != 61 && member != 52 && !numeric(member) && (!extended || (member != 54 && member != 56 && !is_enum(member))) { return false; }
         p = after_type_in(&catalog, &s, ann);
         if at(&s, p, b",") { p = next(&s, p); }
         if p <= before { return false; }
@@ -1341,9 +1639,9 @@ fn sample_record(catalog: &[u64], s: &[u8], kind: usize, extended: bool) -> bool
 fn predicate_inputs(catalog: &[u64], s: &[u8], owner: usize) -> bool {
     let kind: usize = result_type_in(&catalog, &s, owner);
     let payload: usize = option_value(kind);
-    let optional: bool = (kind >= 80000000 && kind <= 80262143) || numeric(payload) || payload == 2 || payload == 18 || payload == 28 || payload == 52 || payload == 80 || payload == 81
+    let optional: bool = (kind >= 79934464 && kind <= 80262143) || numeric(payload) || payload == 2 || payload == 18 || payload == 28 || payload == 52 || payload == 80 || payload == 81
         || (payload >= 100 && payload <= 16777316);
-    if !optional && !is_enum(kind) && !numeric(kind) && kind != 2 && kind != 18 && kind != 28 && kind != 52 && !sample_record(&catalog, &s, kind, false) { return false; }
+    if !optional && !is_enum(kind) && !numeric(kind) && kind != 2 && kind != 18 && kind != 28 && kind != 60 && kind != 61 && kind != 52 && !sample_record(&catalog, &s, kind, false) { return false; }
     let mut p: usize = next(&s, next(&s, owner));
     while p < s.len() && !at(&s, p, b")")
         decreases s.len() - p
@@ -1351,8 +1649,8 @@ fn predicate_inputs(catalog: &[u64], s: &[u8], owner: usize) -> bool {
         let prior: usize = p;
         let ann: usize = param_annotation(&s, p);
         let t: usize = type_code_in(&catalog, &s, ann);
-        if !is_enum(t) && t != 31 && t != 32 && t != 62 && !numeric(t) && t != 2 && t != 7 && t != 11 && t != 17 && t != 18 && t != 20 && t != 48 && t != 28 && t != 52 && t != 36 && t != 37 && t != 33 && t != 16
-            && scalar_target(t) == 0 && loan_target(t) == 0 && sequence_item(t) == 0 && (t < 100 || t > 16777316) { return false; }
+        if !is_enum(t) && t != 31 && t != 32 && t != 62 && !numeric(t) && t != 2 && t != 7 && t != 8 && t != 35 && t != 11 && t != 17 && t != 18 && t != 20 && t != 48 && t != 28 && t != 60 && t != 61 && t != 52 && t != 36 && t != 37 && t != 33 && t != 16
+            && (t < 79934464 || t > 80262143) && scalar_target(t) == 0 && loan_target(t) == 0 && sequence_item(t) == 0 && (t < 100 || t > 16777316) { return false; }
         p = after_type_in(&catalog, &s, ann);
         if at(&s, p, b",") { p = next(&s, p); }
         if p <= prior { return false; }
@@ -1389,6 +1687,59 @@ fn proposed_owner(catalog: &[u64], s: &[u8], view: usize, output: usize) -> bool
 
 // Test functions are always type checked. Defining MAKOTO_TEST selects
 // a runner that calls each test in declaration order in place of main.
+fn closed_input(catalog: &[u64], s: &[u8], owner: usize, view: usize, output: usize) -> bool {
+    if view == 18 || view == 28 || view == 52 || view == 60 || view == 61 || enum_loan(view) != 0 { return true; }
+    if numeric(option_value(view)) || option_value(view) == 2 { return true; }
+    if record_enum(view) { return resource_member(&catalog, &s, view, s.len()) != 0; }
+    // A closed result example checks its proposal without running
+    // the effectful zero-argument function that produces such values.
+    if view == 0 && example_word(output) { return true; }
+    if view == 0 && result_payload(output, false) == 18 && numeric(result_payload(output, true)) { return true; }
+    // Byte-slice clients may propose a closed word or an error
+    // for their Result. Both constructors have a typed scalar payload.
+    if view == 7 && numeric(result_payload(output, true)) && numeric(result_payload(output, false)) { return true; }
+    return view == 7 && numeric(output) && param_type_in(&catalog, &s, owner, 1) == 0;
+}
+
+fn example_owner(catalog: &[u64], s: &[u8], subject: usize, specs: usize) -> usize {
+    if subject < specs {
+        let callee = find_fn(&catalog, &s, subject);
+        if !at(&s, next(&s, subject), b"::") { return callee; }
+        if !qualified(&catalog, &s, subject, subject, callee) { return s.len(); }
+        return companion(&catalog, &s, callee, requirements(&s, true));
+    }
+    return companion(&catalog, &s, subject, specs);
+}
+
+fn sample_enabled(catalog: &[u64], s: &[u8], owner: usize, subject: usize, view: usize, checked: bool) -> bool {
+    let relation: usize = next(&s, closing(&s, next(&s, subject)));
+    let closed: bool = at(&s, relation, b"==") || at(&s, relation, b"!=");
+    let scalar: bool = closed && (view == 80 || view == 81 || is_enum(view) || view == 2 || scalar_target(view) != 0 || numeric(view) || ((view == 7 || view == 11 || view == 31 || view == 32 || view == 37 || view == 62 || view == 16) && predicate_inputs(&catalog, &s, owner)));
+    let output: usize = result_type_in(&catalog, &s, owner);
+    let polarity = at(&s, relation, b"admits") || at(&s, relation, b"forbids");
+    let proposal = polarity && (view == 0 || view == 7 || is_enum(view) || numeric(view) || view == 2 || view == 18 || view == 28 || view == 52 || view == 60 || view == 61)
+        && sample_record(&catalog, &s, output, true);
+    let legacy: bool = polarity
+        && (numeric(view) || view == 7 || (view == 16 && output == 18)
+            || ((view == 16 || view == 11 || (view >= 100 && view <= 16777316 && !owned_record_in(&catalog, &s, view))) && output == 2) || view == 18 || view == 28 || view == 52 || view == 60 || view == 61 || view == 80 || view == 81)
+        && (numeric(output) || output == 2 || output == 18 || output == 28 || output == 52 || output == 60 || output == 61 || (output >= 80 && output <= 83) || result_payload(output, true) != 0
+            || numeric(option_value(output)) || (view == 7 && (output == 8 || output == 89 || output == 96 || output == 97)) || output == 15);
+    let optional = ((closed || polarity) && view >= 79934464 && view <= 80262143)
+        || (polarity && proposed_owner(&catalog, &s, view, output)) || (closed && linear_in(&catalog, &s, option_value(view)));
+    let bytes = view == 7 && output == 1 && predicate_inputs_bytes(&catalog, &s, owner);
+    let table = view == 0 && (output == 8 || output == 12 || output == 19 || output == 47
+        || (output >= 79934464 && output <= 80262143));
+    let signed: bool = (closed && closed_input(&catalog, &s, owner, view, output)) || (table && (closed || polarity));
+    let constructed: bool = closed && (((view == 0 || view == 32 || is_enum(view)) && output >= 100 && output <= 16777316)
+        || (is_enum(view) && output == 2 && param_type_in(&catalog, &s, owner, 2) == 17)
+        || (view >= 100 && view <= 16777316)
+        || ((view == 86 || view == 0) && result_payload(output, false) == 85)
+        || (view == 16 && result_payload(output, true) != 0)
+        || (view == 7 && (is_enum(result_payload(output, false)) || record_error(output) || result_payload(output, true) >= 100 || output == 8
+            || (output >= 100 && output <= 16777316))));
+    return view == 14 || view == 21 || view == 49 || view == 33 || (checked && (sequence_item(view) != 0 || (polarity && linear_in(&catalog, &s, view)) || optional || bytes || proposal || legacy || signed || constructed || scalar || view == 8 || view == 12 || view == 35 || view == 19 || view == 47 || view == 48 || view == 17 || loan_target(view) != 0));
+}
+
 fn test_runner(catalog: &[u64], s: &[u8], checked: bool) -> usize uses io {
     let mut any: bool = false;
     let mut specs: usize = s.len();
@@ -1397,37 +1748,15 @@ fn test_runner(catalog: &[u64], s: &[u8], checked: bool) -> usize uses io {
         decreases s.len() - p
     {
         if specs == s.len() && at(&s, p, b"#") && at(&s, next(&s, p), b"spec") { specs = p; }
-        if specs < p && at(&s, p, b"example") {
-            let subject: usize = next(&s, p);
-            let owner: usize = companion(&catalog, &s, subject, specs);
-            let view: usize = param_type_in(&catalog, &s, owner, 0);
-            let relation: usize = next(&s, closing(&s, next(&s, subject)));
-            let closed: bool = at(&s, relation, b"==") || at(&s, relation, b"!=");
-            let scalar: bool = closed && (view == 80 || view == 81 || is_enum(view) || view == 2 || scalar_target(view) != 0 || numeric(view) || ((view == 7 || view == 11 || view == 31 || view == 32 || view == 37 || view == 62 || view == 16) && predicate_inputs(&catalog, &s, owner)));
-            let output: usize = result_type_in(&catalog, &s, owner);
-            let polarity = at(&s, relation, b"admits") || at(&s, relation, b"forbids");
-            let proposal = polarity && (view == 0 || view == 7 || is_enum(view) || numeric(view) || view == 2 || view == 18 || view == 28 || view == 52)
-                && sample_record(&catalog, &s, output, true);
-            let legacy: bool = polarity
-                && (numeric(view) || view == 7 || (view == 16 && output == 18)
-                    || ((view == 16 || view == 11 || (view >= 100 && view <= 16777316 && !owned_record_in(&catalog, &s, view))) && output == 2) || view == 18 || view == 28 || view == 52 || view == 80 || view == 81)
-                && (numeric(output) || output == 2 || output == 18 || output == 28 || output == 52 || (output >= 80 && output <= 83) || result_payload(output, true) != 0
-                    || numeric(option_value(output)) || (view == 7 && (output == 8 || output == 89)) || output == 15);
-            let optional = polarity && proposed_owner(&catalog, &s, view, output);
-            let bytes = view == 7 && output == 1 && predicate_inputs_bytes(&catalog, &s, owner);
-            let signed: bool = closed && (view == 18 || view == 28 || view == 52
-                || (view == 7 && numeric(output) && param_type_in(&catalog, &s, owner, 1) == 0));
-            let constructed: bool = closed && (((view == 0 || is_enum(view)) && output >= 100 && output <= 16777316)
-                || (is_enum(view) && output == 2 && param_type_in(&catalog, &s, owner, 2) == 17)
-                || (view >= 100 && view <= 16777316)
-                || ((view == 86 || view == 0) && result_payload(output, false) == 85)
-                || (view == 16 && result_payload(output, true) != 0)
-                || (view == 7 && (is_enum(result_payload(output, false)) || record_error(output) || result_payload(output, true) >= 100 || output == 8
-                    || (output >= 100 && output <= 16777316))));
-            if view == 14 || view == 21 || view == 49 || view == 33 || (checked && (sequence_item(view) != 0 || (polarity && linear_in(&catalog, &s, view)) || optional || bytes || proposal || legacy || signed || constructed || scalar || view == 8 || view == 12 || view == 19 || view == 47 || view == 48 || view == 17 || loan_target(view) != 0)) {
+        if at(&s, p, b"example") && ident(&s, next(&s, p)) {
+            let subject = next(&s, p);
+            let owner = example_owner(&catalog, &s, subject, specs);
+            let view = param_type_in(&catalog, &s, owner, 0);
+            if p < specs || sample_enabled(&catalog, &s, owner, subject, view, checked) {
                 if !any { print_str("\n#ifdef MAKOTO_TEST\n"); }
                 any = true;
-                if !transition(&catalog, &s, owner, subject, view) { return rejected(&s, subject); }
+                let local = p < specs && !at(&s, next(&s, subject), b"::");
+                if !transition(&catalog, &s, owner, subject, view, local) { return rejected(&s, subject); }
             }
         }
         if at(&s, p, b"#") && at(&s, next(&s, p), b"[") && test_fn(&s, p) < s.len() {
@@ -1455,9 +1784,14 @@ fn model_header(catalog: &[u64], s: &[u8], name: usize, is_lemma: bool, proto: b
     let open: usize = next(&s, name);
     if !at(&s, open, b"(") { return false; }
     let ty: usize = result_type_in(&catalog, &s, name);
+    let output_item = option_value(ty);
     if is_lemma {
         if ty != 1 { return false; }
+    } else if output_item >= 100 && output_item <= 16777316 {
+        // A model may compute an optional value, never an owner.
+        if linear_in(&catalog, &s, output_item) || owned_record_in(&catalog, &s, output_item) || atomic_state(&s, output_item) { return false; }
     } else if ty < 2 || (ty > 6 && ty != 7 && ty != 18 && ty != 27 && ty != 28 && ty != 29 && ty != 30 && ty != 36 && ty != 39
+        && !(output_item >= 2 && output_item <= 6) && output_item != 18 && output_item != 27 && output_item != 28 && output_item != 52
         && !model_array(ty) && ty != 2180000000 && ty != 2180000001 && !is_enum(ty) && !(ty >= 100 && ty <= 16777316)) { return false; }
     if ty == 36 {
         let end: usize = closing(&s, open);
@@ -1478,7 +1812,9 @@ fn model_header(catalog: &[u64], s: &[u8], name: usize, is_lemma: bool, proto: b
         let ann: usize = param_annotation(&s, p);
         let kind: usize = formal_type(&catalog, &s, ann);
         if kind >= 136777317 && kind < 240000000 && !(kind >= 203886185 && kind <= 220663401 && vector_pair(kind) != 0) { return false; }
-        if kind < 2 || (loan_target(kind) != 0 && kind >= 120000100) || (kind > 6 && kind != 15 && kind != 18 && kind != 27 && kind != 28 && kind != 29 && kind != 39 && !model_array(kind) && kind < 100 && !at(&s, ann, b"Seq")) { return false; }
+        let payload = option_value(kind);
+        let scalar_option = payload == 2 || numeric(payload) || payload == 18 || payload == 28 || payload == 52;
+        if kind < 2 || (loan_target(kind) != 0 && kind >= 120000100) || (kind > 6 && kind != 15 && kind != 18 && kind != 27 && kind != 28 && kind != 29 && kind != 39 && !model_array(kind) && kind < 100 && !scalar_option && !at(&s, ann, b"Seq")) { return false; }
         if p != begin { print_str(","); }
         emit_type(kind);
         variable(&s, p);
@@ -1498,6 +1834,42 @@ fn model_header(catalog: &[u64], s: &[u8], name: usize, is_lemma: bool, proto: b
     return start == clauses_start_in(&catalog, &s, name);
 }
 
+// A lemma can inspect a scalar Option without manufacturing a value
+// for None. Emit the binder only in the selected Some block.
+fn lemma_option_block(catalog: &[u64], s: &[u8], name: usize, value: usize, tag: usize, some: bool) -> usize uses io {
+    let kind = local_type(&catalog, &s, name, value);
+    let item = option_value(kind);
+    let fixed = kind >= 79934464 && kind <= 80262143;
+    if !fixed && item != 2 && !numeric(item) && item != 18 && item != 28 && item != 52 { return s.len(); }
+    let mut arrow = next(&s, tag);
+    if some {
+        let key = next(&s, arrow);
+        let right = next(&s, key);
+        if !at(&s, tag, b"Some") || !at(&s, arrow, b"(") || !ident(&s, key) || !at(&s, right, b")") { return s.len(); }
+        if lookup_in(&catalog, &s, name, tag, key) < s.len() { return s.len(); }
+        arrow = next(&s, right);
+        emit_type(item);
+        variable(&s, key);
+        if fixed {
+            // The Some arm owns no storage. Its read-only view is
+            // valid only inside this block of the lemma.
+            print_str("={");
+            variable(&s, value);
+            print_str(".data,");
+            print_uint(((kind - 79934464) % 65536) as u64);
+            print_str("};\n");
+        } else {
+            print_str("=");
+            variable(&s, value);
+            print_str(".value;\n");
+        }
+    } else if !at(&s, tag, b"None") { return s.len(); }
+    let block = next(&s, arrow);
+    if !at(&s, arrow, b"=>") || !at(&s, block, b"{") { return s.len(); }
+    return block;
+}
+
+
 // Evaluate each reached assertion. A by-hint is restricted to recognized
 // syntax and never substitutes for the Boolean runtime check.
 fn lemma_body(catalog: &[u64], s: &[u8], name: usize, first: usize, limit: usize, fuel: usize) -> bool {
@@ -1507,39 +1879,7 @@ fn lemma_body(catalog: &[u64], s: &[u8], name: usize, first: usize, limit: usize
         decreases s.len() - p
     {
         if at(&s, p, b"let") {
-            let key: usize = next(&s, p);
-            let mut eq: usize = next(&s, key);
-            if !ident(&s, key) || lookup_in(&catalog, &s, name, p, key) < s.len() { return false; }
-            let mut kind: usize = 29;
-            if at(&s, eq, b":") {
-                let ann: usize = next(&s, eq);
-                kind = type_code_in(&catalog, &s, ann);
-                if !numeric(kind) && kind != 2 && kind != 18 && kind != 28 && kind != 29 && kind != 52 { return false; }
-                eq = next(&s, ann);
-            } else {
-                let candidate = infer(&catalog, &s, name, key, 128);
-                if candidate == 2180000000 || candidate == 2180000001 || candidate == 34 || candidate == 7 { kind = candidate; }
-            }
-            if !at(&s, eq, b"=") { return false; }
-            let rhs: usize = next(&s, eq);
-            let mut semi: usize = rhs;
-            while semi < limit && semi < s.len() && !at(&s, semi, b";")
-                decreases s.len() - semi
-            {
-                let before: usize = semi;
-                if opener(&s, semi) { semi = closing(&s, semi); }
-                semi = next(&s, semi);
-                if semi <= before { return false; }
-            }
-            if semi >= limit || !at(&s, semi, b";") || !model_value(&catalog, &s, name, rhs, semi, kind) { return false; }
-            emit_type(kind);
-            variable(&s, key);
-            print_str(" = ");
-            if kind == 29 { print_str("Z("); }
-            temp(rhs, semi);
-            if kind == 29 { print_str(")"); }
-            print_str(";\n");
-            let resume: usize = next(&s, semi);
+            let resume = lemma_local(&catalog, &s, name, p, limit);
             if resume <= p { return false; }
             p = resume;
         } else if at(&s, p, b"if") {
@@ -1580,6 +1920,32 @@ fn lemma_body(catalog: &[u64], s: &[u8], name: usize, first: usize, limit: usize
                 print_str("}\n");
                 levels -= 1;
             }
+        } else if at(&s, p, b"match") {
+            let value = next(&s, p);
+            let left = next(&s, value);
+            let right = closing(&s, left);
+            if !ident(&s, value) || !at(&s, left, b"{") || right >= limit { return false; }
+            let tag = next(&s, left);
+            let some = at(&s, tag, b"Some");
+            print_str("if (");
+            if !some { print_str("!"); }
+            variable(&s, value);
+            print_str(".some) {\n");
+            let head = lemma_option_block(&catalog, &s, name, value, tag, some);
+            let end = closing(&s, head);
+            if head >= right || end >= right || !lemma_body(&catalog, &s, name, next(&s, head), end, fuel - 1) { return false; }
+            print_str("} else {\n");
+            let mut other = next(&s, end);
+            if at(&s, other, b",") { other = next(&s, other); }
+            let tail = lemma_option_block(&catalog, &s, name, value, other, !some);
+            let last = closing(&s, tail);
+            if tail >= right || last >= right || !lemma_body(&catalog, &s, name, next(&s, tail), last, fuel - 1) { return false; }
+            let mut stop = next(&s, last);
+            if at(&s, stop, b",") { stop = next(&s, stop); }
+            let resume = next(&s, right);
+            if stop != right || resume <= p { return false; }
+            print_str("}\n");
+            p = resume;
         } else if !at(&s, p, b"assert") {
             if !ident(&s, p) || (!at(&s, next(&s, p), b"(") && !at(&s, next(&s, p), b"::")) { return false; }
             let semi: usize = boundary(&s, p, limit);
@@ -1589,14 +1955,8 @@ fn lemma_body(catalog: &[u64], s: &[u8], name: usize, first: usize, limit: usize
             p = resume;
         } else {
             let cond: usize = next(&s, p);
-            let mut stop: usize = cond;
-            while stop < limit && stop < s.len() && !at(&s, stop, b";") && !at(&s, stop, b"by")
-                decreases s.len() - stop
-            {
-                let step: usize = next(&s, stop);
-                if step <= stop { return false; }
-                stop = step;
-            }
+            let mut stop = assertion_end(&s, cond, limit);
+            if stop >= limit { return false; }
             if !predicate(&catalog, &s, name, cond, stop) { return false; }
             print_str("check(");
             temp(cond, stop);
@@ -1726,13 +2086,55 @@ fn model_measure(catalog: &[u64], s: &[u8], name: usize, open: usize) -> usize u
     print_str("static _Thread_local m_z previous;\n");
     print_str("m_z parent=previous, measure=Z(");
     temp(key, open);
-    print_str(");\ncheck(depth<1024 && (!depth || (!measure.neg && zcmp(measure,previous)<0)));depth++;previous=measure;\n");
+    print_str(");\ncheck(depth<1024 && (!depth || (!previous.neg && zcmp(measure,previous)<0)));depth++;previous=measure;\n");
     return p;
+}
+
+// A scalar prefix model with an exact predecessor can be evaluated
+// without retaining a native stack frame for every byte. Visit the
+// preconditions in call order, then combine results in return order.
+// The upper endpoint is a by-value mathematical integer.
+fn prefix_body(catalog: &[u64], s: &[u8], name: usize, first: usize, stop: usize, clause_end: usize) -> bool uses io {
+    if fold_edge(&catalog, &s, name) >= s.len() {
+        return model_body(&catalog, &s, name, first, stop, false);
+    }
+    let upper = next(&s, first);
+    let lower = next(&s, next(&s, upper));
+    print_str("m_z fold_end=");
+    variable(&s, upper);
+    print_str(";\nwhile (zcmp(");
+    variable(&s, upper);
+    print_str(",");
+    variable(&s, lower);
+    print_str(")>0) {\n");
+    variable(&s, upper);
+    print_str("=zsub(");
+    variable(&s, upper);
+    print_str(",1);\nm_z child=zsub(");
+    variable(&s, upper);
+    print_str(",");
+    variable(&s, lower);
+    print_str(");\ncheck(!previous.neg && zcmp(child,previous)<0);previous=child;\n");
+    if assertions(&catalog, &s, name, clauses_start_in(&catalog, &s, name), false) != clause_end { return false; }
+    print_str("}\nfor (;;) {\nprevious=zsub(");
+    variable(&s, upper);
+    print_str(",");
+    variable(&s, lower);
+    print_str(");\nzstore *fold_mark=zhead;\n");
+    if !model_body(&catalog, &s, name, first, stop, false) { return false; }
+    print_str("zrestore(fold_mark);\nif (zcmp(");
+    variable(&s, upper);
+    print_str(",fold_end)==0) break;\n");
+    variable(&s, upper);
+    print_str("=zadd(");
+    variable(&s, upper);
+    print_str(",1);\n}\n");
+    return true;
 }
 
 // Check every body, including unused declarations. All invocations use
 // the model's own preconditions and every lemma exit checks its claims.
-fn emit_predicates(catalog: &[u64], s: &[u8], start: usize, scan_start: usize, proto: bool) -> bool uses io {
+fn emit_predicates(catalog: &[u64], s: &[u8], start: usize, scan_start: usize, proto: bool) -> usize uses io {
     let mut p: usize = scan_start;
     while p < s.len()
         decreases s.len() - p
@@ -1741,7 +2143,7 @@ fn emit_predicates(catalog: &[u64], s: &[u8], start: usize, scan_start: usize, p
         if p < start && at(&s, p, b"{") { p = closing(&s, p); }
         if p >= start && proto && at(&s, p, b"const") && at(&s, alias_form(&catalog, &s, param_annotation(&s, next(&s, p))), b"[") {
             let semi: usize = private_constant(&catalog, &s, p, true);
-            if semi >= s.len() { return false; }
+            if semi >= s.len() { return prior; }
             p = semi;
         }
         let is_lemma: bool = at(&s, p, b"lemma");
@@ -1751,29 +2153,33 @@ fn emit_predicates(catalog: &[u64], s: &[u8], start: usize, scan_start: usize, p
             let open: usize = body_start_in(&catalog, &s, name);
             let first: usize = next(&s, open);
             let stop: usize = closing(&s, open);
-            if stop >= s.len() || !model_header(&catalog, &s, name, is_lemma, proto) { return false; }
+            if stop >= s.len() || !model_header(&catalog, &s, name, is_lemma, proto) { return prior; }
             if !proto {
+                // Lemmas have no result. Their proof storage is dead after
+                // the postcondition and restoration of the caller's measure.
+                if is_lemma { print_str("zstore *lemma_base=zhead;\n"); }
                 let clause_end: usize = model_measure(&catalog, &s, name, open);
-                if clause_end > open { return false; }
+                if clause_end > open { return prior; }
                 let post: usize = assertions(&catalog, &s, name, clauses_start_in(&catalog, &s, name), false);
                 if is_lemma {
-                    if !at(&s, post, b"ensures") || !model_body(&catalog, &s, name, first, stop, true) { return false; }
-                    if assertions(&catalog, &s, name, post, true) != clause_end { return false; }
+                    if !at(&s, post, b"ensures") || !model_body(&catalog, &s, name, first, stop, true) { return prior; }
+                    if assertions(&catalog, &s, name, post, true) != clause_end { return prior; }
                 } else {
                     emit_return(&catalog, &s, name, false);
                     print_str("model_result;\n");
-                    if post != clause_end || !model_body(&catalog, &s, name, first, stop, false) { return false; }
+                    if post != clause_end || !prefix_body(&catalog, &s, name, first, stop, clause_end) { return prior; }
                 }
                 if clause_end < open { print_str("depth--;previous=parent;\n"); }
-                if !is_lemma { print_str("return model_result;\n"); }
+                if is_lemma { print_str("zrestore(lemma_base);\n"); }
+                else { print_str("return model_result;\n"); }
                 print_str("}\n");
             }
             p = stop;
         }
         p = next(&s, p);
-        if p <= prior { return false; }
+        if p <= prior { return prior; }
     }
-    return true;
+    return s.len();
 }
 
 // Option stores its payload inline. A nested record counts toward the
@@ -1785,6 +2191,7 @@ fn row_pair(kind: usize) -> usize {
 }
 
 fn layout_child(kind: usize) -> usize {
+    if choice_item(kind, true) != 0 { return choice_item(kind, true); }
     if owned_element(kind) != 0 { return owned_element(kind); }
     if gate_key(kind) != 0 { return gate_key(kind); }
     if row_key(kind) != 0 { return row_key(kind); }
@@ -1854,7 +2261,7 @@ fn expanded_depth(catalog: &[u64], s: &[u8], name: usize) -> usize {
             if at(&s, p, b",") { p = next(&s, p); }
             else if !at(&s, p, b"}") { return 0; }
             if kind >= 100 && kind <= 16777316 {
-                if level >= 7 || (ty != kind && owned_element(ty) == 0 && owned_record_in(&catalog, &s, kind) && !wrapper && level < gated && row_key(ty) == 0 && gate_key(ty) == 0 && buffer_state(&catalog, &s, type_code_in(&catalog, &s, name)) != kind) { return 0; }
+                if level >= 7 || (ty != kind && owned_element(ty) == 0 && owned_record_in(&catalog, &s, kind) && !wrapper && level < gated && row_key(ty) == 0 && gate_key(ty) == 0 && !retained_option(&catalog, &s, ty) && buffer_state(&catalog, &s, type_code_in(&catalog, &s, name)) != kind) { return 0; }
                 if gate_key(ty) != 0 { gated = level + 1; }
                 stack[level] = p;
                 level += 1;
@@ -1897,6 +2304,56 @@ fn record_depth(catalog: &[u64], s: &[u8], name: usize) -> usize {
 // Inference can introduce Some(record.field) without a written
 // Option<[T; N]> type. Provide the same guarded layout for each
 // supported fixed-width field, before the first use.
+// Declare the exact pair once. One live payload is selected by
+// the two discriminants, including the absent state.
+// One outer signed error, one complete either-or owner on success.
+fn declare_handover(kind: usize) uses io {
+    if kind < 4600000000000000 || kind >= 5000000000000000 { return; }
+    let out = kind + 1600000000000000;
+    print_str("typedef struct {m_bool some; ");
+    emit_type(kind);
+    print_str("value; m_i64 error;} ");
+    emit_type(out);
+    print_str(";\nstatic m_bool same_outcome_");
+    print_uint((kind + 800000000000000) as u64);
+    print_str("(");
+    emit_type(out);
+    print_str("a,");
+    emit_type(out);
+    print_str("b){return a.some==b.some && (a.some ? same_");
+    print_uint(kind as u64);
+    print_str("(a.value,b.value) : a.error==b.error);}\n");
+}
+
+fn declare_choice(kind: usize) uses io {
+    let success = choice_item(kind, true);
+    let failure = choice_item(kind, false);
+    if kind >= 5000000000000000 || success == 0 || failure == 0 { return; }
+    print_str("\n#ifndef M_CHOICE_");
+    print_uint(kind as u64);
+    print_str("\n#define M_CHOICE_");
+    print_uint(kind as u64);
+    print_str("\ntypedef struct {m_bool some; m_bool ok; ");
+    emit_type(success);
+    print_str("value; ");
+    emit_type(failure);
+    print_str("error;} ");
+    emit_type(kind);
+    print_str(";\nstatic m_bool same_");
+    print_uint(kind as u64);
+    print_str("(");
+    emit_type(kind);
+    print_str("a,");
+    emit_type(kind);
+    print_str("b){return a.some==b.some && (!a.some || (a.ok==b.ok && (a.ok ? same_");
+    print_uint(success as u64);
+    print_str("(a.value,b.value) : same_");
+    print_uint(failure as u64);
+    print_str("(a.error,b.error))));}\n");
+    declare_handover(kind);
+    print_str("#endif\n");
+}
+
 fn field_options(catalog: &[u64], s: &[u8], code: usize, start: usize) -> bool uses io {
     let mut p: usize = start;
     while p < s.len() && !at(&s, p, b"}")
@@ -1906,6 +2363,10 @@ fn field_options(catalog: &[u64], s: &[u8], code: usize, start: usize) -> bool u
         if at(&s, p, b"pub") { p = next(&s, p); }
         let ann: usize = param_annotation(&s, p);
         let kind: usize = type_code_in(&catalog, &s, ann);
+        if choice_item(kind, true) != 0 {
+            if kind >= 5000000000000000 || !linear_in(&catalog, &s, code) { return false; }
+            declare_choice(kind);
+        }
         if row_key(kind) != 0 {
             if !owned_record_in(&catalog, &s, code) { return false; }
             declare_pair(row_pair(kind));
@@ -1933,9 +2394,10 @@ fn linear_layout(catalog: &[u64], s: &[u8], start: usize) -> bool {
     let mut after = after_type_in(&catalog, &s, ann);
     if at(&s, after, b",") { after = next(&s, after); }
     if !at(&s, after, b"}") { return false; }
-    if optional_resource(ty) != 0 { return ty < 2720000000; }
+    if choice_item(ty, true) != 0 { return ty < 5000000000000000; }
+    if optional_resource(ty) != 0 { return ty < 2720000000 && scalar_record(&s, optional_resource(ty)); }
     if gate_key(ty) != 0 { return ty >= 2540000000; }
-    if numeric(ty) || ty == 2 || ty == 18 || ty == 28 || ty == 52 { return true; }
+    if numeric(ty) || ty == 2 || ty == 18 || ty == 28 || ty == 52 || ty == 60 || ty == 61 { return true; }
     if ty < 100 || ty > 16777316 || linear_in(&catalog, &s, ty) { return false; }
     if buffer_state(&catalog, &s, ty) != 0 { return true; }
     let mut p = next(&s, next(&s, ty - 100));
@@ -1954,11 +2416,11 @@ fn linear_layout(catalog: &[u64], s: &[u8], start: usize) -> bool {
     return p < s.len();
 }
 
-fn emit_record(catalog: &[u64], s: &[u8], name: usize, public: bool, cells: bool) -> bool uses io {
+fn emit_record(catalog: &[u64], s: &[u8], name: usize, public: bool, cells: bool, wide: &mut [u8; 1]) -> bool uses io {
     let code: usize = type_code_in(&catalog, &s, name);
     if code < 100 || code - 100 != name { return false; }
     let start: usize = next(&s, next(&s, name));
-    if linear_in(&catalog, &s, code) && !linear_layout(&catalog, &s, start) { return false; }
+    if linear_in(&catalog, &s, code) && !linear_layout(&catalog, &s, start) && linear_payload(&catalog, &s, code) == 0 { return false; }
     if !field_options(&catalog, &s, code, start) { return false; }
     let mut p: usize = start;
     print_str("typedef struct {\n");
@@ -1975,12 +2437,20 @@ fn emit_record(catalog: &[u64], s: &[u8], name: usize, public: bool, cells: bool
         let ty: usize = type_code_in(&catalog, &s, ann);
         let element: usize = fixed_element(ty);
         if element != 0 { emit_type(element); }
+        else if choice_item(ty, true) != 0 {
+            if ty >= 5000000000000000 || !linear_in(&catalog, &s, code) { return false; }
+            emit_type(ty);
+        }
         else if optional_resource(ty) != 0 {
             if ty >= 2720000000 || !linear_in(&catalog, &s, code) { return false; }
             emit_type(ty);
         }
         else if atomic_item(ty) != 0 {
             if ty >= 2800000000 || !owned_record_in(&catalog, &s, code) || linear_in(&catalog, &s, code) { return false; }
+            emit_type(ty);
+        }
+        else if owned_option(&catalog, &s, ty) {
+            if !retained_option(&catalog, &s, ty) || !owned_record_in(&catalog, &s, code) || linear_in(&catalog, &s, code) { return false; }
             emit_type(ty);
         }
         else if gate_key(ty) != 0 {
@@ -2007,7 +2477,7 @@ fn emit_record(catalog: &[u64], s: &[u8], name: usize, public: bool, cells: bool
             emit_type(ty);
         } else {
             if ty != 2 && !numeric(ty) && ty != 18 && ty != 28 && ty != 52 && !is_enum(ty) {
-                if slot_option(ty) || option_value(ty) == 0 || ty >= 80000000 || owned_option(&catalog, &s, ty) { return false; }
+                if slot_option(ty) || option_value(ty) == 0 || ty >= 79934464 || owned_option(&catalog, &s, ty) { return false; }
             }
             emit_type(ty);
         }
@@ -2015,6 +2485,7 @@ fn emit_record(catalog: &[u64], s: &[u8], name: usize, public: bool, cells: bool
         token(&s, p);
         if element != 0 || row_key(ty) != 0 {
             let length: u64 = array_len_in(&catalog, &s, ann);
+            if length >= 16384 { wide[0] = 1; }
             print_str("[");
             if length == 0 { print_str("1"); } else { print_uint(length); }
             print_str("]");
@@ -2127,6 +2598,15 @@ fn record_storage(catalog: &[u64], s: &[u8], code: usize, start: usize, finish: 
             print_str(";if(capture){m_words copy=saved64(WORDS(*v));");
             print_str("v->data=(m_u64 *)copy.data;v->cap=v->len;}");
             print_str("else{free(v->data);*v=(m_slots){0};}}\n");
+        } else if owned_option(&catalog, &s, kind) {
+            // Retain a separate copy for the old-state snapshot.
+            print_str("{");
+            emit_type(kind);
+            print_str("*slot=&p->field_");
+            token(&s, field);
+            print_str(";if(slot->some){storage_");
+            print_uint(option_value(kind) as u64);
+            print_str("(&slot->value,capture);if(!capture)slot->some=0;}}\n");
         } else if owned_record_in(&catalog, &s, kind) {
             print_str("storage_");
             print_uint(kind as u64);
@@ -2216,7 +2696,7 @@ fn compare_field(catalog: &[u64], s: &[u8], p: usize, declared: usize) uses io {
         print_str(".value==b.field_");
         token(&s, p);
         print_str(".value)");
-    } else if (field_type >= 100 && field_type <= 16777316) || option_value(field_type) != 0 {
+    } else if (field_type >= 100 && field_type <= 16777316) || option_value(field_type) != 0 || choice_item(field_type, true) != 0 {
         print_str(" && same_");
         let child = optional_resource(field_type);
         if child >= 100 && child <= 16777316 { print_uint((40000000 + child) as u64); }
@@ -2261,44 +2741,173 @@ fn record_comparison(catalog: &[u64], s: &[u8], code: usize, start: usize, finis
     return p == finish;
 }
 
+// A constant table returns a fresh inline value for each index. This
+// permits nested fields to use prior record constants without requiring
+// those factory calls to be C static initializers.
+fn record_table(catalog: &[u64], s: &[u8], name: usize, kind: usize) -> bool uses io {
+    let ann = param_annotation(&s, name);
+    let item = sequence_item(kind);
+    if kind < 153554534 || kind >= 170331751 || !at(&s, ann, b"[") || item == 0
+        || linear_in(&catalog, &s, item) || owned_record_in(&catalog, &s, item)
+        || atomic_state(&s, item) { return false; }
+    let equal = after_type_in(&catalog, &s, ann);
+    let list = next(&s, equal);
+    let close = closing(&s, list);
+    if !at(&s, equal, b"=") || !at(&s, list, b"[") || !at(&s, next(&s, close), b";") { return false; }
+    let width = array_len_in(&catalog, &s, ann);
+    if width > 1024 { return false; }
+    print_str("static inline ");
+    emit_type(item);
+    print_str("k_");
+    print_uint(name as u64);
+    print_str("(m_usize i){check(i<");
+    print_uint(width);
+    print_str("ULL);switch(i){\n");
+    let mut p = next(&s, list);
+    let mut n: u64 = 0;
+    let mut repeated = false;
+    while p < close && n < 1024
+        decreases 1024 - n
+    {
+        let brace = next(&s, p);
+        let mut sep = brace;
+        if at(&s, brace, b"{") { sep = next(&s, closing(&s, brace)); }
+        if at(&s, sep, b";") {
+            let count = next(&s, sep);
+            if n != 0 || fixed_extent(&s, count) != width || next(&s, count) != close { return false; }
+            print_str("default:");
+            repeated = true;
+        } else {
+            if sep != close && !at(&s, sep, b",") { return false; }
+            print_str("case ");
+            print_uint(n);
+            print_str(":");
+        }
+        print_str("return ");
+        if at(&s, brace, b"{") {
+            print_str("(");
+            emit_type(item);
+            print_str(")");
+            if !literal_fields(&catalog, &s, name, item, p, 64) { return false; }
+        } else {
+            let decl = constant(&catalog, &s, name, p);
+            if !ident(&s, p) || decl >= name || type_code_in(&catalog, &s, param_annotation(&s, decl)) != item { return false; }
+            print_str("k_");
+            print_uint(decl as u64);
+            print_str("()");
+        }
+        print_str(";\n");
+        n = n + 1;
+        p = close;
+        if !repeated && sep < close { p = next(&s, sep); }
+    }
+    if p != close || (!repeated && n != width) { return false; }
+    print_str("}check(0);return (");
+    emit_type(item);
+    print_str("){0};}\n");
+    return true;
+}
+
 fn record_literal(catalog: &[u64], s: &[u8], name: usize, kind: usize) -> bool uses io {
+    if sequence_item(kind) != 0 { return record_table(&catalog, &s, name, kind); }
     if kind < 100 || kind > 16777316 { return false; }
-    if at(&s, next(&s, closing(&s, next(&s, kind - 100))), b"invariant") { return false; }
     let ann: usize = param_annotation(&s, name);
-    let literal: usize = next(&s, next(&s, ann));
-    if !same_token(&s, literal, ann) || !at(&s, next(&s, literal), b"{") { return false; }
-    let mut field: usize = next(&s, next(&s, kind - 100));
-    let mut p: usize = next(&s, next(&s, literal));
-    print_str("static const ");
+    let equal = after_type_in(&catalog, &s, ann);
+    if !at(&s, equal, b"=") { return false; }
+    let literal: usize = next(&s, equal);
+    // A factory can initialize a field from an earlier constant
+    // without relying on nonstandard static aggregate expressions.
+    print_str("static inline ");
     emit_type(kind);
     print_str("k_");
     print_uint(name as u64);
-    print_str(" = {");
+    print_str("(void){return (");
+    emit_type(kind);
+    print_str(")");
+    if !literal_fields(&catalog, &s, name, kind, literal, 64) { return false; }
+    print_str(";}\n");
+    return true;
+}
+
+// Look only at top-level labels. Nested records have their own
+// namespace and a repeated table entry need not be a field name.
+fn fresh_literal_field(s: &[u8], open: usize, field: usize) -> bool {
+    let mut p = next(&s, open);
+    let mut label = true;
+    while p < field && p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        if label && same_token(&s, p, field) { return false; }
+        label = at(&s, p, b",");
+        if at(&s, p, b"{") || at(&s, p, b"[") || at(&s, p, b"(") {
+            p = closing(&s, p);
+        }
+        p = next(&s, p);
+        if p <= prior { return false; }
+    }
+    return p == field && label;
+}
+
+// Resolve each name against its own record. Advancing the schema once
+// per distinct visible label also rejects missing and excess fields.
+fn literal_fields(catalog: &[u64], s: &[u8], name: usize, kind: usize, literal: usize, fuel: usize) -> bool {
+    if fuel == 0 || kind < 100 || kind > 16777316 { return false; }
+    if at(&s, next(&s, closing(&s, next(&s, kind - 100))), b"invariant") { return false; }
+    let open = after_type_in(&catalog, &s, literal);
+    if type_code_in(&catalog, &s, literal) != kind || !at(&s, open, b"{") { return false; }
+    let mut field: usize = next(&s, next(&s, kind - 100));
+    let mut p: usize = next(&s, open);
+    print_str("{");
     while p < s.len() && !at(&s, p, b"}")
         decreases s.len() - p
     {
         let prior: usize = p;
         if at(&s, field, b"pub") { field = next(&s, field); }
-        if !ident(&s, p) || record_field_in(&catalog, &s, kind, p) != field || !same_token(&s, field, p) || !at(&s, next(&s, p), b":") { return false; }
-        let scalar: usize = param_annotation(&s, field);
+        if !ident(&s, field) || !ident(&s, p) || !at(&s, next(&s, p), b":") { return false; }
+        let member = record_field_in(&catalog, &s, kind, p);
+        if member >= s.len() || !fresh_literal_field(&s, open, p) { return false; }
+        print_str(".field_");
+        token(&s, member);
+        print_str("=");
+        let scalar: usize = param_annotation(&s, member);
         let ty: usize = type_code_in(&catalog, &s, scalar);
         let value: usize = param_annotation(&s, p);
-        if ty == 8 || ty == 12 || ty == 19 || ty == 47 {
+        if ty == 8 || ty == 12 || ty == 19 || ty == 47 || ty == 35 {
             if !array_initializer(&catalog, &s, name, scalar, value, true) { return false; }
             if at(&s, value, b"[") { p = next(&s, closing(&s, value)); }
             else { p = next(&s, value); }
+        } else if ty >= 100 && ty <= 16777316 {
+            let brace = after_type_in(&catalog, &s, value);
+            if at(&s, brace, b"{") {
+                if !literal_fields(&catalog, &s, name, ty, value, fuel - 1) { return false; }
+                p = next(&s, closing(&s, brace));
+            } else {
+                let decl = constant(&catalog, &s, name, value);
+                if !ident(&s, value) || decl >= name || decl >= s.len() ||
+                    type_code_in(&catalog, &s, param_annotation(&s, decl)) != ty { return false; }
+                print_str("k_");
+                print_uint(decl as u64);
+                print_str("()");
+                p = next(&s, value);
+            }
+        } else if (ty >= 3 && ty <= 6) || ty == 27 {
+            p = unsigned_field(&s, value, ty, true) as usize;
+            if p == 0 { return false; }
+            print_uint(unsigned_field(&s, value, ty, false));
+            print_str("ULL");
         } else {
             p = scalar_literal(&s, value, ty);
             if p >= s.len() { return false; }
         }
         print_str(",");
-        field = after_type_in(&catalog, &s, scalar);
+        field = after_type_in(&catalog, &s, param_annotation(&s, field));
         if at(&s, field, b",") { field = next(&s, field); }
         if at(&s, p, b",") { p = next(&s, p); }
         else if !at(&s, p, b"}") { return false; }
         if p <= prior { return false; }
     }
-    print_str("};\n");
+    print_str("}");
     return at(&s, p, b"}") && at(&s, field, b"}");
 }
 
@@ -2342,6 +2951,33 @@ fn nominal_option(payload: usize) -> bool uses io {
     return true;
 }
 
+fn emit_resources(catalog: &[u64], s: &[u8], code: usize, name: usize) -> bool uses io {
+    if resource_member(&catalog, &s, code, s.len()) == 0 { return false; }
+    print_str("typedef struct{m_usize tag;union{");
+    let mut p = next(&s, next(&s, name));
+    while p < s.len() && !at(&s, p, b"}")
+        decreases s.len() - p
+    {
+        let prior = p;
+        p = next(&s, p);
+        if at(&s, p, b"(") {
+            let item = resource_member(&catalog, &s, code, prior);
+            if item < 100 || item > 16777316 { return false; }
+            emit_type(item);
+            print_str("slot_");
+            print_uint(variant(&s, code, prior) as u64);
+            print_str(";");
+            p = next(&s, closing(&s, p));
+        }
+        if at(&s, p, b",") { p = next(&s, p); }
+        if p <= prior { return false; }
+    }
+    print_str("}payload;} ");
+    emit_type(code);
+    print_str(";\n");
+    return true;
+}
+
 // Variant ordinals are private to the emitted representation. Type
 // checking always compares nominal codes, even if two ordinals coincide.
 fn emit_enum(catalog: &[u64], s: &[u8], name: usize) -> bool uses io {
@@ -2369,7 +3005,7 @@ fn emit_enum(catalog: &[u64], s: &[u8], name: usize) -> bool uses io {
     if !at(&s, p, b"}") { return false; }
     if record_enum(code) {
         let payload = enum_record(&catalog, &s, code);
-        if payload == 0 { return false; }
+        if payload == 0 { return emit_resources(&catalog, &s, code, name); }
         print_str("typedef struct{m_usize tag;m_bool live;");
         emit_type(payload);
         print_str("value;} ");
@@ -2392,18 +3028,15 @@ fn emit_enum(catalog: &[u64], s: &[u8], name: usize) -> bool uses io {
 // An option owns its array. Neither the argument nor the result can
 // contain a pointer into a caller's (or callee's) temporary stack frame.
 fn array_option(code: usize) -> bool uses io {
-    if code < 80000000 || code > 80262143 { return false; }
-    let n: u64 = ((code - 80000000) % 65536) as u64;
+    if code < 79934464 || code > 80262143 { return false; }
+    let n: u64 = ((code - 79934464) % 65536) as u64;
     print_str("\n#ifndef M_ARRAY_OPT_");
     print_uint(code as u64);
     print_str("\n#define M_ARRAY_OPT_");
     print_uint(code as u64);
     print_str("\ntypedef struct {m_bool some; ");
     let kind: usize = option_value(code);
-    if kind == 47 { emit_type(27); }
-    else if kind == 19 { emit_type(4); }
-    else if kind == 12 { emit_type(5); }
-    else { emit_type(3); }
+    emit_type(fixed_element(kind));
     print_str("data[");
     if n == 0 { print_str("1"); } else { print_uint(n); }
     print_str("];} ");
@@ -2461,7 +3094,7 @@ fn paired_outcome(code: usize) uses io {
 // records by physical depth, children before parents, independent of
 // module order. Cache only the first 8192 depths and rescan the rest.
 // The final pass sees every type before it emits constants and Results.
-fn records(catalog: &[u64], s: &[u8], pass: usize, levels: &mut [u64;8192], cells: bool) -> usize uses io {
+fn records(catalog: &[u64], s: &[u8], pass: usize, levels: &mut [u64;8192], cells: bool, wide: &mut [u8; 1]) -> usize uses io {
     let mut slot: usize = 0;
     let mut highest: usize = 1;
     let mut p: usize = skip(&s, 0);
@@ -2471,7 +3104,7 @@ fn records(catalog: &[u64], s: &[u8], pass: usize, levels: &mut [u64;8192], cell
         let prior: usize = p;
         if pass == 0 && at(&s, p, b"Option") {
             let code: usize = type_code_in(&catalog, &s, p);
-            if code >= 80000000 && code <= 80262143 && !array_option(code) { let failure = rejected(&s, prior); return 0; }
+            if code >= 79934464 && code <= 80262143 && !array_option(code) { let failure = rejected(&s, prior); return 0; }
         }
         if (pass == 0 || pass == 9) && at(&s, p, b"enum") {
             let decl: usize = record_name(&s, p);
@@ -2498,7 +3131,8 @@ fn records(catalog: &[u64], s: &[u8], pass: usize, levels: &mut [u64;8192], cell
                     if depth > highest { highest = depth; }
                 }
                 if depth == pass {
-                    if !emit_record(&catalog, &s, name, at(&s, item, b"pub"), cells) { let failure = rejected(&s, prior); return 0; }
+                    let emitted = emit_record(&catalog, &s, name, at(&s, item, b"pub"), cells, &mut wide);
+                    if !emitted { let failure = rejected(&s, prior); return 0; }
                     let kind: usize = type_code_in(&catalog, &s, name);
                     if !linear_in(&catalog, &s, kind) {
                         if owned_record_in(&catalog, &s, kind) { print_str("OWNED_SERIES("); }
@@ -2514,9 +3148,13 @@ fn records(catalog: &[u64], s: &[u8], pass: usize, levels: &mut [u64;8192], cell
                 p = next(&s, name);
             }
         }
+        if pass == 9 && at(&s, p, b"Option") && at(&s, next(&s, next(&s, p)), b"Result") {
+            declare_choice(type_code_in(&catalog, &s, p));
+        }
         if pass == 9 && at(&s, p, b"Result") {
             let code: usize = type_code_in(&catalog, &s, p);
             if record_error(code) { paired_outcome(code); }
+            if code >= 5400000000000000 && code < 5800000000000000 { declare_choice(code - 800000000000000); }
         }
         if pass == 9 && at(&s, p, b"const") {
             let decl: usize = next(&s, p);
@@ -2545,6 +3183,60 @@ fn array_alias(catalog: &[u64], s: &[u8], p: usize) -> usize {
     return semi;
 }
 
+// An annotated implementation must own its declaration. This also holds
+// for ordinary builds without entry checks and declarations without clauses.
+fn annotated_head(catalog: &[u64], s: &[u8], p: usize, root: bool) -> usize {
+    if !contract_attribute(&s, p) { return test_fn(&s, p); }
+    let item = next(&s, closing(&s, next(&s, p)));
+    let mut head = item;
+    if at(&s, head, b"pub") { head = next(&s, head); }
+    let name = next(&s, head);
+    if at(&s, next(&s, next(&s, p)), b"contract_model") && function_effects(&catalog, &s, name) != 0 { return s.len(); }
+    if !root && companion(&catalog, &s, name, requirements(&s, true)) != s.len() { return s.len(); }
+    return item;
+}
+
+// The constant parser starts at the keyword. Visibility is checked
+// separately on imports and qualified references in the source stream.
+fn constant_head(s: &[u8], p: usize, root: bool) -> usize {
+    if !root && at(&s, p, b"pub") && at(&s, next(&s, p), b"const") { return next(&s, p); }
+    return p;
+}
+
+// An implementation example may refer to a preceding local function
+// or an exported function in a different module, in either file order.
+// Its arguments and result are checked by the same runner as companion
+// examples. Skip nested delimiters so a table's semicolon stays local.
+fn inline_example(catalog: &[u64], s: &[u8], p: usize) -> usize {
+    let subject = next(&s, p);
+    let owner = find_fn(&catalog, &s, subject);
+    let mut left = next(&s, subject);
+    if at(&s, left, b"::") {
+        if !qualified(&catalog, &s, subject, subject, owner) || !ident(&s, next(&s, left)) { return s.len(); }
+        left = next(&s, next(&s, left));
+    } else if owner >= p || !same_module(&catalog, &s, owner, subject) { return s.len(); }
+    if !ident(&s, subject) || !at(&s, left, b"(") { return s.len(); }
+    let mut q = next(&s, closing(&s, left));
+    while q < s.len() && !at(&s, q, b";")
+        decreases s.len() - q
+    {
+        let prior = q;
+        if at(&s, q, b"(") || at(&s, q, b"{") || at(&s, q, b"[") { q = closing(&s, q); }
+        q = next(&s, q);
+        if q <= prior { return s.len(); }
+    }
+    return q;
+}
+
+fn private_contract(s: &[u8], p: usize) -> bool {
+    return at(&s, p, b"spec") || at(&s, p, b"lemma") || at(&s, p, b"example");
+}
+
+fn private_contract_end(catalog: &[u64], s: &[u8], p: usize) -> usize {
+    if at(&s, p, b"example") { return inline_example(&catalog, &s, p); }
+    return predicate_item(&catalog, &s, p);
+}
+
 // One declaration pass for forward calls, one body pass. An error poisons
 // the C stream. Callers must also check the exit status before invoking cc.
 fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize uses io {
@@ -2562,9 +3254,16 @@ fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize use
         if at(&s, p, b"#") && !at(&s, next(&s, p), b"[") {
             let marker: usize = next(&s, p);
             if at(&s, marker, b"spec") {
-                if entry == 0 || at(&s, pending, b"mod") || !companions(&catalog, &s, p) { return rejected(&s, p); }
+                if entry == 0 || at(&s, pending, b"mod") { return rejected(&s, p); }
+                let error = companion_error(&catalog, &s, p);
+                if error != s.len() { return rejected(&s, error); }
                 if models > p { models = p; }
-                if proto && (!emit_predicates(&catalog, &s, p, models, true) || !emit_predicates(&catalog, &s, p, models, false)) { return rejected(&s, p); }
+                if proto {
+                    let header = emit_predicates(&catalog, &s, p, models, true);
+                    if header != s.len() { return rejected(&s, header); }
+                    let body = emit_predicates(&catalog, &s, p, models, false);
+                    if body != s.len() { return rejected(&s, body); }
+                }
                 return entry;
             }
             let file: usize = next(&s, marker);
@@ -2576,6 +3275,7 @@ fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize use
             p = imports(&catalog, &s, next(&s, file));
             if p >= s.len() { return rejected(&s, marker); }
         }
+        p = constant_head(&s, p, root);
         let record: usize = record_name(&s, p);
         if model_module(&catalog, &s, prior) {
             // The preceding file header consumed the entire module.
@@ -2583,11 +3283,10 @@ fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize use
             let tail = record_tail(&s, record);
             if tail >= s.len() { return rejected(&s, p); }
             p = next(&s, tail);
-        } else if !root && (at(&s, p, b"spec") || at(&s, p, b"lemma")) {
-            // Private models and lemmas belong to the module and run only in contracts.
-            let stop: usize = predicate_item(&catalog, &s, p);
+        } else if !root && private_contract(&s, p) {
+            let stop: usize = private_contract_end(&catalog, &s, p);
             if stop >= s.len() { return rejected(&s, p); }
-            if models > p { models = p; }
+            if models > p && !at(&s, p, b"example") { models = p; }
             p = next(&s, stop);
         } else if at(&s, p, b"type") {
             let semi: usize = array_alias(&catalog, &s, p);
@@ -2602,9 +3301,9 @@ fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize use
             if semi >= s.len() { return rejected(&s, p); }
             p = next(&s, semi);
         } else {
-            let test: bool = at(&s, p, b"#");
-            if test {
-                p = test_fn(&s, p);
+            let test: bool = at(&s, p, b"#") && test_fn(&s, p) < s.len();
+            if at(&s, p, b"#") {
+                p = annotated_head(&catalog, &s, p, root);
                 if p >= s.len() { return rejected(&s, prior); }
             }
             if at(&s, p, b"pub") { p = next(&s, p); }
@@ -3082,6 +3781,446 @@ fn compile_receivers(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     compile_source(&out, checked, legacy)
 }
 
+// Static dispatch for a group of traits implemented on one machine
+// scalar. The implementation and companion are matched in declaration
+// order. A missing body must have an explicit default in the trait.
+// The generated method names share the reserved inherent-method prefix.
+fn trait_find(s: &[u8], start: usize, needle: &[u8]) -> usize {
+    let mut p = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, &needle) { return p; }
+        let step = next(&s, p);
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return s.len();
+}
+
+
+// Lookup is restricted to this companion's consecutive public traits.
+// For a static call, find the trait which declared that method, even
+// when the executable body came from a default.
+fn trait_owner(s: &[u8], file: usize, target: usize, member: bool) -> usize {
+    let mut p = trait_site(&s, file, false);
+    while p < s.len() && at(&s, p, b"pub")
+        decreases s.len() - p
+    {
+        let tag = next(&s, p);
+        if !at(&s, tag, b"trait") { return s.len(); }
+        let name = next(&s, tag);
+        if !member && same_token(&s, name, target) { return name; }
+        let mut block = next(&s, name);
+        if at(&s, block, b":") { block = next(&s, next(&s, block)); }
+        let limit = closing(&s, block);
+        if !at(&s, block, b"{") || limit >= s.len() { return s.len(); }
+        let mut method = next(&s, block);
+        while member && method < limit
+            decreases limit - method
+        {
+            let item = trait_name(&s, method);
+            let head = trait_signature(&s, item, limit);
+            if head >= limit { return s.len(); }
+            if trait_kind(&s, method) == 1 && same_token(&s, item, target) { return name; }
+            let tail = boundary(&s, head, limit);
+            let mut after = next(&s, tail);
+            if at(&s, tail, b"{") { after = next(&s, closing(&s, tail)); }
+            if after <= method || after > limit { return s.len(); }
+            method = after;
+        }
+        let resume = next(&s, limit);
+        if resume <= p { return s.len(); }
+        p = resume;
+    }
+    return s.len();
+}
+
+fn trait_import(s: &[u8], pos: usize, name: usize) -> usize {
+    let empty: [u64;1] = [0;1];
+    let here = declaration_module(&empty[0..0], &s, pos);
+    let mut start = root_items(&s);
+    if here < s.len() { start = next(&s, here); }
+    return import_module(&s, start, name);
+}
+
+// External executable calls borrow named scalar places. There is no
+// mutation or escaping address. Materialize each read once. Literals
+// are permitted only in the companion's value-level examples.
+fn trait_arguments(dst: &mut Vec<u8>, s: &[u8], open: usize) -> bool uses alloc {
+    let right = closing(&s, open);
+    if right >= s.len() || !at(&s, open, b"(") { return false; }
+    let begin = method_bytes(&mut dst, b"(");
+    if !begin { return false; }
+    let mut p = next(&s, open);
+    while p < right
+        decreases right - p
+    {
+        let name = next(&s, p);
+        let stop = next(&s, name);
+        if !at(&s, p, b"&") || !ident(&s, name) { return false; }
+        let read = method_token(&mut dst, &s, name);
+        if !read { return false; }
+        if stop == right {
+            p = stop;
+        } else {
+            if !at(&s, stop, b",") { return false; }
+            let comma = method_bytes(&mut dst, b", ");
+            if !comma { return false; }
+            let step = next(&s, stop);
+            if step <= p || step >= right { return false; }
+            p = step;
+        }
+    }
+    if p != right { return false; }
+    let done = method_bytes(&mut dst, b")");
+    return done;
+}
+
+// Instance methods accept a single shared receiver followed by zero
+// or more shared scalar inputs. Models and lemmas take values.
+fn trait_loans(s: &[u8], name: usize) -> bool {
+    let open = next(&s, name);
+    let loan = next(&s, open);
+    let receiver = next(&s, loan);
+    if !at(&s, loan, b"&") || !at(&s, receiver, b"self") { return false; }
+    let mut p = next(&s, receiver);
+    while p < s.len() && at(&s, p, b",")
+        decreases s.len() - p
+    {
+        let arg = next(&s, p);
+        let colon = next(&s, arg);
+        let marker = next(&s, colon);
+        let ty = next(&s, marker);
+        if !ident(&s, arg) || !at(&s, colon, b":") || !at(&s, marker, b"&") || !at(&s, ty, b"Self") { return false; }
+        let step = next(&s, ty);
+        if step <= p { return false; }
+        p = step;
+    }
+    return at(&s, p, b")");
+}
+
+// Copy tokens in a method header or body. A shared scalar receiver
+// and its shared scalar arguments can be read by value. No exclusive
+// borrow, returned loan or unresolved Self projection is erased.
+fn trait_code(dst: &mut Vec<u8>, s: &[u8], ty: usize, file: usize, begin: usize, limit: usize, header: bool, inside: bool) -> bool uses alloc {
+    if begin > limit || limit > s.len() { return false; }
+    let mut p = begin;
+    let mut first = begin;
+    let mut receiving = header;
+    while p < limit
+        invariant first <= p
+        invariant limit <= s.len()
+        decreases limit - p
+    {
+        let before = p;
+        let mut step = next(&s, p);
+        if at(&s, p, b")") { receiving = false; }
+        let shared = receiving && at(&s, p, b"&");
+        if shared {
+            p = step;
+            if !at(&s, p, b"self") && !at(&s, p, b"Self") { return false; }
+            step = next(&s, p);
+        }
+        let member = next(&s, step);
+        let path = (same_token(&s, p, ty) || (inside && at(&s, p, b"Self")))
+            && at(&s, step, b"::") && at(&s, next(&s, member), b"(");
+        let imported = !inside && at(&s, p, b"use") && same_token(&s, step, file)
+            && at(&s, member, b"::") && trait_owner(&s, file, next(&s, member), false) < s.len();
+        if imported || path || shared || (inside && (at(&s, p, b"Self") || at(&s, p, b"self"))) {
+            if first > before || before > s.len() { return false; }
+            let copied = method_bytes(&mut dst, &s[first..before]);
+            if !copied { return false; }
+            if imported {
+                let subject = next(&s, member);
+                let semi = next(&s, subject);
+                if !at(&s, semi, b";") || trait_import(&s, p, subject) != step { return false; }
+                p = semi;
+                step = next(&s, p);
+            } else if path {
+                if shared { return false; }
+                if !inside {
+                    let empty: [u64;1] = [0;1];
+                    let here = declaration_module(&empty[0..0], &s, p);
+                    if here >= s.len() || !same_token(&s, here, file) {
+                        let origin = trait_owner(&s, file, member, true);
+                        if origin >= s.len() { return false; }
+                        let source = trait_import(&s, p, origin);
+                        if source >= p || !same_token(&s, source, file) { return false; }
+                        let ns = method_token(&mut dst, &s, file);
+                        if !ns { return false; }
+                        let sep = method_bytes(&mut dst, b"::");
+                        if !sep { return false; }
+                    }
+                }
+                let mapped = method_name(&mut dst, &s, ty, member);
+                if !mapped { return false; }
+                p = member;
+                if !inside {
+                    let arguments = trait_arguments(&mut dst, &s, next(&s, p));
+                    if !arguments { return false; }
+                    p = closing(&s, next(&s, p));
+                }
+                step = next(&s, p);
+            } else {
+                let receiver = at(&s, p, b"self");
+                if receiver {
+                    let emitted = method_bytes(&mut dst, b"__mk_receiver");
+                    if !emitted { return false; }
+                    if shared {
+                        let colon = method_bytes(&mut dst, b": ");
+                        if !colon { return false; }
+                    }
+                }
+                if !receiver || shared {
+                    let emitted_type = method_token(&mut dst, &s, ty);
+                    if !emitted_type { return false; }
+                }
+            }
+            first = end(&s, p);
+        }
+        if step <= before || step > limit || first > step { return false; }
+        p = step;
+    }
+    if first > limit || limit > s.len() { return false; }
+    let tail = method_bytes(&mut dst, &s[first..limit]);
+    return tail;
+}
+
+fn trait_kind(s: &[u8], begin: usize) -> usize {
+    if at(&s, begin, b"fn") { return 1; }
+    if at(&s, begin, b"spec") && at(&s, next(&s, begin), b"fn") { return 2; }
+    if at(&s, begin, b"lemma") { return 3; }
+    return 0;
+}
+
+fn trait_name(s: &[u8], begin: usize) -> usize {
+    let p = next(&s, begin);
+    if at(&s, begin, b"spec") { return next(&s, p); }
+    return p;
+}
+
+// A trait header can be followed by contracts, a default body or a
+// semicolon. An implementation supplies exactly the same parameters,
+// including names and loan kinds, and the declared concrete return.
+fn trait_signature(s: &[u8], name: usize, limit: usize) -> usize {
+    let open = next(&s, name);
+    if !ident(&s, name) || !at(&s, open, b"(") { return s.len(); }
+    let close = closing(&s, open);
+    if close >= limit { return s.len(); }
+    let arrow = next(&s, close);
+    if !at(&s, arrow, b"->") { return arrow; }
+    let answer = next(&s, arrow);
+    if !ident(&s, answer) && !at(&s, answer, b"Self") && scalar_word(&s, answer) == 0 { return s.len(); }
+    return next(&s, answer);
+}
+
+fn trait_matches(s: &[u8], ty: usize, name: usize, limit: usize, actual: usize, finish: usize) -> bool {
+    let mut p = name;
+    let mut q = actual;
+    while p < limit && p < s.len()
+        decreases s.len() - p
+    {
+        if q >= finish { return false; }
+        if at(&s, p, b"Self") {
+            if !same_token(&s, ty, q) { return false; }
+        } else if !same_token(&s, p, q) { return false; }
+        let step = next(&s, p);
+        let other = next(&s, q);
+        if step <= p || other <= q { return false; }
+        p = step;
+        q = other;
+    }
+    return p == limit && q == finish;
+}
+
+// Emit one ordinary executable, contract, model or lemma. The
+// statement and the implementation body go through the existing
+// compiler, including contract checks and proof scope validation.
+fn trait_member(dst: &mut Vec<u8>, s: &[u8], ty: usize, file: usize, kind: usize, name: usize,
+    head: usize, tail: usize, body: usize) -> bool uses alloc
+{
+    if kind == 2 {
+        let prefix = method_bytes(&mut dst, b"\npub spec fn ");
+        if !prefix { return false; }
+    } else if kind == 3 {
+        let prefix = method_bytes(&mut dst, b"\nlemma ");
+        if !prefix { return false; }
+    } else {
+        let prefix = method_bytes(&mut dst, b"\npub fn ");
+        if !prefix { return false; }
+    }
+    let named = method_name(&mut dst, &s, ty, name);
+    if !named { return false; }
+    let signature = trait_code(&mut dst, &s, ty, file, next(&s, name), head, true, true);
+    if !signature { return false; }
+    let clauses = trait_code(&mut dst, &s, ty, file, head, tail, false, true);
+    if !clauses { return false; }
+    if body == s.len() {
+        let semi = method_bytes(&mut dst, b";\n");
+        return semi;
+    }
+    let blank = method_bytes(&mut dst, b" ");
+    if !blank { return false; }
+    let emitted = trait_code(&mut dst, &s, ty, file, body, next(&s, closing(&s, body)), false, true);
+    return emitted;
+}
+
+fn trait_members(s: &[u8], ty: usize, file: usize, decl: usize, block: usize, code: &mut Vec<u8>,
+    specs: &mut Vec<u8>, proofs: &mut Vec<u8>) -> bool uses alloc
+{
+    let limit = closing(&s, decl);
+    let right = closing(&s, block);
+    if limit >= s.len() || right >= s.len() { return false; }
+    let mut p = next(&s, decl);
+    let mut q = next(&s, block);
+    while p < limit
+        decreases limit - p
+    {
+        let before = p;
+        let kind = trait_kind(&s, p);
+        let name = trait_name(&s, p);
+        let head = trait_signature(&s, name, limit);
+        if kind == 0 || head >= limit { return false; }
+        let tail = boundary(&s, head, limit);
+        if tail >= limit { return false; }
+        let mut body = tail;
+        if at(&s, tail, b"{") {
+            if kind != 1 { return false; }
+            let finish = closing(&s, tail);
+            if finish >= limit { return false; }
+            p = next(&s, finish);
+        } else {
+            if !at(&s, tail, b";") || q >= right || trait_kind(&s, q) != kind { return false; }
+            let actual = trait_name(&s, q);
+            body = trait_signature(&s, actual, right);
+            if body >= right || !at(&s, body, b"{") || !trait_matches(&s, ty, name, head, actual, body) { return false; }
+            let finish = closing(&s, body);
+            if finish >= right { return false; }
+            q = next(&s, finish);
+            p = next(&s, tail);
+        }
+        if kind == 1 {
+            if !trait_loans(&s, name) { return false; }
+            let definition = trait_member(&mut code, &s, ty, file, kind, name, head, head, body);
+            if !definition { return false; }
+            let contract = trait_member(&mut specs, &s, ty, file, kind, name, head, tail, s.len());
+            if !contract { return false; }
+        } else if kind == 2 {
+            let definition = trait_member(&mut specs, &s, ty, file, kind, name, head, tail, body);
+            if !definition { return false; }
+        } else {
+            let theorem = trait_member(&mut proofs, &s, ty, file, kind, name, head, tail, body);
+            if !theorem { return false; }
+        }
+        if p <= before { return false; }
+    }
+    return p == limit && q == right;
+}
+
+// Only a unique earlier implementation can supply a supertrait.
+fn trait_present(s: &[u8], first: usize, stop: usize, name: usize) -> bool {
+    let mut p = first;
+    while p < stop && p < s.len()
+        decreases s.len() - p
+    {
+        let item = next(&s, p);
+        if same_token(&s, item, name) { return true; }
+        let block = next(&s, next(&s, next(&s, item)));
+        if !at(&s, p, b"impl") || !at(&s, block, b"{") { return false; }
+        let after = next(&s, closing(&s, block));
+        if after <= p { return false; }
+        p = after;
+    }
+    return false;
+}
+
+// Locate top-level declarations in resolver frames. Never lift an
+// implementation out of a nested block, a test or a different module.
+fn trait_site(s: &[u8], target: usize, implementation: bool) -> usize {
+    let mut p = skip(&s, 0);
+    let mut home = s.len();
+    let mut eligible = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let before = p;
+        let tag = next(&s, p);
+        if at(&s, p, b"#") && !at(&s, tag, b"[") {
+            home = next(&s, tag);
+            eligible = (implementation && at(&s, tag, b"file")) || (!implementation && at(&s, tag, b"spec"));
+        }
+        if eligible && home < s.len() && (target == s.len() || same_token(&s, home, target)) {
+            if implementation && at(&s, p, b"impl") { return p; }
+            if !implementation && at(&s, p, b"pub") && at(&s, tag, b"trait") { return p; }
+        }
+        if opener(&s, p) { p = closing(&s, p); }
+        p = next(&s, p);
+        if p <= before { return s.len(); }
+    }
+    return s.len();
+}
+
+fn trait_expand(s: &[u8], first: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let empty: [u64;1] = [0;1];
+    let file = declaration_module(&empty[0..0], &s, first);
+    if file >= s.len() || !ident(&s, file) { return false; }
+    let base = trait_site(&s, file, false);
+    let ty = next(&s, next(&s, next(&s, first)));
+    if base >= s.len() || first >= base || scalar_word(&s, ty) == 0 { return false; }
+    let preamble = trait_code(&mut dst, &s, ty, file, skip(&s, 0), first, false, false);
+    if !preamble { return false; }
+    let mut specs: Vec<u8> = vec_new();
+    let mut proofs: Vec<u8> = vec_new();
+    let mut p = first;
+    let mut q = base;
+    while p < base && at(&s, p, b"impl")
+        decreases base - p
+    {
+        let name = next(&s, p);
+        let keyword = next(&s, name);
+        let actual = next(&s, keyword);
+        let block = next(&s, actual);
+        if !ident(&s, name) || !at(&s, keyword, b"for") || !same_token(&s, actual, ty)
+            || !at(&s, block, b"{") || trait_present(&s, first, p, name) { return false; }
+        let tag = next(&s, q);
+        let label = next(&s, tag);
+        if !at(&s, q, b"pub") || !at(&s, tag, b"trait") || !same_token(&s, label, name) { return false; }
+        let mut decl = next(&s, label);
+        if at(&s, decl, b":") {
+            let parent = next(&s, decl);
+            if !trait_present(&s, first, p, parent) { return false; }
+            decl = next(&s, parent);
+        }
+        if !at(&s, decl, b"{") { return false; }
+        let complete = trait_members(&s, ty, file, decl, block, &mut dst, &mut specs, &mut proofs);
+        if !complete { return false; }
+        let after = next(&s, closing(&s, block));
+        if after <= p || after > base { return false; }
+        p = after;
+        q = next(&s, closing(&s, decl));
+    }
+    let middle = trait_code(&mut dst, &s, ty, file, p, base, false, false);
+    if !middle { return false; }
+    let supplied = method_bytes(&mut dst, &specs);
+    if !supplied { return false; }
+    let stop = trait_find(&s, q, b"#");
+    let examples = trait_code(&mut dst, &s, ty, file, q, stop, false, true);
+    if !examples { return false; }
+    if proofs.len() > 0 {
+        let marker = method_bytes(&mut dst, b"\n#proof ");
+        if !marker { return false; }
+        let module = method_token(&mut dst, &s, file);
+        if !module { return false; }
+        let supplied_proofs = method_bytes(&mut dst, &proofs);
+        if !supplied_proofs { return false; }
+        let newline = method_bytes(&mut dst, b"\n");
+        if !newline { return false; }
+    }
+    let rest = trait_code(&mut dst, &s, ty, file, stop, s.len(), false, false);
+    return rest;
+}
+
 fn compile_methods(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     ensures result == 0 || result == 1
 {
@@ -3089,6 +4228,12 @@ fn compile_methods(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     if mode == 0 { return compile_source(&s, checked, legacy); }
     if mode != 1 || !valid_source(&s) { return 1; }
     let mut out: Vec<u8> = vec_new();
+    let first = trait_site(&s, s.len(), true);
+    if first < s.len() && at(&s, next(&s, next(&s, first)), b"for") {
+        let static_dispatch = trait_expand(&s, first, &mut out);
+        if !static_dispatch { return 1; }
+        return compile_source(&out, checked, legacy);
+    }
     let expanded = expand_methods(&s, &mut out);
     if !expanded { return 1; }
     compile_receivers(&out, checked, legacy)
@@ -3516,12 +4661,29 @@ fn needs_net(s: &[u8], secure: bool) -> bool {
     return false;
 }
 
-fn needs_lookup(s: &[u8]) -> bool {
+// Only a source that names the host operation needs the staged blst
+// archive. The signature format and the little-endian scalar match
+// the existing platform ABI. No writes precede the size and key checks.
+fn bls_runtime() uses io {
+    print_str("#include <blst.h>\n#include <openssl/crypto.h>\n");
+    print_str("static m_i64 f_os_bls_sign(m_slice sk,m_slice msg,m_usize used,m_slice dst,m_slice aug,m_bytes out){\n");
+    print_str("    if(sk.len!=32||used>msg.len||out.len<96)return -EINVAL;\n");
+    print_str("    blst_scalar scalar;blst_scalar_from_lendian(&scalar,sk.data);\n");
+    print_str("    m_bool valid=blst_sk_check(&scalar);\n");
+    print_str("    if(valid){blst_p2 hash,signature;\n");
+    print_str("        blst_hash_to_g2(&hash,msg.data,used,dst.data,dst.len,aug.data,aug.len);\n");
+    print_str("        blst_sign_pk_in_g1(&signature,&hash,&scalar);\n");
+    print_str("        blst_p2_compress(out.data,&signature);\n");
+    print_str("    }\n");
+    print_str("    OPENSSL_cleanse(&scalar,sizeof scalar);return valid?96:-EINVAL;\n}\n");
+}
+
+fn needs_builtin(s: &[u8], name: &[u8]) -> bool {
     let mut p: usize = skip(&s, 0);
     while p < s.len()
         decreases s.len() - p
     {
-        if at(&s, p, b"env_lookup") { return true; }
+        if at(&s, p, &name) { return true; }
         let step: usize = next(&s, p);
         if step <= p { return false; }
         p = step;
@@ -3547,6 +4709,24 @@ fn needs_math(s: &[u8]) -> bool {
     return false;
 }
 
+// Wide inline arrays are copied by value into each record and model
+// call. Run the root on a larger POSIX stack without changing the
+// process limit. The permit runtime owns the original process thread
+// until its exit handler runs, so keep that entry path unchanged.
+fn wide_entry() uses io {
+    print_str("static int m_root(void);\n#ifndef M_TASK_PERMITS\n#include <pthread.h>\n");
+    print_str("static void *m_wide_root(void *out){*(int *)out=m_root();zfinish();return NULL;}\n#endif\n");
+    print_str("int main(int argc, char **argv){check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;\n");
+    print_str("#ifdef M_TASK_PERMITS\nreturn m_root();\n#else\n");
+    print_str("pthread_attr_t attr;pthread_t root;int status=101;\n");
+    print_str("check(pthread_attr_init(&attr)==0);\n");
+    print_str("check(pthread_attr_setstacksize(&attr,256u*1024u*1024u)==0);\n");
+    print_str("check(pthread_create(&root,&attr,m_wide_root,&status)==0);\n");
+    print_str("check(pthread_attr_destroy(&attr)==0);\n");
+    print_str("check(pthread_join(root,NULL)==0);return status;\n#endif\n}\n");
+    print_str("static int m_root(void){int code = 0; ");
+}
+
 fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
     if !valid_source(&s) || !supported_numbers(&s) {
         eprint_bytes(b"makoto-seed: invalid token, comment or string\n");
@@ -3568,11 +4748,12 @@ fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
         catalog[count] = 16777217;
         count += 1;
     }
-    let lookup = needs_lookup(&s);
+    let lookup = needs_builtin(&s, b"env_lookup");
     let math: bool = lookup || needs_math(&s);
     if math { print_str("#define MAKOTO_MODEL_INTEGER 1\n"); }
     let net = needs_net(&s, false);
     runtime(net, legacy, net && needs_net(&s, true));
+    if needs_builtin(&s, b"os_bls_sign") { bls_runtime(); }
     let cells = needs_cells(&s);
     if cells { gate_runtime(); }
     if lookup {
@@ -3584,25 +4765,27 @@ fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
         if !magnitude_runtime(b"// Magnitudes use little-endian base 2^32. Ignore high zeros on input.\n// All outputs are separate, zero-initialized buffers provided by the caller.\nfn zmag_width(a: &[u32]) -> usize {\n    let mut n = a.len();\n    while n > 0 && a[n - 1] == 0\n        decreases n\n    {\n        n -= 1;\n    }\n    n\n}\n\n// Return 0 for smaller, 1 for equal, 2 for larger.\nfn zmag_order(a: &[u32], b: &[u32]) -> u8 {\n    let mut n = zmag_width(&a);\n    let m = zmag_width(&b);\n    if n < m { return 0; }\n    if n > m { return 2; }\n    while n > 0\n        decreases n\n    {\n        n -= 1;\n        if a[n] < b[n] { return 0; }\n        if a[n] > b[n] { return 2; }\n    }\n    1\n}\n\nfn zmag_add(dst: &mut [u32], a: &[u32], b: &[u32]) {\n    assert dst.len() > a.len() && dst.len() > b.len();\n    let mut carry: u64 = 0;\n    for i in 0..dst.len() {\n        if i < a.len() { carry += a[i] as u64; }\n        if i < b.len() { carry += b[i] as u64; }\n        dst[i] = carry as% u32;\n        carry = carry >> 32;\n    }\n    assert carry == 0;\n}\n\nfn zmag_reduce(dst: &mut [u32], b: &[u32]) {\n    assert dst.len() >= b.len();\n    let mut borrow: u64 = 0;\n    for i in 0..dst.len() {\n        let n = 4294967296u64 + (dst[i] as u64);\n        if i < b.len() { borrow += b[i] as u64; }\n        let low = n - borrow;\n        dst[i] = low as% u32;\n        borrow = 1u64 - (low >> 32);\n    }\n    assert borrow == 0;\n}\n\nfn zmag_mul(dst: &mut [u32], a: &[u32], b: &[u32]) {\n    assert dst.len() >= a.len() + b.len();\n    for i in 0..a.len() {\n        let mut carry: u64 = 0;\n        for j in 0..b.len() {\n            let k = i + j;\n            let product = (a[i] as u64) * (b[j] as u64);\n            let n = product + carry + (dst[k] as u64);\n            dst[k] = n as% u32;\n            carry = n >> 32;\n        }\n        dst[i + b.len()] = carry as u32;\n    }\n}\n\nfn zmag_push(dst: &mut [u32], radix: u32, digit: u32) {\n    let mut carry = digit as u64;\n    for i in 0..dst.len() {\n        let n = (dst[i] as u64) * (radix as u64) + carry;\n        dst[i] = n as% u32;\n        carry = n >> 32;\n    }\n    assert carry == 0;\n}\n\nfn zmag_div(q: &mut [u32], r: &mut [u32], a: &[u32], b: &[u32]) {\n    assert zmag_width(&b) > 0 && q.len() >= a.len() && r.len() > b.len();\n    let mut i = a.len();\n    while i > 0\n        decreases i\n    {\n        i -= 1;\n        let mut k: u32 = 32;\n        while k > 0\n            decreases k\n        {\n            k -= 1;\n            zmag_push(&mut r, 2, (a[i] >> k) & 1);\n            if zmag_order(&r, &b) != 0 {\n                zmag_reduce(&mut r, &b);\n                q[i] = q[i] | (1u32 << k);\n            }\n        }\n    }\n}\n// Generate one extra limb so the high word is the result's sign\n// extension. A negative operand is the complement of (magnitude - 1).\nfn zmag_bits(dst: &mut [u32], a: &[u32], na: bool, b: &[u32], nb: bool, op: u8) -> bool {\n    assert dst.len() > a.len() && dst.len() > b.len();\n    let mut ca: u64 = 0;\n    let mut cb: u64 = 0;\n    if na { ca = 1; }\n    if nb { cb = 1; }\n    for i in 0..dst.len() {\n        let mut x = 4294967296u64 - ca;\n        let mut y = 4294967296u64 - cb;\n        if i < a.len() { x += a[i] as u64; }\n        if i < b.len() { y += b[i] as u64; }\n        ca = 1u64 - (x >> 32);\n        cb = 1u64 - (y >> 32);\n        let mut u = x as% u32;\n        let mut v = y as% u32;\n        if na { u = !u; }\n        if nb { v = !v; }\n        if op == 0 { dst[i] = u & v; }\n        else if op == 1 { dst[i] = u | v; }\n        else { dst[i] = u ^ v; }\n    }\n    if dst[dst.len() - 1] == 0 { return false; }\n    let mut carry: u64 = 1;\n    for i in 0..dst.len() {\n        carry += (!dst[i]) as u64;\n        dst[i] = carry as% u32;\n        carry = carry >> 32;\n    }\n    true\n}\n\n// Shift the absolute value directly. For a negative right shift,\n// round the magnitude up whenever a nonzero bit falls below bit zero.\nfn zmag_shift(dst: &mut [u32], a: &[u32], negative: bool, k: u32, left: bool) {\n    let words = (k / 32) as usize;\n    let bits = k % 32;\n    if left {\n        let mut carry: u64 = 0;\n        for i in 0..a.len() {\n            carry += (a[i] as u64) << bits;\n            dst[words + i] = carry as% u32;\n            carry = carry >> 32;\n        }\n        dst[words + a.len()] = carry as u32;\n        return;\n    }\n    let mut discarded = false;\n    for i in 0..a.len() {\n        if i < words {\n            if a[i] != 0 { discarded = true; }\n        } else {\n            let mut window = a[i] as u64;\n            if i + 1 < a.len() { window += (a[i + 1] as u64) << 32; }\n            dst[i - words] = (window >> bits) as% u32;\n            if i == words && (a[i] & ((1u32 << bits) - 1)) != 0 { discarded = true; }\n        }\n    }\n    if negative && discarded { zmag_push(&mut dst, 1, 1); }\n}\n\nfn main() {}\n") { return 1; }
     }
     let mut levels: [u64;8192] = [0u64;8192];
-    let enums: usize = records(&catalog[0..count], &s, 0, &mut levels, cells);
+    let mut wide: [u8; 1] = [0u8; 1];
+    let enums: usize = records(&catalog[0..count], &s, 0, &mut levels, cells, &mut wide);
     if enums == 0 { return 1; }
     let mut depth: usize = 1;
     let mut maximum: usize = 1;
     while depth <= maximum && depth <= 8
         decreases 9 - depth
     {
-        maximum = records(&catalog[0..count], &s, depth, &mut levels, cells);
+        maximum = records(&catalog[0..count], &s, depth, &mut levels, cells, &mut wide);
         if maximum == 0 { return 1; }
         depth += 1;
     }
-    let constants: usize = records(&catalog[0..count], &s, 9, &mut levels, cells);
+    let constants: usize = records(&catalog[0..count], &s, 9, &mut levels, cells, &mut wide);
     if constants == 0 || !declare_pairs(&catalog[0..count], &s) { return 1; }
     let entry: usize = translate(&catalog[0..count], &s, true, checked);
     if entry == 0 || !task_entries(&catalog[0..count], &s) || translate(&catalog[0..count], &s, false, checked) != entry {
         print_str("\n#error Makoto translation failed\n");
         return 1;
     }
-    print_str("int main(int argc, char **argv){check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;int code = 0; ");
+    if wide[0] != 0 { wide_entry(); }
+    else { print_str("int main(int argc, char **argv){check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;int code = 0; "); }
     print_str("\n#ifdef M_TASK_PERMITS\nf_task_current();check(!atexit(m_depart));\n#endif\n");
     let tests: usize = test_runner(&catalog[0..count], &s, checked);
     if tests == 0 { return 1; }

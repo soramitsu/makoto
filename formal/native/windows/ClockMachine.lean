@@ -1,5 +1,5 @@
 /- Execute the Clang 20.1.8 /2 clock functions directly from COFF section bytes.
-   clocks.py checks all six sections and their relocation records. -/
+   scheduler.py clocks checks all six sections and their relocation records. -/
 import Symbolic
 import ClockContracts
 

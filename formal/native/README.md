@@ -53,7 +53,15 @@ python3 formal/native/saniwa/verify.py replay --kamotsu "$kamotsu" \
 
 The signed release has additional bundles for its 33 protected epilogues, four full width and alignment functions, 16 inlined length-counter loops, four SHA padding helpers, four exported tail calls and two stateful encoder callers. Their replay commands appear below.
 
-The same command with `produce` writes a new bundle after every proof passes. A full qualification can consume a saved bundle with `--replay-native-a2 PATH`. To run the negative controls against the native proofs, invoke `formal/native/saniwa/mutations.py` with the same image, canonical Core, Ofuda and evidence arguments.
+The same command with `produce` writes a new bundle after every proof passes. A full qualification can consume a saved bundle with `--replay-native-a2 PATH`. Run the [scalar controls](saniwa/scalar_checks/src/main.mkt) on the same image, canonical Core, Ofuda and evidence after successful replay.
+
+```sh
+python3 -B formal/native/saniwa/verify.py --scalar-controls \
+  --image "$archive/library.dylib" --core "$archive/norito.core" --ofuda "$archive/norito.ofuda" \
+  --evidence "$archive/saniwa-native/native.a2.json"
+```
+
+The checker prepares private image edits and Lean counterexamples for the digit encoder and the two short rotation routines when present. The host lifts each changed image independently, then runs Lean and leanchecker. Saniwa must reject a changed entry even after updating its image digest, a swapped proof, an omitted entry and a return through a different register.
 
 ## What the verifier checks
 
@@ -96,7 +104,7 @@ python3 formal/native/release/composition.py --library "$work/release-verified/$
 
 The verifier requires evidence for every decoded transfer. At 175 of the 192 internal sites the caller satisfies the callee’s domain, and 17 sites are unreachable on their admitted domains. Of the 58 direct Darwin transfers, 17 have proved memory operands, 10 are unreachable and 31 select the stack-check failure handler on a guard mismatch. Both indirect stack probes request the exact allocation their callers subsequently make. A separate Lean theorem proves that all 31 guarded routines preserve each of the eight saved canary bytes under their recorded stack and loan contracts. It includes writes through borrowed pointers, private stack frames, and memory calls. The final replay instantiates those write proofs at all 31 epilogues. Across 41 admitted variants, the actual reload, compare and conditional branch reach the normal successor under a stable process guard and restored frame pointer. Darwin libc semantics and the validity of incoming memory loans are hypotheses. The archive records the caller, callee, instruction address and proof family in `calls.json` and `imports.json`.
 
-The progress report identifies each entry by its address in the release image and lists the entries that still need an entry-to-exit proof. It distinguishes bounds on the entire call from bounds on instructions in the caller while its callees run. On the 153-entry streaming package, the current pin and the optimized library each have entry-to-return proofs covering the frame reader, both frame writers and the encoder that seals a frame. The reader checks every byte of padding. The writers prove the actual arguments passed to the header and CRC routines and include their termination. Seven compiled frame tests exercise the linked calls. [Frame reader proof](release/frame_open_progress.py) · [Frame writer proofs](release/frame_seal_progress.py) · [Frame test proofs](release/frame_fixture_progress.py)
+The progress report identifies each entry by its address in the release image and lists the entries that still need an entry-to-exit proof. It distinguishes bounds on the entire call from bounds on instructions in the caller while its callees run. On the 153-entry streaming package, the current pin and the optimized library each have entry-to-return proofs covering the frame reader, both frame writers and the encoder that seals a frame. The reader checks every byte of padding. The writers prove the actual arguments passed to the header and CRC routines and include their termination. Seven compiled frame tests exercise the linked calls. [Frame reader proof](release/parse_paths/README.md#frame-reader) · [Frame writer proofs](release/frame_seal_progress.py) · [Frame test proofs](release/frame_paths/README.md)
 
 * The instruction-level control-flow proof bounds entire call chains for 42 Core entries. For 94 Core entries it bounds the caller’s own instructions when callees return or take their specified terminal exit.
 * SHA-256 and SHA-512 compression return after exactly 2,945 and 4,801 instructions, including RET. Fourteen streaming byte phases include the cost of their compressor calls. The complete SHA-256 finalizer takes at most 5,959 linked instructions, including both possible compression calls and its final return or Darwin failure transfer. Five complete callers include the byte phase and every reached compressor or finalizer, from function entry to return or terminal exit. They cover both streaming updates, both SHA-256 digest widths and the Norito schema hash. Reversing the header’s zero test invalidates the phase certificate. Replacing the first loop branch in either compressor creates a reachable infinite loop.
@@ -104,7 +112,7 @@ The progress report identifies each entry by its address in the release image an
 * The SIMD UTF-8 validator covers every 64-bit choice of slice bounds. Its bound is 88 times the nonnegative span length plus 404 instructions, including the scalar tail of at most 297 instructions. The public payload wrapper adds ten instructions.
 * Eighteen reader and collection entry proofs follow the real branch and call targets, including nested map decoding. The prefix decoder has a separate 131-instruction bound across all input bytes and branches. Freezing the shift used by the compact decoder invalidates its progress certificate.
 * On bounded disjoint slices, `payload::copy_bytes` uses 14 linked instructions for an empty copy and 22 otherwise. `text::copy` uses 11 and 23 respectively. The counts include the call to Darwin’s returning `memcpy` and the final RET.
-* The owned Text assignment returns within 5,767,519 instructions, including UTF-8 validation. The proof covers oversized and invalid input, empty strings and successful copies on disjoint input and output loans. Finishing a reserved encoder field takes at most 271 instructions, including the payload backpatch. The array reader covers all three layouts and takes at most 123 instructions per output element plus 37. [Text assignment](release/text_assign_progress.py) · [Encoder backpatch](release/field_wrapper_progress.py) · [Array reader](release/array_read_progress.py)
+* The owned Text assignment returns within 5,767,519 instructions, including UTF-8 validation. The proof covers oversized and invalid input, empty strings and successful copies on disjoint input and output loans. Finishing a reserved encoder field takes at most 271 instructions, including the payload backpatch. The array reader covers all three layouts and takes at most 123 instructions per output element plus 37. [Text assignment](release/copy_paths/README.md) · [Encoder backpatch](release/field_paths/README.md) · [Array reader](release/array_read_progress.py)
 * Both CRC-16 prefix routines terminate for every valid prefix length, including the PMULL and scalar loops. The release library’s CRC64-XZ entry also terminates, including all 12 loops of its 1,025-instruction hardware helper. Changing one byte-loop branch produces an infinite loop for a ten-byte input.
 
 Package-wide S3 still requires a proof connecting the admitted inputs, memory effects, termination and source faults, and independent replay of the complete native witness.
@@ -118,7 +126,7 @@ python3 formal/native/release/library_progress.py "$image" "$core" "$work/librar
 
 On signed revision `cf2f34d6`, the linked Darwin library has 153 Core entries and SHA-256 `e124efbea0406bb3457e01b7db446853883571bd9bd63668af6733b966b618dc`. The streaming-header proof checks all 32 bytes of its native result for every header and inclusive payload limit. The seeded CRC range proof checks both rejections, empty ranges, each byte read and termination of every positive range. Its positive path executes exactly `20 + 11 * (end - start)` instructions. Both proofs use the bytes of this library. The strict progress index covers all 153 Core entries and all three compiler-generated routines in this library. It checks the entry addresses and rejects a missing whole-entry proof. To list incomplete work, the inventory accepts a partial set of same-image receipts with `--index-replays MANIFEST --allow-partial-index` and lists every pending family. [Bounded header checker](release/streaming_header.py) · [Segmented CRC checker](release/streaming_range.py)
 
-For the same streaming pin, the seeded CRC theorem also relates the linked reply to Ukehi’s generated `sf_continued` definition for arbitrary initial CRC, prefix, selected bytes and suffix. The source bridge independently replays the generated definitions and the native range proof. The native field-backpatch proof covers 48 input classes and takes at most 236 caller instructions under the Darwin memory contract. The header writer takes at most 142 instructions without padding and 145 with padding, including its linked little-endian word writer. The seven compiled frame fixtures return the expected Unit value, including the two streaming fixtures. The release frame reader’s 35 path predicates cover the admitted inputs and check that the actual call passes the protocol maximum of 67,108,864 bytes. [CRC source bridge](release/streaming_range_contract.py) · [Field progress](release/field_progress.py) · [Frame reader](frame_read.py)
+For the same streaming pin, the seeded CRC theorem also relates the linked reply to Ukehi’s generated `sf_continued` definition for arbitrary initial CRC, prefix, selected bytes and suffix. The source bridge independently replays the generated definitions and the native range proof. The native field-backpatch proof covers 48 input classes and takes at most 236 caller instructions under the Darwin memory contract. The header writer takes at most 142 instructions without padding and 145 with padding, including its linked little-endian word writer. The seven compiled frame fixtures return the expected Unit value, including the two streaming fixtures. The release frame reader’s 35 path predicates cover the admitted inputs and check that the actual call passes the protocol maximum of 67,108,864 bytes. [CRC source bridge](release/streaming_range_contract.py) · [Field progress](release/field_paths/) · [Frame reader](frame_read.py)
 
 The current pin’s measured executable has 332,220 bytes of instruction text identical to the executable from the earlier proof. The equivalence checker compares file-backed sections, zero-fill layout, loader bindings, the ARM64 code bytes and the Core preflight proposition. It verifies both Darwin signatures. The only file differences it accepts are the UUID, local compiler symbol number spellings and the signature blob. The prior proof of frame contents and termination therefore carries over to all ten input partitions under the same ABI contract. Changing one encoder instruction, one CRC table byte or the padding import invalidates the comparison. [Executable-equivalence checker](release/benchmark_equivalence.sh)
 
@@ -142,7 +150,9 @@ exact symbol and function bytes. The entry check uses ordered intrinsic
 markers from the Core file and checks the exported table, pointer values,
 function symbols and fixups. The separate layout command only checks the
 executable's headers and mappings. The kvstore verifier uses it with
-chained fixups and checks those fixups separately.
+chained fixups and checks those fixups separately. The
+[linked store audit](kvstore/README.md) gives the release, Core trace,
+mutation and Lean replay commands for the 29 allocation outcomes.
 
 ```sh
 formal/native/image/test.sh
@@ -170,9 +180,12 @@ binds source receipts. The [inventory checker](inventory/src/main.mkt)
 matches evidence to entry names, addresses and machine bytes. It checks
 that every dependency has a grounded proof and follows direct branches
 through compiler helpers to the first Core callees. This pass accepts up to
-4,096 routine starts and 64 MiB each of JSON and machine records. Python
-supplies the Core table and routines from the Mach-O image and preserves
-the original proof metadata. Each checker builds once per process using
+4,096 routine starts and 64 MiB per input. In linked mode the
+[Makoto projection](inventory/src/projection.mkt) joins retained pointers
+to file offsets, checks the original image bytes and returns the proof
+metadata, grounded dependencies and call lists by qualified name.
+The Python bridge passes the image reader's index, Core names and
+checker observations. Each checker builds once per process using
 `KAMOTSU` or PATH. Set `KAMOTSU` to a current compiler when
 passing a historical verifier separately. Python still interfaces with
 the Mach-O loader and symbolic executors. Lean checks the machine proofs.
@@ -189,10 +202,20 @@ and reviewed profile.
 formal/native/timings/test.sh
 formal/native/release/encoder/test.sh
 formal/native/core_tables/test.sh
+formal/native/binding_controls/test.sh
+formal/native/copy_loop/test.sh
+formal/native/core_controls/test.sh
+python3 -B formal/native/core_binding.py --controls
+formal/native/frame_obligations/test.sh
 formal/native/inventory/test.sh
+formal/native/image_controls/test.sh
+formal/native/signed_abi/test.sh
+formal/native/encoder_controls/test.sh
 formal/native/diagnostics/test.sh
 formal/native/batch_controls/test.sh
 formal/native/portable_goals/test.sh
+formal/native/saniwa/scalar_checks/test.sh
+formal/native/saniwa/span_checks/test.sh
 formal/native/length_loops/test.sh
 formal/native/tail_goals/test.sh
 formal/native/release/core_equivalence_tests.sh
@@ -236,7 +259,7 @@ The instruction image shared by the loadable ARM64 library and the archived pre-
 
 The signed byte-slice string proofs use the public UTF-8 validator for the same linked image. The span writer checker follows every prefix width, the actual Darwin `memcpy` call and both return registers. Under mapped, disjoint slice loans and a returning `memcpy`, it checks the source postcondition and every caller-visible byte. The string checker connects that helper, the prefix reader and the validator to the signed success and rejection clauses for `payload::read_string` and `payload::write_string`. It checks all 24 bytes of the reader result. Four fixed-width bounds comparisons exclude 24 modulo-index fallback instructions in `payload::get_prefix` for all 64-bit cursors. The receipt records those branch offsets and excluded words. [Span writer checker](release/span_writer_result.py) · [String result checker](release/string_results.py)
 
-The field and byte checks cover the private span reader and the four public field/byte readers and writers. They verify the layout selected at the linked call, all returned registers or bytes, failure atomicity and the memory outside the result. The proof receipts bind the Lean sources and compiled objects through their resolved project imports. A control substitutes a different compiled module beside the original source and requires rejection. The UTF-8 checker takes the signed snapshot directory containing `core`, `artifact`, `ofuda`, `definitions`, `image` and `source-replay.jsonl`. [Field and byte readers](release/span_reader_result.py) · [Field and byte writers](release/span_caller_result.py)
+The field and byte checks cover the private span reader and the four public field/byte readers and writers. They verify the layout selected at the linked call, all returned registers or bytes, failure atomicity and the memory outside the result. The proof receipts bind the Lean sources and compiled objects through their resolved project imports. A control substitutes a different compiled module beside the original source and requires rejection. The UTF-8 checker takes the signed snapshot directory containing `core`, `artifact`, `ofuda`, `definitions`, `image` and `source-replay.jsonl`. [Field and byte readers](release/reader_paths/) · [Field and byte writers](release/span_writer_result.py)
 
 ```sh
 signed=target/norito-native/source-migration-candidate/signed-source
@@ -248,18 +271,18 @@ validator="$signed/utf8-module-qualified/utf8-result.json"
 python3 -B formal/native/release/span_writer_result.py "$validator" "$signed/span-module-qualified"
 span="$signed/span-module-qualified/span-writer.json"
 python3 -B formal/native/release/string_results.py "$validator" "$span" "$signed/strings-module-qualified"
-python3 -B formal/native/release/span_reader_result.py "$validator" "$span" "$signed/span-readers-module-qualified"
-python3 -B formal/native/release/span_caller_result.py "$validator" "$span" "$signed/span-callers-module-qualified"
-python3 -B formal/native/release/length_readers.py "$validator" "$span" "$signed/length-readers-module-qualified"
+python3 -B formal/native/release/string_results.py --readers "$validator" "$span" "$signed/span-readers-module-qualified"
+python3 -B formal/native/release/span_writer_result.py --callers "$validator" "$span" "$signed/span-callers-module-qualified"
+python3 -B formal/native/release/string_results.py --lengths "$validator" "$span" "$signed/length-readers-module-qualified"
 strings="$signed/strings-module-qualified/string-results.json"
-python3 -B formal/native/release/tagged_results.py "$validator" "$span" "$strings" "$signed/tagged-results-module-qualified"
-python3 -B formal/native/release/encoder_string_result.py "$validator" "$span" "$strings" "$signed/encoder-string-module-qualified"
+python3 -B formal/native/release/string_results.py --tagged "$strings" "$validator" "$span" "$signed/tagged-results-module-qualified"
+python3 -B formal/native/release/encoder_span_result.py --string "$validator" "$span" "$strings" "$signed/encoder-string-module-qualified"
 ```
 
-The owned `Text` entry loads its length from the eight bytes at object offset 65,536. Its proof checks the signed result for every stored length, including out-of-range values, and all caller-visible output bytes for disjoint nonwrapping buffers. The stateful encoder's linked call then checks when the cursor advances, when failure suppresses writes and when compact layout sets the marker. The prevalidated benchmark links its own specialized encoder and has a separate image proof. [Owned Text](release/text_writer_result.py) · [Stateful encoder](release/encoder_text_result.lean.inc) · [Timed executable](release/benchmark_equivalence.sh)
+The owned `Text` entry loads its length from the eight bytes at object offset 65,536. Its proof checks the signed result for every stored length, including out-of-range values, and all caller-visible output bytes for disjoint nonwrapping buffers. The stateful encoder's linked call then checks when the cursor advances, when failure suppresses writes and when compact layout sets the marker. The prevalidated benchmark links its own specialized encoder and has a separate image proof. [Owned Text](release/span_writer_result.py) · [Stateful encoder](release/encoder_text_result.lean.inc) · [Timed executable](release/benchmark_equivalence.sh)
 
 ```sh
-python3 -B formal/native/release/text_writer_result.py "$validator" "$signed/owned-text-module-qualified"
+python3 -B formal/native/release/span_writer_result.py --text "$validator" "$signed/owned-text-module-qualified"
 text="$signed/owned-text-module-qualified/text-writer.json"
 benchmark="$signed/prevalidated-reference-4cbu9s85/strict-benchmark.json"
 program="$signed/native-benchmark/benchmark.core.json"
@@ -368,7 +391,7 @@ python3 formal/native/release/link_slot_memory_package.py "$image" "$core" \
 ```
 
 
-The return-address checks cover 274 returns, 189 internal calls and six tail calls in that image. Lean checks all 83 saves and 139 reloads of X30 against the little-endian bytes at entry SP minus eight. A finite normal trace through any sequence of linked tail calls returns to the original continuation. The theorem allows arbitrary register contents after a returning call and arbitrary spill bytes while the slot is dead. A live slot requires isolation from other stores and caller loans. The checker rejects a changed displacement, a lost load, a changed instruction index and a transfer into the wrong routine. [Return-address invariant](release/link_register.py) · [Paired stack operations](release/link_pairs.py) · [Linked call continuations](release/call_frames.py)
+The return-address checks cover 274 returns, 189 internal calls and six tail calls in that image. Lean checks all 83 saves and 139 reloads of X30 against the little-endian bytes at entry SP minus eight. A finite normal trace through any sequence of linked tail calls returns to the original continuation. The theorem allows arbitrary register contents after a returning call and arbitrary spill bytes while the slot is dead. A live slot requires isolation from other stores and caller loans. The checker rejects a changed displacement, a lost load, a changed instruction index and a transfer into the wrong routine. [Return-address invariant](release/link_marks/src/main.mkt) · [Paired stack operations](release/return_sites/src/main.mkt) · [Linked call continuations](release/return_sites.sh)
 
 
 ```sh
@@ -394,25 +417,45 @@ python3 formal/native/saniwa/verify.py --controls padding "$image" "$core" "$wor
 
 ## Negative controls
 
+The [span replay checks](saniwa/span_checks/README.md) compare caller rows,
+source updates and both exchanged proof objects. Use `saniwa/verify.py`
+with `--span-replay` or `--span-transfer-replay` for the corresponding archive.
+
 The [Saniwa control generator](saniwa/counterexamples/README.md) covers
 the guard, entry, width, tail, padding and streaming CRC refutations. Its
 shared host runs the independent interpreters and Lean. The [Unit generator](unit_proofs/README.md)
 checks the entry and leaf observations before kernel replay. Run
 `formal/native/unit_proofs/test.sh` for the focused controls.
 
-The controls change linked code or metadata and require the appropriate checker to reject the change. They operate on temporary copies. The following exercise the library image and the timed encoder.
+The [image controls](image_controls/src/main.mkt) and
+[encoder controls](encoder_controls/src/main.mkt) generate private copies
+of linked code and metadata. The existing symbolic executors and Lean
+check the changed programs. Use a matching build for each control.
+The historical closed-call check expects fixed instruction sequences
+and the package check expects a direct call to `payload::get_span`.
+The optimized `text::copy` layout can also differ at instruction 36.
+The [caller controls](image_controls/src/callers.mkt) enumerate 50 changes
+and 17,760 argument tuples. The host first checks each original routine.
+An unsupported original or an edit outside the function stops the check.
+`image_controls/test.sh` compares all 50 packets against the original
+driver on a fixed table, independent of which library build is available.
+See the [measured results](../../docs/native-proof-tasks.md#store-replay-and-linked-image-controls-on-2026-12-28).
 
 ```sh
-python3 formal/native/image_tests.py "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/core_mutations.py --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
-python3 formal/native/prepared_mutations.py "$work/string-benchmark" "$work/rebuild/library.core.json"
-python3 formal/native/frame_mutations.py "$work/string-benchmark"
+python3 formal/native/text_copy.py --mutations --image "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
+python3 formal/native/core_closed.py --mutations --object "$work/rebuild/library.dylib" --core "$work/rebuild/library.core.json"
+python3 formal/native/span_calls.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+python3 formal/native/core_verify.py --mutations --core "$work/rebuild/library.core.json" --object "$work/rebuild/library.dylib"
+python3 formal/native/prepared.py --mutations --image "$work/string-benchmark" --core "$work/rebuild/library.core.json"
+python3 formal/native/prepared_frame.py --mutations "$work/string-benchmark"
+python3 formal/native/prepared.py --mutations --release --image "$work/release-string-benchmark" --core "$work/rebuild/library.core.json"
+python3 formal/native/prepared_frame.py --mutations --release "$work/release-string-benchmark"
 python3 formal/native/sha_mutations.py "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
-python3 formal/native/package_closed_mutations.py "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
+python3 formal/native/package_closed.py --mutations "$work/rebuild/library.dylib" "$work/rebuild/library.core.json"
 python3 formal/native/faults/mutations.py --image "$archive/library.dylib" \
   --core "$archive/norito.core" --ofuda "$archive/norito.ofuda"
 composition_archive=$(jq -er .proof_directory \
   "$work/release-composition/composition.json")
 python3 formal/native/release/composition_mutations.py "$work/release-composition/$composition_archive"
-python3 formal/native/rup_tests.py
+sh formal/native/rup_check/test.sh
 ```

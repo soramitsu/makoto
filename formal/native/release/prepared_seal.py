@@ -14,7 +14,7 @@ from norito import digest, sha, write_json
 from release.acyclic_progress import compile_module
 from release.composition_source import bind_source
 from release.encoder_start_result import prepared_arguments
-from release.module_identity import check_archive, objects, stale_archive_control
+from core_binding import check_archive, objects, stale_archive_control
 from release.string_results import archived, replay_assertion
 
 

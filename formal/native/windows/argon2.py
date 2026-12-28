@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from native_io import kernel32
+from scheduler import kernel32
 from sdk_abi import WINDOWS
 
 

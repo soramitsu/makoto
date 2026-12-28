@@ -7,9 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import boundary_archive as audit, boundary_storage as storage
+    from . import lifetime_archive as audit, boundary_storage as storage
 else:
-    import boundary_archive as audit
+    import lifetime_archive as audit
     import boundary_storage as storage
 
 require = audit.require
@@ -63,7 +63,7 @@ def imports(program):
 
 
 def observations(projection, observed):
-    audit.observation(projection, observed)
+    audit.boundary_observation(projection, observed)
     with TemporaryDirectory(prefix="bounded-data-") as tmp:
         dest = Path(tmp)
         for key in ("project", "allocation.json", "observation.json"):
@@ -77,21 +77,21 @@ def observations(projection, observed):
             case = changed["cases"][0]
             require(case[key] != val, "ineffective mutation")
             case[key] = val
-            allocation.write_bytes(audit.prior.projection.encode(changed))
-            count += reject(lambda: audit.observation(projection, dest), "changed allocation report")
+            allocation.write_bytes(audit.projection.encode(changed))
+            count += reject(lambda: audit.boundary_observation(projection, dest), "changed allocation report")
         allocation.write_bytes(raw + b" ")
-        count += reject(lambda: audit.observation(projection, dest), "changed allocation report")
+        count += reject(lambda: audit.boundary_observation(projection, dest), "changed allocation report")
         allocation.write_bytes(raw)
         obs.write_bytes(obs.read_bytes()[:-1])
-        count += reject(lambda: audit.observation(projection, dest), "different projection observation")
+        count += reject(lambda: audit.boundary_observation(projection, dest), "different projection observation")
         obs.write_bytes((observed / "observation.json").read_bytes())
         extra = dest / "unexpected"
         extra.touch()
-        count += reject(lambda: audit.observation(projection, dest), "observation files")
+        count += reject(lambda: audit.boundary_observation(projection, dest), "observation files")
         extra.unlink()
         allocation.unlink()
         allocation.symlink_to(obs.name)
-        count += reject(lambda: audit.observation(projection, dest), "symlink")
+        count += reject(lambda: audit.boundary_observation(projection, dest), "symlink")
     return count
 
 

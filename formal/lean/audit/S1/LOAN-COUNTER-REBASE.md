@@ -85,6 +85,10 @@ Set `prior` to the extracted bundle with its `ownership` directory, or
 directly to the ownership directory. Set `artifacts` to the directory
 containing `combined` and `rebase`. From the project root, reconstruct
 the parent and new sources and compare the pinned report offline.
+The [shared certificate renderer](nested_loan/observer/src/certificates.mkt)
+also supplies the expected receipt identities and replay expressions.
+Use a Kamotsu built from this checkout or set `S1_LOAN_OBSERVER` to the
+absolute path of a matching `s1_loans` executable.
 
 ```sh
 audit=formal/lean/audit/S1/loan_counter_rebase.py

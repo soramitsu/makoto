@@ -1,0 +1,83 @@
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Static_assert(sizeof(size_t) == 8, "64-bit process required");
+static uint8_t old[16], *fresh;
+static uint64_t requested, copied;
+static unsigned attempts, copies, frees, fail, invalid;
+
+static void *observe_alloc(size_t count, size_t size) {
+    requested = size;
+    if (count != 1 || ++attempts != 1 || !size) { invalid = 1; return NULL; }
+    if (fail || size > 64) return NULL;
+    fresh = calloc(1, size);
+    if (!fresh) abort();
+    return fresh;
+}
+static void *observe_copy(void *dst, const void *src, size_t size) {
+    ++copies;
+    copied = size;
+    if (src != old || dst != fresh || size > sizeof old || size > requested) {
+        invalid = 1;
+        return dst;
+    }
+    return memcpy(dst, src, size);
+}
+// Keep old storage for comparison. Only an actual old block may be freed.
+static void observe_free(void *p) {
+    ++frees;
+    if (p != old) invalid = 1;
+}
+
+#undef calloc
+#undef memcpy
+#undef free
+#define calloc observe_alloc
+#define memcpy observe_copy
+#define free observe_free
+@HELPERS@
+#undef calloc
+#undef memcpy
+#undef free
+
+typedef void *(*grow)(void *, uint64_t, uint64_t *, uint64_t, uint64_t, uint64_t, uint8_t *);
+static grow const variants[] = { @FUNCTIONS@ };
+#define COUNT (sizeof variants / sizeof variants[0])
+
+int main(void) {
+    uint64_t len, cap, n, after, bytes;
+    unsigned result;
+    size_t rows = 0, errors[COUNT] = {0};
+    while (scanf("%"SCNu64" %"SCNu64" %"SCNu64" %u %u %"SCNu64" %"SCNu64,
+                 &len, &cap, &n, &fail, &result, &after, &bytes) == 7) {
+        ++rows;
+        for (size_t i = 0; i < COUNT; ++i) {
+            for (size_t j = 0; j < sizeof old; ++j) old[j] = (uint8_t)(j + 1);
+            attempts = copies = frees = invalid = 0;
+            requested = copied = 0;
+            fresh = NULL;
+            uint8_t ok = 2;
+            uint64_t actual = cap;
+            void *ptr = variants[i](old, len, &actual, n, sizeof(uint8_t), _Alignof(uint8_t), &ok);
+            unsigned grew = result && bytes != 0, moved = grew && cap != 0;
+            int bad = invalid || actual != after || ok != result || requested != bytes ||
+                attempts != (bytes != 0) || copies != moved || frees != moved ||
+                copied != (moved ? cap : 0) || ptr != (grew ? fresh : old);
+            for (size_t j = 0; j < sizeof old; ++j) bad |= old[j] != j + 1;
+            if (grew && !bad) {
+                if (!fresh || after > 64) return 2;
+                for (size_t j = 0; j < after; ++j) bad |= fresh[j] != (j < cap ? j + 1 : 0);
+            }
+            errors[i] += !!bad;
+            free(fresh);
+        }
+    }
+    printf("%zu", rows);
+    for (size_t i = 0; i < COUNT; ++i) printf(" %zu", errors[i]);
+    puts("");
+    return 0;
+}

@@ -11,7 +11,54 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from macho import Image, require
 from norito import PACKAGE, ROOT, digest, parse_source_verification, sha, write_json
-from release import crc64_memory, frame_open_source, frame_success_crc, link_slot_memory, frame_primitives, frame_success, frame_word_source, header_contract, header_writer, streaming_range, streaming_range_contract
+from release import crc64_memory, frame_open_source, frame_success_crc, link_slot_memory, frame_primitives, header_contract, header_writer, streaming_range, streaming_range_contract
+
+
+def writer_success(inputs, header, primitives, writers, word, out):
+    """Run the two caller proofs and replay their public Some postconditions."""
+    from concurrent.futures import ThreadPoolExecutor
+    from release.composition_source import signed_clauses
+
+    inputs, header, primitives, writers, word, out = (p.resolve() for p in (inputs, header, primitives, writers, word, out))
+    out.mkdir(parents=True, exist_ok=True)
+    image, core, _, ids = header_contract.inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
+    dependencies = {"header": header / "header-source.json", "word": word / "frame-word.json",
+                    "primitives": primitives / "frame-primitives.json", "writer": writers / "header-writer.json"}
+    raw = {name: path.read_bytes() for name, path in dependencies.items()}
+    observed = {name: json.loads(data) for name, data in raw.items()}
+    report = json.loads(header_writer.render("success-inputs", dict(observed, ids=ids)))
+    paths = [out, word, word / "native", writers, *(writers / name for name in
+             ("Plain", "Padded", "word", "bits", "seal_frame", "write_frame", "physical/Plain", "physical/Padded")),
+             header, primitives, primitives / "offset", primitives / "crc", header_writer.PIN / ".lake/build/lib/lean"]
+    modules = {}
+
+    def lean(name, source):
+        modules[name] = {"source": header_writer.compile_module(out, name, source, paths)}
+
+    def both(mode):
+        proofs = []
+        for label, (name, code) in [("actions", header_writer.actions(image, core, mode)),
+                                    ("domain", header_writer.admission(mode))]:
+            directory = out / (mode + "-" + label)
+            proofs.append((name, directory, header_writer.sat_module(directory, name, code, paths)))
+        return proofs
+
+    clauses = signed_clauses(core, "public")
+    lean("FrameSuccessParts", header_writer.parts_source())
+    lean("FrameSuccessClauses", (HERE / "frame_success_clauses.lean.inc").read_text().replace("SIGNED_SOME", clauses))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for group in pool.map(both, ("seal_frame", "write_frame")):
+            for name, directory, info in group:
+                paths.append(directory)
+                modules[name] = info
+    for suffix in ("Memory", "Link", "Physical"):
+        lean("FrameSuccess" + suffix, (HERE / f"frame_success_{suffix.lower()}.lean.inc").read_text())
+    controls = {mode: header_writer.missing_call_controls(image, core, mode) for mode in ("write_frame", "seal_frame")}
+    report.update(missing_call_controls=controls, image_sha256=ids["image_sha256"], core=ids["core"], ofuda=ids["ofuda"],
+                  definitions_sha256=ids["source_sha256"], dependencies={k: sha(b) for k, b in raw.items()},
+                  modules=modules, generated_some_clauses_sha256=sha(clauses.encode()))
+    write_json(out / "frame-success.json", report)
+    return report
 
 
 def release_inputs(location):
@@ -86,8 +133,8 @@ def check(stage, released, replay, kamotsu, package, crc_proof=None, review_flag
     image=Image(im); program=json.loads(core.read_bytes())
     primitives=frame_primitives.run(image,program,stage/'primitives',stage/'header')
     writers=header_writer.run(inputs,stage/'header',stage/'primitives',stage/'writers')
-    word=frame_word_source.run(inputs,stage/'header',stage/'writers',stage/'word')
-    success=frame_success.run(inputs,stage/'header',stage/'primitives',stage/'writers',stage/'word',stage/'success')
+    word=header_writer.word_proofs(inputs,stage/'header',stage/'writers',stage/'word')
+    success=writer_success(inputs,stage/'header',stage/'primitives',stage/'writers',stage/'word',stage/'success')
     streaming_range.run(image,program,stage/'range')
     crc=streaming_range_contract.run(im,core,defs,stage/'range',stage/'range-source')
     require(primitives['image_sha256']==crc['image_sha256']==header['image_sha256']==build['image_sha256'] and

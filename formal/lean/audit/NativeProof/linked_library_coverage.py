@@ -7,22 +7,22 @@ original obligation in each package with its own declarations.
 """
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
-
-from collection_lemmas import lemma_goals, lemma_proofs
-from kvstore_decrease import (
-    COLLECTION_EXAMPLES, DEFS as STORE_DEFS, LOOKUP, MAP, RETURNS, UPDATE_LAWS, WRITES,
-    store_inventory,
+from linked_goals import (
+    compare_coverage, family_proofs, fill_theorems, lean_environment, native_tool, observer, prove_module, read_inventory,
 )
-from linked_goals import family_proofs, lean_environment, observer, prove_module, read_inventory
-from linked_reports import compare_coverage
-from text_contracts import DEFS as TEXT_DEFS, check_inventory as check_text_inventory, prove as prove_text
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
+STORE = HERE / "linked_text/store.json"
+PINS = json.loads(STORE.read_bytes())
+STORE_DEFS, MAP = PINS["DEFS"], PINS["MAP"]
+LOOKUP, RETURNS, WRITES = PINS["LOOKUP"], PINS["RETURNS"], PINS["WRITES"]
+UPDATE_LAWS, COLLECTION_EXAMPLES = PINS["UPDATE_LAWS"], PINS["COLLECTION_EXAMPLES"]
+TEXT_DEFS = "6a8a6472b4aced5b337fd9d1390c259a4212e0111d8f05bb20c7b87153346294"
 COLLECTION_DEFS = "6f8c7906e45cb955a1466817c30a760d183ad7833b97d5a2b08e5d6fbd96ade0"
 COLLECTION_INVENTORY = "e64ea8c4c7d462a02227d34aa7bb8413313922a3b052ac12c448693bd5c3809f"
 # StoreTable and StoreChains supply auxiliary lemmas. The other templates
@@ -31,17 +31,36 @@ OPERATION_PARTS = (
     "Table", "Lookup", "Chains", "Examples", "Writes", "Returns", "Laws",
     "MapView", "MapGet", "MapInsert", "MapDelete",
 )
-# Six logical definitions and all eight private functions in collections.mkt.
-HELPERS = {
-    "include_entries", "hash_prefix", "chain_valid", "valid", "empty_table", "singleton_table",
-    "bucket", "equal", "find", "append_entry", "append_selected", "set_value", "replace_selected",
-    "erase_selected",
-}
-HELPER_INVENTORIES = {
-    "makoto_collections": "ac5649d9dab09dde0e977165674097921f68e8e22cf7ded605542e6c3734e5aa",
-    "kvstore": "02190cc17945d714659a9464ba81c52b2fc901bc224a65e0493ff88605ca5acb",
-}
+LEMMA_PARTS = (
+    "ValidityLemmas", "LookupLemmas", "PushLemmas", "ReplaceLemmas", "EraseLemmas",
+    "PrefixLemmas", "TableSearch", "TableEqual", "TablePush", "TableReplace", "TableErase",
+)
 HELPER_PARTS = ("Definitions", "Search", "Append", "Replace")
+
+
+def store_checks(directory, mode, templates=HERE):
+    result = subprocess.run([native_tool("linked_text"), "kvstore", mode, directory,
+                             ROOT / "formal/lean/Makoto/Prelude.lean", templates, STORE], capture_output=True)
+    if 2 <= result.returncode <= 18 and not result.stdout:
+        raise ValueError(result.stderr.decode("utf-8").strip())
+    result.check_returncode()
+    return result.stdout
+
+
+def text_checks(directory, package, templates=HERE):
+    result = subprocess.run([native_tool("linked_text"), package, "checks", directory,
+                             ROOT / "formal/lean/Makoto/Prelude.lean", templates,
+                             directory.parent / "makoto_text"], capture_output=True)
+    if 2 <= result.returncode <= 11 and not result.stdout:
+        raise ValueError(result.stderr.decode("utf-8").strip())
+    result.check_returncode()
+    return result.stdout.decode("utf-8")
+
+
+def prove_text(work, module, package, declarations, env):
+    checks = text_checks(work / package, package)
+    prove_module(work, module, declarations, checks, env)
+    print(f"{module} checked 206 string obligations, plus boundary cases.", flush=True)
 
 
 def inventory(directory, package, report, expected, kamotsu=None, controls=False):
@@ -62,19 +81,40 @@ def compare(library, linked, prefixes):
             raise ValueError(f"changed class or statement for {name}")
 
 
+def collection_selection(directory, package, goals, kind):
+    prior = "\n".join(name for name in (*LOOKUP, *WRITES) if "#d.lemma." in name)
+    run = subprocess.run([native_tool("collection_audit"), kind, directory / "inventory.tsv", package, prior],
+                         capture_output=True)
+    if run.returncode == 1 and run.stderr == b"invalid collection inventory or range template\n":
+        raise ValueError(f"review the changed {package} {kind} inventory")
+    run.check_returncode()
+    return {name: goals[name] for name in run.stdout.decode("utf-8").splitlines()}
+
+
 def helper_goals(directory, package, goals):
-    ids = {f"collections::{name}" for name in HELPERS}
-    rows = (directory / "inventory.tsv").read_bytes().splitlines(keepends=True)
-    selected = {}
-    digest = hashlib.sha256()
-    for row in rows:
-        name = row.decode().split("\t", 1)[0]
-        if name.partition("#")[0] in ids:
-            digest.update(row)
-            selected[name] = goals[name]
-    if digest.hexdigest() != HELPER_INVENTORIES[package]:
-        raise ValueError(f"review the changed {package} helper inventory")
-    return selected
+    return collection_selection(directory, package, goals, "helper")
+
+
+def lemma_goals(directory, package, goals):
+    return collection_selection(directory, package, goals, "lemma")
+
+
+def lemma_proofs(goals, templates=HERE):
+    # Validate the theorem slot and its run_cmd once, with the same
+    # independent template checks as the other linked proof families.
+    template = fill_theorems(templates / "CollectionTableRange.lean.inc", {"bounds": "@bounds@"})
+    with tempfile.TemporaryDirectory(prefix="collection-lemmas-") as tmp:
+        source, records = Path(tmp) / "range", Path(tmp) / "records"
+        source.write_text(template, encoding="utf-8")
+        with records.open("wb") as stream:
+            for name, (kind, statement) in goals.items():
+                if any(c in name + kind for c in "\t\n\0") or "\0" in statement:
+                    raise ValueError("invalid collection record separator")
+                stream.write(f"{name}\t{kind}\t{statement}\0".encode("utf-8"))
+        result = subprocess.check_output([native_tool("collection_audit"), "render", records, source])
+    names, ranges = result.decode("utf-8").split("\0")
+    explicit = {name: goals[name] for name in names.splitlines()}
+    return ranges + family_proofs(explicit, templates, "Collection", LEMMA_PARTS)
 
 
 def collection_operations(goals, strings, helpers, lemmas, templates=HERE):
@@ -91,7 +131,7 @@ def collection_operations(goals, strings, helpers, lemmas, templates=HERE):
 def prove(work, packages, args):
     env = lean_environment(work)
     if args.prove_all:
-        cmd = [sys.executable, "-B", HERE / "kvstore_decrease.py"]
+        cmd = ["bash", HERE / "kvstore_decrease.sh"]
         if args.release:
             cmd.append("--release")
         if args.kvstore:
@@ -100,9 +140,7 @@ def prove(work, packages, args):
             cmd.extend(["--traces", work / "traces.json"])
         subprocess.run(cmd, check=True)
         for package, module in (("makoto_text", "Text"), ("kvstore", "StoreText")):
-            definitions, goals = packages[package]
-            strings = {k: v for k, v in goals.items() if k.startswith("string::")}
-            prove_text(work, module, definitions, strings, env)
+            prove_text(work, module, package, packages[package][0], env)
     for package, prefix in (("makoto_collections", ""), ("kvstore", "Store")):
         definitions, goals = packages[package]
         if args.prove_all or args.prove_helpers:
@@ -118,7 +156,7 @@ def prove(work, packages, args):
             strings = {k: v for k, v in goals.items() if k.startswith("string::")}
             checks = collection_operations(goals, strings, helpers, lemmas)
             prove_module(work, "CollectionOperations", definitions, checks, env)
-            prove_text(work, "CollectionText", definitions, strings, env)
+            prove_text(work, "CollectionText", package, definitions, env)
             print(f"Lean and leanchecker checked all {len(goals)} original {package} obligation IDs.", flush=True)
 
 
@@ -127,7 +165,7 @@ def remaining(directory, text, helpers, lemmas):
 
     This is a scope comparison. Running the drivers is necessary to check proofs.
     """
-    selected = store_inventory(directory)
+    selected = json.loads(store_checks(directory, "store-inventory"))
     # Ten returns have individual pins and also belong to the full HashMap
     # inventory. Check the two identities without counting a return twice.
     for group in (LOOKUP, RETURNS, WRITES, UPDATE_LAWS, COLLECTION_EXAMPLES):
@@ -215,7 +253,8 @@ def main():
         compare(text, collections, ("string::",))
         compare(collections, store, ("string::", "collections::"))
         if args.remaining or args.prove_all:
-            check_text_inventory(work / "makoto_text")
+            subprocess.run([native_tool("linked_text"), "makoto_text", "inventory", work / "makoto_text"],
+                           check=True, stdout=subprocess.DEVNULL)
             helpers = helper_goals(work / "kvstore", "kvstore", store)
             lemmas = lemma_goals(work / "kvstore", "kvstore", store)
             rows, selected, digests = remaining(work / "kvstore", text, helpers, lemmas)

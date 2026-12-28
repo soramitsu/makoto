@@ -1,0 +1,157 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json::end;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+fn num(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+// Freshly allocated replacement data never aliases the input document.
+fn replace(d: &[u8], p: usize, after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if p >= d.len() || is_value(&d,p,&after) { return None; }
+    replace_span(&d,p,end(&d,p),&after)
+}
+
+fn redirect(d: &[u8], p: usize, donor: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&d,donor);
+    if donor >= stop || stop > d.len() { return None; }
+    replace(&d,p,&d[donor..stop])
+}
+
+fn reverse(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&d,p)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if i > 0 { put(&mut w,b","); }
+        put_json(&mut w,&d,offsets[offsets.len()-i-1])?;
+    }
+    put(&mut w,b"]");
+    let data = finish(w)?;
+    replace(&d,p,&data)
+}
+
+fn address_change(d: &[u8], edit: usize) -> Option<Vec<u8>> uses alloc {
+    let groups = field(&d,0,b"calls");
+    let ends = field(&d,0,b"cleanup");
+    let stale = item(&d,item(&d,groups,6),2);
+    if edit == 0 {
+        // Replacing owner 11 by the former owner 9 preserves both the
+        // address and the extent. Only the serial can detect this edit.
+        let clean = array_offsets(&d,item(&d,ends,8))?;
+        for j in 0usize..clean.len() {
+            if j >= clean.len() { return None; }
+            let event = clean[j];
+            if num(&d,event,1)? == 11 {
+                if num(&d,stale,1)? != 9 || num(&d,event,2)? != num(&d,stale,2)? ||
+                   num(&d,event,3)? != num(&d,stale,3)? { return None; }
+                return redirect(&d,event,stale);
+            }
+        }
+        return None;
+    }
+    let first = item(&d,groups,0);
+    let grant = item(&d,first,0);
+    let release = item(&d,first,1);
+    let value = item(&d,item(&d,groups,3),0);
+    if edit == 1 { return replace(&d,item(&d,grant,1),b"true"); }
+    if edit == 2 { return replace(&d,item(&d,grant,0),b"\"F\""); }
+    if edit == 3 { return replace(&d,item(&d,grant,2),b"0"); }
+    if edit == 4 { return replace(&d,item(&d,grant,2),b"385"); }
+    if edit == 5 { return replace(&d,item(&d,item(&d,item(&d,groups,2),0),2),b"18446744073709551608"); }
+    if edit == 6 { return replace(&d,item(&d,value,2),b"392"); }
+    if edit == 7 { return replace(&d,item(&d,value,2),b"1152"); }
+    if edit == 8 { return replace(&d,item(&d,value,3),b"1"); }
+    if edit == 9 { return replace(&d,item(&d,release,2),b"768"); }
+    if edit == 10 { return replace(&d,item(&d,release,3),b"2"); }
+    if edit == 11 {
+        let mut w = writer();
+        put(&mut w,b"[");
+        put_json(&mut w,&d,stale)?;
+        put(&mut w,b"]");
+        let text = finish(w)?;
+        return replace(&d,item(&d,ends,0),&text);
+    }
+    if edit == 12 { return replace(&d,item(&d,ends,35),b"[]"); }
+    reverse(&d,item(&d,ends,35))
+}
+
+fn field_change(d: &[u8], edit: usize) -> Option<Vec<u8>> uses alloc {
+    let cells = item(&d,0,3);
+    let group = item(&d,cells,4);
+    let key = item(&d,group,2);
+    let text = item(&d,key,1);
+    let value = item(&d,item(&d,group,3),1);
+    let k = string(&d,text)?;
+    let v = string(&d,value)?;
+    if k.len() != 48 || v.len() != 48 || equal(&k,&v) || !equal(&k[16..48],&v[16..48]) { return None; }
+    if edit == 14 {
+        let n = count(&d,group)?;
+        if n < 2 { return None; }
+        let p = item(&d,group,n-1);
+        if p == 0 || p >= d.len() || d[p-1] != 44 { return None; }
+        return replace_span(&d,p-1,end(&d,p),b"");
+    }
+    if edit == 16 {
+        let cell = num(&d,key,0)?;
+        if cell > u64::MAX-24 { return None; }
+        let mut w = writer();
+        number(&mut w,cell+24);
+        let data = finish(w)?;
+        return replace(&d,item(&d,key,0),&data);
+    }
+    if edit == 17 { return redirect(&d,text,value); }
+    let mut out = writer();
+    put(&mut out,b"\"");
+    let mut p = text;
+    if edit == 15 { put(&mut out,&k[0..46]); }
+    else {
+        put(&mut out,&k[0..16]);
+        put(&mut out,b"0000000000000000");
+        if edit == 18 { put(&mut out,&k[32..48]); }
+        else {
+            p = item(&d,item(&d,item(&d,cells,2),0),1);
+            put(&mut out,b"0000000000000000");
+        }
+    }
+    put(&mut out,b"\"");
+    let changed = finish(out)?;
+    replace(&d,p,&changed)
+}
+
+pub fn changed(d: &[u8], edit: usize) -> Option<Vec<u8>> {
+    if edit >= 20 || d.len() < 2 { return None; }
+    if edit < 14 { return address_change(&d,edit); }
+    field_change(&d,edit)
+}
+
+pub fn release(source: &[u8], edit: u64) -> Option<Vec<u8>> {
+    if edit >= 4 || source.len() == 0 { return None; }
+    if edit == 0 {
+        return replace_unique(&source,b"mk_heap_free(x->ptr, x->cap * sizeof(uint8_t), _Alignof(uint8_t));",
+                                      b"mk_heap_free(x->ptr, (x->cap + 1) * sizeof(uint8_t), _Alignof(uint8_t));");
+    }
+    if edit == 1 {
+        return replace_unique(&source,b"mk_heap_free(x->ptr, x->cap * sizeof(mk_s6), _Alignof(mk_s6));",
+                                      b"mk_heap_free(x->ptr, (x->cap - 1) * sizeof(mk_s6), _Alignof(mk_s6));");
+    }
+    if edit == 2 {
+        return replace_unique(&source,b"mk_heap_free(x->ptr, x->cap * sizeof(mk_s6), _Alignof(mk_s6));",
+                                      b"mk_heap_free(x->ptr, x->cap * sizeof(mk_s6), 1);");
+    }
+    replace_unique(&source,b"        free(p);",b"        old_size -= 1; free(p);")
+}

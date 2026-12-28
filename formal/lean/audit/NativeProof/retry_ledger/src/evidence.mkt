@@ -1,0 +1,369 @@
+// Construct proof terms only from checked numeric values, bytes, and
+// closed command and reply tags. Every generated theorem has its own
+// checkNativeProofAxioms invocation.
+use std::bytes::append;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::source_text::replace_unique;
+use std::template::render;
+
+fn arg(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn decimal(d: &[u8], row: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    digits(unsigned(&d,field(&d,row,&key))?)
+}
+
+fn list(d: &[u8], p: usize, bytes: bool) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&d,p)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if i != 0 { put(&mut w,b", "); }
+        let n = unsigned(&d,items[i])?;
+        if bytes && n > 255 { return None; }
+        number(&mut w,n);
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn sequence(w: &mut Writer, d: &[u8], p: usize, history: bool) -> Option<()> uses alloc {
+    let entries = array_offsets(&d,p)?;
+    put(&mut w,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = entries[i];
+        let n = if history { 3usize } else { 2usize };
+        if count(&d,entry)? != n { return None; }
+        if i != 0 { put(&mut w,b", "); }
+        if history { put(&mut w,b"⟨"); } else { put(&mut w,b"("); }
+        let key = list(&d,item(&d,entry,0),true)?;
+        let prior = item(&d,entry,1);
+        put(&mut w,&key);
+        put(&mut w,b", ");
+        if history && is_value(&d,prior,b"null") { put(&mut w,b"none"); }
+        else {
+            if history { put(&mut w,b"some "); }
+            let value = list(&d,prior,true)?;
+            put(&mut w,&value);
+        }
+        if history {
+            put(&mut w,b", ");
+            number(&mut w,unsigned(&d,item(&d,entry,2))?);
+            put(&mut w,b"⟩");
+        } else { put(&mut w,b")"); }
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn snapshot(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let buckets = field(&d,row,b"buckets");
+    let capacities = field(&d,row,b"capacity");
+    if count(&d,buckets)? != 4 || count(&d,capacities)? != 4 { return None; }
+    let mut w = writer();
+    put(&mut w,b"⟨⟨");
+    for j in 0usize..4 {
+        if j > 0 { put(&mut w,b", "); }
+        sequence(&mut w,&d,item(&d,buckets,j),false)?;
+    }
+    put(&mut w,b"⟩, ⟨");
+    for j in 0usize..4 {
+        if j > 0 { put(&mut w,b", "); }
+        number(&mut w,unsigned(&d,item(&d,capacities,j))?);
+    }
+    put(&mut w,b"⟩, ");
+    sequence(&mut w,&d,field(&d,row,b"history"),true)?;
+    put(&mut w,b"⟩");
+    finish(w)
+}
+
+fn command(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let op = field(&d,row,b"op");
+    let key = field(&d,row,b"key");
+    let value = field(&d,row,b"value");
+    if is_value(&d,op,b"\"undo\"") {
+        if !is_value(&d,key,b"[]") || !is_value(&d,value,b"[]") { return None; }
+        return copy(b".undo");
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,list(&d,key,true)?)?;
+    if is_value(&d,op,b"\"delete\"") && is_value(&d,value,b"[]") { return render(b"(.edit @0@ none)",&args); }
+    if !is_value(&d,op,b"\"put\"") { return None; }
+    arg(&mut args,list(&d,value,true)?)?;
+    render(b"(.edit @0@ (some @1@))",&args)
+}
+
+fn reply(d: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let p = field(&d,row,b"reply");
+    if !is_value(&d,p,b"\"error\"") && !is_value(&d,p,b"\"yes\"") && !is_value(&d,p,b"\"no\"")
+        && !is_value(&d,p,b"\"put\"") { return None; }
+    string(&d,p)
+}
+
+fn observation(w: &mut Writer, d: &[u8], row: usize, i: usize, label: &[u8]) -> Option<()> uses alloc {
+    if i >= 83 { return None; }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    arg(&mut values,digits(i as u64)?)?;
+    arg(&mut values,command(&d,row)?)?;
+    arg(&mut values,decimal(&d,row,b"fail_at")?)?;
+    arg(&mut values,reply(&d,row)?)?;
+    arg(&mut values,decimal(&d,row,b"attempts")?)?;
+    arg(&mut values,snapshot(&d,row)?)?;
+    if label.len() == 0 {
+        arg(&mut values,digits((i+1) as u64)?)?;
+        let step = render(b"\ndef s@6@ : Snapshot := @5@\ntheorem call@6@ : observe s@0@ @1@ @2@ =\n    some (.@3@, @4@, s@6@) := by decide +kernel\nrun_cmd checkNativeProofAxioms ``call@6@",&values)?;
+        put(&mut w,&step);
+    } else {
+        arg(&mut values,copy(&label)?)?;
+        let step = render(b"\ntheorem @6@ : observe s@0@ @1@ @2@ ≠\n    some (.@3@, @4@, @5@) := by decide +kernel\nrun_cmd checkNativeProofAxioms ``@6@",&values)?;
+        put(&mut w,&step);
+    }
+    Some(())
+}
+
+fn increment(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let n = unsigned(&d,p)?;
+    if n == 18446744073709551615 { return None; }
+    let next = digits(n+1)?;
+    replace_value(&d,p,&next)
+}
+
+fn observations(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 83 { return None; }
+    let mut out = writer();
+    put(&mut out,b"def s0 := extract start");
+    let mut found = 83usize;
+    for i in 0usize..83 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        observation(&mut out,&d,row,i,b"")?;
+        if found == 83 && is_value(&d,field(&d,row,b"op"),b"\"undo\"")
+            && unsigned(&d,field(&d,row,b"fail_at"))? > 0 && count(&d,field(&d,row,b"history"))? > 2 {
+            found = i;
+        }
+    }
+    // Change independent copies of the first failed undo with a deep
+    // history. Each counterexample keeps the other snapshot fields intact.
+    if found >= rows.len() { return None; }
+    let p = rows[found];
+    let history = field(&d,p,b"history");
+    let top = item(&d,history,0);
+    let prev = item(&d,top,1);
+    let lost = remove_item(&d,history,0)?;
+    let depth = increment(&d,item(&d,top,2))?;
+    let capacity = increment(&d,item(&d,field(&d,p,b"capacity"),0))?;
+    let previous = if is_value(&d,prev,b"null") { replace_value(&d,prev,b"[]")? }
+                   else { replace_value(&d,prev,b"null")? };
+    observation(&mut out,&lost,p,found,b"lostHead")?;
+    observation(&mut out,&depth,p,found,b"wrongDepth")?;
+    observation(&mut out,&capacity,p,found,b"wrongCapacity")?;
+    observation(&mut out,&previous,p,found,b"wrongPrevious")?;
+    finish(out)
+}
+
+fn released(ids: &[u64;17], n: usize) -> Option<Vec<u8>> uses alloc {
+    if n > 17 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,ids[n-i-1]);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn ownership(out: &mut Writer, d: &[u8], e: &[u8], clean: bool, retained: &[usize]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let events = array_offsets(&e,0)?;
+    if rows.len() != events.len() || rows.len() > 83 { return None; }
+    let mut serial = 0usize;
+    let mut ids = [0u64;17];
+    let mut total = 0usize;
+    let mut seen = [false;18];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= events.len() || i >= 83 || serial > 17 { return None; }
+        let row = rows[i];
+        let event = events[i];
+        let live = field(&e,event,b"live_nodes");
+        let born = field(&e,event,b"new_nodes");
+        let freed = field(&e,event,b"freed_nodes");
+        if count(&e,live)? != count(&d,field(&d,row,b"history"))? { return None; }
+        if !is_value(&e,born,b"[]") { serial += 1; }
+        if !is_value(&e,freed,b"[]") {
+            let id = unsigned(&e,item(&e,freed,0))?;
+            if total >= 17 || id == 0 || id > 17 || seen[id as usize] { return None; }
+            seen[id as usize] = true;
+            ids[total] = id;
+            total += 1;
+        }
+        let mut args: Vec<Vec<u8>> = vec_new();
+        arg(&mut args,digits(i as u64)?)?;
+        arg(&mut args,digits((i+1) as u64)?)?;
+        arg(&mut args,command(&d,row)?)?;
+        arg(&mut args,decimal(&d,row,b"fail_at")?)?;
+        arg(&mut args,digits(serial as u64)?)?;
+        arg(&mut args,list(&e,live,false)?)?;
+        arg(&mut args,released(&ids,total)?)?;
+        arg(&mut args,list(&e,field(&e,event,b"requests"),false)?)?;
+        arg(&mut args,list(&e,born,false)?)?;
+        arg(&mut args,list(&e,freed,false)?)?;
+        if clean {
+            if i >= retained.len() { return None; }
+            arg(&mut args,snapshot(&d,row)?)?;
+            arg(&mut args,digits(retained[i] as u64)?)?;
+            arg(&mut args,reply(&d,row)?)?;
+            arg(&mut args,decimal(&d,row,b"attempts")?)?;
+            let step = render(b"\ndef t@1@ : Snapshot := @10@\ntheorem same@1@ : t@1@ = s@11@ := by decide +kernel\nrun_cmd checkNativeProofAxioms ``same@1@\ntheorem cleanCall@1@ : observe t@0@ @2@ @3@ =\n    some (.@12@, @13@, t@1@) := by decide +kernel\nrun_cmd checkNativeProofAxioms ``cleanCall@1@\ndef c@1@ : Ledger := record t@1@ @4@ @5@ @6@\ntheorem cleanEvent@1@ : inspect t@0@ c@0@ @2@ @3@ =\n    some (@7@, @8@, @9@, c@1@) := by decide +kernel\nrun_cmd checkNativeProofAxioms ``cleanEvent@1@",&args)?;
+            put(&mut out,&step);
+        } else {
+            let step = render(b"\ndef l@1@ : Ledger := record s@1@ @4@ @5@ @6@\ntheorem event@1@ : inspect s@0@ l@0@ @2@ @3@ =\n    some (@7@, @8@, @9@, l@1@) := by decide +kernel\nrun_cmd checkNativeProofAxioms ``event@1@",&args)?;
+            put(&mut out,&step);
+        }
+    }
+    let expected = if clean { 11usize } else { 17usize };
+    if serial != expected || total != serial { return None; }
+    Some(())
+}
+
+fn transitions(out: &mut Writer, d: &[u8], e: &[u8], clean: bool) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let events = array_offsets(&e,0)?;
+    if rows.len() != events.len() || rows.len() != (if clean { 23usize } else { 83usize }) { return None; }
+    let mut replies = writer();
+    let mut calls = writer();
+    let mut follow = writer();
+    if clean { put(&mut out,b"\ndef cleanInputs : Attempts :=\n  ["); }
+    else { put(&mut out,b"def inputs : Attempts :=\n  ["); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= events.len() || i >= 83 { return None; }
+        let row = rows[i];
+        let op = command(&d,row)?;
+        let answer = reply(&d,row)?;
+        let sizes = list(&e,field(&e,events[i],b"requests"),false)?;
+        if i > 0 {
+            put(&mut out,b",\n   ");
+            put(&mut replies,b", ");
+            put(&mut calls,b",\n   ");
+        }
+        put(&mut out,b"(");
+        put(&mut out,&op);
+        put(&mut out,b", ");
+        number(&mut out,unsigned(&d,field(&d,row,b"fail_at"))?);
+        put(&mut out,b")");
+        put(&mut replies,b".");
+        put(&mut replies,&answer);
+        put(&mut calls,&sizes);
+        if clean { put(&mut follow,b"\n  refine follow cleanCall"); }
+        else { put(&mut follow,b"\n  refine follow call"); }
+        number(&mut follow,(i+1) as u64);
+        if clean { put(&mut follow,b" cleanEvent"); } else { put(&mut follow,b" event"); }
+        number(&mut follow,(i+1) as u64);
+        if is_value(&d,field(&d,row,b"op"),b"\"undo\"") { put(&mut follow,b" trivial ?_"); }
+        else { put(&mut follow,b" (by simp [allowed, keyOK]) ?_"); }
+    }
+    let results = finish(replies)?;
+    let requests = finish(calls)?;
+    let sequence_proof = finish(follow)?;
+    if clean { put(&mut out,b"]\ndef cleanReplies : List Reply :=\n  ["); }
+    else { put(&mut out,b"]\ndef results : List Reply :=\n  ["); }
+    put(&mut out,&results);
+    if clean { put(&mut out,b"]\ndef cleanRequests : List (List Nat) :=\n  ["); }
+    else { put(&mut out,b"]\ndef requests : List (List Nat) :=\n  ["); }
+    put(&mut out,&requests);
+    if clean {
+        put(&mut out,b"]\n\ntheorem cleanConfirmed : Checked s0 zero cleanInputs cleanReplies cleanRequests s83 c23 := by\n  rw [← same23]");
+    } else { put(&mut out,b"]\n\ntheorem confirmed : Checked s0 l0 inputs results requests s83 l83 := by"); }
+    put(&mut out,&sequence_proof);
+    put(&mut out,b"\n  exact stop _ _");
+    Some(())
+}
+
+fn successful(d: &[u8], e: &[u8], clean: &[u8], events: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let retries = array_offsets(&d,0)?;
+    let observations = array_offsets(&e,0)?;
+    let mut out = writer();
+    let mut retained: Vec<usize> = vec_new();
+    put(&mut out,b"def t0 := s0\ndef c0 := zero\ndef renumber : List Nat := [");
+    let mut first = true;
+    for i in 0usize..retries.len() {
+        if i >= retries.len() || i >= observations.len() || i >= 83 { return None; }
+        if !is_value(&d,field(&d,retries[i],b"fail_at"),b"0") { continue; }
+        let room = vec_try_reserve(&mut retained,1);
+        if !room { return None; }
+        vec_push(&mut retained,i+1);
+        let born = field(&e,observations[i],b"new_nodes");
+        if !is_value(&e,born,b"[]") {
+            if !first { put(&mut out,b", "); }
+            first = false;
+            number(&mut out,unsigned(&e,item(&e,born,0))?);
+        }
+    }
+    if retained.len() != 23 { return None; }
+    put(&mut out,b"]");
+    ownership(&mut out,&clean,&events,true,&retained)?;
+    transitions(&mut out,&clean,&events,true)?;
+    finish(out)
+}
+
+pub fn render_module(d: &[u8], e: &[u8], clean: &[u8], events: &[u8], mode: usize, source: &[u8], err: &mut Vec<u8>)
+    -> Option<Vec<u8>>
+{
+    if mode > 3 || source.len() == 0 || d.len() == 0 || e.len() == 0 { return None; }
+    let mut out = writer();
+    if mode == 0 {
+        let text = observations(&d)?;
+        let body = replace_unique(&source,b"@observations@",&text);
+        match body {
+            Some(v) => { return Some(v); },
+            None => { let ok = append(&mut err,b"missing observation site"); return None; },
+        }
+    }
+    if mode == 1 {
+        let unused: Vec<usize> = vec_new();
+        put(&mut out,b"def l0 := zero");
+        ownership(&mut out,&d,&e,false,&unused)?;
+        let text = finish(out)?;
+        let body = replace_unique(&source,b"@events@",&text);
+        match body {
+            Some(v) => { return Some(v); },
+            None => { let ok = append(&mut err,b"missing event site"); return None; },
+        }
+    }
+    let mut text: Vec<u8> = vec_new();
+    if mode == 2 {
+        transitions(&mut out,&d,&e,false)?;
+        text = finish(out)?;
+    } else { text = successful(&d,&e,&clean,&events)?; }
+    let body = replace_unique(&source,b"@transitions@",&text);
+    match body {
+        Some(v) => Some(v),
+        None => {
+            if mode == 2 { let ok = append(&mut err,b"missing transition site"); }
+            else { let ok = append(&mut err,b"missing clean transition site"); }
+            None
+        },
+    }
+}

@@ -1,0 +1,604 @@
+fn rotate_right(word: u32, bits: u32) -> u32
+    requires 0 < bits < 32
+    ensures result == rotr(word, bits)
+{
+    (word >> bits) | (word <<% (32 - bits))
+}
+
+pub fn compress(state: &mut [u32; 8], block: &[u8; 64])
+{
+    let mut schedule: [u32; 64] = [0; 64];
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        invariant schedule == load_words(block, i as int)
+        decreases 16 - i
+    {
+        let at = 4 * i;
+        schedule[i] = ((block[at] as u32) << 24)
+            | ((block[at + 1] as u32) << 16)
+            | ((block[at + 2] as u32) << 8)
+            | (block[at + 3] as u32);
+        i += 1;
+    }
+    while i < 64
+        invariant 16 <= i <= 64
+        invariant schedule == expand(block, i as int)
+        decreases 64 - i
+    {
+        let x = schedule[i - 15];
+        let y = schedule[i - 2];
+        let s0 = rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
+        let s1 = rotate_right(y, 17) ^ rotate_right(y, 19) ^ (y >> 10);
+        schedule[i] = schedule[i - 16] +% s0 +% schedule[i - 7] +% s1;
+        i += 1;
+    }
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    let round_constants = ROUND;
+    i = 0;
+    while i < 64
+        invariant i <= 64
+        invariant [a, b, c, d, e, f, g, h] == rounds(state, schedule, i as int)
+        decreases 64 - i
+    {
+        let sum1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
+        let choose = (e & f) ^ ((!e) & g);
+        let t1 = h +% sum1 +% choose +% round_constants[i] +% schedule[i];
+        let sum0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = sum0 +% majority;
+        h = g;
+        g = f;
+        f = e;
+        e = d +% t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 +% t2;
+        i += 1;
+    }
+    state[0] = state[0] +% a;
+    state[1] = state[1] +% b;
+    state[2] = state[2] +% c;
+    state[3] = state[3] +% d;
+    state[4] = state[4] +% e;
+    state[5] = state[5] +% f;
+    state[6] = state[6] +% g;
+    state[7] = state[7] +% h;
+}
+
+pub fn new() -> Sha256 {
+    EMPTY
+}
+
+pub fn update(ctx: &mut Sha256, data: &[u8]) {
+    let mut state = ctx.state;
+    let mut block = ctx.block;
+    let mut used = (ctx.bytes % 64) as usize;
+    let mut i: usize = 0;
+    while i < data.len()
+        invariant i <= data.len() && used < 64
+        invariant used == (ctx.bytes + i) % 64
+        invariant (Sha256 { state: state, block: block, bytes: ctx.bytes })
+            == absorb(ctx, data, i as int)
+        decreases data.len() - i
+    {
+        block[used] = data[i];
+        used += 1;
+        if used == 64 {
+            compress(&mut state, &block);
+            used = 0;
+        }
+        i += 1;
+    }
+    ctx.state = state;
+    ctx.block = block;
+    ctx.bytes = ctx.bytes +% (data.len() as u64);
+}
+
+fn clear_tail(block: &mut [u8; 64], start: usize)
+    requires start <= 64
+    ensures block == zeroed(old(block), start as int, 64)
+{
+    let mut i = start;
+    while i < 64
+        invariant start <= i <= 64
+        invariant block == zeroed(old(block), start as int, i as int)
+        decreases 64 - i
+    {
+        block[i] = 0;
+        i += 1;
+    }
+}
+
+fn write_length(block: &mut [u8; 64], low: u64)
+    ensures block == with_length(old(block), low, 8)
+{
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        invariant block == with_length(old(block), low, i as int)
+        decreases 8 - i
+    {
+        block[63 - i] = (low >> ((i as u32) * 8)) as% u8;
+        i += 1;
+    }
+}
+
+pub fn finalize(ctx: &Sha256) -> [u8; 32] {
+    let mut state = ctx.state;
+    let mut block = ctx.block;
+    let used = (ctx.bytes % 64) as usize;
+    block[used] = 0x80;
+    clear_tail(&mut block, used + 1);
+    if used >= 56 {
+        compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+    write_length(&mut block, ctx.bytes *% 8);
+    compress(&mut state, &block);
+    let mut digest: [u8; 32] = [0; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant digest == encoded(state, i as int)
+        decreases 32 - i
+    {
+        let shift = (3 - ((i % 4) as u32)) * 8;
+        digest[i] = (state[i / 4] >> shift) as% u8;
+        i += 1;
+    }
+    digest
+}
+
+pub fn digest(data: &[u8]) -> [u8; 32] {
+    let mut ctx = new();
+    update(&mut ctx, &data);
+    finalize(&ctx)
+}
+
+#[test]
+fn known_answers_and_padding() {
+    let empty = b"";
+    let answer1 = digest(&empty);
+    let expected1: [u8; 32] = [
+        0xe3,
+        0xb0,
+        0xc4,
+        0x42,
+        0x98,
+        0xfc,
+        0x1c,
+        0x14,
+        0x9a,
+        0xfb,
+        0xf4,
+        0xc8,
+        0x99,
+        0x6f,
+        0xb9,
+        0x24,
+        0x27,
+        0xae,
+        0x41,
+        0xe4,
+        0x64,
+        0x9b,
+        0x93,
+        0x4c,
+        0xa4,
+        0x95,
+        0x99,
+        0x1b,
+        0x78,
+        0x52,
+        0xb8,
+        0x55,
+    ];
+    assert answer1 == expected1;
+    let abc = b"abc";
+    let answer2 = digest(&abc);
+    let expected2: [u8; 32] = [
+        0xba,
+        0x78,
+        0x16,
+        0xbf,
+        0x8f,
+        0x01,
+        0xcf,
+        0xea,
+        0x41,
+        0x41,
+        0x40,
+        0xde,
+        0x5d,
+        0xae,
+        0x22,
+        0x23,
+        0xb0,
+        0x03,
+        0x61,
+        0xa3,
+        0x96,
+        0x17,
+        0x7a,
+        0x9c,
+        0xb4,
+        0x10,
+        0xff,
+        0x61,
+        0xf2,
+        0x00,
+        0x15,
+        0xad,
+    ];
+    assert answer2 == expected2;
+    let n55 = [0x61u8; 55];
+    let answer3 = digest(&n55);
+    let expected3: [u8; 32] = [
+        0x9f,
+        0x43,
+        0x90,
+        0xf8,
+        0xd3,
+        0x0c,
+        0x2d,
+        0xd9,
+        0x2e,
+        0xc9,
+        0xf0,
+        0x95,
+        0xb6,
+        0x5e,
+        0x2b,
+        0x9a,
+        0xe9,
+        0xb0,
+        0xa9,
+        0x25,
+        0xa5,
+        0x25,
+        0x8e,
+        0x24,
+        0x1c,
+        0x9f,
+        0x1e,
+        0x91,
+        0x0f,
+        0x73,
+        0x43,
+        0x18,
+    ];
+    assert answer3 == expected3;
+    let n56 = [0x61u8; 56];
+    let answer4 = digest(&n56);
+    let expected4: [u8; 32] = [
+        0xb3,
+        0x54,
+        0x39,
+        0xa4,
+        0xac,
+        0x6f,
+        0x09,
+        0x48,
+        0xb6,
+        0xd6,
+        0xf9,
+        0xe3,
+        0xc6,
+        0xaf,
+        0x0f,
+        0x5f,
+        0x59,
+        0x0c,
+        0xe2,
+        0x0f,
+        0x1b,
+        0xde,
+        0x70,
+        0x90,
+        0xef,
+        0x79,
+        0x70,
+        0x68,
+        0x6e,
+        0xc6,
+        0x73,
+        0x8a,
+    ];
+    assert answer4 == expected4;
+    let n63 = [0x61u8; 63];
+    let answer5 = digest(&n63);
+    let expected5: [u8; 32] = [
+        0x7d,
+        0x3e,
+        0x74,
+        0xa0,
+        0x5d,
+        0x7d,
+        0xb1,
+        0x5b,
+        0xce,
+        0x4a,
+        0xd9,
+        0xec,
+        0x06,
+        0x58,
+        0xea,
+        0x98,
+        0xe3,
+        0xf0,
+        0x6e,
+        0xee,
+        0xcf,
+        0x16,
+        0xb4,
+        0xc6,
+        0xff,
+        0xf2,
+        0xda,
+        0x45,
+        0x7d,
+        0xdc,
+        0x2f,
+        0x34,
+    ];
+    assert answer5 == expected5;
+    let n64 = [0x61u8; 64];
+    let answer6 = digest(&n64);
+    let expected6: [u8; 32] = [
+        0xff,
+        0xe0,
+        0x54,
+        0xfe,
+        0x7a,
+        0xe0,
+        0xcb,
+        0x6d,
+        0xc6,
+        0x5c,
+        0x3a,
+        0xf9,
+        0xb6,
+        0x1d,
+        0x52,
+        0x09,
+        0xf4,
+        0x39,
+        0x85,
+        0x1d,
+        0xb4,
+        0x3d,
+        0x0b,
+        0xa5,
+        0x99,
+        0x73,
+        0x37,
+        0xdf,
+        0x15,
+        0x46,
+        0x68,
+        0xeb,
+    ];
+    assert answer6 == expected6;
+    let n65 = [0x61u8; 65];
+    let answer7 = digest(&n65);
+    let expected7: [u8; 32] = [
+        0x63,
+        0x53,
+        0x61,
+        0xc4,
+        0x8b,
+        0xb9,
+        0xea,
+        0xb1,
+        0x41,
+        0x98,
+        0xe7,
+        0x6e,
+        0xa8,
+        0xab,
+        0x7f,
+        0x1a,
+        0x41,
+        0x68,
+        0x5d,
+        0x6a,
+        0xd6,
+        0x2a,
+        0xa9,
+        0x14,
+        0x6d,
+        0x30,
+        0x1d,
+        0x4f,
+        0x17,
+        0xeb,
+        0x0a,
+        0xe0,
+    ];
+    assert answer7 == expected7;
+    let n128 = [0x61u8; 128];
+    let answer8 = digest(&n128);
+    let expected8: [u8; 32] = [
+        0x68,
+        0x36,
+        0xcf,
+        0x13,
+        0xba,
+        0xc4,
+        0x00,
+        0xe9,
+        0x10,
+        0x50,
+        0x71,
+        0xcd,
+        0x6a,
+        0xf4,
+        0x70,
+        0x84,
+        0xdf,
+        0xac,
+        0xad,
+        0x4e,
+        0x5e,
+        0x30,
+        0x2c,
+        0x94,
+        0xbf,
+        0xed,
+        0x24,
+        0xe0,
+        0x13,
+        0xaf,
+        0xb7,
+        0x3e,
+    ];
+    assert answer8 == expected8;
+}
+
+#[test]
+fn incremental_across_blocks() {
+    let mut ctx = new();
+    let a = [0x61u8; 63];
+    let b = b"bc";
+    let empty = b"";
+    update(&mut ctx, &a);
+    let answer9 = finalize(&ctx);
+    let expected9: [u8; 32] = [
+        0x7d,
+        0x3e,
+        0x74,
+        0xa0,
+        0x5d,
+        0x7d,
+        0xb1,
+        0x5b,
+        0xce,
+        0x4a,
+        0xd9,
+        0xec,
+        0x06,
+        0x58,
+        0xea,
+        0x98,
+        0xe3,
+        0xf0,
+        0x6e,
+        0xee,
+        0xcf,
+        0x16,
+        0xb4,
+        0xc6,
+        0xff,
+        0xf2,
+        0xda,
+        0x45,
+        0x7d,
+        0xdc,
+        0x2f,
+        0x34,
+    ];
+    assert answer9 == expected9;
+    update(&mut ctx, &empty);
+    update(&mut ctx, &b);
+    let answer10 = finalize(&ctx);
+    let expected10: [u8; 32] = [
+        0xe8,
+        0xb0,
+        0x49,
+        0xdb,
+        0xfb,
+        0x9f,
+        0x61,
+        0x78,
+        0x2e,
+        0x33,
+        0x5b,
+        0x1b,
+        0xed,
+        0x29,
+        0xb7,
+        0x63,
+        0x1c,
+        0x6b,
+        0xe1,
+        0x9b,
+        0x1b,
+        0x23,
+        0xb4,
+        0x0e,
+        0x58,
+        0xcf,
+        0xc2,
+        0x43,
+        0x48,
+        0x39,
+        0x16,
+        0x15,
+    ];
+    assert answer10 == expected10;
+}
+
+pub fn digest224(data: &[u8]) -> [u8; 28] {
+    let mut ctx = new();
+    ctx.state = H256_224;
+    update(&mut ctx, &data);
+    let full = finalize(&ctx);
+    let mut out = [0u8; 28];
+    let mut i: usize = 0;
+    while i < 28
+        invariant i <= 28
+        invariant out.subrange(0, i as int) == full.subrange(0, i as int)
+        decreases 28 - i
+    {
+        out[i] = full[i];
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn sha224_known_answer() {
+    let abc = b"abc";
+    let hash = digest224(&abc);
+    let expected: [u8; 28] = [
+        35,
+        9,
+        125,
+        34,
+        52,
+        5,
+        216,
+        34,
+        134,
+        66,
+        164,
+        119,
+        189,
+        162,
+        85,
+        179,
+        42,
+        173,
+        188,
+        228,
+        189,
+        160,
+        179,
+        247,
+        227,
+        108,
+        157,
+        167,
+    ];
+    assert hash == expected;
+}

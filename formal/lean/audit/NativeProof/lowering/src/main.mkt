@@ -3,12 +3,14 @@
 // against its reviewed digest before publishing the Lean definitions.
 mod interval;
 mod limits;
+mod printer;
 mod projection;
 use projection::project;
 use std::bytes::append;
 use std::bytes::equal;
 use std::bytes::find;
 use std::decimal::argument;
+use std::decimal::parse_u64;
 use std::fs::read;
 use std::json::end;
 use std::json::field;
@@ -236,7 +238,7 @@ fn identifier(text: &[u8]) -> bool {
     true
 }
 
-fn render(s: &[u8], rules: usize, n: usize, flags: &[bool; 128]) -> Option<bool>
+fn render(s: &[u8], rules: usize, n: usize, flags: &[bool; 128], body: &[u8]) -> Option<bool>
     uses alloc, io
 {
     let comment = string(&s, 0, b"comment")?;
@@ -254,12 +256,17 @@ fn render(s: &[u8], rules: usize, n: usize, flags: &[bool; 128]) -> Option<bool>
     print_bytes(&comment);
     print_str("\nnamespace NativeProof.");
     print_bytes(&model);
+    if is_value(&s, field(&s, 0, b"nested"), b"true") {
+        print_str(".Source");
+    }
     print_str("\n");
     if gap {
         print_str("\n");
     }
     for i in 0usize..n {
-        let flag = string(&s, item(&s, rules, i), b"flag")?;
+        let rule = item(&s, rules, i);
+        let flag = string(&s, rule, b"flag")?;
+        let value = flags[i] != is_value(&s, field(&s, rule, b"inverted"), b"true");
         if !identifier(&flag) {
             return None;
         }
@@ -271,17 +278,49 @@ fn render(s: &[u8], rules: usize, n: usize, flags: &[bool; 128]) -> Option<bool>
                 print_str(".take 1");
             }
             println();
-        } else if flags[i] {
+        } else if is_value(&s, field(&s, rule, b"int"), b"true") {
+            if value {
+                print_str(" : Int := 1\n");
+            } else {
+                print_str(" : Int := 0\n");
+            }
+        } else if is_value(&s, field(&s, rule, b"nat"), b"true") {
+            if value {
+                print_str(" : Nat := 1\n");
+            } else {
+                print_str(" : Nat := 0\n");
+            }
+        } else if value {
             print_str(" : Bool := true\n");
         } else {
             print_str(" : Bool := false\n");
         }
+    }
+    if is_value(&s, field(&s, 0, b"depth"), b"true") {
+        if !unique(&body, b"if d > ") {
+            return None;
+        }
+        let p = find(&body, b"if d > ", 0);
+        if p >= body.len() || body.len() - p < 8 {
+            return None;
+        }
+        let stop = find(&body, b" {", p + 7);
+        if stop <= p + 7 || stop >= body.len() {
+            return None;
+        }
+        let limit = parse_u64(&body[p + 7..stop])?;
+        print_str("def maxDepth : Nat := ");
+        print_uint(limit);
+        println();
     }
     if gap {
         print_str("\n");
     }
     print_str("end NativeProof.");
     print_bytes(&model);
+    if is_value(&s, field(&s, 0, b"nested"), b"true") {
+        print_str(".Source");
+    }
     print_str("\n");
     Some(true)
 }
@@ -364,6 +403,16 @@ fn run() -> Option<bool>
         let m = count(&s, extra)?;
         for i in 0usize..m {
             let test = mutate(&s, item(&s, extra, i), &source)?;
+            // A changed inventory must fail the same normalization and digest
+            // checks as the ordinary path, including at a shared decision site.
+            if field(&s, 0, b"files") < s.len() {
+                match decisions(&s, rules, n, regions, &test) {
+                    Some(_) => {
+                        return None;
+                    },
+                    None => {},
+                };
+            }
             match pinned(&s, regions, &test) {
                 Some(_) => {
                     return None;
@@ -415,11 +464,35 @@ fn run() -> Option<bool>
             pinned(&s, regions, &shape)?;
         }
         print_bytes(&model);
+        if is_value(&s, field(&s, 0, b"nested"), b"true") {
+            print_str(".Source");
+        }
         return Some(true);
     }
     let mut body = selection(&s, regions, &first, &second)?;
     if !whole && k != 0 {
         body = mutate(&s, item(&s, rules, k - 1), &body)?;
+    }
+    let flags = decisions(&s, rules, n, regions, &body)?;
+    render(&s, rules, n, &flags, &body)
+}
+
+fn decisions(
+    s: &[u8],
+    rules: usize,
+    n: usize,
+    regions: usize,
+    selected: &[u8],
+) -> Option<[bool; 128]>
+    uses alloc
+{
+    if n > 128 {
+        return None;
+    }
+    let mut body: Vec<u8> = vec_new();
+    let ok = append(&mut body, &selected);
+    if !ok {
+        return None;
     }
     // Two independent controls can target the same Rust statement. In
     // that case, resolve all edits before checking original multiplicity.
@@ -448,7 +521,7 @@ fn run() -> Option<bool>
             }
         }
     }
-    render(&s, rules, n, &flags)
+    Some(flags)
 }
 
 fn main() -> u8

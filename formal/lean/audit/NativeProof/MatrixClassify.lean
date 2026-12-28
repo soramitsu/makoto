@@ -11,7 +11,7 @@ set_option maxHeartbeats 8000000
 /-- Rebind the four already-read words while preserving the row and column
 loop inputs and both sign accumulators. -/
 def wordsState (w sg l h : Nat) (s : Scratch) := writes s
-  [(26,.word w),(32,.word sg),(35,.word l),(38,.word h)]
+  [(28,.word w),(34,.word sg),(37,.word l),(40,.word h)]
 def frame (m : Input) (r c : Nat) (pos neg : List Nat) (a b : Nat) (wide : Bool)
     (w sg l h : Nat) (s : Scratch) :=
   MatrixRead.frame m r c pos neg a b wide (wordsState w sg l h s)
@@ -30,12 +30,12 @@ theorem rebind {m : Input} (z : MatrixWire.Cursor m) (pos neg : List Nat) (a b :
     frame m r c pos neg a b wide (MatrixWire.weight m r) (MatrixWire.field m r c 0)
       (MatrixWire.field m r c 1) (MatrixWire.field m r c 2) st := by cbv
 
-def sHigh (s : Scratch) (bit : Bool) := writes s [(40,.flag bit)]
+def sHigh (s : Scratch) (bit : Bool) := writes s [(42,.flag bit)]
 def sLow (s : Scratch) (hz small : Bool) :=
-  if hz then writes s [(42,.flag small),(41,.flag small)] else writes s [(41,.flag false)]
-def setShort (s : Scratch) (bit : Bool) := writes s [(43,.flag bit)]
+  if hz then writes s [(44,.flag small),(43,.flag small)] else writes s [(43,.flag false)]
+def setShort (s : Scratch) (bit : Bool) := writes s [(45,.flag bit)]
 def sWeight (s : Scratch) (low weight : Bool) :=
-  setShort (if low then writes s [(44,.flag weight)] else s) (low && weight)
+  setShort (if low then writes s [(46,.flag weight)] else s) (low && weight)
 
 section
 attribute [local cbv_opaque] lowEnough weightEnough
@@ -80,7 +80,7 @@ theorem classify (p : Nat → Option Fn) (m : Input) (r c : Nat) (pos neg : List
   all_goals simp only [sw, Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte]
   all_goals
     refine ⟨(if hiZero h then (if lowEnough l then 7 else 6) else 5),
-      (if hiZero h && lowEnough l then writes (sLow (sHigh s (hiZero h)) (hiZero h) (lowEnough l)) [(44,.flag (weightEnough w))]
+      (if hiZero h && lowEnough l then writes (sLow (sHigh s (hiZero h)) (hiZero h) (lowEnough l)) [(46,.flag (weightEnough w))]
        else sLow (sHigh s (hiZero h)) (hiZero h) (lowEnough l)), ?_, ?_⟩
   all_goals simp [hz, sl, sw, eligible, sWeight, setShort]
 

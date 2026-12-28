@@ -1,0 +1,352 @@
+// Join decoder requests, guarded transfers and the reply consumer slots.
+// Keep the decoder ordinal in the event document, not the request order.
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::member;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+struct Transfer {
+    key: usize,
+    ordinal: usize,
+    count: u64,
+    early: usize,
+    event: usize,
+    used: bool,
+}
+
+struct Output {
+    records: Writer,
+    rows: Writer,
+    cases: Writer,
+}
+
+fn output() -> Output uses alloc {
+    Output { records: writer(), rows: writer(), cases: writer() }
+}
+
+fn token(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let limit = end(&doc, pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    put(&mut out, &doc[pos..limit]);
+    Some(())
+}
+
+fn same(doc: &[u8], pos: usize, other: usize) -> bool {
+    let stop = end(&doc, other);
+    if other >= stop || stop > doc.len() { return false; }
+    is_value(&doc, pos, &doc[other..stop])
+}
+
+fn transfers(doc: &[u8], events: usize) -> Option<Vec<Transfer>> uses alloc {
+    let mut selected: Vec<Transfer> = vec_new();
+    let n = count(&doc, events)?;
+    if events >= doc.len() || doc[events] != 123 { return None; }
+    let mut at = events + 1;
+    for i in 0usize..n {
+        let m = member(&doc, at)?;
+        at = m.next;
+        if count(&doc, m.value)? != 5 { return None; }
+        let early = item(&doc, m.value, 2);
+        let entries = array_offsets(&doc, early)?;
+        for j in 0usize..entries.len() {
+            if j >= entries.len() { return None; }
+            let transfer = entries[j];
+            let action = item(&doc, transfer, 3);
+            if is_value(&doc, item(&doc, action, 0), b"\"helper\"") &&
+               is_value(&doc, item(&doc, action, 1), b"\"DecodeBitMasks\"") {
+                if j+1 != entries.len() || !is_value(&doc, item(&doc, m.value, 0), b"false") ||
+                    !is_value(&doc, item(&doc, m.value, 3), b"[]") ||
+                    !is_value(&doc, item(&doc, transfer, 2), b"\"e32\"") ||
+                    unsigned(&doc, item(&doc, action, 2))? != j as u64 { return None; }
+                for k in 0usize..selected.len() {
+                    if k >= selected.len() || same(&doc, m.key, selected[k].key) { return None; }
+                }
+                let calls = unsigned(&doc, item(&doc, m.value, 1))?;
+                let ok = vec_try_reserve(&mut selected, 1);
+                if !ok { return None; }
+                vec_push(&mut selected, Transfer { key: m.key, ordinal: i, count: calls,
+                                                   early: early, event: j, used: false });
+            }
+        }
+    }
+    Some(selected)
+}
+
+fn matches_mode(doc: &[u8], args: usize, modes: &[u8], key: &[u8]) -> bool {
+    let a = field(&modes, 0, &key);
+    let b = end(&modes, a);
+    if a >= b || b > modes.len() { return false; }
+    is_value(&doc, args, &modes[a..b])
+}
+
+fn positions(doc: &[u8], rows: &[usize], key: usize, mode: usize) -> Option<()> {
+    let mut n = 0usize;
+    let dup = is_value(&doc, key, b"\"zdecode_DUPM_Z_I__\"");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let r = rows[i];
+        if same(&doc, item(&doc, r, 0), key) {
+            let mut arg = 2u64;
+            let mut trace = 1u64;
+            if mode == 0 && dup { arg = 3; trace = 6; }
+            if mode == 1 { trace = 142; }
+            if mode == 2 && n == 0 { arg = 7; trace = 155; }
+            if mode == 2 && n == 1 { arg = 8; trace = 156; }
+            let call = if mode == 0 { n } else { 0usize };
+            if count(&doc, r)? != 6 || unsigned(&doc, item(&doc, r, 1))? != call as u64 ||
+               unsigned(&doc, item(&doc, r, 2))? != arg || unsigned(&doc, item(&doc, r, 3))? != trace ||
+               !is_value(&doc, item(&doc, r, 4), b"\"bitmasks\"") { return None; }
+            let outputs = item(&doc, r, 5);
+            if trace == 155 {
+                if !is_value(&doc, outputs, b"[\"second_bitmasks\"]") { return None; }
+            } else if !is_value(&doc, outputs, b"[\"first_bitmasks\"]") { return None; }
+            if n >= 5 { return None; }
+            n += 1;
+        }
+    }
+    if (mode == 0 && n != 5) || (mode == 1 && n != 1) || (mode == 2 && n != 2) { return None; }
+    Some(())
+}
+
+fn guards(out: &mut Output, doc: &[u8], t: &Transfer) -> Option<()> uses alloc {
+    for i in 0usize..t.event {
+        let row = item(&doc, t.early, i);
+        let error = item(&doc, row, 3);
+        if !is_value(&doc, item(&doc, error, 0), b"\"error\"") ||
+           !is_value(&doc, item(&doc, error, 1), b"\"Undefined\"") ||
+           !is_value(&doc, item(&doc, error, 2), b"\"\"") { return None; }
+        let expr = item(&doc, row, 2);
+        let limit = end(&doc, expr);
+        let location = item(&doc, error, 3);
+        if expr >= limit || limit > doc.len() || doc[expr] != 34 || expr+1 >= limit { return None; }
+        let id = identifier(&doc, expr+1)?;
+        if id.start != expr+1 || id.end != limit-1 { return None; }
+        if i != 0 { put(&mut out.records, b","); put(&mut out.rows, b","); }
+        put(&mut out.records, b"[");
+        let a = token(&mut out.records, &doc, expr)?;
+        put(&mut out.records, b",");
+        let b = token(&mut out.records, &doc, location)?;
+        put(&mut out.records, b"]");
+        put(&mut out.rows, b"(InnerPaths.");
+        put(&mut out.rows, &doc[id.start..id.end]);
+        put(&mut out.rows, b",.error \"Undefined\" \"\" ");
+        let c = token(&mut out.rows, &doc, location)?;
+        put(&mut out.rows, b")");
+    }
+    Some(())
+}
+
+fn emit(out: &mut Output, doc: &[u8], t: &Transfer, mode: usize, first: bool) -> Option<()> uses alloc {
+    if !first {
+        put(&mut out.records, b",");
+        put(&mut out.rows, b",\n  ");
+        put(&mut out.cases, b",");
+    }
+    put(&mut out.records, b"[");
+    let record = token(&mut out.records, &doc, t.key)?;
+    put(&mut out.records, b",");
+    number(&mut out.records, t.ordinal as u64);
+    put(&mut out.rows, b"\xe2\x9f\xa8\xe2\x9f\xa8");
+    number(&mut out.rows, t.ordinal as u64);
+    put(&mut out.rows, b",by decide\xe2\x9f\xa9,");
+    let name = token(&mut out.rows, &doc, t.key)?;
+    if mode == 0 {
+        put(&mut out.records, b",\"sliced\",[");
+        put(&mut out.rows, b",.sliced,[");
+        put(&mut out.cases, b"trivial");
+    } else if mode == 1 {
+        put(&mut out.records, b",\"logical\",[");
+        put(&mut out.rows, b",.logical,[");
+        put(&mut out.cases, b"\xe2\x9f\xa8_,.head _\xe2\x9f\xa9");
+    } else {
+        put(&mut out.records, b",\"bitfield\",[");
+        put(&mut out.rows, b",.bitfield,[");
+        put(&mut out.cases, b"\xe2\x9f\xa8_,.tail _ (.tail _ (.head _))\xe2\x9f\xa9");
+    }
+    let checked = guards(&mut out, &doc, &t)?;
+    put(&mut out.records, b"]]");
+    put(&mut out.rows, b"]\xe2\x9f\xa9");
+    Some(())
+}
+
+fn project(doc: &[u8], modes: &[u8], out: &mut Output) -> Option<()> uses alloc {
+    let requests = array_offsets(&doc, item(&doc, 0, 0))?;
+    let mut found = transfers(&doc, item(&doc, 0, 1))?;
+    let rows = array_offsets(&doc, item(&doc, 0, 2))?;
+    if found.len() != 11 { return None; }
+    let mut consumers = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if is_value(&doc, item(&doc, rows[i], 4), b"\"bitmasks\"") {
+            if consumers >= 30 { return None; }
+            consumers += 1;
+        }
+    }
+    if consumers != 30 { return None; }
+    let mut counts = [0usize; 3];
+    let mut used = 0usize;
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let r = requests[i];
+        if count(&doc, r)? != 6 { return None; }
+        if is_value(&doc, item(&doc, r, 1), b"\"DecodeBitMasks\"") {
+            let key = item(&doc, r, 0);
+            let args = item(&doc, r, 5);
+            let mut mode = 3usize;
+            if matches_mode(&doc, args, &modes, b"sliced") { mode = 0; }
+            if matches_mode(&doc, args, &modes, b"logical") { mode = 1; }
+            if matches_mode(&doc, args, &modes, b"bitfield") { mode = 2; }
+            if mode >= 3 || counts[mode] >= 4 { return None; }
+            counts[mode] = counts[mode] + 1;
+            let mut id = found.len();
+            for j in 0usize..found.len() {
+                if j >= found.len() { return None; }
+                if same(&doc, found[j].key, key) { id = j; }
+            }
+            if id >= found.len() || found[id].used { return None; }
+            let calls = if mode == 0 { 5u64 } else { 1u64 };
+            if found[id].count != calls ||
+               found[id].event as u64 != unsigned(&doc, item(&doc, r, 2))? { return None; }
+            let ok = positions(&doc, &rows, key, mode)?;
+            let row = emit(&mut out, &doc, &found[id], mode, used == 0)?;
+            found[id].used = true;
+            if used >= 11 { return None; }
+            used += 1;
+        }
+    }
+    if used != 11 || counts[0] != 4 || counts[1] != 4 || counts[2] != 3 { return None; }
+    Some(())
+}
+
+fn edit(doc: &[u8], pos: usize, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let limit = end(&doc, pos);
+    if pos >= limit || limit > doc.len() { return None; }
+    replace_span(&doc, pos, limit, &text)
+}
+
+fn changed(doc: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let first = item(&doc, item(&doc, 0, 0), 0);
+    if i == 0 { return edit(&doc, item(&doc, first, 2), b"17"); }
+    if i == 1 {
+        let term = item(&doc, item(&doc, first, 5), 2);
+        return edit(&doc, item(&doc, term, 1), b"4");
+    }
+    if i == 2 {
+        let decoder = field(&doc, item(&doc, 0, 1), b"zdecode_AND_Z_ZI__");
+        let early = item(&doc, decoder, 2);
+        let n = count(&doc, early)?;
+        if n == 0 { return None; }
+        let last = item(&doc, early, n-1);
+        if last == 0 || last >= doc.len() { return None; }
+        let start = if n == 1 { last } else { last-1 };
+        return replace_span(&doc, start, end(&doc, last), b"");
+    }
+    let positions = item(&doc, 0, 2);
+    if i == 3 { return edit(&doc, item(&doc, item(&doc, positions, 0), 2), b"21"); }
+    let rows = array_offsets(&doc, positions)?;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        if is_value(&doc, item(&doc, rows[j], 3), b"155") {
+            return edit(&doc, item(&doc, rows[j], 5), b"[]");
+        }
+    }
+    None
+}
+
+// Collect locations only from complete generated C statements.
+fn locations(code: &[u8], prefix: &[u8], assertion: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut at = 0usize;
+    let mut n = 0usize;
+    put(&mut out, b"[");
+    while at < code.len()
+        decreases code.len() - at
+    {
+        let start = find(&code, &prefix, at);
+        if start >= code.len() { break; }
+        if start < at || prefix.len() == 0 || prefix.len() > code.len()-start { return None; }
+        at = start + prefix.len();
+        let mut quote = at;
+        if assertion {
+            let word = identifier(&code, at)?;
+            if word.start != at || word.end > code.len() || code.len()-word.end < 2 ||
+               !equal(&code[word.end..word.end+2], b", ") { continue; }
+            quote = word.end+2;
+        }
+        if quote >= code.len() || code[quote] != 34 { continue; }
+        let stop = find(&code, b"\"", quote+1);
+        if stop <= quote+1 || stop >= code.len() || code.len()-stop < 3 ||
+           !equal(&code[stop+1..stop+3], b");") { continue; }
+        if n == 0 && assertion &&
+           !equal(&code[quote+1..stop], b"src/v8_base.sail:30901.26-30901.27") { return None; }
+        if n == 0 && !assertion &&
+           !equal(&code[quote+1..stop], b"src/v8_base.sail:30899.8-30899.32") { return None; }
+        if n == 1 && !assertion &&
+           !equal(&code[quote+1..stop], b"src/v8_base.sail:30905.8-30905.32") { return None; }
+        if n >= 5 { return None; }
+        if n != 0 { put(&mut out, b","); }
+        put(&mut out, &code[quote..stop+1]);
+        n += 1;
+    }
+    if (assertion && n != 5) || (!assertion && n != 2) { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = read_argument(1, 128*1024*1024)?;
+    let doc = compact(&data)?;
+    let code = read_argument(2, 16*1024*1024)?;
+    let config = read_argument(3, 1024*1024)?;
+    let modes = compact(&config)?;
+    let template = read_argument(4, 1024*1024)?;
+    let mut out = output();
+    let ok = project(&doc, &modes, &mut out)?;
+    for i in 0usize..5 {
+        let mutated = changed(&doc, i)?;
+        let mut trial = output();
+        let checked = project(&mutated, &modes, &mut trial);
+        match checked { Some(_) => { return None; }, None => {} }
+    }
+    let throws = locations(&code, b"COPY(sail_string)(throw_location, ", false)?;
+    let assertions = locations(&code, b"sail_assert(", true)?;
+    let records = take(&mut out.records)?;
+    let rows = take(&mut out.rows)?;
+    let cases = take(&mut out.cases)?;
+    let body = replace_unique(&template, b"@ROWS@", &rows)?;
+    let lean = replace_unique(&body, b"@CASES@", &cases)?;
+    let mut text = writer();
+    put(&mut text, b"[[");
+    put(&mut text, &records);
+    put(&mut text, b"],[\"request index\",\"rotation field\",\"lost helper\",\"position\",\"second output\"],");
+    put(&mut text, &throws);
+    put(&mut text, b",");
+    put(&mut text, &assertions);
+    put(&mut text, b"]\n");
+    put(&mut text, &lean);
+    finish(text)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid mask request, transfer or consumer\n"); 1 },
+    }
+}

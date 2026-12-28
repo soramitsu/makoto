@@ -137,8 +137,8 @@ def audit(a):
     _,raw = dims.pinned(a.replies,replies.REPORT)
     files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
     parts = {"replies":json.loads(raw["covered.json"])}
-    parents = dict(replies=replies.REPORT,trials=scalar_trials.REPORT,paths=replies.guarded.paths.REPORT,
-                   guarded=replies.guarded.REPORT,builtin=replies.builtin.REPORT)
+    parents = dict(replies=replies.REPORT,trials=scalar_trials.REPORT,paths=replies.paths.REPORT,
+                   guarded=proof.STAGES["guarded"]["report"],builtin=proof.STAGES["builtin"]["report"])
     for key,doc in (("paths","events"),("guarded","guards"),("builtin","covered")):
         _,other = dims.pinned(getattr(a,key),parents[key])
         check(all(files[n[:-5]].encode()==v for n,v in other.items() if n.endswith(".lean")),"parent")

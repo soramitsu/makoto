@@ -1,0 +1,85 @@
+use payload::Span;
+
+spec fn bits(initial: u16, count: int) -> u16
+    requires 0 <= count
+    decreases count
+{
+    if count == 0 {
+        initial
+    } else {
+        let previous = bits(initial, count - 1);
+        let shifted = previous <<% 1;
+        if (previous & 0x8000) != 0 { shifted ^ 0x1021 } else { shifted }
+    }
+}
+
+spec fn crc(data: Seq<u8>) -> u16
+    decreases data.len()
+{
+    if data.len() == 0 {
+        0xffff
+    } else {
+        let last = data.len() - 1;
+        bits(crc(data.subrange(0, last)) ^ ((data[last] as u16) << 8), 8)
+    }
+}
+
+spec fn hex_digit(value: u16, index: int) -> int
+    requires 0 <= index < 4
+{
+    let nibble = (value >> (((3 - index) * 4) as u32)) & 15;
+    if nibble < 10 { 48 + nibble } else { 55 + nibble }
+}
+
+spec fn can_format(cap: int, tag: Seq<u8>, body: Seq<u8>) -> bool {
+    tag.len() + body.len() + 6 <= cap
+        && simdutf8::accepts(tag, 0, tag.len())
+        && simdutf8::accepts(body, 0, body.len())
+}
+
+spec fn matches_literal(tag: Seq<u8>, candidate: Seq<u8>) -> bool {
+    let end = candidate.len() - 5;
+    tag.len() + 1 < end
+        && candidate[tag.len()] == 58
+        && candidate[end] == 35
+        && candidate.subrange(0, tag.len()) == tag
+        && simdutf8::accepts(candidate, 0, end)
+        && (forall |i in 0..4|
+            candidate[end + 1 + i] == hex_digit(crc(candidate.subrange(0, end)), i))
+}
+
+/// CRC-16 of the complete tag, colon and body bytes preceding a Norito literal's '#'.
+pub fn checksum(prefix: &[u8]) -> u16
+    ensures result == crc(prefix);
+
+/// Write UTF-8 tag:body#HHHH with an uppercase CRC-16. Failure leaves out unchanged.
+pub fn format(out: &mut [u8], tag: &[u8], body: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => can_format(out.len(), tag, body)
+            && n == tag.len() + body.len() + 6
+            && n <= out.len()
+            && out.subrange(0, tag.len()) == tag
+            && out[tag.len()] == 58
+            && out.subrange(tag.len() + 1, n - 5) == body
+            && out[n - 5] == 35
+            && (forall |i in 0..4| out[n - 4 + i] == hex_digit(crc(out.subrange(0, n - 5)), i))
+            && out.subrange(n, out.len()) == old(out).subrange(n, out.len()),
+        None => out == old(out) && !can_format(out.len(), tag, body),
+    };
+
+/// Return the nonempty UTF-8 body's byte range after checking the exact tag and checksum.
+pub fn parse(tag: &[u8], candidate: &[u8]) -> Option<Span>
+    ensures match result {
+        Some(s) => matches_literal(tag, candidate)
+            && s.start == tag.len() + 1
+            && s.start < s.end
+            && s.end + 5 == candidate.len(),
+        None => !matches_literal(tag, candidate),
+    };
+
+example checksum(b"123456789") == 0x29b1;
+example checksum([]) != 0;
+example format([0u8; 8] => b"x:6#01FE", b"x", b"6") == Some(8);
+example format([0] => [1], b"x", b"6") != None;
+example parse(b"x", b"x:6#01FE") == Some(Span { start: 2, end: 3 });
+example parse(b"x", b"x:6#+1FE") != Some(Span { start: 2, end: 3 });

@@ -1,0 +1,140 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::ascii_lowercase;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json::only_member;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+pub fn nominal(d: &[u8], ty: usize) -> Option<usize> {
+    let pair = only_member(&d,ty)?;
+    let tag = string(&d,pair.key)?;
+    let id = unsigned(&d,pair.value)? as usize;
+    let row = item(&d,field(&d,0,b"types"),id);
+    let mut decl = field(&d,row,&tag);
+    if is_value(&d,pair.key,b"\"Refined\"") { decl = field(&d,row,b"Refine"); }
+    if decl >= d.len() { return None; }
+    Some(decl)
+}
+
+pub fn base(d: &[u8], ty: usize) -> Option<usize> {
+    let mut current = ty;
+    if current >= d.len() { return None; }
+    if field(&d,current,b"Refined") >= d.len() { return Some(current); }
+    // Each step has to leave a distinct declaration. A longer chain
+    // necessarily revisits an index.
+    let n = count(&d,field(&d,0,b"types"))?;
+    for i in 0usize..n {
+        let decl = nominal(&d,current)?;
+        current = field(&d,decl,b"base");
+        if current >= d.len() { return None; }
+        if field(&d,current,b"Refined") >= d.len() { return Some(current); }
+    }
+    None
+}
+
+pub fn int_width(d: &[u8], tag: usize) -> Option<usize> {
+    if is_value(&d,tag,b"\"U8\"") || is_value(&d,tag,b"\"I8\"") { return Some(8); }
+    if is_value(&d,tag,b"\"U16\"") || is_value(&d,tag,b"\"I16\"") { return Some(16); }
+    if is_value(&d,tag,b"\"U32\"") || is_value(&d,tag,b"\"I32\"") { return Some(32); }
+    if is_value(&d,tag,b"\"U64\"") || is_value(&d,tag,b"\"I64\"") || is_value(&d,tag,b"\"Usize\"") { return Some(64); }
+    if is_value(&d,tag,b"\"U128\"") || is_value(&d,tag,b"\"I128\"") { return Some(128); }
+    None
+}
+
+fn spelling(d: &[u8], ty: usize, c: bool, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let mut p = ty;
+    if c { p = base(&d,ty)?; }
+    if is_value(&d,p,b"\"Unit\"") {
+        if c { return copy(b"mk_unit"); }
+        return copy(b"()");
+    }
+    if is_value(&d,p,b"\"Bool\"") {
+        if c { return copy(b"uint8_t"); }
+        return copy(b"bool");
+    }
+    if is_value(&d,p,b"\"BigInt\"") || is_value(&d,p,b"\"BigUint\"") {
+        if c { return copy(b"mk_big"); }
+        return string(&d,p);
+    }
+    let pair = only_member(&d,p)?;
+    let k = pair.key;
+    let v = pair.value;
+    let mut out = writer();
+    if is_value(&d,k,b"\"Int\"") {
+        let bits = int_width(&d,v)?;
+        if !c {
+            let name = string(&d,v)?;
+            return ascii_lowercase(&name);
+        }
+        if bits == 128 { return copy(b"mk_u128"); }
+        put(&mut out,b"uint");
+        number(&mut out,bits as u64);
+        put(&mut out,b"_t");
+    } else if is_value(&d,k,b"\"Struct\"") || is_value(&d,k,b"\"Enum\"") || is_value(&d,k,b"\"Refined\"") {
+        let decl = nominal(&d,p)?;
+        if !c {
+            let name = field(&d,decl,b"name");
+            if !is_value(&d,field(&d,name,b"module"),b"\"main\"") { return None; }
+            return string(&d,field(&d,name,b"name"));
+        }
+        let index = digits(unsigned(&d,v)?)?;
+        if is_value(&d,k,b"\"Struct\"") { return concat(b"mk_s",&index); }
+        return concat(b"mk_e",&index);
+    } else if is_value(&d,k,b"\"Array\"") {
+        if count(&d,v)? != 2 { return None; }
+        let child = spelling(&d,item(&d,v,0),c,fuel-1)?;
+        let size = unsigned(&d,item(&d,v,1))?;
+        if c {
+            put(&mut out,b"mk_a");
+            number(&mut out,size);
+            put(&mut out,b"_");
+            put(&mut out,&child);
+        } else {
+            put(&mut out,b"[");
+            put(&mut out,&child);
+            put(&mut out,b"; ");
+            number(&mut out,size);
+            put(&mut out,b"]");
+        }
+    } else {
+        let opt = is_value(&d,k,b"\"Option\"");
+        if !opt && !is_value(&d,k,b"\"Vec\"") && !is_value(&d,k,b"\"Box\"")
+            && !is_value(&d,k,b"\"Shared\"") && !is_value(&d,k,b"\"Mutex\"")
+            && !is_value(&d,k,b"\"Atomic\"") { return None; }
+        let child = spelling(&d,v,c,fuel-1)?;
+        let name = string(&d,k)?;
+        if !c {
+            put(&mut out,&name);
+            put(&mut out,b"<");
+            put(&mut out,&child);
+            put(&mut out,b">");
+        } else if opt {
+            let payload = base(&d,v)?;
+            if field(&d,payload,b"Box") < d.len() || field(&d,payload,b"Shared") < d.len() { return Some(child); }
+            return concat(b"mk_opt_",&child);
+        } else {
+            let lower = ascii_lowercase(&name)?;
+            put(&mut out,b"mk_");
+            put(&mut out,&lower);
+            put(&mut out,b"_");
+            put(&mut out,&child);
+        }
+    }
+    finish(out)
+}
+
+pub fn type_name(d: &[u8], ty: usize, c: bool) -> Option<Vec<u8>> {
+    let name = spelling(&d,ty,c,64)?;
+    if name.len() == 0 { return None; }
+    Some(name)
+}

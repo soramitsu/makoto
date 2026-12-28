@@ -1,0 +1,76 @@
+// Predict the independent C fixture's release requests from its bucket
+// shapes. No values are read from the generated C or the Lean projection.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+fn identity(out: &mut Writer, kind: u8, bucket: usize, slot: usize)
+    uses alloc
+{
+    if kind == 0 { put(&mut out, b"B"); }
+    else if kind == 1 { put(&mut out, b"K"); }
+    else { put(&mut out, b"V"); }
+    number(&mut out, bucket as u64);
+    if kind != 0 { number(&mut out, slot as u64); }
+}
+
+fn release(out: &mut Writer, kind: u8, bucket: usize, slot: usize, size: u64, free: bool)
+    uses alloc
+{
+    if kind != 0 {
+        put(&mut out, b" drop:");
+        identity(&mut out, kind, bucket, slot);
+        // The first value of the last chain has zero capacity.
+        if kind == 2 && bucket == 3 && slot == 0 { return; }
+    }
+    put(&mut out, b" release:");
+    identity(&mut out, kind, bucket, slot);
+    put(&mut out, b"(");
+    number(&mut out, size);
+    if kind == 0 { put(&mut out, b",8)"); }
+    else { put(&mut out, b",1)"); }
+    if free {
+        put(&mut out, b" free:");
+        identity(&mut out, kind, bucket, slot);
+    }
+}
+
+pub fn trace(label: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if label.len() == 0 { return None; }
+    if equal(&label, b"fresh") { return finish(out); }
+    let retained = equal(&label, b"retained");
+    let short = equal(&label, b"shortArray");
+    let first = equal(&label, b"firstOnly");
+    let spare = equal(&label, b"staleEntry");
+    let skip = equal(&label, b"skipEmpty");
+    let sentinel = equal(&label, b"freeSentinel");
+    let reversed = equal(&label, b"swapped");
+    let leak = equal(&label, b"noFree");
+    if !(retained || short || first || spare || skip || sentinel || reversed || leak
+          || equal(&label, b"original")) { return None; }
+    for i in 0usize..4 {
+        if short && i == 3 { break; }
+        if retained {
+            let size = if i == 1 { 384u64 } else { 48u64 };
+            release(&mut out, 0, i, 0, size, true);
+            continue;
+        }
+        let bucket = if first { 0usize } else { i };
+        let len = if bucket == 0 { 1usize } else if bucket == 3 { 2usize } else { 0usize };
+        let cap = if bucket == 1 { 1usize } else if bucket == 2 { 0usize } else { 2usize };
+        let n = if spare { cap } else { len };
+        for slot in 0usize..n {
+            release(&mut out, if reversed { 2u8 } else { 1u8 }, bucket, slot, 1, !leak);
+            release(&mut out, if reversed { 1u8 } else { 2u8 }, bucket, slot, 1, !leak);
+        }
+        if sentinel || (cap != 0 && (!skip || len != 0)) {
+            let size = if cap == 2 { 96u64 } else if cap == 1 { 48u64 } else { 0u64 };
+            release(&mut out, 0, bucket, 0, size, !leak);
+        }
+    }
+    finish(out)
+}

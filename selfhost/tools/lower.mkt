@@ -80,6 +80,7 @@ fn lower_gcd(a: u64, b: u64) -> u64 {
         decreases y
     {
         let r: u64 = x % y;
+        if r >= y { return 0; }
         x = y;
         y = r;
     }
@@ -97,14 +98,21 @@ fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
         decreases width - j
     {
         if w[source + j] > 1 { return 0; }
-        if g != 1 { g = lower_gcd(g, w[source + j + 1]); }
+        if g != 1 {
+            let coefficient = w[source + j + 1];
+            let divisor = lower_gcd(g, coefficient);
+            if divisor == 0 && (g != 0 || coefficient != 0) { return 0; }
+            g = divisor;
+        }
         j += 2;
     }
     if g == 0 {
         if (w[source + 1] == 0 && w[source] == 0) || ((w[source] & 1) == 1) == negate { return raw_formula(&mut w, 0, 1, 0); }
         return raw_formula(&mut w, 0, 0, 0);
     }
-    let fresh: usize = 4096 + 130 * (w[2] as usize);
+    let count: usize = w[0] as usize;
+    let rows = w[2];
+    let fresh: usize = 4096 + 130 * (rows as usize);
     j = 0;
     while j < width
         decreases width - j
@@ -125,7 +133,6 @@ fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
         j += 2;
     }
     let mut i: usize = 0;
-    let count: usize = w[0] as usize;
     while i < count
         decreases count - i
     {
@@ -142,7 +149,7 @@ fn lower_atom(w: &mut [u64; 65535], source: usize, negate: bool) -> usize {
         }
         i += 1;
     }
-    w[2] = w[2] + 1;
+    w[2] = rows + 1;
     return raw_formula(&mut w, 1, fresh as u64, 0);
 }
 
@@ -206,6 +213,7 @@ fn scalar_form(w: &[u64], p: usize) -> bool {
     if p > 65300 || w.len() != 65535 { return false; }
     let mut j: usize = 3;
     while j < 130
+        invariant j >= 3
         decreases 131 - j
     {
         if w[p + j] != 0 || w[p + j - 1] != 0 { return false; }
@@ -233,8 +241,12 @@ fn multiply_form(w: &mut [u64; 65535], x: usize, y: usize) -> usize {
         if w[row + j] > 1 { return 0; }
         let a: u64 = w[row + j + 1];
         let negative: bool = (w[row + j] == 1) != neg;
-        if n > 0 && a > 18446744073709551615u64 / n { return 0; }
-        w[x + j + 1] = n * a;
+        let mut scaled: u64 = 0;
+        if n > 0 {
+            if a > 18446744073709551615u64 / n { return 0; }
+            scaled = a * n;
+        }
+        w[x + j + 1] = scaled;
         w[x + j] = 0;
         if n != 0 && a != 0 && negative { w[x + j] = 1; }
         j += 2;
@@ -287,7 +299,9 @@ fn lower_compare(w: &mut [u64; 65535], op: u64, p: usize, q: usize) -> usize {
     return lower_negation(&mut w, equal);
 }
 
-fn lower_term(a: &[u64], w: &mut [u64; 65535], i: usize, p: usize, premise: bool, depth: usize) -> usize {
+fn lower_term(a: &[u64], w: &mut [u64; 65535], i: usize, p: usize, premise: bool, depth: usize) -> usize
+    decreases depth
+{
     if a.len() != 65535 || i == 0 || i > 65529 || p < 48000 || p > 64510
         || depth == 0 || w[5] == 0 { return 0; }
     w[5] = w[5] - 1;
@@ -309,6 +323,10 @@ fn lower_term(a: &[u64], w: &mut [u64; 65535], i: usize, p: usize, premise: bool
         w[p + 1] = 1;
         return 1026;
     }
+    // A quantified list literal was evaluated by the statement parser.
+    // Drop only a whole unsupported premise. A conclusion containing
+    // the quantifier cannot be checked under the direct rule.
+    if op == 2 && a[i + 3] == 1 { return 1025; }
     if op == 2 || op == 3 || op == 4 { return raw_formula(&mut w, 0, a[i + 1], 0); }
     if op != 8 && op != 10 && op != 11 && (op < 13 || op > 25) && op != 29
         && op != 37 && op != 42 && op != 44 && op != 45 && op != 48 { return 1025; }
@@ -443,6 +461,7 @@ fn graph_write(w: &[u64], conclusion: usize, dst: &mut Vec<u8>) -> bool uses all
     }
     let mut j: usize = w[4] as usize;
     while j > 0
+        invariant j <= 128
         decreases j
     {
         j -= 1;
@@ -514,8 +533,9 @@ fn prepare_slice(a: &mut [u64; 65535], claim: usize) -> bool {
     return true;
 }
 
-pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool {
     if dst.len() != 0 { return false; }
+    if s.len() == 0 || s.len() > 262143 { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let claim: usize = statement_tree(&s, &mut a);
     if claim == 0 || a[0] > 65535 { return false; }
@@ -526,7 +546,7 @@ pub fn statement_graph(s: &[u8], prepared: bool, dst: &mut Vec<u8>) -> bool uses
     return tree_graph(&a, claim, &mut dst);
 }
 
-pub fn tree_graph(a: &[u64], claim: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+pub fn tree_graph(a: &[u64], claim: usize, dst: &mut Vec<u8>) -> bool {
     if a.len() != 65535 || claim == 0 || a[0] > 65535 || dst.len() != 0 { return false; }
     let mut w: [u64; 65535] = [0; 65535];
     w[5] = 4096;

@@ -23,6 +23,26 @@ def check(condition, why):
         raise ValueError(why)
 
 
+def historical_digest(relative, revision, expected, supplied=None):
+    """Measure the archived producer's bytes without executing historical code."""
+    source = os.environ.get("S1_HISTORICAL_SOURCE")
+    if supplied is None and source:
+        supplied = Path(source) / relative
+    if supplied is not None:
+        check(supplied.is_file() and not supplied.is_symlink(), f"expected a regular file at {supplied}")
+        data = supplied.read_bytes()
+    else:
+        spec = f"{revision}:{relative}"
+        try:
+            data = subprocess.check_output(["git", "--no-replace-objects", "show", spec],
+                                           cwd=HERE, stderr=subprocess.PIPE)
+        except (OSError, subprocess.CalledProcessError):
+            raise SystemExit(f"missing historical source {spec}, supply S1_HISTORICAL_SOURCE")
+    measured = sha256(data).hexdigest()
+    check(measured == expected, "changed historical driver " + relative)
+    return measured
+
+
 def parents(bundle):
     sources = {}
 
@@ -43,7 +63,7 @@ def parents(bundle):
                 merge(name, path.read_text())
     owner = bundle / "ownership"
     cases, imports = loans.prior(owner)
-    stages, names = loans.link.stages(owner, cases)
+    stages, names = loans.generate_stages(owner, cases)
     loans.closed(stages, imports)
     loans.check_report(owner, owner / "certificate-link", cases, stages, names, False)
     for group in (*imports, *stages.values()):

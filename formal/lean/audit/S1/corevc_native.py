@@ -1,5 +1,6 @@
 """Derive every ranked-call Core VC from direct native receipt bytes in Lean."""
 import argparse
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -10,7 +11,6 @@ import sys
 import tempfile
 
 import core_vc
-import core_vc_calls
 import production
 
 HERE = Path(__file__).resolve().parent
@@ -21,53 +21,37 @@ try:
 finally:
     sys.path.pop(0)
 
+# The archived receipt assemblers import the namespace and list spelling.
 ARR = mixed.dag.arr
 NS = "Makoto.S1.CoreVC.Native"
+CALLS = core_vc.CoreAudit("calls")
+RENDER = HERE / "render"
+SHORT_AUDIT = (RENDER / "templates/direct/Audit.lean.in").read_text(encoding="utf-8")
 
 
-def derivation(t, carriers):
-    """Propose constructor applications. Lean checks both trees at every node."""
-    match t:
-        case ["var", int(i)] if 0 <= i < len(carriers):
-            bit = carriers[i] == "Bool"
-            return ("(.bit rfl)" if bit else "(.number rfl)", bit)
-        case ["int", str()]:
-            return "(.int (by decide))", False
-        case ["bool", bool()]:
-            return ".bool", True
-        case ["truth", bool()]:
-            return ".truth", False
-        case ["decide" | "neg" as op, arg]:
-            operand, _ = derivation(arg, carriers)
-            return (f"(.toBit {operand})", True) if op == "decide" else (f"(.neg {operand})", False)
-        case [op, a, b] if op in {"le", "lt", "gt", "ge", "eq", "ne", "add", "sub", "mul",
-                                  "and", "or", "imp", "iff"}:
-            left, boolean = derivation(a, carriers)
-            right, _ = derivation(b, carriers)
-            if op in ("eq", "ne") and boolean:
-                op += "Bit"
-            return f"(.{op} {left} {right})", False
-    raise ValueError(f"unsupported S1 constructor {t!r}")
+@lru_cache(maxsize=1)
+def templates():
+    return {p.name.removesuffix(".lean.in"): p.read_text(encoding="utf-8")
+            for p in (RENDER / "templates/direct").glob("*.lean.in") if p.name != "Audit.lean.in"}
 
 
-def chain(nodes):
-    tail = ".nil"
-    for node in reversed(nodes):
-        tail = f"(.cons {node} {tail})"
-    return tail
+def direct(mode, source=b"", **options):
+    """Publish only a complete, accepted native rendering."""
+    packet = dict(mode=mode, **options)
+    if mode in ("complete", "split", "distance", "unit", "kernel"):
+        packet["templates"] = templates()
+    with tempfile.TemporaryDirectory(prefix="s1-direct-") as tmp:
+        try:
+            return production.render_run(Path(tmp), core_vc.flow_terms.compiler, "--direct",
+                                         production.canonical(packet), source).decode()
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"invalid direct receipt {mode}") from exc
 
 
 def kernel_module(kernel, base):
     mixed.core.check_core_pin(identity.canonical(kernel))
     bodies, ids = mixed.core.declaration(kernel["fns"])
-    actual = (f'⟨actual,{ids["contradiction"]},{ids["add_at"]},{ids["add_product"]},'
-              f'{ids["greater"]},rfl,rfl,rfl,rfl⟩')
-    return "import CoreVCNativeReplay\n" + mixed.CORE_HEADER + bodies + f"""
-namespace {NS}.Example
-def kernel : DirectAffineGoal.Kernel := {actual}
-def base : EvidenceReplay.Bytes := {mixed.digest(base)}
-end {NS}.Example
-"""
+    return direct("kernel", (mixed.CORE_HEADER + bodies).encode(), ids=ids, base=base)
 
 
 def observed(trace, g, ofuda, row, data):
@@ -98,91 +82,14 @@ def observed(trace, g, ofuda, row, data):
 
 
 def limits(t, *, joins=False):
-    matrices = t["branches"]
-    width = len(matrices[0][0]) - 1
-    # Scheduler observation fuel is separate from the Core
-    # checker. A larger input can need more than 256 gate transitions.
-    fuel = 1024 if sum(map(len, matrices)) > 128 or (joins and len(matrices) > 2) else 256
-    # Size the sufficient short-path bound for every selected row.
-    # Lean checks the actual executable and budget against regenerated data.
-    selected = max(sum(w != 0 for w in ws) for ws in t["weights"])
-    budget = 4096 if (width + 1) * (37 * selected + 27) + 23 <= 4096 else 8192
-    return fuel, budget
+    return tuple(json.loads(direct("limits", branches=t["branches"], weights=t["weights"], joins=joins)))
 
 
 def unit(i, t, g, data, parsed, matrices, *, stop_first=True, joins=False):
-    ds = ARR(f"({mixed.core.natural(j)},.{k.lower()})" for j, k in t["mixedSource"]["binders"])
-    premises = ARR(h.lean for h in parsed.premises)
-    width = len(matrices[0][0]) - 1
-    rows = ARR(ARR("Prefix.rowOf " + ARR(map(str, row)) for row in m) for m in matrices)
-    weights = ARR(ARR(map(str, ws)) for ws in t["weights"])
-    hyps = chain([derivation(h, g["carriers"])[0] for h in g["hyps"]])
-    claim = derivation(g["claim"], g["carriers"])[0]
-    # Premature stopping is admissible only when all the actual prefix
-    # matrices refute. The hint only chooses where to stop.
-    fuel, budget = limits(t, joins=joins)
-    stop = "fun _ => false"
-    # Lexicographic descent can end in a contradiction before the
-    # scheduler splits the disjunction. A single observed prefix gives a
-    # candidate stopping length. Regeneration below must match every row.
-    if len(matrices) == 1 and ((stop_first and i == 0) or g["claim"][0] == "or"):
-        stop = f"fun ms => ms.length == {len(matrices[0])}"
-    return f"""import CoreVCNativeKernel
-namespace {NS}.Example.Goal{i}
-open Bridge NativeProof EvidenceReplay
-set_option maxRecDepth 131072
-set_option maxHeartbeats 60000000
-def goal : Goal := {core_vc.goal(g)}
-def ds : List MixedDeclarations.Decl := {ds}
-def ctx : Context := ⟨goal.binders,ds,rfl,rfl⟩
-def ps : List RawGround.Raw := {premises}
-def claim : RawGround.Raw := {parsed.claim.lean}
-def rows : Branches := {rows}
-def hints : Scheduler.Hints := ⟨{stop},fun _ _ => false,fun _ => false⟩
-def input : Input := ⟨ctx,ps,claim,32,hints,{fuel},{budget}⟩
-def receipt : Receipt := ⟨{mixed.digest(g['digest'])},{ARR(map(str, data))}⟩
-def e := receipt.expected base goal
-def ws : List Weights := {weights}
-
-theorem linked : Link ctx 32 .formula goal.claim claim := {claim}
-theorem ordered : Each (Link ctx 32 .formula) goal.hyps ps := {hyps}
-theorem visits : MixedVisitLimits.eligible claim ps = true := by
-  simp only [MixedVisitLimits.eligible,MixedVisitLimits.trace,claim,ps,List.flatMap_cons,List.flatMap_nil,
-    MixedVisitLimits.hypothesis_root,MixedVisitLimits.term]
-  decide +kernel
-
-theorem regenerated : pack (MixedGoal.prepareSource ds claim ps 32 .disabled hints {fuel}) =
-    pack (some ({width},rows)) := by
-  rw [prepared _ _ _ _ _ _ visits]
-  decide +kernel
-
-theorem decoded : EvidenceRead.read receipt.bytes = some (direct e ws) :=
-  EvidenceRoundtrip.read_canonical _ _ rfl rfl (by decide +kernel)
-theorem routed : original receipt.bytes = some (direct e ws) := by
-  unfold original
-  rw [decoded]
-  rfl
-
-theorem accepted : replay kernel base goal receipt input = some () := by
-  change MixedReceipt.replayPrepared (MixedGoal.prepareSource ds claim ps 32 .disabled hints {fuel})
-    kernel {budget} original e receipt.bytes = some ()
-  rw [replay_rows routed regenerated]
-  unfold MixedReceipt.replayPrepared accept
-  rw [routed]
-  decide +kernel
-
-theorem certified : Certified kernel base goal receipt :=
-  ⟨input,rfl,linked,ordered,accepted⟩
-theorem wrongId : MixedReceipt.replayPrepared (some ({width},rows)) kernel {budget} original
-    {{e with id := e.id ++ ".changed"}} receipt.bytes = none := by
-  unfold MixedReceipt.replayPrepared accept
-  rw [routed]
-  decide +kernel
-
-run_cmd checkNativeProofAxioms `{NS}.Example.Goal{i}.certified
-run_cmd checkNativeProofAxioms `{NS}.Example.Goal{i}.wrongId
-end {NS}.Example.Goal{i}
-"""
+    """Pass the independently parsed Ukehi terms and the exact receipt bytes."""
+    return direct("unit", data, index=i, goal=g, binders=t["mixedSource"]["binders"],
+                  premises=[h.lean for h in parsed.premises], conclusion=parsed.claim.lean,
+                  branches=matrices, weights=t["weights"], stop_first=stop_first, joins=joins)
 
 
 # Small complete table for the expensive Core interpreter replay. It has
@@ -215,40 +122,27 @@ PIN = "sha256:b5fcc4a83b37b1a00ccb3521dbd5fbe84b9893bcd11d047dd7e82b088c0ed8cc"
 
 
 def complete(n):
-    imports = "".join(f"import CoreVCNativeGoal{i}\n" for i in range(n))
-    receipts = ARR(f"Goal{i}.receipt" for i in range(n))
-    proof = chain([f"Goal{i}.certified" for i in range(n)])
-    return imports + f"""import CoreVCNativeObserved
-namespace {NS}.Example
-open Bridge Calls Calls.Sample Windows
-set_option maxRecDepth 131072
-set_option maxHeartbeats 60000000
-def receipts : List Receipt := {receipts}
-theorem checked_all : Each (Certified kernel base) observed.goals receipts := {proof}
-theorem valid : Valid observed.goals := all_valid checked_all
-theorem checked : ∀ q, CoreBytes.Projected raw Schema.decode q → Calls.Checked q ranks 32 :=
-  calls_from_bytes projected matched checked_all
+    return direct("complete", program="calls", count=n)
 
-theorem incomplete : ¬ Each (Certified kernel base) observed.goals receipts.tail :=
-  missing (by decide +kernel)
 
-def reversed : Goal := {{Goal0.goal with claim := .le (.var 1) (.var 0)}}
-theorem reversed_false : ¬ reversed.valid := by
-  intro ok
-  have bad := ok (fun i => if i = 1 ∨ i = 3 then 1 else 0)
-  simp [reversed,Goal0.goal,Fits,FitsAt,Holds,Term.holds,Term.val] at bad
+def generate_flow(work, tool, harness, program):
+    audit = core_vc.CoreAudit(program)
+    primary = audit.fixture["main"]
+    n = json.loads(audit.render("plan"))["count"]
+    example = HERE / (audit.fixture["module"] + "Example.lean")
+    return generate_table(work, tool, harness, audit.source.read_bytes(), n,
+                          lambda raw, info: audit.witness(primary, raw, info),
+                          lambda count: direct("complete", example.read_bytes(), program=program, count=count))
 
-theorem rejected : ¬ Certified kernel base reversed Goal0.receipt := false_goal reversed_false
-theorem changedBytes : replay kernel base Goal0.goal
-    {{Goal0.receipt with bytes := Goal0.receipt.bytes ++ [32]}} Goal0.input = none := trailing _
 
-#print axioms checked
-{''.join('run_cmd checkNativeProofAxioms `' + NS + '.' + key + chr(10) for key in (
-    'Link.aligned', 'Link.proposition', 'Certified.valid', 'Certified.identity', 'all_valid', 'from_bytes',
-    'calls_from_bytes', 'replay_rows', 'prepared', 'Example.checked_all', 'Example.valid', 'Example.checked',
-    'Example.incomplete', 'Example.reversed_false', 'Example.rejected', 'Example.changedBytes'))}
-end {NS}.Example
-"""
+def split(work, i):
+    """Separate graph regeneration and wire reduction for bounded Lean memory."""
+    path = work / f"CoreVCNativeGoal{i}.lean"
+    trace = json.loads((work / f"trace{i}.json").read_bytes())
+    inputs, checked = json.loads(direct("split", path.read_bytes(), row=i,
+                                       branches=trace["branches"], weights=trace["weights"], joins=False))
+    (work / f"CoreVCNativeInputs{i}.lean").write_text(inputs, encoding="utf-8")
+    path.write_text(checked, encoding="utf-8")
 
 
 def release(work, tool, source, env):
@@ -275,11 +169,11 @@ def release(work, tool, source, env):
 
 
 def generate(work, tool, harness, full):
-    source = core_vc_calls.SOURCE.read_bytes() if full else MINIMUM
+    source = CALLS.source.read_bytes() if full else MINIMUM
     n = 8 if full else 4
     def sample(raw, info):
-        return core_vc_calls.witness("Distance", raw, info).replace(
-            core_vc_calls.BASE + ".Distance", core_vc_calls.BASE + ".Sample")
+        return CALLS.witness("Distance", raw, info).replace(
+            CALLS.scope + ".Distance", CALLS.scope + ".Sample")
 
     return generate_table(work, tool, harness, source, n, sample, complete,
                           pin=None if full else PIN, stop_first=True)
@@ -362,40 +256,124 @@ def modules(work, names):
         yield from collect(name)
 
 
-def replay(work, prior):
-    # Use only the dependency closure present in this fresh directory.
-    # Optionally reuse private prebuilt dependencies with identical sources.
-    # Every bridge module and observation is always compiled and rechecked.
+def replay(work, prior, megabytes=None):
+    # Every receipt-dependent module is rebuilt. For short proofs a cache
+    # from the small table can lack a dependency, but pairs must be complete.
     env = dict(os.environ, LEAN_PATH=str(work), LEAN_NUM_THREADS="1")
+    lean = ["lean", "-j1", "-s", "131072"]
+    roots = ["CoreVCNativeExample"]
+    if megabytes:
+        lean.append(f"-M{megabytes}")
+        roots.insert(0, "CoreVCNativeShortControls")
+    lean.append("-DwarningAsError=true")
     rebuilt = reused = 0
-    for name, rel in modules(work, ["CoreVCNativeExample"]):
-        olean = rel.removesuffix(".lean") + ".olean"
-        if prior and not name.startswith("CoreVCNative"):
-            if ((prior / rel).read_bytes() != (work / rel).read_bytes()
-                    or not (prior / olean).is_file()):
+    for name, rel in modules(work, roots):
+        obj = rel.removesuffix(".lean") + ".olean"
+        if (prior and not name.startswith("CoreVCNative")
+                and (not megabytes or (prior / rel).exists() or (prior / obj).exists())):
+            if (not (prior / rel).is_file() or not (prior / obj).is_file()
+                    or (prior / rel).read_bytes() != (work / rel).read_bytes()):
                 raise ValueError("missing or changed prerequisite " + name)
-            shutil.copyfile(prior / olean, work / olean)
+            shutil.copyfile(prior / obj, work / obj)
             reused += 1
-        else:
-            print("Checking " + name, flush=True)
-            subprocess.run(["lean", "-j1", "-s", "131072", "-DwarningAsError=true",
-                            "-o", olean, rel], cwd=work, env=env, check=True)
-            subprocess.run(["leanchecker", name], cwd=work, env=env, check=True)
-            rebuilt += 1
+            continue
+        print("Checking " + name, flush=True)
+        subprocess.run([*lean, "-o", obj, rel], cwd=work, env=env, check=True)
+        subprocess.run(["leanchecker", name], cwd=work, env=env, check=True)
+        if megabytes and name == "CoreVCNativeShortControls":
+            subprocess.run([*lean, "--stdin"], input=SHORT_AUDIT, text=True, cwd=work, env=env, check=True)
+        rebuilt += 1
     print(f"Kernel-rechecked {rebuilt} modules, reused {reused} prerequisite modules.", flush=True)
+
+
+def distance_proof():
+    return direct("distance", (HERE / "CoreVCCallExample.lean").read_bytes())
+
+
+def inventory(folder, prior, distance=False):
+    # Only use generated sources from a previously checked local run.
+    expected = json.loads((RENDER / "fixtures/direct.json").read_bytes())
+    audited = {item["module"] for item in expected}
+    if prior:
+        for pattern in ("CoreVCNativeKernel", "CoreVCNativeObserved",
+                        "CoreVCNativeInputs[0-9]*", "CoreVCNativeGoal[0-9]*", "CoreVCNativeExample"):
+            for p in prior.glob(pattern + ".lean"):
+                shutil.copyfile(p, folder / p.name)
+    roots = ["CoreVCNativeInventoryExample" if prior else "CoreVCNativeInventory", "CoreVCNativeOrdered"]
+    if distance:
+        if not prior or (prior / "main.mkt").read_bytes() != CALLS.source.read_bytes():
+            raise ValueError("expected the checked Distance release")
+        (folder / "CoreVCNativeDistance.lean").write_text(distance_proof(), encoding="utf-8")
+        roots.append("CoreVCNativeDistance")
+    env = dict(os.environ, LEAN_PATH=str(folder), LEAN_NUM_THREADS="1")
+    reports, sources, reused = {}, {}, []
+    for name, rel in modules(folder, roots):
+        obj = rel.removesuffix(".lean") + ".olean"
+        raw = (folder / rel).read_bytes()
+        sources[rel] = sha256(raw).hexdigest()
+        if prior and name not in roots and name not in audited and (prior / obj).is_file():
+            if (prior / rel).read_bytes() != raw:
+                raise ValueError("unmatched cache source " + name)
+            shutil.copyfile(prior / obj, folder / obj)
+            reused.append(name)
+            continue
+        print("Checking", name, flush=True)
+        output = ""
+        for cmd in (["lean", "-j1", "-s", "131072", "-DwarningAsError=true", "-o", obj, rel],
+                    ["leanchecker", name]):
+            p = subprocess.run(cmd, env=env, cwd=folder, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+            if p.returncode:
+                raise ValueError(f"failed {name}\n{p.stdout[-1800:]}")
+            output += p.stdout
+        if name in audited:
+            reports[name] = output.splitlines()
+    direct("inventory", reports=reports, checked=bool(prior), distance=distance, expected=expected)
+    return {"reports": reports, "reused": reused, "sources": sources}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", required=True, type=Path)
-    parser.add_argument("--harness", required=True, type=Path, help="matching kamotsu library test executable")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--program", choices=("distance", "loop", "rec"), help="use short wire replay")
+    mode.add_argument("--inventory", action="store_true", help="audit the ordered receipt inventory")
+    parser.add_argument("--kamotsu", type=Path)
+    parser.add_argument("--harness", type=Path, help="matching kamotsu library test executable")
     parser.add_argument("--output", type=Path, help="new directory for inputs and checked modules")
     parser.add_argument("--reuse-imports", type=Path, help="prechecked imports with adjacent matching sources")
     parser.add_argument("--distance", action="store_true", help="larger eight-goal call table (resource intensive)")
+    parser.add_argument("--lean-mb", type=int, help="per-process memory limit for short replay, default 6500 MB")
+    parser.add_argument("--checked", type=Path, help="trusted local proof output for inventory controls")
+    parser.add_argument("--report", type=Path, help="new path for the inventory report")
     args = parser.parse_args()
+    if args.inventory:
+        if args.harness or args.output or args.reuse_imports or args.lean_mb is not None:
+            parser.error("release options are unavailable with --inventory")
+    elif args.checked or args.report:
+        parser.error("--checked and --report require --inventory")
+    elif args.kamotsu is None or args.harness is None:
+        parser.error("release checks require --kamotsu and --harness")
+    if args.program and args.distance:
+        parser.error("select either --program or --distance")
+    if args.lean_mb is not None and (not args.program or args.lean_mb <= 0):
+        parser.error("--lean-mb requires --program and a positive budget")
+    core_vc.flow_terms.compiler = args.kamotsu.resolve(strict=True) if args.kamotsu else None
+    if core_vc.flow_terms.compiler is not None:
+        os.environ.setdefault("KAMOTSU", str(core_vc.flow_terms.compiler))
     version = (core_vc.check.LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
     if not subprocess.check_output(["lean", "--version"], text=True).startswith(f"Lean (version {version},"):
         raise SystemExit(f"expected Lean {version}")
+    if args.inventory:
+        with tempfile.TemporaryDirectory(prefix="inventory-s1-") as tmp:
+            prior = args.checked.resolve(strict=True) if args.checked else None
+            info = inventory(Path(tmp).resolve(), prior, args.distance)
+        count = sum(map(len, info["reports"].values()))
+        print("Checked", count, "conclusions with", len(info["reused"]), "trusted local imports.")
+        if args.report:
+            with args.report.open("x") as f:
+                json.dump(info, f, indent=2, sort_keys=True)
+                f.write("\n")
+        return
     with tempfile.TemporaryDirectory(prefix="corevc-native-") as tmp:
         frozen = []
         for source, name in ((args.kamotsu, "kamotsu"), (args.harness, "test-harness")):
@@ -407,11 +385,20 @@ def main():
             frozen.append((p, digest))
         work = (args.output or Path(tmp) / "run").resolve()
         work.mkdir()
-        count = generate(work, frozen[0][0], frozen[1][0], args.distance)
+        if args.program in ("loop", "rec"):
+            count = generate_flow(work, frozen[0][0], frozen[1][0], args.program)
+            result = core_vc.CoreAudit(args.program).fixture["main"] + ".all_inputs"
+        else:
+            count = generate(work, frozen[0][0], frozen[1][0], args.distance or args.program == "distance")
+            result = "Calls.Checked"
         if any(sha256(p.read_bytes()).hexdigest() != prior for p, prior in frozen):
             raise ValueError("compiler or observer changed")
-        replay(work, args.reuse_imports.resolve(strict=True) if args.reuse_imports else None)
-        print(f"Derived Calls.Checked from the Core bytes and {count} direct native receipts.", flush=True)
+        if args.program:
+            for i in range(count):
+                split(work, i)
+        prior = args.reuse_imports.resolve(strict=True) if args.reuse_imports else None
+        replay(work, prior, (args.lean_mb or 6500) if args.program else None)
+        print(f"Derived {result} from the Core bytes and {count} direct native receipts.", flush=True)
 
 
 if __name__ == "__main__":

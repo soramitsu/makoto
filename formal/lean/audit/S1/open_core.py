@@ -8,7 +8,6 @@ from pathlib import Path
 import tempfile
 
 import loan_machine as machine
-import loan_loops as scan
 
 scalar, check = machine.scalar, machine.check
 ROOT = "OpenCore"
@@ -81,10 +80,8 @@ def walk():
     ]
     rows = ",\n    ".join(f"({chr(96)}{NS}{key}, {vector(need)}, {vector(skip)})"
                           for key, need, skip in cases)
-    pre, body = scan.walk().split("  for (root,need,skip) in #[", 1)
-    tail = body.split("] do\n", 1)[1]
-    return pre.replace("import LoanLoopsControls", "import OpenCore") + (
-        "  for (root,need,skip) in #[" + rows + "] do\n" + tail)
+    template = (machine.HERE / "loan_cases/Receipt.lean.in").read_text()
+    return template.replace("TOPLEVEL", "OpenCore").replace("CASES", rows)
 
 
 def projection(bundle):

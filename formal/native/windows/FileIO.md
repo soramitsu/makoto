@@ -8,18 +8,20 @@ use `x86_64` or `aarch64` as appropriate.
 
 ```powershell
 $arch = "x86_64"
+cargo build --locked -p makotoc -p kamotsu
+$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
 python -B formal/native/windows/sdk_abi.py --architecture $arch
 python -B formal/native/windows/scheduler.py --architecture $arch
 cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
 ```
 
-On the audit host, put the [pinned Lean](../../lean/lean-toolchain)
-and `leanchecker` on the tool path and run the [full suite](README.md#reproduce-locally)
-or the two focused checks.
+On the audit host, put the [pinned Lean](../../lean/lean-toolchain) and
+`leanchecker` on the tool path. Build Kamotsu from the checkout and run
+the [full suite](README.md#reproduce-locally) or the focused checks below.
 
 ```sh
-python3 -B -m unittest discover -s formal/native/windows -p scheduler_tests.py
-python3 -B -m unittest discover -s formal/native/windows -p file_io_tests.py
+cargo build --locked -p kamotsu
+KAMOTSU="$PWD/target/debug/kamotsu" python3 -B -m unittest discover -s formal/native/windows -p scheduler_machine_tests.py
 ```
 
 ## Opening without links
@@ -94,10 +96,10 @@ and submission, cancellation and interruption, waits for completion,
 result retrieval and closure of the request event. It checks the identities
 of the task, handle and request at the relevant calls. The root can release
 its worker for the join while the child finishes the request. The
-[driver](scheduler.py) checks the exact bytes in case order and allows
+[Makoto checker](io_expectations/src/main.mkt) checks the exact bytes in case order and allows
 that release at each valid position.
 
-The [scheduler tests](scheduler_tests.py) construct a Lean witness for
+The [Makoto generator](io_cases/src/main.mkt) constructs a Lean witness for
 each of the 38 distinct accepted records, including the final cancellation
 state. The [scheduler proof](Scheduler.lean) reconstructs the observable
 characters from transitions. Each record starts and ends with the root
@@ -131,7 +133,7 @@ The probe [terminates its own process](https://learn.microsoft.com/en-us/windows
 after each of these eight steps. The [parent](scheduler.py) reopens
 the files and checks the names, exact bytes and file identity. Two
 further cases force a file flush and a directory flush to fail with
-read-only handles. The [audit](file_io_tests.py) checks all ten expected
+read-only handles. The [audit](scheduler_machine_tests.py) checks all ten expected
 observations against the Lean model. Controls reject premature publication,
 modified bytes, a separate copy under the final name and a normal exit.
 

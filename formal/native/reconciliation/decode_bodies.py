@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the reached instruction bodies over the pinned retail trajectory.
 
-Ordinary replay needs Python 3.10+, the three source bundles and Lean.
+Replay needs Python 3.10+, Kamotsu, the three source bundles and Lean.
 With --sail and --snapshot, regenerate the extension and compare the
 normal effect traces of the 35 reached execution routines as well.
 The symbolic audit is separate from the kernel replay.
@@ -15,14 +15,15 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import decode_export, trajectory
+    from . import decode_syntax, nofold_helpers, trajectory
 else:
-    import decode_export
+    import decode_syntax
+    import nofold_helpers
     import trajectory
 
 check, digest = trajectory.check, trajectory.digest
 read = trajectory.read_regular
-canonical = trajectory.kernel.canonical
+canonical = trajectory.canonical
 HERE = Path(__file__).resolve().parent
 LOCAL = ("BodyPrimitives", "BodyPlan", "BodySites", "BodyTrajectory")
 CARRY = ("CarryBody", "CarryBodyProof", "CarryBodySail", "CarryBodyCells", "CarryBodyC",
@@ -35,6 +36,87 @@ EFFECT_LOCAL = ("EffectLemmas", "EffectLogic", "EffectTrajectory", "ConditionCod
                 "ConditionBranches", "ConditionTransfers", "ConditionCoverage")
 EFFECT_SOURCES = "701ab39c8482027a906ba924a10b802cd64479387a1b6b704928a9b05d53648f"
 EFFECT_REPORTS = "a4862dbe1e48ec678d023aaffbb58c0e43c061333297707984b28bb502543d85"
+
+
+# Codes and order are part of BodyPlan.lean, including in authenticated
+# bundles whose source comment refers to the original decode_export.ROUTINES.
+ROUTINES = json.loads((HERE/"decode_programs/targets.json").read_bytes())
+TARGETS = {name: i for i, name in enumerate(ROUTINES, 1)}
+check(len(ROUTINES) == len(TARGETS) == 35, "invalid decoder target list")
+
+
+ENUM = json.loads((HERE/"decode_programs/enums.json").read_bytes())
+ENUMS = {name: 128+i for i, name in enumerate(ENUM)}
+check(len(ENUM) == len(ENUMS) == 29, "invalid decoder enumeration")
+
+
+def decoder(mode, data):
+    return trajectory.run_checker("reconciliation/decode_programs", [mode], [canonical(data)])
+
+
+def paths(rows):
+    data = [ENUM, int(nofold_helpers.enabled()), rows]
+    return json.loads(decoder("paths", data))
+
+
+def paired(sail, c, fields, args):
+    return decode_syntax.parse(sail, False), decode_syntax.parse(c, True), fields, args
+
+
+def compare_paths(sail, c, fields, args):
+    return paths([paired(sail, c, fields, args)])[0]
+
+
+def compare_decoders(sites, tables, bodies):
+    selected = json.loads(decoder("select", [sites, list(tables.values())]))
+    pairs = paths([paired(*bodies[tag], fields, args) for _, _, tag, fields, args in selected])
+    rows = [[pc, word, tag, args, left, right]
+            for (pc, word, tag, _, args), (left, right) in zip(selected, pairs, strict=True)]
+    forms, requests = json.loads(decoder("collect", [ROUTINES, list(bodies), rows]))
+    return {tag: (n, a, b) for tag, n, a, b in forms}, requests
+
+
+def program_rows(programs):
+    return [(tag, *row) for tag, row in programs.items()]
+
+
+def render_decoders(programs):
+    return json.loads(decoder("render", program_rows(programs)))
+
+
+def check_bindings(programs, requests):
+    decoder("verify", [program_rows(programs), requests])
+
+
+def formula(run):
+    return json.loads(decoder("formula", [ROUTINES, run]))
+
+
+def lean_term(term):
+    return decoder("term", term).decode()
+
+
+def body_controls(bodies, routines, tables, requests):
+    if __package__:
+        from . import execute_bodies
+    else:
+        import execute_bodies
+    edits = json.loads((HERE/"decode_programs/edits.json").read_bytes())
+    data = [edits, ROUTINES, list(bodies.items()), list(routines.items()),
+            list(tables.values()), requests]
+    controls = json.loads(decoder("controls", data))
+    for label, mode, pair, key, args in controls:
+        try:
+            if mode == "decoder":
+                compare_paths(*pair, key, args)
+            else:
+                execute_bodies.compare(pair, key, args)
+        except ValueError as error:
+            reason = str(error).partition("\n")[0] if mode == "decoder" else str(error)
+            print(f"Refused {label} ({reason[:100]}).")
+        else:
+            raise ValueError("accepted edit "+label)
+    print(f"Rejected all {len(controls)} reached body mutations.")
 
 
 def checked(raw):
@@ -109,13 +191,13 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     spans = sc.vector_hidden.boundaries(model)
     bodies = {tag: extract(text, model, spans, name)
               for name, (_, tag) in calls.items() if str(tag) in report["first_tags"]}
-    programs, requests = decode_export.compare(sites, tables, bodies)
+    programs, requests = compare_decoders(sites, tables, bodies)
     check(len(programs) == 62 and len(requests) == 971, "incomplete decode")
-    bindings = {i: name for name, i in decode_export.TARGETS.items()}
+    bindings = {i: name for name, i in TARGETS.items()}
     routines = {i: extract(text, model, spans, execute_bodies.symbol(name))
                 for i, name in bindings.items()}
     del model
-    files = decode_export.render(programs) | carry_body.modules(sail, snapshot)
+    files = render_decoders(programs) | carry_body.modules(sail, snapshot)
     files.update({k: read(HERE/(k+".lean"), 1 << 20, "missing proof").decode() for k in LOCAL})
     report["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
     report["definitions"] = {
@@ -131,15 +213,65 @@ def observe(base, sail, snapshot, *, effect_files=None, controls=False):
     return canonical(files), canonical(report), (bodies, routines, tables, requests)
 
 
+def effect_check(mode, data, *inputs):
+    raw = trajectory.run_checker("reconciliation/effect_terms", [mode], [canonical(data), *inputs])
+    return json.loads(raw)
+
+
+class EffectObservations:
+    """Capture unsimplified solver terms and retain sharing within each path."""
+
+    def __init__(self):
+        self.requests = []
+        self.paths = []
+
+    def record(self, bits, left, right):
+        import z3 as z
+        nodes = []
+        memo = {}
+
+        def expression(x):
+            check(z.is_expr(x), "symbolic argument")
+            if x in memo:
+                return memo[x]
+            children = [expression(v) for v in x.children()]
+            decl = x.decl()
+            width = x.size() if z.is_bv(x) else 0
+            if decl.kind() == z.Z3_OP_UNINTERPRETED:
+                op, data = "input", []
+            elif z.is_bv_value(x):
+                op, data = "lit", x.as_long()
+            else:
+                op, data = str(decl), x.params() if width else []
+            memo[x] = len(nodes)
+            nodes.append((x.sort().get_id(), width, op, decl.get_id(), data, children))
+            return memo[x]
+
+        def state(side):
+            guards = [expression(q) for q in side.guards]
+            events = [[name, *[int(x) if isinstance(x, (int, bool)) else [expression(x)] for x in args]]
+                      for name, *args in side.events]
+            return guards, events
+
+        self.paths.append((bits, nodes, state(left), state(right)))
+
+    def save(self, tag, args):
+        self.requests.append((tag, args, self.paths))
+        self.paths = []
+
+    def observed(self):
+        check(not self.paths, "unfinished effect request")
+        return effect_check("observe", self.requests)
+
+
 def reached_effects(report, routines, requests, effect_files):
     """Interpret the actual source and C pairs, retaining paths and call arguments."""
     if __package__:
-        from . import execute_bodies, effect_terms
+        from . import execute_bodies
     else:
         import execute_bodies
-        import effect_terms
-    bindings = {i: name for name, i in decode_export.TARGETS.items()}
-    terms = effect_terms.Terms() if effect_files is not None else None
+    bindings = {i: name for name, i in TARGETS.items()}
+    terms = EffectObservations() if effect_files is not None else None
     emit = terms.record if terms is not None else None
     report["execution"] = {}
     effects = Counter()
@@ -159,8 +291,14 @@ def reached_effects(report, routines, requests, effect_files):
     report["unique"] = len(distinct)
     report["calls"] = dict(effects)
     if effect_files is not None:
-        check(terms.events == effects, "different event inventory")
-        effect_files.update(effect_terms.export(terms, effect_sources()))
+        observation = terms.observed()
+        patterns, used, events, _ = observation
+        check(events == effects, "different event inventory")
+        check(len(patterns) == 15 and used == 1469, "changed effect differences")
+        local = effect_sources()
+        template = (HERE/"effect_terms/Pair.lean.in").read_bytes()
+        modules = effect_check("modules", observation, local["EffectLogic"].encode(), template)
+        effect_files.update(local | modules)
 
 
 def verify(reports, base):
@@ -212,11 +350,7 @@ def main():
         effect = canonical(generated)
         check(digest(evidence) == OBSERVATIONS, "changed symbolic execution observations")
         if args.controls:
-            if __package__:
-                from .decode_controls import actual
-            else:
-                from decode_controls import actual
-            actual(*inputs)
+            body_controls(*inputs)
     else:
         raw = read(args.bodies, 1 << 20, "bad body bundle")
         effect = read(args.effects, 1 << 20, "bad effect bundle")
@@ -238,8 +372,7 @@ def main():
     version = subprocess.check_output([lean/"lean", "--version"], text=True)
     check(version.startswith("Lean (version 4.30.0,"), "requires Lean 4.30.0")
     with TemporaryDirectory(prefix="retail-bodies-") as temp:
-        reports = trajectory.kernel.replay(files, Path(temp).resolve()/"proof", lean, args.jobs,
-                                           stack=262144, progress=trajectory.progress)
+        reports = trajectory.replay(files, Path(temp).resolve()/"proof", lean, args.jobs)
     verify(reports, base)
     print("Checked the two guarded projections at all 971 sites and all 20,069,979 steps.")
 

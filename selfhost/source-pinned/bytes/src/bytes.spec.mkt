@@ -1,0 +1,189 @@
+use byteorder::Endian;
+
+/// Unread bytes occupy [start, end) in the caller's storage.
+#[derive(Copy)]
+pub struct Buffer {
+    start: usize,
+    end: usize,
+}
+
+/// A view of the caller's storage at the time of extraction.
+#[derive(Copy)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn empty() -> Buffer
+    ensures result.start == 0 && result.end == 0;
+
+pub fn from_range(data: &[u8], start: usize, end: usize) -> Option<Buffer>
+    ensures match result {
+        Some(b) => start <= end <= data.len() && b.start == start && b.end == end,
+        None => !(start <= end <= data.len()),
+    };
+
+pub fn chunk(buf: &Buffer) -> Span
+    ensures result.start == buf.start && result.end == buf.end;
+
+pub fn remaining(buf: &Buffer) -> usize
+    requires buf.start <= buf.end
+    ensures result == buf.end - buf.start;
+
+pub fn clear(buf: &mut Buffer)
+    ensures buf.start == 0 && buf.end == 0;
+
+pub fn truncate(buf: &mut Buffer, length: usize)
+    requires buf.start <= buf.end
+    ensures buf.start == old(buf).start
+    ensures buf.end
+        == (if length < old(buf).end - old(buf).start {
+            old(buf).start + length
+        } else {
+            old(buf).end as int
+        });
+
+pub fn advance(buf: &mut Buffer, length: usize) -> bool
+    requires buf.start <= buf.end
+    ensures result == (length <= old(buf).end - old(buf).start)
+    ensures result ==> buf.start == old(buf).start + length && buf.end == old(buf).end
+    ensures !result ==> buf == old(buf);
+
+pub fn split_to(buf: &mut Buffer, length: usize) -> Option<Span>
+    requires buf.start <= buf.end
+    ensures match result {
+        Some(s) => s.start == old(buf).start
+            && s.end == s.start + length
+            && buf.start == s.end
+            && buf.end == old(buf).end
+            && s.end <= buf.end,
+        None => length > old(buf).end - old(buf).start && buf == old(buf),
+    };
+
+/// Move unread bytes to offset zero. Existing offsets refer to the old layout.
+pub fn compact(buf: &mut Buffer, storage: &mut [u8]) -> bool
+    requires buf.start <= buf.end
+    ensures result == (old(buf).end <= storage.len())
+    ensures !result ==> buf == old(buf) && storage == old(storage)
+    ensures result
+        ==> buf.start == 0
+            && buf.end == old(buf).end - old(buf).start
+            && storage.subrange(0, buf.end as int)
+                == old(storage).subrange(old(buf).start as int, old(buf).end as int)
+            && storage.subrange(buf.end as int, storage.len())
+                == old(storage).subrange(buf.end as int, storage.len());
+
+/// Append without moving existing bytes. Compact explicitly to recover prefix capacity.
+pub fn put_slice(buf: &mut Buffer, storage: &mut [u8], input: &[u8]) -> bool
+    requires buf.start <= buf.end
+    ensures result == (old(buf).end + input.len() <= storage.len())
+    ensures !result ==> buf == old(buf) && storage == old(storage)
+    ensures result
+        ==> buf.start == old(buf).start
+            && buf.end == old(buf).end + input.len()
+            && storage.subrange(old(buf).end as int, buf.end as int) == input
+            && forall |i in 0..storage.len()|
+                (i < old(buf).end || i >= buf.end) ==> storage[i] == old(storage)[i];
+
+pub fn try_copy_to_slice(buf: &mut Buffer, storage: &[u8], out: &mut [u8]) -> bool
+    requires buf.start <= buf.end
+    ensures result == (old(buf).end <= storage.len() && old(buf).start + out.len() <= old(buf).end)
+    ensures !result ==> buf == old(buf) && out == old(out)
+    ensures result
+        ==> buf.start == old(buf).start + out.len()
+            && buf.end == old(buf).end
+            && out == storage.subrange(old(buf).start as int, buf.start as int);
+
+pub fn try_get_uint(buf: &mut Buffer, storage: &[u8], width: usize, order: Endian) -> Option<u64>
+    requires buf.start <= buf.end
+    ensures match result {
+        Some(n) => 1 <= width <= 8
+            && buf.start == old(buf).start + width
+            && buf.end == old(buf).end
+            && buf.start <= buf.end <= storage.len()
+            && n == byteorder::unsigned(storage, old(buf).start as int, width as int, order),
+        None => buf == old(buf)
+            && !(1 <= width <= 8 && buf.end <= storage.len() && buf.start + width <= buf.end),
+    };
+
+pub fn put_uint(
+    buf: &mut Buffer,
+    storage: &mut [u8],
+    width: usize,
+    order: Endian,
+    value: u64,
+) -> bool
+    requires buf.start <= buf.end
+    ensures result
+        == (1 <= width <= 8 && old(buf).end + width <= storage.len()
+            && value < byteorder::modulus(width as int))
+    ensures !result ==> buf == old(buf) && storage == old(storage)
+    ensures result
+        ==> buf.start == old(buf).start
+            && buf.end == old(buf).end + width
+            && buf.end <= storage.len()
+            && 1 <= width <= 8
+            && byteorder::unsigned(storage, old(buf).end as int, width as int, order) == value
+            && forall |i in 0..storage.len()|
+                (i < old(buf).end || i >= buf.end) ==> storage[i] == old(storage)[i];
+
+example empty() == Buffer { start: 0, end: 0 };
+example empty() != Buffer { start: 0, end: 1 };
+example from_range([1u8, 2, 3], 1, 3) == Some(Buffer { start: 1, end: 3 });
+example from_range([1u8, 2, 3], 2, 1) != Some(Buffer { start: 2, end: 1 });
+example chunk(Buffer { start: 1, end: 3 }) == Span { start: 1, end: 3 };
+example chunk(Buffer { start: 1, end: 3 }) != Span { start: 0, end: 3 };
+example remaining(Buffer { start: 1, end: 3 }) == 2;
+example remaining(Buffer { start: 1, end: 3 }) != 3;
+example clear(Buffer { start: 1, end: 3 } => Buffer { start: 0, end: 0 });
+example clear(Buffer { start: 1, end: 3 } => Buffer { start: 1, end: 3 }) != ();
+example truncate(Buffer { start: 1, end: 5 } => Buffer { start: 1, end: 3 }, 2);
+example truncate(Buffer { start: 1, end: 5 } => Buffer { start: 1, end: 5 }, 2) != ();
+example advance(Buffer { start: 1, end: 5 } => Buffer { start: 3, end: 5 }, 2) == true;
+example advance(Buffer { start: 1, end: 2 } => Buffer { start: 1, end: 2 }, 2) != true;
+example split_to(Buffer { start: 1, end: 5 } => Buffer { start: 3, end: 5 }, 2)
+    == Some(Span { start: 1, end: 3 });
+example split_to(Buffer { start: 1, end: 2 } => Buffer { start: 1, end: 2 }, 2)
+    != Some(Span { start: 1, end: 3 });
+example compact(Buffer { start: 1, end: 3 } => Buffer { start: 0, end: 2 }, [7u8, 8, 9] => [8u8, 9, 9])
+    == true;
+example compact(Buffer { start: 1, end: 3 } => Buffer { start: 0, end: 2 }, [7u8, 8, 9] => [8u8, 8, 9])
+    != true;
+example put_slice(
+    Buffer { start: 0, end: 1 } => Buffer { start: 0, end: 3 },
+    [7u8, 0, 0] => [7u8, 8, 9],
+    [8u8, 9],
+) == true;
+example put_slice(
+    Buffer { start: 0, end: 2 } => Buffer { start: 0, end: 2 },
+    [7u8, 0, 0] => [7u8, 0, 0],
+    [8u8, 9],
+) != true;
+example try_copy_to_slice(
+    Buffer { start: 1, end: 3 } => Buffer { start: 3, end: 3 },
+    [7u8, 8, 9],
+    [0u8, 0] => [8u8, 9],
+) == true;
+example try_copy_to_slice(
+    Buffer { start: 1, end: 3 } => Buffer { start: 1, end: 3 },
+    [7u8, 8, 9],
+    [0u8, 0, 0] => [0u8, 0, 0],
+) != true;
+example try_get_uint(Buffer { start: 0, end: 3 } => Buffer { start: 2, end: 3 }, [1u8, 2, 3], 2, Endian::Big)
+    == Some(258u64);
+example try_get_uint(Buffer { start: 0, end: 3 } => Buffer { start: 2, end: 3 }, [1u8, 2, 3], 2, Endian::Little)
+    != Some(258u64);
+example put_uint(
+    Buffer { start: 0, end: 1 } => Buffer { start: 0, end: 3 },
+    [7u8, 0, 0] => [7u8, 1, 2],
+    2,
+    Endian::Big,
+    258,
+) == true;
+example put_uint(
+    Buffer { start: 0, end: 2 } => Buffer { start: 0, end: 2 },
+    [7u8, 0, 0] => [7u8, 0, 0],
+    2,
+    Endian::Big,
+    258,
+) != true;

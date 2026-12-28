@@ -1,0 +1,758 @@
+// Symbolic execution of the linked payload::write_array. A small concrete
+// example selects each arm. Every nonconstant branch and address comparison
+// is retained as a Lean obligation for the full domain of that arm.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json_string::encode;
+use std::little_endian::load32;
+
+// The low nine bits select an interned scalar or pointer offset. A loaded
+// byte carries its input offset. Caller registers cannot be used as scalars.
+const INPUT: usize = 512;
+const OUTPUT: usize = 1024;
+const IN_DESC: usize = 1536;
+const OUT_DESC: usize = 2048;
+const LOADED: usize = 2560;
+const CALLER: usize = 3072;
+const DEAD: usize = 3200;
+const UNSET: usize = 3201;
+const RETURN: usize = 3202;
+
+const START: usize = 0;
+const CAPACITY: usize = 1;
+const EMPTY: usize = 2;
+const BEGIN: usize = 3;
+const LAST: usize = 4;
+const MORE: usize = 5;
+const ENTER_SPIN: usize = 6;
+const SPIN: usize = 7;
+
+struct Row {
+    layout: usize,
+    arm: usize,
+    stride: usize,
+    loop_pc: usize,
+    pc: usize,
+    x: [usize;32],
+    saved: [usize;4],
+    left: usize,
+    right: usize,
+    terms: Pool,
+    witness: [i64;512],
+    literal: [bool;512],
+    conditions: Pool,
+    accesses: usize,
+    at: [usize;10],
+    address: [usize;10],
+    value: [usize;10],
+    steps: usize,
+    pcs: [usize;100],
+    mismatch: bool,
+}
+
+// The first six interned slots are 0, 1 and the four symbolic parameters.
+const P: usize = 2;
+const I: usize = 3;
+const N: usize = 4;
+const CAP: usize = 5;
+
+fn bind(t: &mut Row, name: &[u8], n: i64, fixed: bool) -> Option<usize> uses alloc {
+    if name.len() == 0 || name.len() > 8192 || n < -1000000000 || n > 1000000000 { return None; }
+    let k = intern(&mut t.terms, &name)?;
+    if k >= 512 { return None; }
+    t.witness[k] = n;
+    t.literal[k] = fixed;
+    Some(k)
+}
+
+fn lit(t: &mut Row, n: i64) -> Option<usize> uses alloc {
+    let mut out = writer();
+    if n < 0 {
+        if n < -1000000000 { return None; }
+        put(&mut out, b"-");
+        number(&mut out, (0-n) as u64);
+    } else { number(&mut out, n as u64); }
+    let text = finish(out)?;
+    bind(&mut t, &text, n, true)
+}
+
+fn term(t: &Row, out: &mut Writer, k: usize) -> Option<bool> uses alloc {
+    let text = entry(&t.terms, k)?;
+    put(&mut out, &text);
+    Some(true)
+}
+
+fn scalar(value: u64) -> Option<i64> {
+    if value > 1000000000 { return None; }
+    Some(value as i64)
+}
+
+// op 0, 1 and 2 are addition, subtraction and division by the fixed stride.
+// Preserve the operand order of pointer expressions, including (0 + p).
+fn arithmetic(t: &mut Row, a: usize, op: usize, b: usize) -> Option<usize> uses alloc {
+    let mut base = 0usize;
+    let mut x = a;
+    let mut y = b;
+    if op == 0 && b >= INPUT { x = b; y = a; }
+    if op == 0 && x >= INPUT && x < LOADED { base = x - x%512; x = x%512; }
+    if x >= 512 || y >= 512 { return None; }
+    let left = t.witness[x];
+    let right = t.witness[y];
+    if left < -1000000000 || left > 1000000000 || right < -1000000000 || right > 1000000000 { return None; }
+    let mut value = left + right;
+    if op == 1 { value = left-right; }
+    if op == 2 {
+        if !t.literal[y] || right <= 0 || right != scalar(t.stride as u64)? || left < 0 { return None; }
+        value = left/right;
+    } else {
+        if t.literal[x] && t.literal[y] {
+            let k = lit(&mut t, value)?;
+            if k >= 512 { return None; }
+            return Some(base+k);
+        }
+        if y == 0 { return Some(base+x); }
+    }
+    let mut out = writer();
+    put(&mut out, b"(");
+    term(&t, &mut out, x)?;
+    if op == 0 { put(&mut out, b" + "); }
+    else if op == 1 { put(&mut out, b" - "); }
+    else { put(&mut out, b" / "); }
+    term(&t, &mut out, y)?;
+    put(&mut out, b")");
+    let text = finish(out)?;
+    let k = bind(&mut t, &text, value, false)?;
+    if k >= 512 { return None; }
+    Some(base+k)
+}
+
+// The low bit of an ARM condition code selects its negation.
+fn compare(t: &mut Row, a: usize, cc: usize, b: usize) -> Option<bool> uses alloc {
+    if a >= 512 || b >= 512 { return None; }
+    let x = t.witness[a];
+    let y = t.witness[b];
+    let mut truth = x == y;
+    if cc == 2 || cc == 3 { truth = x >= y; }
+    else if cc == 8 || cc == 9 { truth = x > y; }
+    else if cc > 1 { return None; }
+    if a != b && (!t.literal[a] || !t.literal[b]) {
+        let mut out = writer();
+        term(&t, &mut out, a)?;
+        if cc <= 1 {
+            if truth { put(&mut out, b" = "); } else { put(&mut out, b" ≠ "); }
+        } else if cc <= 3 {
+            if truth { put(&mut out, b" ≥ "); } else { put(&mut out, b" < "); }
+        } else {
+            if truth { put(&mut out, b" > "); } else { put(&mut out, b" ≤ "); }
+        }
+        term(&t, &mut out, b)?;
+        let text = finish(out)?;
+        intern(&mut t.conditions, &text)?;
+    }
+    Some(truth == (cc%2 == 0))
+}
+
+fn condition(t: &mut Row, cc: usize) -> Option<bool> uses alloc {
+    let a = t.left;
+    let b = t.right;
+    compare(&mut t, a, cc, b)
+}
+
+fn same(t: &mut Row, a: usize, b: usize) -> Option<bool> uses alloc {
+    let ok = compare(&mut t, a, 0, b)?;
+    if !ok { t.mismatch = true; return None; }
+    Some(true)
+}
+
+fn state(layout: usize, arm: usize) -> Option<Row> uses alloc {
+    if layout > 2 || arm > SPIN { return None; }
+    let stride = if layout == 0 { 9usize } else if layout == 1 { 2usize } else { 1usize };
+    let start = if layout == 0 { 86usize } else if layout == 1 { 34usize } else { 57usize };
+    let mut t = Row {
+        layout: layout, arm: arm, stride: stride, loop_pc: start,
+        pc: if arm <= BEGIN { 0 } else if arm == SPIN { 59 } else { start },
+        x: [UNSET;32], saved: [UNSET;4], left: UNSET, right: UNSET,
+        terms: pool(), witness: [0i64;512], literal: [false;512], conditions: pool(),
+        accesses: 0, at: [0usize;10], address: [0usize;10], value: [UNSET;10],
+        steps: 0, pcs: [0usize;100], mismatch: false,
+    };
+    let count = if arm == EMPTY { 0i64 } else if arm == LAST { 2i64 } else { 3i64 };
+    let cap = if arm == START { 3i64 } else if arm == CAPACITY { 5i64 } else { 90i64 };
+    lit(&mut t, 0)?;
+    lit(&mut t, 1)?;
+    bind(&mut t, b"p", 5, false)?;
+    bind(&mut t, b"i", 1, false)?;
+    bind(&mut t, b"n", count, false)?;
+    bind(&mut t, b"cap", cap, false)?;
+    for i in 0usize..4 {
+        t.x[19+i] = CALLER+i;
+        if arm > BEGIN { t.saved[i] = CALLER+i; }
+    }
+    t.x[31] = 0;
+    t.x[1] = P;
+    if arm <= BEGIN {
+        t.x[0] = OUT_DESC;
+        t.x[2] = lit(&mut t, layout as i64)?;
+        t.x[3] = IN_DESC;
+    } else {
+        t.x[0] = 1;
+        t.x[8] = CAP;
+        t.x[9] = lit(&mut t, stride as i64)?;
+        t.x[11] = OUTPUT;
+        t.x[13] = lit(&mut t, (stride as i64)-1)?;
+        if layout == 0 {
+            t.x[5] = DEAD;
+            t.x[10] = N;
+            t.x[12] = INPUT;
+            t.x[14] = I;
+            t.x[15] = lit(&mut t, 7)?;
+            t.x[19] = arithmetic(&mut t, P, 0, 1)?;
+        } else {
+            t.x[10] = arithmetic(&mut t, N, 1, I)?;
+            t.x[12] = arithmetic(&mut t, INPUT, 0, I)?;
+            t.x[14] = arithmetic(&mut t, CAP, 1, P)?;
+        }
+        if arm == SPIN { t.left = P; t.right = CAP; }
+    }
+    Some(t)
+}
+
+fn branch(pc: usize, bits: usize, modulus: usize) -> Option<usize> {
+    if pc > 152 || bits >= modulus || modulus > 0x4000000 { return None; }
+    if bits < modulus/2 { return Some(pc+bits); }
+    let delta = modulus-bits;
+    if delta > pc { return None; }
+    Some(pc-delta)
+}
+
+fn stack(t: &mut Row, first: usize, restore: bool) -> Option<bool> {
+    for i in 0usize..2 {
+        if first > 2 { return None; }
+        let j = first+i;
+        if j >= 4 { return None; }
+        if restore {
+            if t.saved[j] == UNSET { return None; }
+            t.x[19+j] = t.saved[j];
+            t.saved[j] = UNSET;
+        } else {
+            if t.saved[j] != UNSET { return None; }
+            t.saved[j] = t.x[19+j];
+        }
+    }
+    Some(true)
+}
+
+fn threshold(t: &mut Row, w: u64, a: usize) -> Option<usize> uses alloc {
+    if a >= 512 || !t.literal[a] { return None; }
+    let value = t.witness[a];
+    if value < 0 { return None; }
+    let x = value as u64;
+    let mut y = x | 1;
+    if w == 0x927ae5f0 { y = x & 0xffffffffffffffc0; }
+    if w == 0x927d09e2 { y = x & 56; }
+    if w == 0x927df1e3 { y = x & 0xfffffffffffffff8; }
+    let k = lit(&mut t, scalar(y)?)?;
+    Some(k)
+}
+
+fn access(t: &mut Row, pc: usize, w: u64, d: usize, n: usize, b: usize) -> Option<bool> uses alloc {
+    let j = t.accesses;
+    if j >= 10 || d >= 32 || n >= 32 { return None; }
+    let post = (w & 0xffe00c00) == 0x38400400;
+    let a = t.x[n];
+    let ptr = arithmetic(&mut t, a, 0, if post { 0 } else { b })?;
+    t.at[j] = pc;
+    t.address[j] = ptr;
+    t.accesses = j+1;
+    if (w & 0xffe0fc00) == 0x38206800 {
+        if ptr < OUTPUT || ptr >= IN_DESC || t.x[d] == UNSET { return None; }
+        t.value[j] = t.x[d];
+    } else {
+        if ptr < INPUT || ptr >= OUTPUT { return None; }
+        t.x[d] = LOADED+(ptr-INPUT);
+        if post {
+            if ((w >> 12) & 511) != 1 { return None; }
+            t.x[n] = arithmetic(&mut t, a, 0, 1)?;
+        }
+    }
+    Some(true)
+}
+
+fn step(t: &mut Row, w: u64) -> Option<bool> uses alloc {
+    let pc = t.pc;
+    let k = t.steps;
+    if k >= 100 || pc > 152 { return None; }
+    t.pcs[k] = pc;
+    t.steps = k+1;
+    t.pc = pc+1;
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let a = t.x[n];
+    let b = t.x[m];
+    let op = w & 0xffe0fc00;
+    let high = w & 0xffc00000;
+    let cc = ((w >> 12) & 15) as usize;
+    let imm = scalar((w >> 10) & 4095)?;
+    if w == 0xd65f03c0 {
+        for i in 0usize..4 {
+            if t.saved[i] != UNSET || t.x[19+i] != CALLER+i { return None; }
+        }
+        t.pc = RETURN;
+    } else if w >> 26 == 5 {
+        t.pc = branch(pc, (w & 0x3ffffff) as usize, 0x4000000)?;
+    } else if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+        let mut take = false;
+        if (w & 0x7e000000) == 0x34000000 {
+            let x = t.x[d];
+            take = compare(&mut t, x, ((w >> 24) & 1) as usize, 0)?;
+        } else { take = condition(&mut t, (w & 15) as usize)?; }
+        if take { t.pc = branch(pc, ((w >> 5) & 0x7ffff) as usize, 0x80000)?; }
+    } else if high == 0xf9400000 {
+        if imm != 0 && imm != 1 { return None; }
+        if a == OUT_DESC { t.x[d] = if imm == 0 { OUTPUT } else { CAP }; }
+        else if a == IN_DESC { t.x[d] = if imm == 0 { INPUT } else { N }; }
+        else { return None; }
+    } else if (w & 0xff800000) == 0x52800000 || (w & 0xff800000) == 0xd2800000 {
+        t.x[d] = lit(&mut t, scalar((w >> 5) & 65535)?)?;
+    } else if w == 0x9a891529 || w == 0x9a890149 {
+        let take = condition(&mut t, cc)?;
+        if take { t.x[d] = a; }
+        else if w == 0x9a891529 { t.x[d] = arithmetic(&mut t, b, 0, 1)?; }
+        else { t.x[d] = b; }
+    } else if w == 0xfa489022 || w == 0xfa488020 {
+        // CCMP uses NZCV=2 (HI) or 0 (LO) when the condition fails.
+        let take = condition(&mut t, cc)?;
+        if take { t.left = a; t.right = b; }
+        else if (w & 15) == 2 { t.left = 1; t.right = 0; }
+        else { t.left = 0; t.right = 1; }
+    } else if op == 0xeb000000 || op == 0xcb000000 ||
+              high == 0xd1000000 || high == 0xf1000000 || high == 0x71000000 {
+        let mut operand = b;
+        if op != 0xeb000000 && op != 0xcb000000 { operand = lit(&mut t, imm)?; }
+        if ((w >> 29) & 1) != 0 { t.left = a; t.right = operand; }
+        if d != 31 { t.x[d] = arithmetic(&mut t, a, 1, operand)?; }
+    } else if high == 0x91000000 {
+        let offset = lit(&mut t, imm)?;
+        t.x[d] = arithmetic(&mut t, a, 0, offset)?;
+    } else if op == 0x8b000000 {
+        // The speculative pointer in X5 is used only by the excluded SIMD arm.
+        if d == 5 { t.x[d] = DEAD; }
+        else { t.x[d] = arithmetic(&mut t, a, 0, b)?; }
+    } else if op == 0x9ac00800 {
+        t.x[d] = arithmetic(&mut t, a, 2, b)?;
+    } else if op == 0xaa000000 && n == 31 {
+        if b == UNSET { return None; }
+        t.x[d] = b;
+    } else if w == 0xa9be57f6 || w == 0xa8c257f6 {
+        stack(&mut t, 2, w == 0xa8c257f6)?;
+    } else if w == 0xa9014ff4 || w == 0xa9414ff4 {
+        stack(&mut t, 0, w == 0xa9414ff4)?;
+    } else if w == 0x927ae5f0 || w == 0xb2400211 || w == 0x927d09e2 ||
+              w == 0x927df1e3 || w == 0xb2400064 {
+        t.x[d] = threshold(&mut t, w, a)?;
+    } else if w == 0x6f00e400 {
+        // V0 is only consumed on the vector zero-fill path.
+    } else if (w & 0xffe00c00) == 0x38400400 || op == 0x38606800 || op == 0x38206800 {
+        access(&mut t, pc, w, d, n, b)?;
+    } else { return None; }
+    Some(true)
+}
+
+fn check_reg(t: &mut Row, reg: usize, expected: usize) -> Option<bool> uses alloc {
+    if reg >= 32 { return None; }
+    let actual = t.x[reg];
+    let ok = same(&mut t, actual, expected)?;
+    Some(ok)
+}
+
+fn retained(t: &mut Row, stride: usize) -> Option<bool> uses alloc {
+    if stride == 0 || stride > 9 { return None; }
+    for i in 0usize..4 {
+        if t.saved[i] != CALLER+i { return None; }
+    }
+    if t.x[11] != OUTPUT { return None; }
+    check_reg(&mut t, 8, CAP)?;
+    let width = lit(&mut t, stride as i64)?;
+    check_reg(&mut t, 9, width)?;
+    let last = lit(&mut t, (stride-1) as i64)?;
+    check_reg(&mut t, 13, last)?;
+    if t.layout == 0 {
+        let seven = lit(&mut t, 7)?;
+        check_reg(&mut t, 15, seven)?;
+    }
+    Some(true)
+}
+
+fn check_entry(t: &mut Row, stride: usize) -> Option<bool> uses alloc {
+    if t.accesses != 0 { return None; }
+    if t.pc == RETURN {
+        let empty = t.arm == EMPTY;
+        check_reg(&mut t, 0, if empty { 1 } else { 0 })?;
+        check_reg(&mut t, 1, if empty { P } else { 0 })?;
+    } else {
+        if t.arm != BEGIN || t.pc != t.loop_pc || t.x[12] != INPUT { return None; }
+        check_reg(&mut t, 0, 1)?;
+        check_reg(&mut t, 1, P)?;
+        retained(&mut t, stride)?;
+        check_reg(&mut t, 10, N)?;
+        let mut room = 0usize;
+        if t.layout != 0 { room = arithmetic(&mut t, CAP, 1, P)?; }
+        check_reg(&mut t, 14, room)?;
+    }
+    Some(true)
+}
+
+// One record consists of stride-1 initial stores, an input load, and
+// a final store of that loaded byte. Recheck both bounds at every access.
+fn check_events(t: &mut Row, stride: usize) -> Option<bool> uses alloc {
+    if stride == 0 || stride > 9 || t.accesses != stride+1 { return None; }
+    for j in 0usize..stride+1 {
+        if j >= 10 { return None; }
+        let load = j == stride-1;
+        let ptr = t.address[j];
+        let value = t.value[j];
+        let pos = ptr%512;
+        let mut expected = I;
+        if load {
+            if ptr < INPUT || ptr >= OUTPUT || value != UNSET { return None; }
+        } else {
+            if ptr < OUTPUT || ptr >= IN_DESC { return None; }
+            let off = lit(&mut t, (if j == stride { stride-1 } else { j }) as i64)?;
+            expected = arithmetic(&mut t, P, 0, off)?;
+        }
+        same(&mut t, pos, expected)?;
+        let lo = compare(&mut t, pos, 2, 0)?;
+        let hi = compare(&mut t, pos, 3, if load { N } else { CAP })?;
+        if !lo || !hi { return None; }
+        if j == stride {
+            if value < LOADED || value >= CALLER { return None; }
+            same(&mut t, value-LOADED, I)?;
+        } else if !load { same(&mut t, value, if j == 0 { 1 } else { 0 })?; }
+    }
+    Some(true)
+}
+
+fn check_item(t: &mut Row, stride: usize) -> Option<bool> uses alloc {
+    if stride == 0 || stride > 9 { return None; }
+    let width = lit(&mut t, stride as i64)?;
+    let next = arithmetic(&mut t, P, 0, width)?;
+    let index = arithmetic(&mut t, I, 0, 1)?;
+    check_reg(&mut t, 1, next)?;
+    if t.layout == 0 {
+        check_reg(&mut t, 14, index)?;
+        check_reg(&mut t, 10, N)?;
+    } else {
+        let count = arithmetic(&mut t, N, 1, I)?;
+        let left = arithmetic(&mut t, count, 1, 1)?;
+        check_reg(&mut t, 10, left)?;
+        let ptr = t.x[12];
+        if ptr < INPUT || ptr >= OUTPUT { return None; }
+        same(&mut t, ptr-INPUT, index)?;
+        if t.layout == 1 {
+            let room = arithmetic(&mut t, CAP, 1, next)?;
+            check_reg(&mut t, 14, room)?;
+        }
+    }
+    if (t.pc == RETURN) != (t.arm == LAST) { return None; }
+    check_reg(&mut t, 0, 1)?;
+    if t.pc != RETURN {
+        retained(&mut t, stride)?;
+        if t.layout == 0 && t.x[12] != INPUT { return None; }
+    }
+    check_events(&mut t, stride)?;
+    Some(true)
+}
+
+fn collect(t: &mut Row, code: &[u8]) -> Option<bool> uses alloc {
+    let spin = t.arm >= ENTER_SPIN;
+    for i in 0usize..100 {
+        let pc = t.pc;
+        if pc > 152 { return None; }
+        let mut word = load32(&code, 4*pc) as u64;
+        // Clear the relative displacement of Dense's B.LO. The resulting
+        // instruction must continue to branch to itself before any access.
+        if spin && pc == 59 { word = word & 0xff00001f; }
+        step(&mut t, word)?;
+        if t.pc == RETURN || t.pc == t.loop_pc || (spin && pc == 59 && t.pc == 59) {
+            let stride = t.stride;
+            if t.arm <= BEGIN { check_entry(&mut t, stride)?; }
+            else if spin {
+                if t.pc != 59 || t.accesses != 0 { return None; }
+            } else { check_item(&mut t, stride)?; }
+            return Some(true);
+        }
+    }
+    None
+}
+
+fn layout_name(out: &mut Writer, layout: usize) uses alloc {
+    if layout == 0 { put(&mut out, b"fixed"); }
+    else if layout == 1 { put(&mut out, b"compact"); }
+    else { put(&mut out, b"dense"); }
+}
+
+fn hypothesis(t: &Row, out: &mut Writer) uses alloc {
+    if t.arm == START { put(&mut out, b"cap < p"); }
+    else if t.arm == CAPACITY {
+        put(&mut out, b"p ≤ cap ∧ (cap-p)/");
+        number(&mut out, t.stride as u64);
+        put(&mut out, b" < n");
+    } else if t.arm == EMPTY { put(&mut out, b"p ≤ cap ∧ n = 0"); }
+    else if t.arm == BEGIN {
+        put(&mut out, b"p ≤ cap ∧ 0 < n ∧ n ≤ (cap-p)/");
+        number(&mut out, t.stride as u64);
+    } else if t.arm == LAST || t.arm == MORE {
+        put(&mut out, b"0 ≤ i ∧ i+1 ");
+        if t.arm == LAST { put(&mut out, b"="); } else { put(&mut out, b"<"); }
+        put(&mut out, b" n ∧ p+");
+        number(&mut out, t.stride as u64);
+        put(&mut out, b" ≤ cap");
+    } else { put(&mut out, b"p < cap"); }
+}
+
+fn render_lemma(t: &Row, idx: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"def effects");
+    number(&mut out, idx);
+    put(&mut out, b" := ∀ (p i cap n : Int) (b : Byte), 0 ≤ p → 0 ≤ cap → 0 ≤ n → cap < 2^64 → n < 2^64 → (");
+    hypothesis(&t, &mut out);
+    put(&mut out, b") →\n    ");
+    let count = size(&t.conditions);
+    for i in 0usize..count {
+        let claim = entry(&t.conditions, i)?;
+        put(&mut out, &claim);
+        put(&mut out, b" ∧\n    ");
+    }
+    put(&mut out, b"([");
+    let n = t.accesses;
+    for i in 0usize..n {
+        if i >= 10 { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        let value = t.value[i];
+        if value == UNSET { put(&mut out, b".load ("); }
+        else { put(&mut out, b".store ("); }
+        term(&t, &mut out, t.address[i]%512)?;
+        put(&mut out, b" : Int).toNat ");
+        if value >= LOADED { put(&mut out, b"b"); }
+        else { term(&t, &mut out, value)?; }
+    }
+    put(&mut out, b"] : List Access) = ");
+    if t.arm == LAST || t.arm == MORE {
+        put(&mut out, b"record .");
+        layout_name(&mut out, t.layout);
+        put(&mut out, b" p.toNat i.toNat b");
+    } else { put(&mut out, b"[]"); }
+    put(&mut out, b"\ntheorem proved");
+    number(&mut out, idx);
+    put(&mut out, b" : effects");
+    number(&mut out, idx);
+    put(&mut out, b" := by\n  intro p i cap n b hp hc hn hl hlen h\n  repeat' apply And.intro\n");
+    put(&mut out, b"  all_goals first | trivial | omega | (simp [record,Layout.stride");
+    if t.layout == 0 { put(&mut out, b",List.range_succ"); }
+    put(&mut out, b"] <;> omega)\n");
+    finish(out)
+}
+
+fn row_json(t: &Row, idx: usize, out: &mut Writer) -> Option<bool> uses alloc {
+    let src = render_lemma(&t, idx as u64)?;
+    let quoted = encode(&src)?;
+    if idx > 0 { put(&mut out, b","); }
+    put(&mut out, b"[[");
+    let n = t.steps;
+    for j in 0usize..n {
+        if j >= 100 { return None; }
+        if j != 0 { put(&mut out, b","); }
+        number(&mut out, t.pcs[j] as u64);
+    }
+    put(&mut out, b"],");
+    if t.pc == RETURN { put(&mut out, b"null"); }
+    else { number(&mut out, t.pc as u64); }
+    put(&mut out, b",");
+    put(&mut out, &quoted);
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn store_terms(t: &Row, live: &mut [bool;153]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"  | .item .");
+    layout_name(&mut out, t.layout);
+    put(&mut out, b" _, p => [");
+    let mut first = true;
+    let n = t.accesses;
+    for j in 0usize..n {
+        if j >= 10 { return None; }
+        if t.value[j] != UNSET {
+            let pc = t.at[j];
+            if pc >= 153 { return None; }
+            live[pc] = true;
+            if !first { put(&mut out, b", "); }
+            first = false;
+            put(&mut out, b"(");
+            number(&mut out, pc as u64);
+            put(&mut out, b", ");
+            term(&t, &mut out, t.address[j]%512)?;
+            put(&mut out, b")");
+        }
+    }
+    put(&mut out, b"]\n");
+    finish(out)
+}
+
+fn checked(code: &[u8], layout: usize, arm: usize, mismatch: &mut [bool;1])
+    -> Option<Row> uses alloc {
+    let mut t = state(layout, arm)?;
+    let ok = collect(&mut t, &code);
+    mismatch[0] = t.mismatch;
+    ok?;
+    Some(t)
+}
+
+fn store_json(code: &[u8], mismatch: &mut [bool;1]) -> Option<Vec<u8>> uses alloc {
+    let mut live = [false;153];
+    let mut src = writer();
+    put(&mut src, b"def writerStores : Arm → Nat → List (Nat × Nat)\n");
+    for layout in 0usize..3 {
+        let last = checked(&code, layout, LAST, &mut mismatch)?;
+        let more = checked(&code, layout, MORE, &mut mismatch)?;
+        let a = store_terms(&last, &mut live)?;
+        let b = store_terms(&more, &mut live)?;
+        if !equal(&a, &b) { return None; }
+        put(&mut src, &a);
+        for arm in 0usize..4 {
+            let row = checked(&code, layout, arm, &mut mismatch)?;
+            if row.accesses != 0 { return None; }
+        }
+    }
+    put(&mut src, b"  | _, _ => []");
+    let text = finish(src)?;
+    let quoted = encode(&text)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",[");
+    let mut first = true;
+    for pc in 0usize..153 {
+        if live[pc] {
+            if !first { put(&mut out, b","); }
+            first = false;
+            number(&mut out, pc as u64);
+        }
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+pub fn project(code: &[u8], stores: bool, compact_only: bool, mismatch: &mut [bool;1]) -> Option<Vec<u8>> {
+    if code.len() != 612 { return None; }
+    if stores {
+        let data = store_json(&code, &mut mismatch)?;
+        return Some(data);
+    }
+    let mut out = writer();
+    if compact_only {
+        let row = checked(&code, 1, MORE, &mut mismatch)?;
+        row_json(&row, 0, &mut out)?;
+    } else {
+        put(&mut out, b"[");
+        for j in 0usize..20 {
+            let layout = if j < 18 { j/6 } else { 2usize };
+            let arm = if j < 18 { j%6 } else { j-12 };
+            let row = checked(&code, layout, arm, &mut mismatch)?;
+            row_json(&row, j, &mut out)?;
+        }
+        put(&mut out, b"]");
+    }
+    finish(out)
+}
+
+fn emit_arm(t: &Row, out: &mut Writer) uses alloc {
+    if t.arm == START { put(&mut out, b".badStart"); }
+    else if t.arm == CAPACITY { put(&mut out, b".badCount"); }
+    else if t.arm == EMPTY { put(&mut out, b".empty"); }
+    else if t.arm == BEGIN {
+        put(&mut out, b".begin_ .");
+        layout_name(&mut out, t.layout);
+    } else if t.arm == LAST || t.arm == MORE {
+        put(&mut out, b".item .");
+        layout_name(&mut out, t.layout);
+        if t.arm == LAST { put(&mut out, b" true"); } else { put(&mut out, b" false"); }
+    } else if t.arm == ENTER_SPIN { put(&mut out, b".enterSpin"); }
+    else { put(&mut out, b".spin"); }
+}
+
+fn theorem(t: &Row, j: usize, seen: &mut [bool;153], out: &mut Writer) -> Option<bool> uses alloc {
+    let text = render_lemma(&t, j as u64)?;
+    put(&mut out, &text);
+    put(&mut out, b"\ntheorem trace");
+    number(&mut out, j as u64);
+    put(&mut out, b" : (");
+    emit_arm(&t, &mut out);
+    put(&mut out, b" : Arm).trace = [");
+    let n = t.steps;
+    for i in 0usize..n {
+        if i >= 100 { return None; }
+        let pc = t.pcs[i];
+        if pc >= 153 { return None; }
+        seen[pc] = true;
+        if i > 0 { put(&mut out, b", "); }
+        number(&mut out, pc as u64);
+    }
+    put(&mut out, b"] ∧ (");
+    emit_arm(&t, &mut out);
+    put(&mut out, b" : Arm).dest = ");
+    if t.pc == RETURN { put(&mut out, b"none"); }
+    else {
+        put(&mut out, b"some ");
+        number(&mut out, t.pc as u64);
+    }
+    put(&mut out, b" := by decide +kernel\n");
+    Some(true)
+}
+
+pub fn generate(code: &[u8]) -> Option<Arms> {
+    if code.len() != 612 { return None; }
+    let mut out = writer();
+    let mut seen = [false;153];
+    let mut costs = [0usize;18];
+    let mut mismatch = [false;1];
+    for j in 0usize..20 {
+        let layout = if j < 18 { j/6 } else { 2usize };
+        let arm = if j < 18 { j%6 } else { j-12 };
+        let row = checked(&code, layout, arm, &mut mismatch)?;
+        if j < 18 { costs[j] = row.steps; }
+        theorem(&row, j, &mut seen, &mut out)?;
+    }
+    put(&mut out, b"def allEffects := ");
+    for j in 0usize..20 {
+        if j > 0 { put(&mut out, b" ∧ "); }
+        put(&mut out, b"effects");
+        number(&mut out, j as u64);
+    }
+    put(&mut out, b"\ntheorem nativeEffects : allEffects := ⟨");
+    for j in 0usize..20 {
+        if j > 0 { put(&mut out, b","); }
+        put(&mut out, b"proved");
+        number(&mut out, j as u64);
+    }
+    put(&mut out, b"⟩\n\n");
+    let mut count = 0usize;
+    for i in 0usize..153 {
+        if seen[i] {
+            if count >= 153 { return None; }
+            count = count+1;
+        }
+    }
+    Some(Arms { source: finish(out)?, reached: count, costs: costs })
+}

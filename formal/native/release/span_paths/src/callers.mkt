@@ -1,0 +1,110 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json_value::unsigned;
+
+// This straight-line ABI stores the two 16-byte descriptors in distinct
+// slots at SP and SP+16. FP/LR occupy the remaining 16 bytes. No step after
+// BL may change X0 (tag) or X1 (returned cursor).
+fn wrapper(code: &[u64;14], base: u64, target: u64, bytes: bool) -> Option<[u64;6]> {
+    let save = [0xd100c3ffu64,0xa9027bfd,0x910083fd,0x3dc00001,0x3dc00060,0xad0007e0];
+    for i in 0usize..6 {
+        if code[i] != save[i] { return None; }
+    }
+    // CMP W2, #tag. CSET W2, NE selects non-fixed and EQ selects dense.
+    if (code[6] & 0xffc003ff) != 0x7100005f { return None; }
+    let tag = (code[6] >> 10) & 4095;
+    if code[7] != 0x1a9f07e2 && code[7] != 0x1a9f17e2 { return None; }
+    if code[8] != 0x910043e0 || code[9] != 0x910003e3 { return None; }
+    if base > 0xffffffff || base % 4 != 0 || code[10] >> 26 != 37 { return None; }
+    let delta = code[10] & 0x3ffffff;
+    let mut address = base + 40 + delta*4;
+    if delta >= 0x2000000 {
+        if address < 0x10000000 { return None; }
+        address -= 0x10000000;
+    }
+    if address != target { return None; }
+    if code[11] != 0xa9427bfd || code[12] != 0x9100c3ff || code[13] != 0xd65f03c0 { return None; }
+    let mut rows = [0u64;6];
+    for i in 0usize..6 {
+        let layout = (i / 2) as u64;
+        let mode = (layout == tag) == (code[7] == 0x1a9f17e2);
+        let expected = if bytes { layout == 2 } else { layout != 0 };
+        if mode != expected { return None; }
+        // Success returns both the tag and a new cursor.
+        rows[i] = (if mode { 4u64 } else { 0u64 }) + (if i % 2 == 1 { 3u64 } else { 0u64 });
+    }
+    Some(rows)
+}
+
+fn label(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out, b"source descriptor"); }
+    else if i == 1 { put(&mut out, b"layout tag"); }
+    else if i == 2 { put(&mut out, b"comparison sense"); }
+    else if i == 3 { put(&mut out, b"destination descriptor"); }
+    else if i == 4 { put(&mut out, b"callee address"); }
+    else { put(&mut out, b"return address reload"); }
+}
+
+fn routine(d: &[u8], name: &[u8], bytes: bool, rows: &mut Writer, edits: &mut Writer) -> Option<bool>
+    uses alloc
+{
+    let entry = field(&d, 0, &name);
+    let base = unsigned(&d, field(&d, entry, b"pc"))?;
+    let target = unsigned(&d, field(&d, 0, b"target"))?;
+    let words = field(&d, entry, b"code");
+    if count(&d, words)? != 14 { return None; }
+    let mut code = [0u64;14];
+    for i in 0usize..14 {
+        let w = unsigned(&d, item(&d, words, i))?;
+        if w > 0xffffffff { return None; }
+        code[i] = w;
+    }
+    let reference = wrapper(&code, base, target, bytes)?;
+    let offsets = [4usize,6,7,8,10,11];
+    let masks = [32u64,1024,4096,1024,1,1024];
+    for i in 0usize..6 {
+        if i > 0 || bytes {
+            put(&mut rows, b", ");
+            put(&mut edits, b",");
+        }
+        number(&mut rows, reference[i]);
+        let slot = offsets[i];
+        if slot >= 14 { return None; }
+        let original = code[slot];
+        code[slot] = original ^ masks[i];
+        match wrapper(&code, base, target, bytes) {
+            Some(_) => { return None; },
+            None => (),
+        }
+        code[slot] = original;
+        put(&mut edits, b"\"");
+        put(&mut edits, &name);
+        put(&mut edits, b" ");
+        label(&mut edits, i);
+        put(&mut edits, b"\"");
+    }
+    Some(true)
+}
+
+pub fn callers(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut rows = writer();
+    let mut edits = writer();
+    routine(&d, b"write_field", false, &mut rows, &mut edits)?;
+    routine(&d, b"write_bytes", true, &mut rows, &mut edits)?;
+    let a = finish(rows)?;
+    let b = finish(edits)?;
+    let mut out = writer();
+    put(&mut out, b"[[");
+    put(&mut out, &a);
+    put(&mut out, b"],[");
+    put(&mut out, &b);
+    put(&mut out, b"]]");
+    finish(out)
+}

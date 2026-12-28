@@ -1,0 +1,161 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn symbol(name: &[u8], off: usize, mask: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &name);
+    number(&mut out, (off as u64)*%4);
+    put(&mut out, b"_");
+    number(&mut out, mask);
+    finish(out)
+}
+
+fn branch(pc: u64, tail: u64) -> Option<u64> {
+    if tail >> 26 != 5 || pc > 0xffffffff { return None; }
+    let off = tail & 0x3ffffff;
+    let addr = pc+8+4*off;
+    if off < 0x2000000 { return Some(addr); }
+    if addr < 0x10000000 { return None; }
+    Some(addr-0x10000000)
+}
+
+// The instruction encodes CSINC with the opposite condition. Keep the
+// immediate and sense dynamic so a changed mode yields a Lean witness.
+fn wrapper(out: &mut Writer, code: &[u64;3], pc: u64, target: u64, name: &[u8]) -> usize uses alloc {
+    if (code[0] & 0xffc003ff) != 0x7100007f { return 1; }
+    if (code[1] & 0xffff0fff) != 0x1a9f07e3 { return 2; }
+    if branch(pc, code[2]) != Some(target) { return 3; }
+    let condition = ((code[1] >> 12) & 15)^1;
+    if condition > 1 { return 4; }
+    put(&mut out, b"def ");
+    put(&mut out, &name);
+    put(&mut out, b" (l : Fin 3) : Bool := decide (l.val ");
+    if condition == 0 { put(&mut out, b"= "); } else { put(&mut out, b"≠ "); }
+    number(&mut out, (code[0] >> 10)&4095);
+    put(&mut out, b")");
+    0
+}
+
+fn edit(checks: &mut Writer, report: &mut Writer, code: &mut [u64;3], pc: u64, target: u64,
+        name: &[u8], difference: &[u8], index: usize) -> Option<bool> uses alloc {
+    if index >= 4 || pc > 0xffffffff { return None; }
+    let offsets = [0usize,1,1,2];
+    let masks = [2048u64,4096,1,1];
+    let off = offsets[index];
+    if off >= 3 { return None; }
+    let mask = masks[index];
+    let before = code[off];
+    let after = before ^ mask;
+    let key = symbol(&name, off, mask)?;
+    code[off] = after;
+    let diagnostic = wrapper(&mut checks, &code, pc, target, &key);
+    code[off] = before;
+    put(&mut report, b"{\"pc\":");
+    number(&mut report, pc+4*(off as u64));
+    put(&mut report, b",\"old\":");
+    number(&mut report, before);
+    put(&mut report, b",\"new\":");
+    number(&mut report, after);
+    put(&mut report, b",\"property\":\"");
+    if index == 0 { put(&mut report, b"layout constant"); }
+    else if index == 1 { put(&mut report, b"layout condition"); }
+    else if index == 2 { put(&mut report, b"argument register"); }
+    else { put(&mut report, b"callee address"); }
+    if index < 2 {
+        if diagnostic != 0 { return None; }
+        let a = replace_all(&difference, b"ALTERNATE", &key)?;
+        let b = replace_unique(&a, b"ORIGINAL", &name)?;
+        put(&mut checks, b"\n");
+        put(&mut checks, &b);
+        put(&mut report, b"\",\"theorem\":\"");
+        put(&mut report, &key);
+        put(&mut report, b"Differs\"}");
+    } else {
+        if diagnostic != index { return None; }
+        put(&mut report, b"\",\"reason\":\"");
+        if index == 2 { put(&mut report, b"expected CSET W3, condition"); }
+        else { put(&mut report, b"expected a tail branch to the linked get_prefix"); }
+        put(&mut report, b"\"}");
+    }
+    Some(true)
+}
+
+fn reader(d: &[u8], modes: &mut Writer, checks: &mut Writer, edits: &mut Writer,
+          name: &[u8], key: &[u8], kind: &[u8], tag: &[u8]) -> Option<bool> uses alloc {
+    let target = unsigned(&d, field(&d, 0, b"target"))?;
+    let entry = field(&d, 0, &name);
+    let pc = unsigned(&d, field(&d, entry, b"pc"))?;
+    let words = field(&d, entry, b"code");
+    if count(&d, words)? != 3 { return None; }
+    let mut code = [0u64;3];
+    for i in 0usize..3 {
+        let w = unsigned(&d, item(&d, words, i))?;
+        if w > 0xffffffff { return None; }
+        code[i] = w;
+    }
+    let valid = wrapper(&mut modes, &code, pc, target, &key);
+    if valid != 0 { return None; }
+    let difference = string(&d, field(&d, 0, b"difference"))?;
+    for index in 0usize..4 {
+        if index > 0 { put(&mut edits, b","); }
+        edit(&mut checks, &mut edits, &mut code, pc, target, &key, &difference, index)?;
+    }
+    let src = string(&d, field(&d, 0, b"source"))?;
+    let a = replace_all(&src, b"SYMBOL", &key)?;
+    let b = replace_all(&a, b"KIND", &kind)?;
+    let c = replace_all(&b, b"TAG", &tag)?;
+    put(&mut checks, &c);
+    Some(true)
+}
+
+fn changed(out: &mut Writer, d: &[u8], name: &[u8], namespace: &[u8]) -> Option<bool> uses alloc {
+    let src = string(&d, field(&d, 0, &name))?;
+    let a = replace_unique(&src, b"import Utf8Pack", b"")?;
+    let b = replace_all(&a, b"LengthSigned", &namespace)?;
+    put(&mut out, &b);
+    put(&mut out, b"\n");
+    Some(true)
+}
+
+pub fn lengths(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut modes = writer();
+    let mut edits = writer();
+    let mut checks = writer();
+    put(&mut checks, b"import LengthReaders\n");
+    changed(&mut checks, &d, b"length", b"ChangedlengthMode")?;
+    changed(&mut checks, &d, b"count", b"ChangedcountMode")?;
+    put(&mut checks, b"namespace Norito.Release.LengthControls\n");
+    reader(&d, &mut modes, &mut checks, &mut edits, b"read_length", b"lengthMode", b"length", b"1")?;
+    put(&mut modes, b"\n");
+    put(&mut edits, b",");
+    reader(&d, &mut modes, &mut checks, &mut edits, b"read_count", b"countMode", b"count", b"2")?;
+    put(&mut checks, b"end Norito.Release.LengthControls");
+    let table = finish(modes)?;
+    let controls = finish(checks)?;
+    let reports = finish(edits)?;
+    let template = string(&d, field(&d, 0, b"template"))?;
+    let result_text = replace_unique(&template, b"MACHINE_MODES", &table)?;
+    let a = encode(&result_text)?;
+    let b = encode(&controls)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &a);
+    put(&mut out, b",");
+    put(&mut out, &b);
+    put(&mut out, b",[");
+    put(&mut out, &reports);
+    put(&mut out, b"]]");
+    finish(out)
+}

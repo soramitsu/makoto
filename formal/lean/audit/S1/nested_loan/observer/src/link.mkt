@@ -1,0 +1,1001 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::hex::decode;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::member;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::byte_writer::hexadecimal;
+use std::template::render;
+use std::utf8::scalars;
+use observations::tagged;
+
+// Emit a Lean JSON tree from a checked compact Core document. Keep key
+// order, reject non-ASCII strings and leave serialization to the theorem.
+fn atom(out: &mut Writer, s: &[u8]) -> Option<bool> uses alloc {
+    if s.len() == 0 { return None; }
+    if equal(&s, b"null") { put(&mut out,b".nil"); }
+    else if equal(&s, b"true") { put(&mut out,b".bool true"); }
+    else if equal(&s, b"false") { put(&mut out,b".bool false"); }
+    else {
+        if s.len() > 20 { return None; }
+        for i in 0usize..s.len() {
+            if s[i] < 48 || s[i] > 57 { return None; }
+        }
+        put(&mut out,b".nat "); put(&mut out,&s);
+    }
+    Some(true)
+}
+
+pub fn tree(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 { return None; }
+    let mut out = writer();
+    let document = compact(&s)?;
+    if !equal(&document, &s) { return None; }
+    let mut object = [false; 128];
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+    while pos < s.len()
+        invariant depth <= 128
+        decreases s.len()-pos
+    {
+        let c = s[pos];
+        if c == 123 || c == 91 {
+            if depth >= 128 { return None; }
+            object[depth] = c == 123;
+            if c == 123 { put(&mut out,b".obj ["); } else { put(&mut out,b".arr ["); }
+            depth += 1;
+            pos += 1;
+        } else if c == 125 || c == 93 {
+            if depth == 0 || pos == 0 { return None; }
+            depth -= 1;
+            if object[depth] && s[pos-1] != 123 { put(&mut out,b")"); }
+            put(&mut out,b"]");
+            pos += 1;
+        } else if c == 44 || c == 58 {
+            if depth == 0 { return None; }
+            if c == 44 && object[depth-1] { put(&mut out,b")"); }
+            put(&mut out,b", ");
+            pos += 1;
+        } else {
+            let stop = end(&s, pos);
+            if stop <= pos || stop > s.len() { return None; }
+            if c == 34 {
+                if stop < s.len() && s[stop] == 58 { put(&mut out,b"("); } else { put(&mut out,b".str "); }
+                for j in pos..stop {
+                    if s[j] < 32 || s[j] > 126 || s[j] == 92 { return None; }
+                }
+                put(&mut out,&s[pos..stop]);
+            } else {
+                atom(&mut out,&s[pos..stop])?;
+            }
+            pos = stop;
+        }
+    }
+    if depth != 0 { return None; }
+    finish(out)
+}
+
+fn join(a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&b);
+    finish(out)
+}
+
+fn plaintext(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    join(&s,b"")
+}
+
+fn digits(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,i as u64);
+    finish(out)
+}
+
+fn indexed(prefix: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let tail = digits(i)?;
+    join(&prefix,&tail)
+}
+
+fn token(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&doc,pos)?;
+    finish(out)
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn template(cfg: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&cfg,field(&cfg,field(&cfg,0,b"templates"),&name))
+}
+
+fn code(cfg: &[u8], name: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let text = template(&cfg,&name)?;
+    render(&text,&values)
+}
+
+fn add_import(out: &mut Writer, name: &[u8]) uses alloc {
+    put(&mut out,b"import ");
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+}
+
+fn opening(cfg: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let header = template(&cfg,b"Header")?;
+    put(&mut out,&header);
+    Some(())
+}
+
+fn header(cfg: &[u8], name: &[u8]) -> Option<Writer> uses alloc {
+    let mut out = writer();
+    add_import(&mut out,&name);
+    opening(&cfg,&mut out)?;
+    Some(out)
+}
+
+fn closing(out: &mut Writer) uses alloc {
+    put(&mut out,b"end Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link\n");
+}
+
+fn strings(out: &mut Writer, key: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&key)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn state(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let words = array_offsets(&doc,pos)?;
+    if words.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"⟨");
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let word = unsigned(&doc,words[i])?;
+        if word > 4294967295 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,word);
+    }
+    put(&mut out,b"⟩");
+    finish(out)
+}
+
+// The Lean kernel reduces these byte and scalar lists in 96-item groups.
+fn separator(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out,b"["); }
+    else if i % 96 == 0 { put(&mut out,b"], ["); }
+    else { put(&mut out,b", "); }
+}
+
+fn chunks(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"List.flatten [");
+    for i in 0usize..data.len() {
+        separator(&mut out,i);
+        number(&mut out,data[i] as u64);
+    }
+    if data.len() != 0 { put(&mut out,b"]"); }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn chars(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let points = scalars(&data)?;
+    let mut out = writer();
+    put(&mut out,b"(List.flatten [");
+    for i in 0usize..points.len() {
+        if i >= points.len() { return None; }
+        separator(&mut out,i);
+        number(&mut out,points[i] as u64);
+    }
+    if points.len() != 0 { put(&mut out,b"]"); }
+    put(&mut out,b"]).map Char.ofNat");
+    finish(out)
+}
+
+fn digest(tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if tag.len() != 71 || !starts_with(&tag,b"sha256:") { return None; }
+    let data = decode(&tag[7..tag.len()])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,data[i] as u64);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Book {
+    groups: Writer,
+    targets: Writer,
+    audit: Writer,
+    seen: Pool,
+    first: bool,
+}
+
+fn book() -> Book uses alloc {
+    let mut log = writer();
+    put(&mut log,b"import AxiomCheck\nimport BorrowCertLinked\n");
+    Book { groups: writer(), targets: writer(), audit: log, seen: pool(), first: true }
+}
+
+fn group(b: &mut Book, name: &[u8]) uses alloc {
+    put(&mut b.groups,b"\"");
+    put(&mut b.groups,&name);
+    put(&mut b.groups,b"\":{");
+    b.first = true;
+}
+
+fn source(b: &mut Book, name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if !b.first { put(&mut b.groups,b","); }
+    b.first = false;
+    strings(&mut b.groups,&name)?;
+    put(&mut b.groups,b":");
+    strings(&mut b.groups,&data)?;
+    Some(())
+}
+
+fn output(b: &mut Book, name: &[u8], data: Writer) -> Option<()> uses alloc {
+    let mut text = data;
+    closing(&mut text);
+    let body = finish(text)?;
+    let module = join(b"BorrowCert",&name)?;
+    source(&mut b,&module,&body)
+}
+
+fn target(b: &mut Book, first: &[u8], tail: &[u8]) -> Option<()> uses alloc {
+    let key = join(&first,&tail)?;
+    let n = size(&b.seen);
+    let next = intern(&mut b.seen,&key)?;
+    if next != n { return None; }
+    if n > 0 { put(&mut b.targets,b","); }
+    let full = join(b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.",&key)?;
+    strings(&mut b.targets,&full)?;
+    put(&mut b.audit,b"run_cmd checkNativeProofAxioms ``");
+    put(&mut b.audit,&full);
+    put(&mut b.audit,b"\n");
+    Some(())
+}
+
+fn split_targets(b: &mut Book, name: &[u8]) -> Option<()> uses alloc {
+    target(&mut b,b"begin",&name)?;
+    target(&mut b,b"finish",&name)?;
+    target(&mut b,b"hash",&name)
+}
+
+// Chaining states are untrusted hints. The Lean proof reduces both
+// halves of the framed payload, including padding and the result label.
+fn split(cfg: &[u8], name: &[u8], kind: &[u8], label: &[u8], blocks: usize,
+         shared: &[u8], halfway: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut hint = writer();
+    let mid = if shared.len() > 0 { join(b"mid",&shared)? } else { join(b"mid",&name)? };
+    let front = if shared.len() == 0 {
+        if halfway.len() == 0 { return None; }
+        put(&mut hint,b"def ");
+        put(&mut hint,&mid);
+        put(&mut hint,b" : State := ");
+        put(&mut hint,&halfway);
+        put(&mut hint,b"\n");
+        plaintext(b"by decide +kernel")?
+    } else {
+        let mut parts: Vec<Vec<u8>> = vec_new();
+        arg(&mut parts,plaintext(&name)?)?;
+        arg(&mut parts,digits(blocks)?)?;
+        arg(&mut parts,plaintext(&shared)?)?;
+        code(&cfg,b"Front",&parts)?
+    };
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,plaintext(&name)?)?;
+    arg(&mut args,plaintext(&kind)?)?;
+    arg(&mut args,finish(hint)?)?;
+    arg(&mut args,digest(&label)?)?;
+    arg(&mut args,digits(blocks)?)?;
+    arg(&mut args,mid)?;
+    arg(&mut args,front)?;
+    arg(&mut args,encode(&label)?)?;
+    code(&cfg,b"Split",&args)
+}
+
+fn goal(doc: &[u8], manifest: usize, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tool = field(&doc,manifest,b"toolchain");
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    put_json(&mut out,&doc,field(&doc,manifest,b"definitions"))?;
+    put(&mut out,b",\"prelude\":");
+    put_json(&mut out,&doc,field(&doc,tool,b"prelude"))?;
+    put(&mut out,b",\"rules\":2,\"statement\":");
+    strings(&mut out,&text)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn start(b: &mut Book, cfg: &[u8], name: &[u8], domain: &[u8], data: &[u8], limit: usize)
+    -> Option<()> uses alloc
+{
+    let mut message = writer();
+    put(&mut message,b"makoto.");
+    put(&mut message,&domain);
+    put(&mut message,b".v1\0");
+    put(&mut message,&data);
+    let payload = finish(message)?;
+    if payload.len() < limit { return None; }
+    let hints = field(&cfg,0,b"states");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,plaintext(&name)?)?;
+    arg(&mut args,chunks(&payload[0..limit])?)?;
+    arg(&mut args,state(&cfg,field(&cfg,hints,&name))?)?;
+    let suffix = join(b"Start",&name)?;
+    let mut out = header(&cfg,b"BorrowCertTagged")?;
+    let text = code(&cfg,b"Start",&args)?;
+    put(&mut out,&text);
+    output(&mut b,&suffix,out)?;
+    target(&mut b,b"front",&name)?;
+    Some(())
+}
+
+fn prefix(b: &mut Book, cfg: &[u8], doc: &[u8], first: usize) -> Option<()> uses alloc {
+    group(&mut b,b"prefix");
+    let core = string(&doc,field(&doc,first,b"core"))?;
+    start(&mut b,&cfg,b"Core",b"core",&core,8000)?;
+    let manifest = field(&doc,first,b"manifest");
+    let goals = field(&doc,first,b"goals");
+    for i in 12usize..14 {
+        let text = string(&doc,field(&doc,item(&doc,goals,i-1),b"statement"))?;
+        let raw = goal(&doc,manifest,&text)?;
+        let name = indexed(b"Goal",i)?;
+        start(&mut b,&cfg,&name,b"goal",&raw,5120)?;
+    }
+    let prelude = string(&doc,field(&doc,0,b"prelude"))?;
+    let definitions = string(&doc,field(&doc,0,b"definitions"))?;
+    let tool = field(&doc,manifest,b"toolchain");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,chunks(&prelude)?)?;
+    arg(&mut args,chunks(&definitions)?)?;
+    arg(&mut args,token(&doc,field(&doc,tool,b"prelude"))?)?;
+    arg(&mut args,token(&doc,field(&doc,manifest,b"definitions"))?)?;
+    let mut out = header(&cfg,b"BorrowCertTagged")?;
+    let text = code(&cfg,b"Shared",&args)?;
+    put(&mut out,&text);
+    output(&mut b,b"Shared",out)?;
+    target(&mut b,b"checkPrelude",b"")?;
+    target(&mut b,b"checkDefinitions",b"")?;
+    put(&mut b.groups,b"},");
+    Some(())
+}
+
+fn raw_parts(b: &mut Book, cfg: &[u8], doc: &[u8], cases: &[usize]) -> Option<()> uses alloc {
+    group(&mut b,b"raw_parts");
+    for k in 0usize..cases.len() {
+        if k >= cases.len() { return None; }
+        let entry = cases[k];
+        let core = string(&doc,field(&doc,entry,b"core"))?;
+        let name = indexed(b"Core",k)?;
+        let mut args: Vec<Vec<u8>> = vec_new();
+        arg(&mut args,plaintext(&name)?)?;
+        arg(&mut args,chunks(&core)?)?;
+        arg(&mut args,digits(k)?)?;
+        let mut out = header(&cfg,b"BorrowCertStartCore")?;
+        let head = code(&cfg,b"Core",&args)?;
+        put(&mut out,&head);
+        let tag = tagged(b"core",&core)?;
+        let label = string(&tag,0)?;
+        let body = split(&cfg,&name,b"core",&label,125,b"Core",b"")?;
+        put(&mut out,&body);
+        let first = join(b"Hash",&name)?;
+        output(&mut b,&first,out)?;
+        let num = digits(k)?;
+        target(&mut b,b"packed",&num)?;
+        split_targets(&mut b,&name)?;
+
+        let raw = token(&doc,field(&doc,entry,b"manifest"))?;
+        let key = string(&doc,field(&doc,entry,b"label"))?;
+        let ofuda = indexed(b"Ofuda",k)?;
+        let mut parts: Vec<Vec<u8>> = vec_new();
+        arg(&mut parts,plaintext(&ofuda)?)?;
+        arg(&mut parts,chunks(&raw)?)?;
+        let mut code_out = header(&cfg,b"BorrowCertTagged")?;
+        let declaration = code(&cfg,b"Ofuda",&parts)?;
+        put(&mut code_out,&declaration);
+        let mid = state(&cfg,field(&cfg,field(&cfg,0,b"states"),&ofuda))?;
+        let proof_body = split(&cfg,&ofuda,b"ofuda",&key,64,b"",&mid)?;
+        put(&mut code_out,&proof_body);
+        let second = join(b"Hash",&ofuda)?;
+        output(&mut b,&second,code_out)?;
+        split_targets(&mut b,&ofuda)?;
+    }
+    put(&mut b.groups,b"},");
+    Some(())
+}
+
+fn long(i: usize) -> bool {
+    i == 12 || i == 13
+}
+
+fn goal_name(k: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let prefix = indexed(b"Goal",i)?;
+    if !long(i) { return Some(prefix); }
+    let suffix = indexed(b"_",k)?;
+    join(&prefix,&suffix)
+}
+
+// The common stem is a prefix of Unicode characters. If the first
+// unequal byte is a continuation, discard that incomplete scalar.
+fn common(doc: &[u8], goals: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if goals.len() == 0 { return None; }
+    let first = string(&doc,field(&doc,goals[0],b"statement"))?;
+    let mut n = first.len();
+    for i in 1usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let text = string(&doc,field(&doc,goals[i],b"statement"))?;
+        let mut j = 0usize;
+        while j < n && j < first.len() && j < text.len()
+            decreases first.len()-j
+        {
+            if first[j] != text[j] { break; }
+            j += 1;
+        }
+        n = j;
+    }
+    while n > 0 && n < first.len()
+        decreases n
+    {
+        if first[n] < 128 || first[n] >= 192 { break; }
+        n -= 1;
+    }
+    if n > first.len() { return None; }
+    plaintext(&first[0..n])
+}
+
+fn lead(doc: &[u8], manifest: usize, stem: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let raw = goal(&doc,manifest,&stem)?;
+    if raw.len() < 2 { return None; }
+    plaintext(&raw[0..raw.len()-2])
+}
+
+fn stem_source(b: &mut Book, cfg: &[u8], stem: &[u8], data: &[u8], i: usize) -> Option<()> uses alloc {
+    let mut out = writer();
+    add_import(&mut out,b"BorrowCertShared");
+    add_import(&mut out,b"BorrowCertLink");
+    opening(&cfg,&mut out)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(i)?)?;
+    arg(&mut args,chars(&stem)?)?;
+    arg(&mut args,chunks(&data)?)?;
+    arg(&mut args,encode(&stem)?)?;
+    let declaration = code(&cfg,b"Stem",&args)?;
+    put(&mut out,&declaration);
+    let name = indexed(b"Stem",i)?;
+    output(&mut b,&name,out)?;
+    let num = digits(i)?;
+    target(&mut b,b"stemText",&num)?;
+    target(&mut b,b"stemRender",&num)?;
+    Some(())
+}
+
+fn statement(b: &mut Book, cfg: &[u8], doc: &[u8], manifest: usize, item_pos: usize,
+             k: usize, i: usize, stem: &[u8]) -> Option<()> uses alloc {
+    let text = string(&doc,field(&doc,item_pos,b"statement"))?;
+    let key = string(&doc,field(&doc,item_pos,b"digest"))?;
+    let raw = goal(&doc,manifest,&text)?;
+    let actual = tagged(b"goal",&raw)?;
+    if !is_value(&doc,field(&doc,item_pos,b"digest"),&actual) { return None; }
+    let name = goal_name(k,i)?;
+    let mut out = writer();
+    add_import(&mut out,b"BorrowCertLink");
+    add_import(&mut out,b"BorrowCertShared");
+    let mut msg = writer();
+    let mut data = writer();
+    let mut rw = writer();
+    let mut proof_body = writer();
+    if long(i) {
+        let first = indexed(b"BorrowCertStartGoal",i)?;
+        let second = indexed(b"BorrowCertStem",i)?;
+        add_import(&mut out,&first);
+        add_import(&mut out,&second);
+        let prefix = lead(&doc,manifest,&stem)?;
+        if prefix.len() > raw.len() || stem.len() > text.len() ||
+            !starts_with(&raw,&prefix) || !starts_with(&text,&stem) { return None; }
+        let tail = chars(&text[stem.len()..text.len()])?;
+        put(&mut msg,b"stem");
+        number(&mut msg,i as u64);
+        put(&mut msg,b" ++ ");
+        put(&mut msg,&tail);
+        let bytes = chunks(&raw[prefix.len()..raw.len()])?;
+        put(&mut data,b"stemBytes");
+        number(&mut data,i as u64);
+        put(&mut data,b" ++ (");
+        put(&mut data,&bytes);
+        put(&mut data,b")");
+        put(&mut rw,b",escaped_append,← List.append_assoc,stemRender");
+        number(&mut rw,i as u64);
+        let shared = indexed(b"Goal",i)?;
+        let reduction = split(&cfg,&name,b"goal",&key,80,&shared,b"")?;
+        put(&mut proof_body,&reduction);
+        split_targets(&mut b,&name)?;
+    } else {
+        let all = chars(&text)?;
+        let bytes = chunks(&raw)?;
+        put(&mut msg,&all);
+        put(&mut data,&bytes);
+        let mut values: Vec<Vec<u8>> = vec_new();
+        arg(&mut values,plaintext(&name)?)?;
+        arg(&mut values,encode(&key)?)?;
+        let reduction = code(&cfg,b"Hash",&values)?;
+        put(&mut proof_body,&reduction);
+        target(&mut b,b"hash",&name)?;
+    }
+    opening(&cfg,&mut out)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,plaintext(&name)?)?;
+    arg(&mut args,finish(msg)?)?;
+    arg(&mut args,finish(data)?)?;
+    arg(&mut args,encode(&text)?)?;
+    arg(&mut args,finish(rw)?)?;
+    arg(&mut args,finish(proof_body)?)?;
+    arg(&mut args,encode(&key)?)?;
+    let theorem = code(&cfg,b"Goal",&args)?;
+    put(&mut out,&theorem);
+    let module = join(b"Hash",&name)?;
+    output(&mut b,&module,out)?;
+    target(&mut b,b"original",&name)?;
+    target(&mut b,b"rendered",&name)?;
+    target(&mut b,b"checked",&name)?;
+    Some(())
+}
+
+fn reviewed(b: &mut Book, doc: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let text = string(&doc,field(&doc,field(&doc,0,b"reviewed"),&name))?;
+    source(&mut b,&name,&text)?;
+    Some(())
+}
+
+fn statements(b: &mut Book, cfg: &[u8], doc: &[u8], cases: &[usize]) -> Option<()> uses alloc {
+    if cases.len() != 6 { return None; }
+    group(&mut b,b"statements");
+    reviewed(&mut b,&doc,b"BorrowCertLink")?;
+    target(&mut b,b"append",b"")?;
+    target(&mut b,b"quote",b"")?;
+    target(&mut b,b"payload",b"")?;
+    target(&mut b,b"escaped_append",b"")?;
+    target(&mut b,b"establish",b"")?;
+    target(&mut b,b"unique",b"")?;
+    let manifest = field(&doc,cases[0],b"manifest");
+    for i in 1usize..17 {
+        let mut positions = [0usize; 6];
+        for k in 0usize..6 {
+            if k >= cases.len() { return None; }
+            let rows = field(&doc,cases[k],b"goals");
+            let pos = item(&doc,rows,i-1);
+            if !long(i) && k > 0 &&
+                (!same(&doc,field(&doc,pos,b"id"),field(&doc,positions[0],b"id"))
+                  || !same(&doc,field(&doc,pos,b"digest"),field(&doc,positions[0],b"digest"))
+                  || !same(&doc,field(&doc,pos,b"statement"),field(&doc,positions[0],b"statement"))) { return None; }
+            positions[k] = pos;
+        }
+        let stem = common(&doc,&positions)?;
+        if long(i) {
+            let bytes = lead(&doc,manifest,&stem)?;
+            stem_source(&mut b,&cfg,&stem,&bytes,i)?;
+        }
+        let total = if long(i) { 6usize } else { 1usize };
+        for k in 0usize..total {
+            if k >= 6 { return None; }
+            statement(&mut b,&cfg,&doc,manifest,positions[k],k,i,&stem)?;
+        }
+    }
+    put(&mut b.groups,b"},");
+    Some(())
+}
+
+// Reconstruct each contiguous Ofuda fragment using the exact ordered
+// members. CoreBytes stores the length and a little-endian natural.
+fn octets(out: &mut Writer, raw: &[u8]) uses alloc {
+    put(&mut out,b"(");
+    number(&mut out,raw.len() as u64);
+    put(&mut out,b",0x");
+    let mut j = raw.len();
+    while j > 0
+        invariant j <= raw.len()
+        decreases j
+    {
+        j -= 1;
+        hexadecimal(&mut out,raw[j] as u64,2);
+    }
+    put(&mut out,b")");
+}
+
+fn fragment(cfg: &[u8], num: &[u8], name: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() == 0 { return None; }
+    let literal = tree(&raw)?;
+    let object = raw[0] == 123;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,plaintext(&name)?)?;
+    arg(&mut args,plaintext(&num)?)?;
+    let mut parts = writer();
+    put(&mut parts,b"[");
+    if object {
+        if !starts_with(&literal,b".obj ") { return None; }
+        arg(&mut args,plaintext(b"Encoding.Fields")?)?;
+        let n = count(&raw,0)?;
+        let mut pos = 1usize;
+        for i in 0usize..n {
+            let part = member(&raw,pos)?;
+            if part.key > part.limit || part.limit > raw.len() { return None; }
+            if i != 0 { put(&mut parts,b", "); }
+            octets(&mut parts,&raw[part.key..part.limit]);
+            pos = part.next;
+        }
+    } else {
+        if !starts_with(&literal,b".arr ") { return None; }
+        arg(&mut args,plaintext(b"List J")?)?;
+        let offsets = array_offsets(&raw,0)?;
+        for i in 0usize..offsets.len() {
+            if i >= offsets.len() { return None; }
+            if i != 0 { put(&mut parts,b", "); }
+            let part = token(&raw,offsets[i])?;
+            octets(&mut parts,&part);
+        }
+    }
+    put(&mut parts,b"]");
+    if literal.len() < 5 { return None; }
+    arg(&mut args,plaintext(&literal[5..literal.len()])?)?;
+    arg(&mut args,finish(parts)?)?;
+    if object { arg(&mut args,plaintext(b"(Encoding.member 63)")?)?; }
+    else { arg(&mut args,plaintext(b"(CoreBytes.encode 62)")?)?; }
+    code(&cfg,b"Fragment",&args)
+}
+
+fn part(b: &mut Book, out: &mut Writer, cfg: &[u8], num: &[u8], name: &[u8], raw: &[u8])
+    -> Option<()> uses alloc
+{
+    let body = fragment(&cfg,&num,&name,&raw)?;
+    put(&mut out,&body);
+    let suffix = join(&name,&num)?;
+    target(&mut b,b"encode",&suffix)?;
+    Some(())
+}
+
+fn ledger(b: &mut Book, cfg: &[u8], doc: &[u8], manifest: usize, k: usize) -> Option<()> uses alloc {
+    if manifest >= doc.len() { return None; }
+    let mut pre = writer();
+    let mut post = writer();
+    put(&mut pre,b"{");
+    put(&mut post,b"{");
+    let fields = count(&doc,manifest)?;
+    let mut pos = manifest + 1;
+    let mut inside = false;
+    let mut has_post = false;
+    for i in 0usize..fields {
+        let pair = member(&doc,pos)?;
+        if pair.key > pair.limit || pair.limit > doc.len() { return None; }
+        if is_value(&doc,pair.key,b"\"obligations\"") {
+            if inside { return None; }
+            inside = true;
+        } else if inside {
+            if has_post { put(&mut post,b","); }
+            put(&mut post,&doc[pair.key..pair.limit]);
+            has_post = true;
+        } else {
+            if i > 0 { put(&mut pre,b","); }
+            put(&mut pre,&doc[pair.key..pair.limit]);
+        }
+        pos = pair.next;
+    }
+    put(&mut pre,b"}");
+    put(&mut post,b"}");
+    let before = finish(pre)?;
+    let after = finish(post)?;
+    let rows = array_offsets(&doc,field(&doc,manifest,b"obligations"))?;
+    if rows.len() != 16 { return None; }
+    let tool = field(&doc,manifest,b"toolchain");
+    let mut front = writer();
+    let mut back = writer();
+    let mut triples = writer();
+    let mut block = writer();
+    put(&mut front,b"[");
+    put(&mut back,b"[");
+    put(&mut triples,b"[");
+    put(&mut block,b"{\"definitions\":");
+    put_json(&mut block,&doc,field(&doc,manifest,b"definitions"))?;
+    put(&mut block,b",\"goals\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if i < 8 {
+            if i != 0 { put(&mut front,b","); }
+            put_json(&mut front,&doc,row)?;
+        } else {
+            if i != 8 { put(&mut back,b","); }
+            put_json(&mut back,&doc,row)?;
+        }
+        if i != 0 {
+            put(&mut triples,b", ");
+            put(&mut block,b",");
+        }
+        let id = field(&doc,row,b"id");
+        let key = field(&doc,row,b"goal");
+        put(&mut triples,b"(");
+        put_json(&mut triples,&doc,id)?;
+        put(&mut triples,b",");
+        put_json(&mut triples,&doc,key)?;
+        put(&mut triples,b",");
+        put_json(&mut triples,&doc,field(&doc,row,b"evidence"))?;
+        put(&mut triples,b")");
+        put(&mut block,b"[");
+        put_json(&mut block,&doc,id)?;
+        put(&mut block,b",");
+        put_json(&mut block,&doc,key)?;
+        put(&mut block,b"]");
+    }
+    put(&mut front,b"]");
+    put(&mut back,b"]");
+    put(&mut triples,b"]");
+    put(&mut block,b"],\"kernel\":");
+    put_json(&mut block,&doc,field(&doc,tool,b"build"))?;
+    put(&mut block,b",\"prelude\":");
+    put_json(&mut block,&doc,field(&doc,tool,b"prelude"))?;
+    put(&mut block,b",\"support\":[]}");
+    let leading = finish(front)?;
+    let trailing = finish(back)?;
+    let payload = finish(block)?;
+    let mut out = writer();
+    add_import(&mut out,b"BorrowCertSerialize");
+    let module = indexed(b"BorrowCertHashOfuda",k)?;
+    add_import(&mut out,&module);
+    opening(&cfg,&mut out)?;
+    let num = digits(k)?;
+    part(&mut b,&mut out,&cfg,&num,b"Pre",&before)?;
+    part(&mut b,&mut out,&cfg,&num,b"Front",&leading)?;
+    part(&mut b,&mut out,&cfg,&num,b"Back",&trailing)?;
+    part(&mut b,&mut out,&cfg,&num,b"Post",&after)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(k)?)?;
+    arg(&mut args,token(&doc,field(&doc,manifest,b"core"))?)?;
+    arg(&mut args,token(&doc,field(&doc,manifest,b"definitions"))?)?;
+    arg(&mut args,token(&doc,field(&doc,tool,b"prelude"))?)?;
+    arg(&mut args,token(&doc,field(&doc,tool,b"build"))?)?;
+    arg(&mut args,token(&doc,field(&doc,manifest,b"base"))?)?;
+    arg(&mut args,finish(triples)?)?;
+    arg(&mut args,chunks(&payload)?)?;
+    let text = code(&cfg,b"Ledger",&args)?;
+    put(&mut out,&text);
+    let name = indexed(b"Ledger",k)?;
+    output(&mut b,&name,out)?;
+    target(&mut b,b"ofudaBytes",&num)?;
+    target(&mut b,b"readManifest",&num)?;
+    target(&mut b,b"projected",&num)?;
+    target(&mut b,b"orderedBase",&num)?;
+    target(&mut b,b"hashBase",&num)?;
+    Some(())
+}
+
+fn ledgers(b: &mut Book, cfg: &[u8], doc: &[u8], cases: &[usize]) -> Option<()> uses alloc {
+    group(&mut b,b"ledgers");
+    reviewed(&mut b,&doc,b"BorrowCertSerialize")?;
+    target(&mut b,b"Encoding.assemble",b"")?;
+    for k in 0usize..cases.len() {
+        if k >= cases.len() { return None; }
+        ledger(&mut b,&cfg,&doc,field(&doc,cases[k],b"manifest"),k)?;
+    }
+    put(&mut b.groups,b"},");
+    Some(())
+}
+
+fn pair(out: &mut Writer, i: usize, name: &[u8]) uses alloc {
+    if i > 0 { put(&mut out,b", "); }
+    put(&mut out,b"(");
+    put(&mut out,&name);
+    put(&mut out,b",");
+}
+
+fn binding(b: &mut Book, cfg: &[u8], doc: &[u8], entry: usize, k: usize) -> Option<()> uses alloc {
+    let goals = array_offsets(&doc,field(&doc,entry,b"goals"))?;
+    let key = string(&doc,field(&doc,entry,b"label"))?;
+    if goals.len() != 16 || key.len() != 71 || !starts_with(&key,b"sha256:") { return None; }
+    let suffix = plaintext(&key[7..key.len()])?;
+    let mut out = writer();
+    let ledger = indexed(b"BorrowCertLedger",k)?;
+    let core = indexed(b"BorrowCertHashCore",k)?;
+    add_import(&mut out,&ledger);
+    add_import(&mut out,&core);
+    let mut original = writer();
+    let mut texts = writer();
+    let mut hashes = writer();
+    let mut listed = writer();
+    let mut rewrites = writer();
+    let mut reductions = writer();
+    put(&mut original,b"[");
+    put(&mut texts,b"[");
+    put(&mut hashes,b"[");
+    put(&mut listed,b"[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let g = goals[i];
+        let name = goal_name(k,i+1)?;
+        let dependency = join(b"BorrowCertHash",&name)?;
+        add_import(&mut out,&dependency);
+        let id = token(&doc,field(&doc,g,b"id"))?;
+        pair(&mut original,i,&id);
+        put_json(&mut original,&doc,field(&doc,g,b"statement"))?;
+        put(&mut original,b")");
+        pair(&mut texts,i,&id);
+        put(&mut texts,b"text");
+        put(&mut texts,&name);
+        put(&mut texts,b")");
+        pair(&mut hashes,i,&id);
+        put(&mut hashes,b"Identity.hash \"goal\" (Identity.goal goalFields text");
+        put(&mut hashes,&name);
+        put(&mut hashes,b"))");
+        pair(&mut listed,i,&id);
+        put(&mut listed,b"some ");
+        put_json(&mut listed,&doc,field(&doc,g,b"digest"))?;
+        put(&mut listed,b")");
+        if i != 0 { put(&mut rewrites,b","); put(&mut reductions,b","); }
+        put(&mut rewrites,b"original");
+        put(&mut rewrites,&name);
+        put(&mut reductions,b"checked");
+        put(&mut reductions,&name);
+    }
+    put(&mut original,b"]");
+    put(&mut texts,b"]");
+    put(&mut hashes,b"]");
+    put(&mut listed,b"]");
+    opening(&cfg,&mut out)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(k)?)?;
+    arg(&mut args,finish(original)?)?;
+    arg(&mut args,suffix)?;
+    arg(&mut args,finish(texts)?)?;
+    arg(&mut args,finish(rewrites)?)?;
+    arg(&mut args,finish(hashes)?)?;
+    arg(&mut args,finish(listed)?)?;
+    arg(&mut args,finish(reductions)?)?;
+    let body = code(&cfg,b"Bound",&args)?;
+    put(&mut out,&body);
+    let name = indexed(b"Bound",k)?;
+    output(&mut b,&name,out)?;
+    let num = digits(k)?;
+    target(&mut b,b"sourceText",&num)?;
+    target(&mut b,b"recomputed",&num)?;
+    target(&mut b,b"named",&num)?;
+    target(&mut b,b"checked",&num)?;
+    target(&mut b,b"bound",&num)?;
+    Some(())
+}
+
+fn bindings(b: &mut Book, cfg: &[u8], doc: &[u8], cases: &[usize]) -> Option<()> uses alloc {
+    group(&mut b,b"bindings");
+    let mut out = writer();
+    add_import(&mut out,b"BorrowCertPosition");
+    for k in 0usize..cases.len() {
+        if k >= cases.len() { return None; }
+        binding(&mut b,&cfg,&doc,cases[k],k)?;
+        let name = indexed(b"BorrowCertBound",k)?;
+        add_import(&mut out,&name);
+    }
+    put(&mut b.groups,b"},");
+    group(&mut b,b"family");
+    reviewed(&mut b,&doc,b"BorrowCertPosition")?;
+    opening(&cfg,&mut out)?;
+    let body = template(&cfg,b"Family")?;
+    put(&mut out,&body);
+    output(&mut b,b"Linked",out)?;
+    target(&mut b,b"injective",b"")?;
+    target(&mut b,b"exactPayloads",b"")?;
+    target(&mut b,b"regular",b"")?;
+    target(&mut b,b"sliced",b"")?;
+    target(&mut b,b"paired",b"")?;
+    target(&mut b,b"certificate",b"")?;
+    target(&mut b,b"lengths",b"")?;
+    target(&mut b,b"position",b"")?;
+    target(&mut b,b"verified",b"")?;
+    target(&mut b,b"allRows",b"")?;
+    target(&mut b,b"exactRange",b"")?;
+    target(&mut b,b"substitution",b"")?;
+    target(&mut b,b"wrongCore",b"")?;
+    target(&mut b,b"wrongLabel",b"")?;
+    target(&mut b,b"swapped",b"")?;
+    put(&mut b.groups,b"},");
+    Some(())
+}
+
+fn complete(b: &mut Book) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let groups = take(&mut b.groups)?;
+    let targets = take(&mut b.targets)?;
+    put(&mut out,b"{\"stages\":{");
+    put(&mut out,&groups);
+    put(&mut out,b"}},\"names\":[");
+    put(&mut out,&targets);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn series(cfg: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&doc,field(&doc,0,b"cases"))?;
+    if cases.len() != 6 { return None; }
+    let mut b = book();
+    prefix(&mut b,&cfg,&doc,cases[0])?;
+    raw_parts(&mut b,&cfg,&doc,&cases)?;
+    statements(&mut b,&cfg,&doc,&cases)?;
+    ledgers(&mut b,&cfg,&doc,&cases)?;
+    bindings(&mut b,&cfg,&doc,&cases)?;
+    group(&mut b,b"audit");
+    let audit = take(&mut b.audit)?;
+    source(&mut b,b"BorrowCertLinkAudit",&audit)?;
+    let body = complete(&mut b)?;
+    Some(body)
+}
+
+pub fn generate_link(mode: &[u8], config: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if config.len() == 0 { return None; }
+    if equal(&mode,b"chunks") { return chunks(&data); }
+    let cfg = compact(&config)?;
+    let doc = compact(&data)?;
+    if equal(&mode,b"series") { return series(&cfg,&doc); }
+    if equal(&mode,b"state") { return state(&doc,0); }
+    if equal(&mode,b"header") {
+        let mut out = writer();
+        let imports = array_offsets(&doc,0)?;
+        for i in 0usize..imports.len() {
+            if i >= imports.len() { return None; }
+            let name = string(&doc,imports[i])?;
+            add_import(&mut out,&name);
+        }
+        opening(&cfg,&mut out)?;
+        return finish(out);
+    }
+    if equal(&mode,b"split") {
+        let name = string(&doc,field(&doc,0,b"name"))?;
+        let kind = string(&doc,field(&doc,0,b"kind"))?;
+        let key = string(&doc,field(&doc,0,b"key"))?;
+        let blocks = unsigned(&doc,field(&doc,0,b"blocks"))? as usize;
+        let shared = string(&doc,field(&doc,0,b"shared"))?;
+        let mid = if shared.len() != 0 { plaintext(b"")? } else { state(&doc,field(&doc,0,b"halfway"))? };
+        return split(&cfg,&name,&kind,&key,blocks,&shared,&mid);
+    }
+    if equal(&mode,b"fragment") {
+        let num = string(&doc,field(&doc,0,b"index"))?;
+        let name = string(&doc,field(&doc,0,b"name"))?;
+        let raw = token(&doc,field(&doc,0,b"fields"))?;
+        return fragment(&cfg,&num,&name,&raw);
+    }
+    if equal(&mode,b"goal") {
+        let mut b = book();
+        group(&mut b,b"statements");
+        let manifest = field(&doc,0,b"manifest");
+        let row = field(&doc,0,b"item");
+        let k = unsigned(&doc,field(&doc,0,b"index"))? as usize;
+        let i = unsigned(&doc,field(&doc,0,b"position"))? as usize;
+        let stem = string(&doc,field(&doc,0,b"stem"))?;
+        statement(&mut b,&cfg,&doc,manifest,row,k,i,&stem)?;
+        let body = complete(&mut b)?;
+        return Some(body);
+    }
+    None
+}

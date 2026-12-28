@@ -1,0 +1,242 @@
+use std::byte_writer::take;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::little_endian::store64;
+use std::source_text::strip_c_comments;
+use std::source_text::replace_all;
+use std::source_text::unique;
+use std::source_text::words;
+
+// Model just the 48 touched keys. A read of any other key has the
+// original zero byte and false tag, even in a populated block.
+struct Probe {
+    addresses: [u64;48],
+    slots: [[u8;2];48],
+    requests: Writer,
+    snapshots: Writer,
+}
+
+fn snapshot(probe: &mut Probe, address: u64) uses alloc {
+    for i in 0usize..48 {
+        if probe.addresses[i] == address {
+            let pair = probe.slots[i];
+            put(&mut probe.snapshots,&pair);
+            return;
+        }
+    }
+    put(&mut probe.snapshots,b"\x00\x00");
+}
+
+fn drive(probe: &mut Probe, index: usize, op: u64, value: u64) -> Option<()> uses alloc {
+    if index >= 48 || op > 2 { return None; }
+    let address = probe.addresses[index];
+    let mut triple = [0u8;24];
+    let a = store64(&mut triple,0,op);
+    let b = store64(&mut triple,8,address);
+    let c = store64(&mut triple,16,value);
+    if !a || !b || !c { return None; }
+    put(&mut probe.requests,&triple);
+    snapshot(&mut probe,address);
+    if op == 1 { probe.slots[index][0] = (value%256) as u8; }
+    if op == 2 { probe.slots[index][1] = (value%256) as u8; }
+    snapshot(&mut probe,address);
+    snapshot(&mut probe,if address == u64::MAX { 0u64 } else { address+1 });
+    snapshot(&mut probe,if address == 0 { u64::MAX } else { address-1 });
+    snapshot(&mut probe,address ^ 0x1000000);
+    Some(())
+}
+
+fn samples() -> Option<Vec<u8>> uses alloc {
+    let pages = [0u64,1,2,0x8000000000,0xfffffffffe,0xffffffffff];
+    let offsets = [0u64,1,2,127,4096,0x10001,0xfffffe,0xffffff];
+    let mut probe = Probe { addresses: [0u64;48], slots: [[0u8;2];48],
+                            requests: writer(), snapshots: writer() };
+    for i in 0usize..6 {
+        for j in 0usize..8 {
+            if i >= 6 || j >= 8 || i*8+j >= 48 { return None; }
+            probe.addresses[i*8+j] = (pages[i] << 24) | offsets[j];
+        }
+    }
+    for i in 0usize..48 { drive(&mut probe,i,0,0)?; }
+    for i in 0usize..64 {
+        for j in 0usize..48 {
+            if i >= 64 || j >= 48 { return None; }
+            let k = (j*17+31*i)%48;
+            if k >= 48 { return None; }
+            // The C data write takes a full word and stores its low byte.
+            let delta = (i*257+j) as u128;
+            if delta > 16495 { return None; }
+            let value = ((probe.addresses[k] as u128 + delta*0x100000001) % 0x10000000000000000) as u64;
+            drive(&mut probe,k,1,value)?;
+            drive(&mut probe,k,2,((j+i/2)%2) as u64)?;
+        }
+    }
+    for i in 0usize..48 { drive(&mut probe,i,0,0)?; }
+    let answers = take(&mut probe.snapshots)?;
+    put(&mut probe.requests,&answers);
+    take(&mut probe.requests)
+}
+
+fn layout(raw: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    let stripped = strip_c_comments(&raw)?;
+    let text = words(&stripped)?;
+    let mut start = 0usize;
+    let mut parts = 0usize;
+    while start < model.len()
+        decreases model.len()-start
+    {
+        let part = line(&model,start)?;
+        if part.end > start {
+            if !unique(&text,&model[start..part.end]) || parts >= 7 { return None; }
+            parts += 1;
+        }
+        start = part.next;
+    }
+    if parts != 7 { return None; }
+    Some(())
+}
+
+fn refused(raw: &[u8], model: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    if find(&raw,&before,0) == raw.len() { return None; }
+    let edited = replace_all(&raw,&before,&after)?;
+    match layout(&edited,&model) { Some(valid) => None, None => Some(()), }
+}
+
+fn inspect(raw: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    layout(&raw,&model)?;
+    refused(&raw,&model,b"0xFFFFFFul",b"0xFFFFul")?;
+    refused(&raw,&model,b"address & ~MASK",b"address & MASK")?;
+    refused(&raw,&model,b"address & MASK",b"address + MASK")?;
+    refused(&raw,&model,b"block_id == mask",b"block_id != mask")?;
+    refused(&raw,&model,b"current = current->next",b"current = NULL")?;
+    refused(&raw,&model,b"MASK + 1",b"MASK + 2")?;
+    refused(&raw,&model,b"new_block->next = sail_tags",b"new_block->next = NULL")?;
+    refused(&raw,&model,b"current->mem[offset] = (uint8_t) byte",b"current->mem[offset] = 0")?;
+    refused(&raw,&model,b"return current->mem[offset]",b"return true")?;
+    let mut out = writer();
+    put(&mut out,b"9\n");
+    finish(out)
+}
+
+// The first 5,146 direct observations start with the initial image.
+// Each following pair shares state. The first read of the second row
+// in that pair determines which earlier store the control must change.
+fn carried(data: &[u8]) -> Option<u64> {
+    let at = find(&data,b"\n5147 ",0);
+    if at >= data.len() { return None; }
+    let id = word(&data,at)?;
+    let n = word(&data,id.next)?;
+    let op = word(&data,n.next)?;
+    let addr = word(&data,op.next)?;
+    if !equal(&data[op.start..op.end],b"R") { return None; }
+    canonical_u64(&data[addr.start..addr.end])
+}
+
+fn cell(out: &mut Writer, write: bool, address: u64, byte: u64) uses alloc {
+    if write { put(&mut out,b" W "); } else { put(&mut out,b" R "); }
+    number(&mut out,address);
+    put(&mut out,b" ");
+    number(&mut out,byte);
+}
+
+fn header(out: &mut Writer, i: usize, n: usize) uses alloc {
+    number(&mut out,i as u64);
+    put(&mut out,b" ");
+    number(&mut out,n as u64);
+}
+
+struct Edit {
+    target: u64,
+    first: bool,
+    original: Writer,
+    changed: Writer,
+}
+
+fn change(edit: &mut Edit, mode: &[u8], i: usize, row: &[u8]) -> Option<()> uses alloc {
+    let ordinal = word(&row,0)?;
+    let count = word(&row,ordinal.next)?;
+    let n = canonical_u64(&row[count.start..count.end])? as usize;
+    if i as u64 != canonical_u64(&row[ordinal.start..ordinal.end])? || n > row.len()/6 { return None; }
+    if (i == 5146 || i == 5147) && n == 0 { return None; }
+    let reset = i == 5146 && equal(&mode,b"reset");
+    let skip = i == 5827 && equal(&mode,b"missing-end");
+    header(&mut edit.original,i,n);
+    if !skip { header(&mut edit.changed,i,if reset { 0usize } else { n }); }
+    let mut pos = count.next;
+    for j in 0usize..n {
+        let op = word(&row,pos)?;
+        let addr = word(&row,op.next)?;
+        let byte = word(&row,addr.next)?;
+        let a = canonical_u64(&row[addr.start..addr.end])?;
+        let v = canonical_u64(&row[byte.start..byte.end])?;
+        let write = equal(&row[op.start..op.end],b"W");
+        if (!write && !equal(&row[op.start..op.end],b"R")) || v > 255 { return None; }
+        pos = byte.next;
+        cell(&mut edit.original,write,a,v);
+        if !reset && !skip {
+            let first = !write && j == 0 && !edit.first;
+            if first { edit.first = true; }
+            if first && equal(&mode,b"wrap") {
+                put(&mut edit.changed,b" R 18446744073709551616 0");
+            } else if first && equal(&mode,b"wide") {
+                cell(&mut edit.changed,false,0,256);
+            } else if first && equal(&mode,b"changed-byte") {
+                cell(&mut edit.changed,false,a,v^1);
+            } else if i == 5147 && j == 0 && equal(&mode,b"wrong-block") {
+                cell(&mut edit.changed,false,a^0x1000000,v);
+            } else if i == 5146 && a == edit.target && equal(&mode,b"missed-write") {
+                cell(&mut edit.changed,true,a,v^1);
+            } else {
+                cell(&mut edit.changed,write,a,v);
+            }
+        }
+    }
+    if pos != row.len() { return None; }
+    put(&mut edit.original,b"\n");
+    if !skip { put(&mut edit.changed,b"\n"); }
+    Some(())
+}
+
+fn control(data: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut edit = Edit { target: carried(&data)?, first: false,
+                          original: writer(), changed: writer() };
+    let mut at = 0usize;
+    for i in 0usize..5828 {
+        let row = line(&data,at)?;
+        change(&mut edit,&mode,i,&data[at..row.end])?;
+        at = row.next;
+    }
+    let original = take(&mut edit.original)?;
+    let changed = take(&mut edit.changed)?;
+    if at != data.len() || !equal(&data,&original) || equal(&data,&changed) { return None; }
+    Some(changed)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, fs, env {
+    if equal(&mode,b"probe") { return samples(); }
+    let data = read_argument(2,2*1024*1024)?;
+    if equal(&mode,b"inspect") {
+        let model = read_argument(3,65536)?;
+        return inspect(&data,&model);
+    }
+    control(&data,&mode)
+}
+
+fn main() -> u8 uses env, io, alloc, fs {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid storage observation\n"); 1 },
+    }
+}

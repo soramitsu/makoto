@@ -22,6 +22,9 @@ fn dependencies(a: &[u64], d: &mut [u64; 65535]) -> usize {
     let mut size: usize = 0;
     let mut n: usize = 0;
     while i < end
+        invariant size <= 512
+        invariant n <= 1024
+        invariant total <= 130000
         decreases end - i
     {
         if i > 65529 || pos > 65531 { return 0; }
@@ -40,6 +43,7 @@ fn dependencies(a: &[u64], d: &mut [u64; 65535]) -> usize {
                 let p = a[i + j] as usize;
                 if p >= i { return 0; }
                 if p != 0 && p < a[2] as usize {
+                    if size >= 512 { return 0; }
                     size += 1;
                     let v = p / 6;
                     if v == 0 || v >= seen.len() || pos >= d.len() { return 0; }
@@ -88,6 +92,7 @@ fn choose(a: &mut [u64; 65535], basis: usize, next_var: usize) -> bool {
     while left > 0
         decreases left
     {
+        let before = left;
         let mut best: [u64; 8] = [0; 8];
         let mut h: usize = 0;
         while h < end
@@ -97,7 +102,7 @@ fn choose(a: &mut [u64; 65535], basis: usize, next_var: usize) -> bool {
             let after = d[h] as usize;
             let root = d[h + 1] as usize;
             let def = d[h + 2] as usize;
-            if after < h + 3 || after > end || root > 65529 || def >= active.len() { return false; }
+            if after < h + 3 || after > end || after > d.len() || root > 65529 || def >= active.len() { return false; }
             if a[root + 5] == 1 {
                 let mut pos = h + 3;
                 let mut overlap: u64 = 0;
@@ -105,9 +110,12 @@ fn choose(a: &mut [u64; 65535], basis: usize, next_var: usize) -> bool {
                     decreases after - pos
                 {
                     if pos >= d.len() || d[pos] > 1024 { return false; }
-                    overlap += active[d[pos] as usize];
+                    let hit = active[d[pos] as usize];
+                    if hit > 1 || overlap >= 1024 { return false; }
+                    overlap += hit;
                     pos += 1;
                 }
+                if active[def] > 1 || overlap > 1024 { return false; }
                 if overlap > 0 {
                     let mut key = ((active[def] * 1025 + overlap) * 65536
                         + (65535 - (after - h) as u64)) * 65536 + h as u64;
@@ -145,6 +153,7 @@ fn choose(a: &mut [u64; 65535], basis: usize, next_var: usize) -> bool {
             left -= 1;
             rank += 1;
         }
+        if left >= before { return false; }
     }
     return true;
 }
@@ -157,8 +166,10 @@ fn mark(a: &mut [u64; 65535], claim: usize) -> bool {
     a[claim + 5] = 4;
     let mut i = claim + 6;
     while i > a[2] as usize
+        invariant i <= 65535
         decreases i
     {
+        if i < 6 { return false; }
         i -= 6;
         let kind = a[i + 5];
         if kind > 1 && a[i] >= 7 {
@@ -216,14 +227,16 @@ fn equation(a: &[u64], x: usize, y: usize, step: usize) -> usize {
     return defs[y / 6] as usize;
 }
 
-fn term(b: &mut [u64; 65535], op: u64, x: u64, y: u64, sort: u64) -> usize {
+fn term(b: &mut [u64; 65535], op: u64, x: u64, y: u64, sort: u64) -> usize
+    ensures result <= 65529
+{
     let p = b[0] as usize;
-    if p > 65529 { return 0; }
+    if p < 6 || p > 65529 { return 0; }
     b[p] = op;
     b[p + 1] = x;
     b[p + 2] = y;
     b[p + 4] = sort;
-    b[0] += 6;
+    b[0] = (p + 6) as u64;
     return p;
 }
 
@@ -352,7 +365,8 @@ fn focus_graph(s: &[u8], graph: &mut Vec<u8>) -> bool uses alloc {
 // Only a single, fully padded contradiction row is in this fragment.
 // Check every signed cell. The caller must replay the actual weights
 // with replay_constant, rejecting any other shape or failed arithmetic.
-pub fn countdown_columns(s: &[u8]) -> usize uses alloc {
+pub fn countdown_columns(s: &[u8]) -> usize {
+    if s.len() == 0 { return 0; }
     let mut graph: Vec<u8> = vec_new();
     if !focus_graph(&s, &mut graph) { return 0; }
     let mut nodes: [u64; 3074] = [0; 3074];

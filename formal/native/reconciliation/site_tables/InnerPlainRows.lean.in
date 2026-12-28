@@ -1,0 +1,41 @@
+import InnerPlain
+namespace NiuePay.InnerPlain
+open OperandCorpus OperandMachine OperandSites InnerJoin
+set_option autoImplicit false
+set_option maxRecDepth 65536
+set_option maxHeartbeats 32000000
+noncomputable section
+@ROWS@
+theorem checked :
+    programs.map (fun p => (plain false p,plain true p)) = verdicts := by rfl
+
+theorem accepted : verdicts.countP Prod.snd = 4523 := by decide +kernel
+
+def good (s : Site) : Prop :=
+  ∃ a b, verdicts[s.index.val]? = some (a,b) ∧ (if s.gated then b else a) = true
+
+theorem at_site (s : Site) (r : Registers) (yes : good s) : atCall s r := by
+  obtain ⟨a,b,v,h⟩ := yes
+  have bound : s.index.val < programs.length := by rw [size]; exact s.index.isLt
+  rw [← checked,List.getElem?_map,List.getElem?_eq_getElem bound,Option.map_some] at v
+  have both : (plain false s.program,plain true s.program) = (a,b) := Option.some.inj v
+  apply free
+  cases flag : s.gated <;> rw [flag] at h
+  · exact (congrArg Prod.fst both).trans h
+  · exact (congrArg Prod.snd both).trans h
+
+theorem available (d : Decoder) (m : d ∈ inventory) (r : Registers) (l : Lengths)
+    (i : Fin d.count) (hit : (InnerJoin.select d r l false).2 = .call i.val)
+    (yes : good (lookup d i)) :
+    (labels inventory)[d.offset+i.val]? = some (tag d i.val) ∧
+    (InnerJoin.select d r l true).2 = .call i.val ∧
+      ∃ vs, vs.length = (lookup d i).program.2.length ∧ ∀ c,
+        evaluate (lookup d i) r (at_site _ _ yes) c = some (.invoke vs) :=
+  InnerJoin.invoke d m r l i hit (at_site _ _ yes)
+
+#print axioms checked
+#print axioms accepted
+#print axioms at_site
+#print axioms available
+end
+end NiuePay.InnerPlain

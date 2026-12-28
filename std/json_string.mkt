@@ -196,3 +196,69 @@ pub fn encode(text: &[u8]) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+fn code_unit(out: &mut Vec<u8>, n: u32) -> bool
+    uses alloc
+{
+    let bytes = [92u8, 117, digit(((n / 4096) % 16) as u8), digit(((n / 256) % 16) as u8),
+                 digit(((n / 16) % 16) as u8), digit((n % 16) as u8)];
+    append(&mut out, &bytes)
+}
+
+fn escape_scalar(out: &mut Vec<u8>, quoted: &[u8], i: usize) -> Option<usize>
+    uses alloc
+{
+    if i >= quoted.len() { return None; }
+    let c = quoted[i];
+    let mut width = 1usize;
+    let mut cp = c as u32;
+    if c >= 240 { width = 4; cp = cp % 8; }
+    else if c >= 224 { width = 3; cp = cp % 16; }
+    else if c >= 194 { width = 2; cp = cp % 32; }
+    else if c != 127 { return None; }
+    if width == 0 || width > quoted.len() - i { return None; }
+    for j in 1usize..width {
+        if i >= quoted.len() || j >= quoted.len()-i || cp > 0x43ff { return None; }
+        cp = cp * 64 + (quoted[i+j] as u32) % 64;
+    }
+    if cp < 65536 {
+        let wrote = code_unit(&mut out, cp);
+        if !wrote { return None; }
+    } else {
+        if cp > 0x10ffff { return None; }
+        let v = cp - 65536;
+        let high = code_unit(&mut out, 0xd800 + v / 1024);
+        let low = code_unit(&mut out, 0xdc00 + v % 1024);
+        if !high || !low { return None; }
+    }
+    if i > quoted.len() || width == 0 || width > quoted.len() - i { return None; }
+    Some(i + width)
+}
+
+pub fn encode_ascii(text: &[u8]) -> Option<Vec<u8>> {
+    // Reuse the UTF-8 check and the ordinary JSON escapes. Only DEL and
+    // non-ASCII scalars still need escaping in the quoted string.
+    let quoted = encode(&text)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < quoted.len()
+        invariant start <= i && i <= quoted.len()
+        decreases quoted.len() - i
+    {
+        let c = quoted[i];
+        if c < 127 {
+            i += 1;
+            continue;
+        }
+        let ok = append(&mut out, &quoted[start..i]);
+        if !ok { return None; }
+        let next = escape_scalar(&mut out, &quoted, i)?;
+        if next <= i || next > quoted.len() { return None; }
+        i = next;
+        start = i;
+    }
+    let tail = append(&mut out, &quoted[start..quoted.len()]);
+    if !tail || out.len() < 2 || out.len()-2 < text.len() { return None; }
+    Some(out)
+}

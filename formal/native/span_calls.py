@@ -252,3 +252,83 @@ def prove(out,kernels):
     subprocess.run(["lake","env","lean","-DwarningAsError=true","-R",str(out),"-o",str(source.with_suffix(".olean")),
                     str(source)],cwd=formal,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","SpanCallCandidate"],cwd=formal,env=env,check=True)
+
+
+def check_mutations(path, core):
+    """Replay the original symbolic checkers on Makoto's private caller images."""
+    import tempfile
+    from arrays import ArrayCaller, read_paths, write_paths
+    from encoder_calls import trace
+    from field_marks import Marker, patch, reservation
+    from macho import Image
+    from tagged_read import Tagged
+
+    image = Image(path)
+    imports, _ = linkage(image)
+    original = image.core_entries(core)
+    count = 0
+
+    def replay(routine, case):
+        module, name = case["key"].split("::")
+        worker, target = case["check"], case["target"]
+        if worker == "reservation":
+            return reservation(routine, module == "encoder")
+        if worker == "patch":
+            return patch(routine, target, imports)
+        if worker == "write_paths":
+            return write_paths(routine)
+        if worker == "read_paths":
+            return read_paths(routine)
+        if worker == "put_span":
+            return put_span(routine, target, imports)
+        if worker == "encoder":
+            for args in case["args"]:
+                trace(routine, name, target, *args)
+            return
+        constructor, prefix = {
+            "marker": (Marker, (name,)),
+            "array": (ArrayCaller, (module, name)),
+            "collection": (State, (name,)),
+            "tagged": (Tagged, (name,)),
+            "caller": (Caller, (module, name)),
+        }[worker]
+        for args in case["args"]:
+            state = constructor(*prefix, *args)
+            state.exec(routine, target)
+            state.verify()
+
+    with tempfile.TemporaryDirectory(prefix="norito-caller-mut-") as temporary:
+        candidate = Path(temporary) / "candidate.dylib"
+        for case, data in image.controls("callers", image.entry_metadata(core)):
+            slot = case["id"]
+            name = case["key"].split("::")[1]
+            # A worker that does not recognize the original instruction sequence
+            # provides no evidence that the edit caused the rejection.
+            try:
+                replay(Routine(*original[slot]), case)
+            except (ValueError, KeyError) as error:
+                raise ValueError(f"unsupported original {case['key']}: {error}") from error
+            candidate.write_bytes(data)
+            changed = Image(candidate).core_entries(core)[slot]
+            require(changed != original[slot], "unchanged caller")
+            try:
+                replay(Routine(*changed), case)
+            except (ValueError, KeyError):
+                print("Rejected", name, case["label"])
+                count += 1
+            else:
+                raise AssertionError(f"accepted {name} {case['label']}")
+    require(count == 50, "incomplete caller controls")
+    return count
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mutations", action="store_true", required=True)
+    parser.add_argument("artifact", type=Path)
+    parser.add_argument("core", type=Path)
+    args = parser.parse_args()
+    print(f"{check_mutations(args.artifact, json.loads(args.core.read_bytes()))} mutations rejected.")

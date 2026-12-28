@@ -18,7 +18,7 @@ from release.composition_source import bind_source
 from release.frame_success_imports import recompile
 from release.header_writer import sat_module
 from release.loadable_image import compare
-from release.module_identity import assert_objects, closure
+from core_binding import assert_objects, closure, module_identity_sources
 from release.prepared_assign import checked_generation
 from release.prepared_frame import merge_imports
 from release.string_results import archived
@@ -163,6 +163,7 @@ def run(frame_file, full_file, image_file, out):
                 'missing selected native input')
         used = {k:v for k,v in modules.items() if k not in new}
         assert_objects({k:bound[k] for k in used},used)
+        archive_files = {str(p.relative_to(HERE)):sha(p.read_bytes()) for p in module_identity_sources()}
         archive = Path(tempfile.mkdtemp(dir=out,prefix='proofs-'))
         stage.replace(archive)
         report = dict(proof_directory=archive.name, entry='frame::open_frame', theorem='Norito.Release.OpenPhysical.returned',
@@ -170,8 +171,9 @@ def run(frame_file, full_file, image_file, out):
                       signed=signed,image_sha256=sha(image.data),reference_image_sha256=sha(baseline.data),
                       helper_sha256=full['helper_sha256'],crc_table_sha256=full['crc_table_sha256'],
                       frame_receipt_sha256=sha(frame_file.read_bytes()),full_crc_receipt_sha256=sha(full_file.read_bytes()),
-                      verifier_sources={path.name:sha(path.read_bytes()) for path in
-                                        (Path(__file__),HERE/'frame_open_registers.py',HERE/'frame_open_physical.lean.inc')},
+                      verifier_sources=archive_files | {path.name:sha(path.read_bytes()) for path in
+                                        (Path(__file__),HERE.parent/'core_binding.py',
+                                         HERE/'frame_open_registers.py',HERE/'frame_open_physical.lean.inc')},
                       call=call, stack_bytes=footprint, native=native, compiled_modules=modules, recompiled_reader=sorted(files),
                       assertions=assertions|{'OpenRegisters':sat}, mutation_controls=controls,
                       domain='Valid initialized immutable nonwrapping slice descriptors, disjoint 24-byte result, mapped private stack, '

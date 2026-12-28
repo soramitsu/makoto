@@ -56,3 +56,34 @@ module. The Makoto generator expands the named integers with `std::bigint`
 and applies each edit to a fresh copy. Coverage runs with the evidence cache
 disabled. Every generated module must occur in the reports, and every false
 variant must leave an obligation open.
+
+The [inventory reader](src/listing.mkt) resolves complete declarations by
+file and name, including methods scoped to their impl. The ordered text and
+its file labels are part of each [reviewed source digest](../lowering).
+The two countdown projections and the recursive schema audit share the nine
+dispatch edits in [linked.json](linked.json). The [compiled probes](src/countdown.mkt)
+include the current traversal budget and its visit method. The occurrence
+probe adds two recording calls and reads the actual emitted definition through
+a temporary crate accessor.
+
+Run these from `formal/lean` after building the audit modules.
+
+```sh
+bash audit/NativeProof/lowering.sh countdown_projection --mutations --compiled
+bash audit/NativeProof/lowering.sh countdown_emitted --mutations --compiled
+bash audit/NativeProof/lowering.sh countdown_guard_keys
+bash audit/NativeProof/lowering.sh countdown_occurrences
+bash audit/NativeProof/lowering.sh source_assumptions --mutations
+bash audit/NativeProof/lowering.sh carrier_defaults --mutations --declarations
+bash audit/NativeProof/lowering.sh assumption_ledger --mutations --compiled
+```
+
+The [Core inventory](src/carriers.mkt) also scans files that are absent from
+the ledger's selected items. It checks all 14 known statement carriers and
+refuses added declarations. The ledger observer links its 23 changed
+implementations against the same Cargo artifacts as the original.
+The [default declaration checks](src/declarations.mkt) first check the four
+emitted Lean modules. Each of eight changes must elaborate before its
+consumer rejects it. Historical generated comments are retained so existing
+Lean files compare byte for byte. The small `assumption_ledger.py` helper
+remains for the separately sealed loop-cut recording.

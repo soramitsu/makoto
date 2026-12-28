@@ -1,0 +1,87 @@
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::identifier;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::source_text::strip_c_comments;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::source_text::words;
+
+// The pinned runtime places each return type and closing brace at column
+// zero. Extract exactly one definition. Skip prototypes and calls.
+fn body(text: &[u8], signature: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut start = 0usize;
+    let mut stop = 0usize;
+    while at < text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        match identifier(&text[at..row.end],0) {
+            Some(name) => {
+                if name.start == 0 && name.end <= row.end-at && starts_with(&text[at+name.end..row.end],&signature) {
+                    let end = find(&text,b")",at+name.end);
+                    if end == text.len() { return None; }
+                    let opening = word(&text,end+1)?;
+                    if text[opening.start] == 123 {
+                        if start != 0 { return None; }
+                        start = opening.start+1;
+                        stop = find(&text,b"\n}",start);
+                        if stop == text.len() { return None; }
+                    }
+                }
+            },
+            None => (),
+        }
+        at = row.next;
+    }
+    if start == 0 || start > stop || stop > text.len() { return None; }
+    words(&text[start..stop])
+}
+
+// Compare whole normalized bodies, including address directions, mask,
+// shifts, byte widths and the placement of every read and write.
+fn loops(rts: &[u8]) -> Option<()> uses alloc {
+    let text = strip_c_comments(&rts)?;
+    let store = body(&text,b" write_ram(")?;
+    if !equal(&store,b"uint64_t addr = mpz_get_ui(*addr_bv.bits); uint64_t data_size = mpz_get_ui(data_size_mpz); mpz_t buf; mpz_init_set(buf, *data.bits); uint64_t byte; for(uint64_t i = 0; i < data_size; ++i) { byte = mpz_get_ui(buf) & 0xFF; write_mem(addr + i, byte); mpz_fdiv_q_2exp(buf, buf, 8); } mpz_clear(buf); return true;") { return None; }
+    let fast = body(&text,b" fast_read_ram(")?;
+    if !equal(&fast,b"uint64_t r = 0; uint64_t byte; for(uint64_t i = (uint64_t) data_size; i > 0; --i) { byte = read_mem(addr + (i - 1)); r = r << 8; r = r + byte; } sbits res = {.len = (uint64_t)data_size * 8, .bits = r }; return res;") { return None; }
+    let slow = body(&text,b" read_ram(")?;
+    if !equal(&slow,b"uint64_t addr = mpz_get_ui(*addr_bv.bits); uint64_t data_size = mpz_get_ui(data_size_mpz); mpz_set_ui(*data->bits, 0); data->len = data_size * 8; mpz_t byte; mpz_init(byte); for(uint64_t i = data_size; i > 0; --i) { mpz_set_ui(byte, read_mem(addr + (i - 1))); mpz_mul_2exp(*data->bits, *data->bits, 8); mpz_add(*data->bits, *data->bits, byte); } mpz_clear(byte);") { return None; }
+    let read = body(&text,b" platform_read_mem(")?;
+    let write = body(&text,b" platform_write_mem(")?;
+    if !starts_with(&read,b"sbits sdata; uint64_t len = mpz_get_ui(n); if (len <= 8) { sdata = fast_read_ram(len, addr.bits); RECREATE_OF(lbits, sbits)(data, sdata, true); } else { ") ||
+        find(&read,b"read_ram(data, mpz_addr_size, n,",0) == read.len() ||
+        find(&write,b"write_ram(mpz_addr_size, n,",0) == write.len() { return None; }
+    Some(())
+}
+
+fn refused(rts: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    if find(&rts,&before,0) == rts.len() { return None; }
+    let changed = replace_all(&rts,&before,&after)?;
+    match loops(&changed) { None => Some(()), Some(valid) => None, }
+}
+
+pub fn instrument(rts: &[u8], suffix: &[u8]) -> Option<Vec<u8>> {
+    if rts.len() == 0 { return None; }
+    loops(&rts)?;
+    refused(&rts,b"i < data_size; ++i",b"i < data_size; --i")?;
+    refused(&rts,b"mpz_get_ui(buf) & 0xFF",b"mpz_get_ui(buf) & 0x7F")?;
+    refused(&rts,b"mpz_fdiv_q_2exp(buf, buf, 8)",b"mpz_fdiv_q_2exp(buf, buf, 7)")?;
+    refused(&rts,b"r = r << 8",b"r = r << 9")?;
+    refused(&rts,b"read_mem(addr + (i - 1))",b"read_mem(addr + (i - 0))")?;
+    refused(&rts,b"if (len <= 8)",b"if (len <= 9)")?;
+    if find(&rts,b"static void raw_write_mem(uint64_t address, uint64_t byte)",0) < rts.len() ||
+        find(&rts,b"static uint64_t raw_read_mem(uint64_t address)",0) < rts.len() { return None; }
+    let write = replace_unique(&rts,b"\nvoid write_mem(uint64_t address, uint64_t byte)\n{",
+        b"\nvoid write_mem(uint64_t address, uint64_t byte);\nstatic void raw_write_mem(uint64_t address, uint64_t byte)\n{")?;
+    let mut both = replace_unique(&write,b"\nuint64_t read_mem(uint64_t address)\n{",
+        b"\nuint64_t read_mem(uint64_t address);\nstatic uint64_t raw_read_mem(uint64_t address)\n{")?;
+    let ok = append(&mut both,&suffix);
+    if !ok { return None; }
+    Some(both)
+}

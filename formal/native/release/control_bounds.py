@@ -10,6 +10,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import sha, write_json
@@ -96,14 +97,85 @@ def table_source(rows):
             f"{table_source(rows[:mid])} {table_source(rows[mid+1:])})")
 
 
-def lean_module(out, name, source):
+def lean_module(out, name, source, *, single_job=False):
     path = out / (name + ".lean")
     path.write_text(source)
     env = dict(os.environ, LEAN_PATH=str(out))
     cwd = HERE.parents[1] / "lean"
-    subprocess.run(["lean", "-DwarningAsError=true", "-R", out, "-o", path.with_suffix(".olean"), path],
+    jobs = ["-j1"] if single_job else []
+    subprocess.run(["lean", *jobs, "-DwarningAsError=true", "-R", out, "-o", path.with_suffix(".olean"), path],
                    check=True, cwd=cwd, env=env)
     subprocess.run(["leanchecker", name], check=True, cwd=cwd, env=env)
+
+
+def replay_goal(image, out, mode, payload, module):
+    header, source = payload.split(b"\n", 1)
+    report = json.loads(header)
+    key = "obligation_sha256" if mode == "widths" else "proof_sha256"
+    require(report["image_sha256"] == sha(image.data) and report[key] == sha(source),
+            "progress goal digest differs from its inputs")
+    lean_module(out, module, source.decode(), single_job=mode == "widths")
+    require((out / (module + ".lean")).read_bytes() == source, "progress obligation changed")
+    return report
+
+
+def progress_goal(image, out, mode, observations, raw, template, module):
+    payload = run_checker("release/progress_goals", [mode],
+                          [encoded(observations), raw, (HERE / template).read_bytes(), image.data])
+    return replay_goal(image, out, mode, payload, module)
+
+
+def bulk_progress(image, core, out):
+    entries = image.core_entries(core)
+    names = {(f["name"]["module"], f["name"]["name"]): i for i, f in enumerate(core["fns"])}
+    span_pc, span = entries[names["payload", "put_span"]]
+    text_pc, text = entries[names["text", "write"]]
+    imports, _ = linkage(image)
+    libc = sorted(pc for pc, name in imports.items() if name in {"_memmove", "_memcpy"})
+    require(len(libc) == 2, "missing Darwin imports")
+    data = encoded(dict(image_sha256=sha(image.data), span=span_pc, text=text_pc, libc=libc))
+    payload = run_checker("release/bulk_paths", [], [data, span, text],
+                          trailing=[HERE / "bulk_paths/loop.lean.inc"])
+    out = out.resolve()
+    out.mkdir(exist_ok=True, parents=True)
+    for module, path in (("Flow", HERE.parent / "Flow.lean"), ("ControlBounds", HERE / "ControlBounds.lean.inc"),
+                         ("BulkProgress", HERE / "BulkProgress.lean.inc")):
+        lean_module(out, module, path.read_text())
+    report = replay_goal(image, out, "bulk", payload, "BulkEntries")
+    write_json(out / "bulk-progress.json", report)
+    return report
+
+
+def width_progress(image, core, out):
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    entries, code = [], bytearray()
+    for fid, (pc, raw) in image.core_entries(core).items():
+        fn = core["fns"][fid]["name"]
+        code.extend(raw)
+        entries.append([fn["module"] + "::" + fn["name"], fid, pc, len(code)])
+    report = progress_goal(image, out, "widths", entries, code, "progress.lean.inc", "ReleaseProgress")
+    (out / "progress.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def empty_progress(image, core, out):
+    from text_object import constructor
+    from utf8 import Routine
+
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    fid, = [i for i, fn in enumerate(core["fns"]) if fn["name"] == {"module": "text", "name": "empty"}]
+    pc, raw = image.core_entries(core)[fid]
+    imports, probes = linkage(image)
+    layout = {}
+    constructor(Routine(pc, raw), image, imports, probes, layout)
+    lean_module(out, "Flow", (HERE.parent / "Flow.lean").read_text())
+    lean_module(out, "ControlBounds", (HERE / "ControlBounds.lean.inc").read_text())
+    data = [pc, layout["times"], sorted(imports.items()), sorted(probes)]
+    report = progress_goal(image, out, "empty", data, raw, "EmptyProgress.lean.inc", "EmptyProgress")
+    write_json(out / "empty-progress.json", report)
+    return report
 
 
 def prove(image, core, out, replay=None):
@@ -164,10 +236,18 @@ def prove(image, core, out, replay=None):
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
+    modes = {"widths": width_progress, "empty": empty_progress, "bulk": bulk_progress}
+    args.add_argument("--mode", choices=("bounds", *modes), default="bounds")
     for key in ("image", "core", "out"):
         args.add_argument("--" + key, type=Path, required=True)
     args.add_argument("--replay", type=Path)
     opts = args.parse_args()
+    if opts.mode != "bounds":
+        if opts.replay:
+            args.error("--replay applies only to bounds")
+        check = modes[opts.mode]
+        print(check(Image(opts.image), json.loads(opts.core.read_bytes()), opts.out)["entries"])
+        sys.exit(0)
     result = prove(Image(opts.image), json.loads(opts.core.read_bytes()), opts.out, opts.replay)
     for label in ("transitive", "local"):
         print(label, result[label]["core_entries"], "Core entries")

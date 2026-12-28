@@ -94,7 +94,7 @@ edits and three sequence mismatches. It also refuses all seven
 canonical witnesses after zeroing their weights individually, for
 46 negative checks in total.
 
-[Production controls](open_boxes_controls.py) exercise the six false
+[Production controls](open_cases/README.md) exercise the six false
 goals from the previous linear examples and one corrupted evidence
 file per release. Each false edit failed for the expected obligation.
 The matching verifier rejected all three damaged releases with
@@ -108,12 +108,14 @@ the pinned compiler for all frontend and release verdicts.
 
 From the repository root, set `evidence` to the directory containing
 this archive's `boxes/` and the preceding `s1/` OpenLoans packet.
-The offline comparison uses Python 3.12. It reconstructs the source
-and evidence inventories and compares the pinned report without Lean.
+The offline comparison uses Python 3.12 and a Kamotsu built from this
+checkout for the [sample and audit drivers](open_cases/README.md).
+It reconstructs the source and evidence inventories and compares the
+pinned report without Lean.
 
 ```sh
 check_open_boxes() {
-  python3.12 -OBS formal/lean/audit/S1/open_boxes.py \
+  python3.12 -OBS formal/lean/audit/S1/combined.py --stage boxes \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 \
     --loans "$evidence/s1" "$@"
@@ -142,10 +144,10 @@ was built, verified, rebuilt with its lock and verified again using
 the unreviewed native release mode, with Lean and elan hidden.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/open_boxes_release.py \
+python3.12 -OBS formal/lean/audit/S1/open_loans_release.py --family boxes \
   --kamotsu "$kamotsu" --observer "$observer" --out "$work/releases"
 diff -qr "$work/releases" "$evidence/boxes/releases"
-python3.12 -OBS formal/lean/audit/S1/open_boxes_controls.py \
+python3.12 -OBS formal/lean/audit/S1/open_loans_release.py --family boxes \
   --kamotsu "$kamotsu" --releases "$work/releases"
 ```
 

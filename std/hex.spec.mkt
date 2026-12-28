@@ -1,3 +1,18 @@
+/// Read one or more ASCII hexadecimal digits, with either case and
+/// optional leading zeroes. Reject prefixes, signs and overflow.
+pub fn parse_u64(text: &[u8]) -> Option<u64>
+    ensures match result { Some(_) => text.len() > 0, None => true, };
+
+example parse_u64(b"0") == Some(0);
+example parse_u64(b"0000fF") == Some(255);
+example parse_u64(b"00000000000000000000000001") == Some(1);
+example parse_u64(b"FFFFFFFFFFFFFFFF") == Some(u64::MAX);
+example parse_u64(b"10000000000000000") == None;
+example parse_u64(b"0x1") == None;
+example parse_u64(b"-1") == None;
+example parse_u64(b"11 ") == None;
+example parse_u64(b"") != Some(0);
+
 /// Append the shortest lowercase hexadecimal spelling, without a prefix.
 /// Zero contributes one digit. Allocation failure leaves the vector intact.
 pub fn append_u64(out: &mut Vec<u8>, value: u64) -> bool
@@ -24,5 +39,67 @@ pub fn append_padded_u64(out: &mut Vec<u8>, value: u64, width: usize) -> bool
 
 example append_padded_u64([35] => [35, 48, 48, 97, 102], 0xaf, 4) admits true;
 example append_padded_u64([] => [49, 48, 48], 256, 1) admits true;
-example append_padded_u64([120] => [120], 0, 17) admits false;
+example append_padded_u64([120] => [120], 0, 17) forbids true;
 example append_padded_u64([] => [48], 0, 2) forbids true;
+
+/// Decode pairs of ASCII hexadecimal digits in either case. Reject odd
+/// lengths, separators, prefixes and invalid digits. Return None if the
+/// complete output cannot be allocated.
+pub fn decode(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => 2 * out.len() == text.len(),
+        None => true,
+    };
+
+example decode(b"") admits Some([]);
+example decode(b"00fF0123abCDef") admits Some([0, 255, 1, 35, 171, 205, 239]);
+example decode(b"A") admits None;
+example decode(b"002") forbids Some([0]);
+example decode(b"00gg") admits None;
+example decode(b"0x12") admits None;
+example decode(b"01 2") admits None;
+example decode([255, 65]) admits None;
+
+/// Decode hexadecimal byte pairs, allowing ASCII whitespace before,
+/// between and after bytes. A separator cannot split a pair.
+pub fn decode_spaced(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => 2 * out.len() <= text.len(), None => true, };
+
+example decode_spaced(b"") admits Some([]);
+example decode_spaced(b" \r\n\t") admits Some([]);
+example decode_spaced(b" FF\tab00\r\n7e ") admits Some([255,171,0,126]);
+example decode_spaced([48,49,11,12,48,50]) admits Some([1,2]);
+example decode_spaced(b"a b") admits None;
+example decode_spaced(b"00 f") admits None;
+example decode_spaced(b"01_02") admits None;
+example decode_spaced(b" ff") forbids Some([0,255]);
+
+/// Read a nonempty hexadecimal integer, with no prefix, sign or separator.
+/// Accept either letter case and any number of digits, including odd lengths.
+pub fn parse_uint(text: &[u8]) -> Option<BigUint>
+    ensures match result { Some(n) => text.len() > 0, None => true, };
+
+example parse_uint(b"0") == Some(0);
+example parse_uint(b"000fF") == Some(255);
+example parse_uint(b"10000000000000000") == Some(18446744073709551616);
+example parse_uint(b"") == None;
+example parse_uint(b"0xFF") == None;
+example parse_uint(b"") != Some(0);
+example parse_uint(b"10 ") == None;
+example parse_uint(b"-1") == None;
+
+/// Check a nonempty sequence of lowercase hexadecimal digits. Accept
+/// leading zeroes and odd widths. A prefix or separator is not a digit.
+pub fn is_lowercase(text: &[u8]) -> bool
+    ensures result ==> text.len() > 0;
+
+example is_lowercase(b"0") == true;
+example is_lowercase(b"0123456789abcdef") == true;
+example is_lowercase(b"00f") == true;
+example is_lowercase(b"") != true;
+example is_lowercase(b"0xa1") == false;
+example is_lowercase(b"3B") == false;
+example is_lowercase(b"12g") == false;
+example is_lowercase(b"0:1") == false;

@@ -109,7 +109,14 @@ The previous receipt evidence remains unchanged. General S1 is open.
 
 ## Reproduction
 
-Use Python 3.12 from the repository root. Set `prior` to the extracted
+Run `sh formal/lean/audit/S1/loan_cases/check.sh --rust` for a local
+comparison of both original Core files and all 30 edits. The
+[Makoto generator](loan_cases/src/loop_edits.mkt) walks both branches
+of each conditional, changes one field per candidate and rejects
+duplicate outputs. Its inputs are the compact Core documents with
+unescaped ASCII strings emitted for these two fixtures.
+
+Use Python 3.12 and Kamotsu built from this checkout. Set `prior` to the extracted
 Sail qualification, `s` to the dispatch qualification's `s1` directory,
 `evidence` to the directory containing the new `recognized-loops`
 folder, and `work` to an existing scratch directory. The comparison
@@ -119,7 +126,7 @@ running Lean or modifying either earlier packet.
 ```sh
 x=formal/lean/audit/S1
 run_loop_check() {
-  python3.12 -OBS "$x/loan_loops.py" --bundle "$prior/s1" --dispatch "$s" "$@"
+  python3.12 -OBS "$x/loan_loops_receipt.py" --stage loops --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_loop_check --archive "$evidence/recognized-loops"
 ```

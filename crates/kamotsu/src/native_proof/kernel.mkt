@@ -6,6 +6,9 @@ fn add_at(sum: &mut [u64; 7], offset: usize, value: u64) -> bool {
     while carry != 0 && i < 7
         decreases 7 - i
     {
+        if sum[i] > 0xffffffff {
+            return false;
+        }
         let next = sum[i] + (carry & 0xffffffff);
         sum[i] = next & 0xffffffff;
         carry = (carry >> 32) + (next >> 32);
@@ -50,6 +53,9 @@ fn greater(left: &[u64; 7], right: &[u64; 7]) -> bool {
     while i > 0
         decreases i
     {
+        if i > 7 {
+            return false;
+        }
         i -= 1;
         if left[i] != right[i] {
             return left[i] > right[i];
@@ -64,10 +70,20 @@ fn greater(left: &[u64; 7], right: &[u64; 7]) -> bool {
 // Seven 32-bit limbs suffice for 65,536 summands of at most (2^128-1)*(2^64-1).
 fn contradiction(cells: &[u64], weights: &[u64], columns: usize) -> bool {
     let rows = weights.len();
-    if rows == 0 || rows > 65536 || columns == 0 || columns > 65536 / rows {
+    if rows == 0 || rows > 65536 {
         return false;
     }
-    if cells.len() != 3 * rows * columns {
+    if columns == 0 || columns > 65536 {
+        return false;
+    }
+    if columns > 65536 / rows {
+        return false;
+    }
+    let stride = 3 * rows;
+    if stride > 18446744073709551615 / columns {
+        return false;
+    }
+    if cells.len() != stride * columns {
         return false;
     }
     let mut col: usize = 0;
@@ -95,10 +111,20 @@ fn contradiction(cells: &[u64], weights: &[u64], columns: usize) -> bool {
                 // With at most 2^16 rows, the sum of these short products
                 // is strictly below 2^64 even if every sign is the same.
                 if hi == 0 && lo <= 0xffffffff && weight <= 0xffff {
+                    if lo > 18446744073709551615u64 / weight {
+                        return false;
+                    }
+                    let product = lo * weight;
                     if sign == 1 {
-                        small_negative += lo * weight;
+                        if small_negative > 18446744073709551615u64 - product {
+                            return false;
+                        }
+                        small_negative += product;
                     } else {
-                        small_positive += lo * weight;
+                        if small_positive > 18446744073709551615u64 - product {
+                            return false;
+                        }
+                        small_positive += product;
                     }
                 } else if lo != 0 || hi != 0 {
                     has_wide = true;

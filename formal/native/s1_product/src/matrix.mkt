@@ -1,0 +1,78 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::canonical_i128;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// Keep every original coefficient in the Lean matrix. The host passes
+// only selected rows to contradiction. Reconstruct that call independently,
+// including the sign and both limbs of each signed coefficient.
+struct Call {
+    cells: Vec<usize>,
+    weights: Vec<usize>,
+    ci: usize,
+    wi: usize,
+}
+
+fn cell(call: &mut Call, doc: &[u8], value: i128) -> Option<()> uses alloc {
+    let i = call.ci;
+    if i > call.cells.len() || call.cells.len()-i < 3 { return None; }
+    let sign = if value < 0 { 1u64 } else { 0u64 };
+    let n = if value < 0 { 0u128 -% (value as% u128) } else { value as% u128 };
+    if unsigned(&doc,call.cells[i])? != sign
+        || unsigned(&doc,call.cells[i+1])? != (n as% u64)
+        || unsigned(&doc,call.cells[i+2])? != ((n >> 64) as% u64) { return None; }
+    call.ci = i + 3;
+    Some(())
+}
+
+pub fn checked_matrix(doc: &[u8], pos: usize, ws: usize, input: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() || ws >= doc.len() || input >= doc.len() { return None; }
+    let mut out = writer();
+    if count(&doc,input)? != 4 || !is_value(&doc,field(&doc,input,b"op"),b"\"contradiction\"") {
+        return None;
+    }
+    let columns = unsigned(&doc,field(&doc,input,b"columns"))? as usize;
+    let rows = array_offsets(&doc,pos)?;
+    let weights = array_offsets(&doc,ws)?;
+    if columns == 0 || rows.len() == 0 || rows.len() > 65536usize/columns
+        || rows.len() != weights.len() { return None; }
+    let mut call = Call {
+        cells: array_offsets(&doc,field(&doc,input,b"cells"))?,
+        weights: array_offsets(&doc,field(&doc,input,b"weights"))?, ci: 0, wi: 0,
+    };
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= weights.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        let weight = unsigned(&doc,weights[i])?;
+        if row.len() != columns || weight > 9223372036854775807 { return None; }
+        if weight != 0 {
+            let idx = call.wi;
+            if idx >= call.weights.len() || unsigned(&doc,call.weights[idx])? != weight {
+                return None;
+            }
+            call.wi = idx + 1;
+        }
+        if i > 0 { put(&mut out,b",\n   "); }
+        put(&mut out,b"[");
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            let text = string(&doc,row[j])?;
+            let value = canonical_i128(&text)?;
+            if weight != 0 { cell(&mut call,&doc,value)?; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,&text);
+        }
+        put(&mut out,b"]");
+    }
+    if call.ci != call.cells.len() || call.wi != call.weights.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}

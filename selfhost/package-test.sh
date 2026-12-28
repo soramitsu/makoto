@@ -3,6 +3,7 @@
 set -eu
 compiler=${1:?supply the path to the Makoto bootstrap compiler}
 package=${2:?supply the path to makoto-package}
+checked=${3:-$(dirname "$package")/makoto-checked}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-package.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -31,6 +32,7 @@ invalid() {
 stale() {
     reject "$1" 1 locked "$app" "$2"
     reject "$1" 1 build-locked "$app" "$2"
+    reject "$1" 1 build-checked-locked "$app" "$2"
 }
 
 tree="$tmp/source tree"
@@ -133,6 +135,31 @@ cmp "$tmp/standalone.c" "$tmp/locked.c"
 "${CC:-cc}" -std=c11 -O2 "$tmp/locked.c" -o "$tmp/program"
 "$tmp/program" > "$tmp/output"
 echo 42 | cmp - "$tmp/output"
+
+# Both checked routes must run the same translation as the separate
+# compiler on the original input. The pin covers transitive contracts.
+reject checked-missing-lock 2 build-checked-locked "$app"
+reject checked-extra-lock 2 build-checked "$app" "$tmp/pin"
+reject checked-extra 2 build-checked-locked "$app" "$tmp/pin" extra
+reject checked-missing-source 1 build-checked "$tmp/absent"
+"$checked" < "$tmp/input" > "$tmp/standalone-checked.c"
+"$package" build-checked "$app" > "$tmp/checked.c"
+"$package" build-checked-locked "$app" "$tmp/pin" > "$tmp/locked-checked.c"
+cmp "$tmp/standalone-checked.c" "$tmp/checked.c"
+cmp "$tmp/checked.c" "$tmp/locked-checked.c"
+"${CC:-cc}" -std=c11 -Werror=return-type "$tmp/checked.c" -o "$tmp/checked"
+"$tmp/checked" > "$tmp/checked.out"
+cmp "$tmp/output" "$tmp/checked.out"
+cp "$leaf/src/base.spec.mkt" "$tmp/base.spec"
+sed 's/result == 40/result == 41/' "$tmp/base.spec" > "$leaf/src/base.spec.mkt"
+reject changed-contract 1 build-checked-locked "$app" "$tmp/pin"
+"$package" freeze "$app" "$tmp/false.pin"
+"$package" build-checked-locked "$app" "$tmp/false.pin" > "$tmp/false.c"
+"${CC:-cc}" -std=c11 -Werror=return-type "$tmp/false.c" -o "$tmp/false"
+rc=0
+"$tmp/false" > "$tmp/false.out" 2> "$tmp/false.err" || rc=$?
+[ "$rc" = 101 ] && [ ! -s "$tmp/false.out" ] || fail "unchecked contract ($rc)"
+mv "$tmp/base.spec" "$leaf/src/base.spec.mkt"
 
 # Moving the package tree preserves the lock. Every contributing file
 # must change it, even when only a comment changes.
@@ -261,6 +288,9 @@ sed -n '1,4p' "$tmp/library" | cmp - "$tmp/header"
 "$package" build-locked "$mid" "$tmp/lib.lock" > "$tmp/lib.c"
 "$compiler" < "$tmp/library" > "$tmp/standalone.c"
 cmp "$tmp/lib.c" "$tmp/standalone.c"
+"$package" build-checked-locked "$mid" "$tmp/lib.lock" > "$tmp/lib-checked.c"
+"$checked" < "$tmp/library" > "$tmp/lib-reference.c"
+cmp "$tmp/lib-checked.c" "$tmp/lib-reference.c"
 "${CC:-cc}" -std=c11 -O2 -DMAKOTO_TEST "$tmp/lib.c" -o "$tmp/lib"
 "$tmp/lib" > "$tmp/output"
 printf 'library test ran' | cmp - "$tmp/output"
@@ -271,6 +301,7 @@ stale_library() {
     cp "$1" "$tmp/original"
     printf '// drift\n' >> "$1"
     reject "drift in $1" 1 build-locked "$mid" "$tmp/lib.lock"
+    reject "drift in $1" 1 build-checked-locked "$mid" "$tmp/lib.lock"
     mv "$tmp/original" "$1"
 }
 stale_library "$mid/src/calc.mkt"

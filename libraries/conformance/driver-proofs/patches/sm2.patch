@@ -1,0 +1,67 @@
+--- a/conformance/src/main.mkt
++++ b/conformance/src/main.mkt
+@@ -1,36 +1,46 @@
+-fn byte() -> u8 uses io {
+-    match read_byte() {Some(v) => v, None => {assert false; 0}}
++fn size() -> Option<usize> uses io {
++    let hi = match read_byte() {Some(v) => v as usize, None => {return None;}};
++    let lo = match read_byte() {Some(v) => v as usize, None => {return None;}};
++    Some(hi * 256 + lo)
+ }
+-fn size() -> usize uses io {
+-    let hi = byte() as usize;
+-    let lo = byte() as usize;
+-    hi * 256 + lo
+-}
+-fn fill(buf: &mut [u8], n: usize) uses io {
++// False when the input ends early.
++fn fill(buf: &mut [u8], n: usize) -> bool
++    requires n <= buf.len()
++    uses io
++{
+     let mut i: usize = 0;
+-    while i < n decreases n-i {buf[i] = byte(); i += 1;}
++    while i < n decreases n-i {
++        buf[i] = match read_byte() {Some(v) => v, None => {return false;}};
++        i += 1;
++    }
++    true
+ }
+ fn main() -> u8 uses io {
+     let mut next = read_byte();
+     let mut count: usize = 0;
+     while next != None && count < 4096 decreases 4096-count {
+         let hi = match next {Some(v)=>v,None=>{return 1;}};
+-        let kn = hi as usize * 256 + byte() as usize;
++        let lo = match read_byte() {Some(v)=>v,None=>{return 2;}};
++        let kn = hi as usize * 256 + lo as usize;
+         let mut key = [0u8; 8260];
+         if kn > key.len() {return 2;}
+-        fill(&mut key, kn);
+-        let mn = size();
++        let key_read = fill(&mut key, kn);
++        if !key_read {return 2;}
++        let mn = match size() {Some(v)=>v,None=>{return 2;}};
+         let mut msg = [0u8; 2048];
+         if mn > msg.len() {return 2;}
+-        fill(&mut msg, mn);
+-        let sn = size();
++        let msg_read = fill(&mut msg, mn);
++        if !msg_read {return 2;}
++        let sn = match size() {Some(v)=>v,None=>{return 2;}};
+         let mut sig = [0u8; 65];
+         if sn > sig.len() {return 2;}
+-        fill(&mut sig, sn);
+-        let has_key = byte() != 0;
+-        let verified = byte() != 0;
++        let sig_read = fill(&mut sig, sn);
++        if !sig_read {return 2;}
++        let has_key = match read_byte() {Some(v)=>v != 0,None=>{return 2;}};
++        let verified = match read_byte() {Some(v)=>v != 0,None=>{return 2;}};
+         let mut expected = [0u8; 32];
+-        fill(&mut expected, 32);
++        let expected_read = fill(&mut expected, 32);
++        if !expected_read {return 2;}
+         let public = sm2_verify::public_key(&key, kn);
+         let z = sm2_verify::identity_hash(&key, kn);
+         let ok = sm2_verify::verify(&key, kn, &msg, 0, mn, &sig, sn);

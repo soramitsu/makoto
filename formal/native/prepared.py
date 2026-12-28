@@ -6,10 +6,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 from core_expr import Terms, boolean, num
 from core_source import Core
-from core_lrat import replay
+from core_binding import replay
 from flow import signed, words
 from macho import Image, require
 
@@ -219,7 +220,7 @@ def run(imagefile, corefile, out, *, release=False):
             "lake",
             "env",
             "lean",
-            f"-Dsat.solver={HERE / 'core_lrat.py'}",
+            f"-Dsat.solver={HERE / 'core_lrat.sh'}",
             "-DwarningAsError=true",
             "-R",
             str(out),
@@ -240,10 +241,35 @@ def run(imagefile, corefile, out, *, release=False):
     )
 
 
+def check_mutations(source, core, *, release=False):
+    image = Image(source)
+    mode = "guards-release" if release else "guards"
+    metadata = {"symbols": image.instruction_symbols()}
+    for control, data in image.controls(mode, metadata, checker="encoder_controls"):
+        with tempfile.TemporaryDirectory(prefix="norito-guard-control-") as folder:
+            out = Path(folder)
+            candidate = out / "candidate"
+            candidate.write_bytes(data)
+            try:
+                run(candidate, core, out, release=release)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "lean" not in error.cmd:
+                    raise
+                print("Rejected", control["label"], flush=True)
+            else:
+                raise ValueError("accepted mutation: " + control["label"])
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--release", action="store_true")
-    for key in ("image", "core", "output"):
+    for key in ("image", "core"):
         p.add_argument("--" + key, required=True, type=Path)
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path)
+    action.add_argument("--mutations", action="store_true")
     args = p.parse_args()
-    print(json.dumps(run(args.image, args.core, args.output.resolve(), release=args.release)))
+    if args.mutations:
+        check_mutations(args.image, args.core, release=args.release)
+    else:
+        print(json.dumps(run(args.image, args.core, args.output.resolve(), release=args.release)))

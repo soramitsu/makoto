@@ -1,8 +1,13 @@
 """Cross-target checks on synthetic Windows refinement reports."""
 
+from contextlib import redirect_stdout
+from functools import lru_cache
 import hashlib
+import io
 import json
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,10 +16,15 @@ from unittest.mock import patch
 import compare_targets
 import core_link
 import diagnostic_schedules
+import scheduler
+import pe
 import provenance
 import receipt
 import refine
 import write_schedules
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from core_binding import encoded, run_checker
 
 
 def digest(label):
@@ -366,6 +376,31 @@ class ComparisonTests(unittest.TestCase):
                 x86, arm = report("x86_64", signed), report("aarch64", signed)
                 self.assertIsNone(compare_targets.check_pair(x86, arm))
 
+    def test_counts_are_positive_integers_and_mask_has_two_lines(self):
+        x86, arm = report("x86_64"), report("aarch64")
+        steps = x86["entries"]["octet"]["steps"]
+        with patch.dict(steps, entry=10 ** 26):
+            compare_targets.check_pair(x86, arm)
+        for value in (True, False, -1, 1.5):
+            with self.subTest(value=value), patch.dict(steps, entry=value), self.assertRaises(ValueError):
+                compare_targets.check_pair(x86, arm)
+        for target in (x86, arm):
+            target["entries"]["mask"]["stdout_hex"] = b"one line\n".hex()
+        with self.assertRaisesRegex(ValueError, "mask"):
+            compare_targets.check_pair(x86, arm)
+
+    def test_final_byte_and_write_boundary_are_both_bound(self):
+        parent, kind, schedule = next(self.schedule_reports())
+        chunks = schedule["entries"]["mask"]["chunks"]
+        self.assertEqual(kind, "writes")
+        chunks[-1][-1] += 1
+        with self.assertRaisesRegex(ValueError, "mask"):
+            compare_targets.check_schedules(parent, "parent", kind, schedule)
+        chunks[-1][-1] -= 1
+        chunks[-1].insert(0, chunks[-2].pop())
+        with self.assertRaisesRegex(ValueError, "mask"):
+            compare_targets.check_schedules(parent, "parent", kind, schedule)
+
     def test_shared_entry_fields_must_agree(self):
         x86 = report("x86_64")
         for key, value in [("core", digest("other")), ("stdout_hex", "00"), ("exit_status", 17),
@@ -415,6 +450,234 @@ class ComparisonTests(unittest.TestCase):
             arm["provenance"][key] = value
             with self.subTest(field=key), self.assertRaises(ValueError):
                 compare_targets.check_pair(x86, arm)
+
+
+def diagnostic_check(**data):
+    return json.loads(run_checker("windows/diagnostic_cases", [], [encoded(data)]))
+
+
+PE_TARGETS = ("x86_64", "aarch64")
+PE_BASE = 0x140000000
+INPUT_APIS = ("ReadFile", "GetLastError")
+WORKSPACE_APIS = ("HeapAlloc", "HeapFree", "GetProcessHeap")
+IMPORT_SETS = ((), INPUT_APIS, WORKSPACE_APIS, INPUT_APIS + WORKSPACE_APIS)
+
+
+@lru_cache(maxsize=1)
+def pe_fixtures():
+    raw = json.loads(run_checker("windows/pe_cases", [], [encoded({})]))
+    return {arch: {name: bytes.fromhex(data) for name, data in cases.items()}
+            for arch, cases in raw.items()}
+
+
+def images_for(arch):
+    cases = pe_fixtures()[arch]
+    return {"pair": cases["imports_5"], "workspace": cases["imports_3"], "octet": cases["imports_2"]}
+
+
+def lean_controls():
+    loaded = []
+    for arch in PE_TARGETS:
+        for extra in IMPORT_SETS:
+            image = pe_fixtures()[arch][f"imports_{len(extra)}"]
+            result = pe.parse(image, arch)
+            loaded.append(refine.loaded_image(result))
+    data = encoded(dict(prelude=refine.PRELUDE, loaded=loaded))
+    return run_checker("windows/pe_cases", [], [data]).decode()
+
+
+class PETests(unittest.TestCase):
+    def test_initialized_bytes_and_loader_slots(self):
+        for arch in PE_TARGETS:
+            image = pe_fixtures()[arch]["imports_0"]
+            loaded = pe.parse(image, arch)
+            self.assertEqual(loaded.entry, PE_BASE + 0x1000)
+            self.assertEqual(loaded.code, (loaded.entry, image[512:516]))
+            self.assertEqual(loaded.data[0], (PE_BASE + 0x2000, image[1024:1432]))
+            self.assertEqual(loaded.pointers, {
+                PE_BASE + 0x2000: PE_BASE + 0x3000, PE_BASE + 0x2080: "ExitProcess",
+                PE_BASE + 0x2088: "GetStdHandle", PE_BASE + 0x2090: "WriteFile",
+            })
+
+    def test_complete_input_and_workspace_imports(self):
+        for arch in PE_TARGETS:
+            for extra in IMPORT_SETS[1:]:
+                loaded = pe.parse(pe_fixtures()[arch][f"imports_{len(extra)}"], arch)
+                for index, name in enumerate(extra):
+                    self.assertEqual(loaded.pointers[PE_BASE + 0x2098 + index * 8], name)
+                if "ReadFile" in extra:
+                    self.assertEqual(loaded.pointers[PE_BASE + 0x2008], PE_BASE + 0x3008)
+
+    def test_reject_malformed_layout_and_loader_writes(self):
+        valid = {f"imports_{len(extra)}" for extra in IMPORT_SETS}
+        for arch in PE_TARGETS:
+            cases = pe_fixtures()[arch]
+            self.assertEqual(len(cases.keys() - valid), 28)
+            for label in sorted(cases.keys() - valid):
+                with self.subTest(arch=arch, mutation=label), self.assertRaises(ValueError):
+                    pe.parse(cases[label], arch)
+
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("leanchecker"), "Lean toolchain unavailable")
+    def test_lean_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            refine.prepare_toolchain(directory)
+            for module in refine.MODEL:
+                source = (refine.HERE / f"{module}.lean").read_text(encoding="utf-8")
+                refine.compile_module(directory, module, source)
+                if module == "PE":
+                    break
+            refine.compile_module(directory, "PEControls", lean_controls())
+            for arch in PE_TARGETS:
+                with self.subTest(arch=arch):
+                    binary = images_for(arch)["pair"]
+                    image = pe.parse(binary, arch)
+                    source = ("import Lean\nimport PE\n" + refine.PRELUDE
+                              + refine.program(arch, binary))
+                    # Replace the fixture's RET with an unsupported instruction.
+                    # Prove disagreement at the entry, avoiding a comparison of
+                    # the entire instruction fetch functions on open arguments.
+                    trap = bytes(4) if arch == "aarch64" else b"\xcc"
+                    changed = binary[:512] + trap + binary[512 + len(trap):]
+                    control = refine.program(arch, changed, "edited") + """
+def decodesEntry (file : Option Image) : Bool :=
+  file.any fun p => (p.code p.entry).isSome
+
+theorem changed_code : edited ≠ some parsed := by
+  have h : decodesEntry edited ≠ decodesEntry (some parsed) := by decide +kernel
+  exact fun eq => h (congrArg decodesEntry eq)
+"""
+                    refine.compile_module(directory, "Loaded", source + refine.parsed_image(arch, image) + control)
+                    # Move only the proposed entry. The raw file is unchanged.
+                    image.entry += 4
+                    with self.assertRaisesRegex(ValueError, "declaration type mismatch, 'parsed_eq'"):
+                        refine.compile_module(directory, "Moved", source + refine.parsed_image(arch, image))
+
+
+class DiagnosticComparisonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = diagnostic_check(part=write_schedules.PART)
+
+    def setUp(self):
+        self.assertEqual(self.plan["modules"].keys(), diagnostic_schedules.CASES.keys())
+        self.graphs = dict.fromkeys(self.plan["modules"], self.plan["normal"])
+
+    def test_control_sources_cover_every_arrival_and_stability_range(self):
+        self.graphs.update(dict.fromkeys(self.plan["special"], self.plan["boundary"]))
+        for arch in PE_TARGETS:
+            modules = diagnostic_schedules.control_sources(arch, images_for(arch), self.graphs)
+            self.assertTrue(diagnostic_check(arch=arch, part=write_schedules.PART, sources=modules))
+            with self.subTest(arch=arch), self.assertRaises(ValueError):
+                diagnostic_check(arch=arch, part=write_schedules.PART, sources=dict(modules, PairAll=""))
+
+    def test_changed_pair_image_affects_every_parsed_pair_proof(self):
+        for arch in PE_TARGETS:
+            images = images_for(arch)
+            before = diagnostic_schedules.control_sources(arch, images, self.graphs)
+            images["pair"] = images["octet"]
+            after = diagnostic_schedules.control_sources(arch, images, self.graphs)
+            self.assertTrue(diagnostic_check(change="image", before=before, after=after))
+
+    def test_controls_use_the_corresponding_diagnostic_table(self):
+        images = images_for("x86_64")
+        before = diagnostic_schedules.control_sources("x86_64", images, self.graphs)
+        for case, key in self.plan["tables"].items():
+            tables = {**self.graphs, case: self.plan[key]}
+            after = diagnostic_schedules.control_sources("x86_64", images, tables)
+            with self.subTest(case=case):
+                self.assertTrue(diagnostic_check(change=case, before=before, after=after))
+
+    def test_missing_rows_or_ambiguous_terminals_fail(self):
+        images = images_for("x86_64")
+        for case in self.graphs:
+            changed = self.graphs.copy()
+            del changed[case]
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                diagnostic_schedules.control_sources("x86_64", images, changed)
+            changed[case] = self.plan["incomplete"]
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                diagnostic_schedules.control_sources("x86_64", images, changed)
+        self.graphs["pair_second_read"] = self.plan["ambiguous"]
+        with self.assertRaisesRegex(ValueError, "final responses"):
+            diagnostic_schedules.control_sources("x86_64", images, self.graphs)
+
+    def test_archive_comparison_rejects_substituted_proofs(self):
+        arch, images = "x86_64", images_for("x86_64")
+        modules = diagnostic_schedules.control_sources(arch, images, self.graphs)
+        entries = {}
+        for case, module in self.plan["modules"].items():
+            name, trigger, message, live = diagnostic_schedules.CASES[case]
+            binary = images[name]
+            frames, links = self.graphs[case]
+            size, title = len(frames), case + "_diagnostic"
+            entries[case] = dict(artifact=receipt.digest("artifact", binary), trigger=trigger,
+                                 message_hex=message.hex(), live=live, theorem=title,
+                                 frames=size, responses=sum(map(len, links)))
+            modules[module + "Data"] = diagnostic_schedules.diagnostic_data(
+                module, arch, binary, trigger, message, live, frames)
+            part = module + "Part0"
+            modules[part], ranges = diagnostic_schedules.diagnostic_part(module, size, 0, links)
+            modules[module + "Result"] = diagnostic_schedules.diagnostic_join(module, [part], ranges, size, title)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, code in modules.items():
+                (root / f"{name}.lean").write_bytes(code.encode())
+            compare_targets.check_controls(root, arch, images, dict(entries=entries), False)
+            for name, changed in diagnostic_check(substitute=modules).items():
+                path = root / f"{name}.lean"
+                path.write_bytes(changed.encode())
+                with self.subTest(module=name), self.assertRaisesRegex(ValueError, name):
+                    compare_targets.check_controls(root, arch, images, dict(entries=entries), False)
+                path.write_bytes(modules[name].encode())
+
+
+class NativeIOTests(unittest.TestCase):
+    @staticmethod
+    def cases():
+        return {f"{name}:{source}:{denied or ''}": [status, out.decode(), err.decode()]
+                for name, source, denied, (status, out, err) in scheduler.native_cases()}
+
+    def test_read_and_write_responses(self):
+        cases = self.cases()
+        self.assertEqual(len(diagnostic_check(responses=cases)), 6)
+        cases["octet:empty:"][0] += 1
+        with self.assertRaises(ValueError):
+            diagnostic_check(responses=cases)
+
+    def test_unbound_or_changed_images_and_inexact_traces_fail(self):
+        runs = diagnostic_check(responses=self.cases())
+        for error, changed in runs:
+            with (self.subTest(error=error, changed=changed), tempfile.TemporaryDirectory() as tmp,
+                  patch("scheduler.kernel32"), patch("scheduler.pe.parse"),
+                  patch("scheduler.receipt.bind") as bind, patch("scheduler.observe") as observe,
+                  redirect_stdout(io.StringIO())):
+                directory = Path(tmp)
+                for name in refine.FIXTURES:
+                    (directory / f"{name}.exe").write_bytes(b"synthetic")
+                    (directory / f"{name}.ofuda").write_bytes(b"synthetic")
+                    (directory / f"{name}.json").write_bytes(b"{}")
+
+                def producer(name, *_):
+                    if error == "changed executable" and name == "octet":
+                        (directory / "octet.exe").write_bytes(b"changed")
+                    return "core", name if error == "mixed" else "build"
+
+                bind.side_effect = producer
+                expected = [result for *_, result in scheduler.native_cases()]
+                if changed:
+                    status, out, err = changed
+                    expected[0] = status, out.encode(), err.encode()
+                observe.side_effect = expected
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        scheduler.check_native("x86_64", directory)
+                    if not changed:
+                        observe.assert_not_called()
+                else:
+                    scheduler.check_native("x86_64", directory)
+                    self.assertEqual(observe.call_count, len(expected))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,112 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+
+// This list is shared between graph extraction and symbolic evaluation.
+// General expressions must still be evaluated even if they look constant.
+fn patterns() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"==\",[\"var\",\"d\"],[\"lit\",\"15\"]]");
+    put(&mut out,b",[\"==\",[\"var\",\"imm\"],[\"lit\",\"0\"]]");
+    put(&mut out,b",[\"<\",[\"var\",\"esize\"],[\"lit\",\"128\"]]");
+    put(&mut out,b",[\"<\",[\"var\",\"VL\"],[\"*\",[\"var\",\"esize\"],[\"lit\",\"2\"]]]");
+    put(&mut out,b",[\"<\",[\"var\",\"VL\"],[\"*\",[\"var\",\"esize\"],[\"lit\",\"4\"]]]");
+    put(&mut out,b",[\"&\",[\"&\",[\"==\",[\"var\",\"nreg\"],[\"lit\",\"4\"]],[\"==\",[\"var\",\"esize\"],[\"lit\",\"64\"]]],[\"==\",[\"var\",\"VL\"],[\"lit\",\"128\"]]]]");
+    finish(out)
+}
+
+fn choices(doc: &[u8], finite: usize, key: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let at = field(&doc,finite,&key);
+    if at >= doc.len() { return Some(vec_new()); }
+    array_offsets(&doc,at)
+}
+
+fn compare(doc: &[u8], finite: usize, key: &[u8], n: u64, less: bool)
+    -> Option<u8> uses alloc
+{
+    let values = choices(&doc,finite,&key)?;
+    let mut mask = 0u8;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let v = unsigned(&doc,values[i])?;
+        let yes = if less { v < n } else { v == n };
+        mask = mask | (if yes { 2u8 } else { 1u8 });
+    }
+    Some(mask)
+}
+
+// Values in the execution-formals packet are nonnegative integers.
+// Dividing the left operand avoids overflow in VL < esize * scale.
+fn lengths(doc: &[u8], finite: usize, scale: u64) -> Option<u8> uses alloc {
+    if scale == 0 { return None; }
+    let widths = choices(&doc,finite,b"VL")?;
+    let sizes = choices(&doc,finite,b"esize")?;
+    let mut mask = 0u8;
+    for i in 0usize..widths.len() {
+        if i >= widths.len() { return None; }
+        let width = unsigned(&doc,widths[i])?;
+        for j in 0usize..sizes.len() {
+            if j >= sizes.len() { return None; }
+            let size = unsigned(&doc,sizes[j])?;
+            mask = mask | (if width/scale < size { 2u8 } else { 1u8 });
+        }
+    }
+    Some(mask)
+}
+
+fn evaluate(doc: &[u8], finite: usize, i: usize) -> Option<u8> uses alloc {
+    if i == 0 { return compare(&doc,finite,b"d",15,false); }
+    if i == 1 { return compare(&doc,finite,b"imm",0,false); }
+    if i == 2 { return compare(&doc,finite,b"esize",128,true); }
+    if i == 3 { return lengths(&doc,finite,2); }
+    if i == 4 { return lengths(&doc,finite,4); }
+    if i != 5 { return None; }
+    let x = compare(&doc,finite,b"nreg",4,false)?;
+    let y = compare(&doc,finite,b"esize",64,false)?;
+    let z = compare(&doc,finite,b"VL",128,false)?;
+    if x == 0 || y == 0 || z == 0 { return Some(0); }
+    let no = (x|y|z)&1;
+    let yes = (x&y&z)&2;
+    Some(no|yes)
+}
+
+pub fn possibilities(doc: &[u8], finite: usize, guard: usize) -> Option<u8> {
+    if guard >= doc.len() { return None; }
+    let tests = patterns()?;
+    let offsets = array_offsets(&tests,0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if same_encoded(&doc,guard,&tests,offsets[i]) {
+            return evaluate(&doc,finite,i);
+        }
+    }
+    Some(0)
+}
+
+pub fn constants(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let tests = patterns()?;
+    let offsets = array_offsets(&tests,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let answer = evaluate(&doc,0,i)?;
+        if answer == 1 || answer == 2 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"[");
+            put_json(&mut out,&tests,offsets[i])?;
+            if answer == 1 { put(&mut out,b",false]"); }
+            else { put(&mut out,b",true]"); }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -183,40 +183,40 @@ def s1(bundle, root):
     prior=json.loads(read(root/"claims/report.json",1<<20,CLAIMS))
     check(gen.file_sha(root/"claims/LoanCounterClaims.lean")==prior["modules"]["LoanCounterClaims"],
           "statement transport mismatch")
-    run(S1/"loan_counter_loop.py",*both,"--trace",root/"rust.json","--archive",root/"loop")
-    run(S1/"loan_control.py",*both,"--trace",root/"rust.json","--archive",root/"control")
-    run(S1/"loan_nested.py",*both,"--nested",root/"nested","--trace",root/"nested-rust.json",
+    run(S1/"loan_counter_final.py","--stage","direct",*both,"--trace",root/"rust.json","--archive",root/"loop")
+    run(S1/"loan_counter_final.py","--stage","control",*both,"--trace",root/"rust.json","--archive",root/"control")
+    run(S1/"loan_counter_final.py","--stage","nested",*both,"--nested",root/"nested","--trace",root/"nested-rust.json",
         "--archive",root/"nested-proof")
     prefix=root/"rebase/observed.json.gz"
     suffix=root/"weights/observed.json.gz"
     run(S1/"loan_counter_rebase.py",*both,"--observed",prefix,"--check-report",root/"rebase/report.json")
-    run(S1/"loan_weights.py",*both,"--rebase-observed",prefix,"--observed",suffix,
+    run(S1/"loan_counter_rebase.py","--stage=weights",*both,"--rebase-observed",prefix,"--observed",suffix,
         "--check-report",root/"weights/report.json")
-    run(S1/"loan_vacancy.py",*both,"--observed",suffix,"--rebase-observed",prefix,
+    run(S1/"loan_counter_rebase.py","--stage=vacancy",*both,"--observed",suffix,"--rebase-observed",prefix,
         "--check-report",root/"vacancy/report.json")
-    run(S1/"loan_inner.py",*both,"--observed",suffix,"--rebase-observed",prefix,
+    run(S1/"loan_counter_rebase.py","--stage=inner",*both,"--observed",suffix,"--rebase-observed",prefix,
         "--check-report",root/"inner/report.json")
     run(S1/"loan_counter_final.py",*both,"--rebase",prefix,"--weights",suffix,"--archive",root/"final")
-    run(S1/"loan_nested_claims.py","--bundle",bundle,"--nested",root/"nested",
+    run(S1/"loan_nested_sparse.py","--stage","claims","--bundle",bundle,"--nested",root/"nested",
         "--observed",root/"nested-observed.json.gz","--archive",root/"nested-claims")
-    run(S1/"loan_nested_binding.py",*both,"--nested",root/"nested",
+    run(S1/"loan_nested_sparse.py","--stage","binding",*both,"--nested",root/"nested",
         "--observed",root/"nested-observed.json.gz","--archive",root/"binding")
     run(S1/"loan_trace.py",*both,"--trace",root/"rust.json","--rebase",prefix,"--weights",suffix,
         "--nested",root/"nested","--nested-trace",root/"nested-rust.json","--archive",root/"traced")
-    for name,target in (("loan_order.py","ordered"),("loan_frame.py","frame")):
-        run(S1/name,*both,"--rebase",prefix,"--weights",suffix,
+    for stage,target in (("order","ordered"),("frame","frame")):
+        run(S1/"loan_trace.py","--stage="+stage,*both,"--rebase",prefix,"--weights",suffix,
             "--nested",root/"nested","--archive",root/target)
 
     run(S1/"loan_lengths.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"lengths/report.json")
-    run(S1/"loan_summaries.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"summaries/report.json")
-    run(S1/"loan_nested_flow.py","--bundle",bundle,"--dispatch",root,"--archive",root/"flow")
+    run(S1/"loan_lengths.py","--summaries","--bundle",bundle,"--artifacts",root,"--check-report",root/"summaries/report.json")
+    run(S1/"loan_nested_sparse.py","--stage","flow","--bundle",bundle,"--dispatch",root,"--archive",root/"flow")
     run(S1/"loan_nested_sparse.py","--bundle",bundle,"--dispatch",root,"--archive",root/"sparse")
-    run(S1/"loan_forward.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"forward/report.json")
-    run(S1/"loan_canonical.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical")
-    run(S1/"loan_canonical_frames.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-frames")
-    run(S1/"loan_canonical_rules.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-rules")
+    run(S1/"loan_lengths.py","--forward","--bundle",bundle,"--artifacts",root,"--check-report",root/"forward/report.json")
+    run(S1/"loan_recognize.py","--canonical","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical")
+    run(S1/"loan_recognize.py","--frames","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-frames")
+    run(S1/"loan_recognize.py","--rules","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-rules")
     run(S1/"loan_recognize.py","--bundle",bundle,"--dispatch",root,"--archive",root/"recognize")
-    run(S1/"loan_cold.py","--bundle",bundle,"--dispatch",root,"--archive",root/"cold","--controls")
+    run(S1/"loan_trace.py","--stage=cold","--bundle",bundle,"--dispatch",root,"--archive",root/"cold","--controls")
 
 
 def main():

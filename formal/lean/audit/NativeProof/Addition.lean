@@ -13,24 +13,28 @@ def head : List Stmt :=
 def body : List Stmt :=
   [(.bounds 8 (.copy 3) ⟨0, none⟩),
    (.letv 9 (.load ⟨0, some 8⟩)),
-   (.letv 10 (.binary .mask (.copy 4) (.const (.word 4294967295)))),
-   (.letv 11 (.binary .add (.copy 9) (.copy 10))),
-   (.bounds 12 (.copy 3) ⟨0, none⟩),
-   (.letv 13 (.binary .mask (.copy 11) (.const (.word 4294967295)))),
-   (.assign ⟨0, some 12⟩ (.copy 13)),
-   (.letv 14 (.binary .shr (.copy 4) (.const (.word 32)))),
-   (.letv 15 (.binary .shr (.copy 11) (.const (.word 32)))),
-   (.letv 16 (.binary .add (.copy 14) (.copy 15))),
-   (.assign ⟨4, none⟩ (.copy 16)),
-   (.letv 17 (.load ⟨3, none⟩)),
-   (.letv 18 (.binary .add (.copy 17) (.const (.word 1)))),
-   (.assign ⟨3, none⟩ (.copy 18))]
+   (.letv 10 (.binary .gt (.copy 9) (.const (.word 4294967295)))),
+   (.branch (.copy 10) [(.ret (.const (.flag false)))] []),
+   (.bounds 11 (.copy 3) ⟨0, none⟩),
+   (.letv 12 (.load ⟨0, some 11⟩)),
+   (.letv 13 (.binary .mask (.copy 4) (.const (.word 4294967295)))),
+   (.letv 14 (.binary .add (.copy 12) (.copy 13))),
+   (.bounds 15 (.copy 3) ⟨0, none⟩),
+   (.letv 16 (.binary .mask (.copy 14) (.const (.word 4294967295)))),
+   (.assign ⟨0, some 15⟩ (.copy 16)),
+   (.letv 17 (.binary .shr (.copy 4) (.const (.word 32)))),
+   (.letv 18 (.binary .shr (.copy 14) (.const (.word 32)))),
+   (.letv 19 (.binary .add (.copy 17) (.copy 18))),
+   (.assign ⟨4, none⟩ (.copy 19)),
+   (.letv 20 (.load ⟨3, none⟩)),
+   (.letv 21 (.binary .add (.copy 20) (.const (.word 1)))),
+   (.assign ⟨3, none⟩ (.copy 21))]
 def exitBlock : List Stmt :=
-  [(.letv 19 (.binary .eq (.copy 4) (.const (.word 0)))),
-   (.ret (.copy 19))]
+  [(.letv 22 (.binary .eq (.copy 4) (.const (.word 0)))),
+   (.ret (.copy 22))]
 def cycle : Stmt := .loop head (.copy 6) body
 def tailCode := cycle :: exitBlock
-def compiled : Fn := ⟨20, .letv 3 (.use (.copy 1)) :: .letv 4 (.use (.copy 2)) :: tailCode⟩
+def compiled : Fn := ⟨23, .letv 3 (.use (.copy 1)) :: .letv 4 (.use (.copy 2)) :: tailCode⟩
 
 private def digit (d : Nat) := d % Limbs.base
 private def positive (v : Nat) := Nat.succ (v % (2^64-1))
@@ -69,19 +73,20 @@ def put (x : Digits) : Nat → Nat → Digits
 
 def frame (x : Digits) (i v : Nat) (s : Scratch) : Frame :=
   #[.words (normalized x), s 1, s 2, .word i, .word v, s 5, s 6, s 7, s 8, s 9,
-    s 10, s 11, s 12, s 13, s 14, s 15, s 16, s 17, s 18, s 19]
+    s 10, s 11, s 12, s 13, s 14, s 15, s 16, s 17, s 18, s 19, s 20, s 21, s 22]
 
 private def after (s : Scratch) (k d v : Nat) : Scratch
   | 5 | 6 | 7 => .flag true
-  | 8 | 12 | 17 => .word k
-  | 9 => .word (digit d)
-  | 10 => .word (low v)
-  | 11 => .word (total d v)
-  | 13 => .word (digit (total d v))
-  | 14 => .word (high v)
-  | 15 => .word (extra d v)
-  | 16 => .word (carryOut d v)
-  | 18 => .word (k+1)
+  | 10 => .flag false
+  | 8 | 11 | 15 | 20 => .word k
+  | 9 | 12 => .word (digit d)
+  | 13 => .word (low v)
+  | 14 => .word (total d v)
+  | 16 => .word (digit (total d v))
+  | 17 => .word (high v)
+  | 18 => .word (extra d v)
+  | 19 => .word (carryOut d v)
+  | 21 => .word (k+1)
   | j => s j
 
 def result (p : Nat → Option Fn) (fuel : Nat) (f : Frame) (b : List Stmt) :
@@ -95,6 +100,11 @@ attribute [local cbv_opaque] positive digit high low total extra carryOut
     binary .ne (.word (positive v)) (.word 0) = some (.flag true) := by rfl
 @[local cbv_eval] private theorem eqPositive (v : Nat) :
     binary .eq (.word (positive v)) (.word 0) = some (.flag false) := by rfl
+@[local cbv_eval] private theorem digitGuard (d : Nat) :
+    binary .gt (.word (digit d)) (.word 0xffffffff) = some (.flag false) := by
+  have fit : digit d < 4294967296 := Nat.mod_lt d (by decide : 0 < Limbs.base)
+  change some (Val.flag (decide (digit d > 4294967295))) = some (Val.flag false)
+  rw [decide_eq_false (by omega : ¬digit d > 4294967295)]
 @[local cbv_eval] private theorem maskPositive (v : Nat) :
     binary .mask (.word (positive v)) (.word 0xffffffff) = some (.word (low v)) := low_word _
 @[local cbv_eval] private theorem addDigit (d v : Nat) :
@@ -112,7 +122,7 @@ attribute [local cbv_opaque] positive digit high low total extra carryOut
 
 private theorem active (p : Nat → Option Fn) (fuel k v : Nat) (small : k < 7)
     (x : Digits) (s : Scratch) :
-    result p (fuel+20) (frame x k (positive v) s) tailCode =
+    result p (fuel+24) (frame x k (positive v) s) tailCode =
     result p fuel (frame (put x k (total (x.atD k) v)) (k+1) (carryOut (x.atD k) v)
       (after s k (x.atD k) v)) tailCode := by
   have cases : k=0 ∨ k=1 ∨ k=2 ∨ k=3 ∨ k=4 ∨ k=5 ∨ k=6 := by omega
@@ -137,7 +147,7 @@ def model : Nat → Digits → Nat → Nat → Nat × Digits
 
 private theorem loop_result (p : Nat → Option Fn) (n : Nat) (x : Digits) (k v extra : Nat)
     (len : n = 7-k) (fit : v < 2^64) (s : Scratch) :
-    result p (extra+20*n+8) (frame x k v s) tailCode =
+    result p (extra+24*n+8) (frame x k v s) tailCode =
       some (.flag ((model n x k v).1 = 0), some (.words (normalized (model n x k v).2))) := by
   induction n generalizing x k v s with
   | zero =>
@@ -152,10 +162,10 @@ private theorem loop_result (p : Nat → Option Fn) (n : Nat) (x : Digits) (k v 
   | succ n ih =>
     by_cases z : v = 0
     · subst v
-      exact noCarry p (extra+20*(n+1)+1) k x s
+      exact noCarry p (extra+24*(n+1)+1) k x s
     · obtain ⟨seed, hv⟩ : ∃ seed, v = positive seed := ⟨v-1, (as_positive v z fit).symm⟩
       subst v
-      rw [show extra+20*(n+1)+8 = (extra+20*n+8)+20 by omega,
+      rw [show extra+24*(n+1)+8 = (extra+24*n+8)+24 by omega,
         active p _ k seed (by omega)]
       simpa only [model, if_neg z, total, low, carryOut, high, Addition.extra] using
         ih (put x k (total (x.atD k) seed)) (k+1) (carryOut (x.atD k) seed)
@@ -175,9 +185,9 @@ private theorem start (p : Nat → Option Fn) (id fuel : Nat) (hfn : p id = some
 
 theorem all_digits (p : Nat → Option Fn) (id : Nat) (hfn : p id = some compiled)
     (x : Digits) (k v extra : Nat) (fit : v < 2^64) :
-    observe p (extra+20*(7-k)+10) id [.words (normalized x), .word k, .word v] (some 0) =
+    observe p (extra+24*(7-k)+10) id [.words (normalized x), .word k, .word v] (some 0) =
       some (.flag ((model (7-k) x k v).1 = 0), some (.words (normalized (model (7-k) x k v).2))) := by
-  rw [start p id (extra+20*(7-k)+8) hfn]
+  rw [start p id (extra+24*(7-k)+8) hfn]
   exact loop_result p _ x k v extra rfl fit _
 
 private theorem update_value (x : Digits) (k t : Nat) (small : k < 7) :
@@ -255,7 +265,7 @@ the residue including when the outgoing carry rejects the operation. -/
 theorem observed_value (p : Nat → Option Fn) (id : Nat) (hfn : p id = some compiled)
     (x : Digits) (k v extra : Nat) (nx : Limbs.Normal x.words) (fit : v < 2^64) (within : k ≤ 7) :
     let value := Limbs.eval x.words + Limbs.base^k*v
-    ∃ out, observe p (extra+20*(7-k)+10) id [.words x.words, .word k, .word v] (some 0) =
+    ∃ out, observe p (extra+24*(7-k)+10) id [.words x.words, .word k, .word v] (some 0) =
       some (.flag (value < Limbs.base^7), some (.words out)) ∧
       Limbs.Normal out ∧ Limbs.eval out = value % Limbs.base^7 := by
   have observed := all_digits p id hfn x k v extra fit

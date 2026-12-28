@@ -18,7 +18,7 @@ import paired_stats
 import room_chain
 import room_controls
 import driver
-import timing
+from run import check_timing
 
 digest, require = mixes.digest, mixes.require
 REFERENCES = {"headroom": mixes.HEADROOM, "local": local_ref.LOCAL,
@@ -74,7 +74,7 @@ def measure(base, folder):
     meta = load(base)
     fixture = mixes.grouped_fixture(base)
     body = mixes.check_inputs(base, fixture)
-    timing.check(base, meta)
+    check_timing(base, meta)
     folder.mkdir()
     root = folder / "comparisons"
     root.mkdir()
@@ -98,7 +98,7 @@ def check(base, folder, *, fixture=None, references=REFERENCES,
     if fixture is None:
         fixture = mixes.grouped_fixture(base)
     body = mixes.check_inputs(base, fixture)
-    primary = timing.check(base, meta)
+    primary = check_timing(base, meta)
     require(meta["thread_cpu"] is True and meta["samples"] % 4 == 0, "need both clocks and complete cycles")
     require(rust_body(base / "measure") == chain_code["original"], "changed primary Rust loop")
     missed = [] if primary["faster"] else ["primary"]

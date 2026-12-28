@@ -87,7 +87,7 @@ def transcript(raw, case, image):
         files = {"measurement.log": log.encode(), "trials.csv": csv.encode()}
         for name, data in files.items():
             (folder / name).write_bytes(data)
-        result = p4_native.timing.check(folder, {
+        result = p4_native.check_timing(folder, {
             "format": 1, "samples": 6, "thread_cpu": True, "exit": int(status),
             "files": {name: sha256(data).hexdigest() for name, data in files.items()}})
     return {"image": image, "console": sha256(raw).hexdigest(),

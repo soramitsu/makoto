@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 
-import chain_cases
 import production
 
 
@@ -30,6 +29,7 @@ MODULES = """Control Rules Soundness Generator Join Cuts Examples Refinement Def
 Instructions Switch Heap Allocations Environment Loans Tasks Stacks Locks Sync
 Effects Host Package Production Addition
 Interpreted Table Scheduled Spawn SchemaSyntax Schema Binders Masks Scalar ScalarTable
+HostBuffers HostSignatures HostSignatureCases HostDispatch GateBounds GateControls GateRandom GateLoop GateReleased
 FlowCore FlowTerms FlowTuple FlowGen FlowDecode FlowExec FlowFamily FlowWP FlowShape
 FlowSound FlowComplete FlowPath FlowJoin FlowCut FlowFrame FlowCall FlowLoop
 FlowTrace FlowScope FlowRelease FlowLink
@@ -145,6 +145,11 @@ Effects.exhausted Effects.Console.checked Effects.Console.functional Effects.Con
 Effects.Console.hidden_read Effects.Console.missing_call Effects.Console.missing_grant
 Effects.Console.widened_loan Effects.Console.forged_resume
 Host.permitted Host.frame Host.generates Host.exact_window Host.wp_host Host.same_inputs
+HostObserved.agrees HostObserved.route HostSignatures.exactSignature HostDispatch.declared
+HostDispatch.acceptsMetadata HostDispatch.exactInvocation HostDispatch.distinct HostDispatch.sameIndex
+HostDispatch.shapeRecord HostDispatch.effectCheck HostBuffers.exactBuffer HostBuffers.exactOutcome
+GateBounds.site6 GateBounds.site13 GateBounds.fromReply GateLoop.draw GateLoop.waitingIff GateLoop.append
+GateLoop.zeros GateLoop.zeroThenSuccess GateRandom.exactReply
 Host.effect_check Host.agreement Host.stat_replies Host.signal_status Schema.host_roundtrip
 Loans.snapshot_reads Loans.restore_frame Loans.call_sound Loans.disjoint Loans.two_ranges
 Tasks.sound Tasks.no_fault Tasks.progress Tasks.stalled Tasks.Atomic.fetchAddWrap_step
@@ -712,7 +717,7 @@ def audit(directory, imports, names):
 
 def with_families(items, position, key, kamotsu=None):
     # Interleave the independent audits at their original positions.
-    plans = chain_cases.plans(kamotsu)
+    plans = production.plans(kamotsu)
     extra = []
     for family in ("Extended", "Tuple", "Mutable", "Control", "Projection", "Linear", "Dynamic"):
         extra.extend(production.render_plan(family, kamotsu)[key])
@@ -732,7 +737,47 @@ def with_families(items, position, key, kamotsu=None):
     return items[:position] + extra + items[position:]
 
 
+def reserve_storage(directory, args):
+    request = dict(model=AUDIT, reservation=production.flow_fixture("Reservation"),
+                   support=list(SUPPORT))
+    steps = production.render_run(directory, args.kamotsu, "--reserve-plan", production.canonical(request))
+    plan = {k: [] for k in ("support", "modules", "owners", "imports", "claims")}
+    for line in steps.decode().splitlines():
+        key, name = line.split()
+        plan[key].append(name)
+    # Use qualified support names for this proof closure only.
+    added = {}
+    for name in plan["support"]:
+        if name not in SUPPORT:
+            added[name] = HERE.parent / "NativeProof" / (name.removeprefix("audit.NativeProof.") + ".lean")
+    SUPPORT.update(added)
+    try:
+        prepare(directory, plan["support"], plan["modules"], args.jobs)
+        production.standalone_heap(directory, args.release, args.kamotsu)
+        calls = directory / "HeapCalls.lean"
+        extended = production.render_run(directory, args.kamotsu, "--reserve-site",
+                                         calls.read_bytes(), (HERE / "ReserveSite.lean.inc").read_bytes())
+        calls.write_bytes(extended)
+        replay(directory, "HeapCalls")
+        prepare(directory, [], plan["owners"], 1)
+        audit(directory, plan["imports"], plan["claims"])
+    finally:
+        for name in added:
+            del SUPPORT[name]
+
+
 def check(directory, args):
+    if args.task_rights:
+        plan, files = production.worker_inputs(directory, args.release, args.kamotsu)
+        prepare(directory, plan["support"], plan["modules"], args.jobs)
+        for module, text in files:
+            (directory / f"{module}.lean").write_bytes(text)
+            replay(directory, module)
+        audit(directory, ["AxiomCheck", "TaskControls", "TaskVariants"], plan["targets"])
+        return
+    if args.reserve_storage:
+        reserve_storage(directory, args)
+        return
     if args.heap_only:
         deps = ["Control", "Rules", "Soundness", "Heap", "Allocations", "SchemaSyntax", "Schema"]
         prepare(directory, SUPPORT, deps + AUDIT["heap_modules"], args.jobs)
@@ -763,6 +808,7 @@ def check(directory, args):
         replay(directory, "DropMatrix")
     production.generate(directory, args.release, args.controls, kamotsu=args.kamotsu)
     replay(directory, "HostTable")
+    replay(directory, "HostObserved")
     replay(directory, "HeapCalls")
     replay(directory, "Observed")
     replay(directory, "ScalarObserved")
@@ -777,6 +823,7 @@ def check(directory, args):
 
     imports = ["AxiomCheck", "Examples", "Cuts", "Expressions", "Ghost", "Switch", "Spawn",
                "Allocations", "Loans", "Locks", "Environment", "HostTable", "HeapCalls", "Sync",
+               "HostObserved", "HostSignatureCases", "GateReleased", "GateControls", "GateLoop",
                "Binders", "Masks", "ScalarObserved", "Accumulator",
                "ProjectionControls", "DynamicPairs", "DynamicFrame",
                "WindowControls", "MixedTrace", "BlendActualRelease", "BlendReadProof", "SplitMixControls",
@@ -799,24 +846,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="build the Rust observer in release mode")
     parser.add_argument("--controls", action="store_true", help="check changed programs and inventories")
-    parser.add_argument("--jobs", type=int, default=2, choices=range(1, 6),
+    parser.add_argument("--jobs", type=int,
                         help="maximum concurrent Lean and leanchecker pairs for independent modules "
-                             "(default 2, use 1 to reduce memory)")
+                             "(default 2, or 1 for tasks and storage)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--drops-only", action="store_true", help="run the field drop proofs and Core validator matrix only")
+    mode.add_argument("--task-rights", action="store_true",
+                      help="check ownership, progress, bounded worker termination and source controls")
+    mode.add_argument("--reserve-storage", action="store_true",
+                      help="reobserve vector reservation and replay storage and owner proofs")
     mode.add_argument("--heap-only", action="store_true", help="run heap contract proofs and their production controls")
     parser.add_argument("--kamotsu", type=Path, help="also verify and reproduce a native release")
     args = parser.parse_args()
+    if args.jobs is None:
+        args.jobs = 1 if args.reserve_storage or args.task_rights else 2
+    if args.jobs < 1 or (not args.task_rights and args.jobs > 5):
+        parser.error("jobs must be positive" if args.task_rights else "jobs must be in 1..5")
+    if (args.reserve_storage or args.task_rights) and args.controls:
+        parser.error("storage and task checks include their own controls")
     if args.drops_only and (args.kamotsu or args.controls):
         parser.error("--drops-only runs its own validator controls and does not produce releases")
     if args.kamotsu:
         args.kamotsu = args.kamotsu.resolve(strict=True)
+        os.environ.setdefault("KAMOTSU", str(args.kamotsu))
     version = (LEAN / "lean-toolchain").read_text().strip().split(":v")[-1]
     actual = subprocess.check_output(["lean", "--version"], text=True)
     if not actual.startswith(f"Lean (version {version},"):
         raise SystemExit(f"expected Lean {version}, found {actual.strip()}")
-    if not args.drops_only:
-        inventory(args.controls or args.heap_only, args.kamotsu)
+    if not args.drops_only and not args.task_rights:
+        inventory(args.controls or args.heap_only or args.reserve_storage, args.kamotsu)
     with tempfile.TemporaryDirectory(prefix="s1-replay-") as directory:
         check(Path(directory), args)
 

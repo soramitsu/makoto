@@ -90,7 +90,7 @@ theorem ready (ne : a ≠ b) : init program fn [two a b x y] = some (s0 a b x y)
   have live : (two a b x y).live = true := by
     simp [two,Value.every,filled,boxed,bit]
   simp only [s0] at distinct shape
-  simp [init,guard,fn,local',live,empty] at *
+  simp [init,slotKinds,guard,fn,local',live,empty] at *
   simp [s0,empty,shape,distinct]
 
 /-- Every parcel with two different boxes. The second box is returned under
@@ -141,7 +141,7 @@ theorem shiftReady (fi : Fits true 8 i) (fn' : Fits false 32 n) :
   have ri : Data.inRange .I8 i = true := (rangeEq .I8 i).mpr fi
   have rn : Data.inRange .U32 n = true := (rangeEq .U32 n).mpr fn'
   refine ⟨by decide,rfl,rfl,rfl,?_⟩
-  simp [init,guard,shiftFn,local',Value.every,filled,number,empty,typed,fits,ri,rn,
+  simp [init,slotKinds,guard,shiftFn,local',Value.every,filled,number,empty,typed,fits,ri,rn,
     Store.inventory,Store.ids,Value.owners,Kind.owns,before']
 
 theorem shiftStep : perform shiftFn (before' i n) (.Let 2 (.Binary .Shl (.Copy 0) (.Copy 1))) =

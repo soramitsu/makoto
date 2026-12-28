@@ -1,0 +1,282 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+
+// All positions are byte offsets. 536 denotes an absent successor.
+struct Graph {
+    first: [usize;134],
+    second: [usize;134],
+    selected: [usize;134],
+    other: [usize;134],
+    index: [usize;134],
+}
+
+fn branch(pc: usize, delta: u32, scale: u32) -> Option<usize> {
+    if delta >= scale || pc >= 536 { return None; }
+    let mut dest = (pc as u64)+4*(delta as u64);
+    let span = 4*(scale as u64);
+    if delta >= scale/2 {
+        if dest < span { return None; }
+        dest -= span;
+    }
+    if dest >= 536 { return None; }
+    Some(dest as usize)
+}
+
+fn graph(code: &[u32]) -> Option<Graph> {
+    if code.len() != 134 { return None; }
+    let mut g = Graph { first: [536;134], second: [536;134], selected: [536;134],
+                        other: [536;134], index: [8;134] };
+    for i in 0usize..134 {
+        if i >= code.len() { return None; }
+        let w = code[i];
+        let pc = 4*i;
+        if w == 0xd65f03c0 { continue; }
+        if w >> 26 == 5 {
+            g.first[i] = branch(pc, w & 0x3ffffff, 0x4000000)?;
+            continue;
+        }
+        if pc+4 >= 536 { return None; }
+        g.first[i] = pc+4;
+        if w & 0xff000010 == 0x54000000 || w & 0x7e000000 == 0x34000000 {
+            g.second[i] = branch(pc, (w >> 5) & 0x7ffff, 0x80000)?;
+        } else if w & 0x7e000000 == 0x36000000 {
+            g.second[i] = branch(pc, (w >> 5) & 0x3fff, 0x4000)?;
+        } else if w >> 26 == 0x25 || w >> 24 == 0xd4 || w >> 24 == 0xd6 { return None; }
+    }
+    // Prove end <= len, pos <= end, 8 <= end - pos before pruning
+    // the four unsigned byte-index comparisons on the admitted path.
+    if code[27] != 0xeb0a005f || code[28] != 0x540000a9 ||
+       code[36] != 0xeb01004e || code[37] != 0x54000683 ||
+       code[38] != 0xf10021df || code[39] != 0x54000643 { return None; }
+    g.selected[28] = g.second[28];
+    g.other[28] = g.first[28];
+    g.selected[37] = g.first[37];
+    g.other[37] = g.second[37];
+    g.selected[39] = g.first[39];
+    g.other[39] = g.second[39];
+    let guards = [42usize,46,52,57];
+    for j in 0usize..4 {
+        let k = guards[j];
+        if k < 2 || k >= 134 || k >= code.len() { return None; }
+        let calc = code[k-2];
+        let cmp = code[k-1];
+        let w = code[k];
+        let reg = calc & 31;
+        let offset = ((calc >> 10) & 4095) as usize;
+        if calc & 0xffc003e0 != 0x91000020 || reg == 31 ||
+           cmp != (0xeb0a001f | (reg <<% 5)) || offset >= 8 ||
+           w & 0xff00001e != 0x54000002 { return None; }
+        g.index[k] = offset;
+        if w & 1 == 1 {
+            g.selected[k] = g.second[k];
+            g.other[k] = g.first[k];
+        } else {
+            g.selected[k] = g.first[k];
+            g.other[k] = g.second[k];
+        }
+    }
+    Some(g)
+}
+
+fn mark(reached: &mut [bool;134], pc: usize) -> Option<bool> {
+    if pc == 536 { return Some(false); }
+    if pc >= 536 || pc%4 != 0 { return None; }
+    let new = !reached[pc/4];
+    reached[pc/4] = true;
+    Some(new)
+}
+
+fn reach(g: &Graph, conditions: usize) -> Option<[bool;134]> {
+    let mut reached = [false;134];
+    reached[0] = true;
+    // Each unfinished pass adds at least one previously unseen vertex.
+    for pass in 0usize..134 {
+        let mut changed = false;
+        for k in 0usize..134 {
+            if !reached[k] { continue; }
+            if g.selected[k] != 536 {
+                let mut below = true;
+                if k == 28 { below = conditions & 4 != 0; }
+                else if k == 37 { below = conditions & 2 != 0; }
+                else if k == 39 { below = conditions & 1 != 0; }
+                else if conditions != 7 { return None; }
+                let to = if below { g.selected[k] } else { g.other[k] };
+                let added = mark(&mut reached, to)?;
+                if added { changed = true; }
+            } else {
+                let left = mark(&mut reached, g.first[k])?;
+                let right = mark(&mut reached, g.second[k])?;
+                if left || right { changed = true; }
+            }
+        }
+        if !changed { return Some(reached); }
+    }
+    None
+}
+
+fn num(out: &mut Writer, n: usize) uses alloc { number(&mut out, n as u64); }
+
+fn flag(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn list(out: &mut Writer, set: &[bool;134], yes: bool) uses alloc {
+    let mut first = true;
+    put(&mut out, b"[");
+    for i in 0usize..134 {
+        if set[i] == yes {
+            if !first { put(&mut out, b", "); }
+            num(&mut out, i*4);
+            first = false;
+        }
+    }
+    put(&mut out, b"]");
+}
+
+fn admitted(g: &Graph, live: &mut [bool;134]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for c in 0usize..8 {
+        let reached = reach(&g, c)?;
+        for i in 0usize..134 { if reached[i] { live[i] = true; } }
+        if c != 0 { put(&mut out, b"\n"); }
+        put(&mut out, b"  | ");
+        flag(&mut out, c & 4 != 0);
+        put(&mut out, b", ");
+        flag(&mut out, c & 2 != 0);
+        put(&mut out, b", ");
+        flag(&mut out, c & 1 != 0);
+        put(&mut out, b" => ");
+        list(&mut out, &reached, true);
+    }
+    finish(out)
+}
+
+fn check(lifted: &[u8], live: &[bool;134]) -> Option<usize> uses alloc {
+    let offsets = array_offsets(&lifted, 0)?;
+    let mut j = 0usize;
+    for i in 0usize..134 {
+        if live[i] {
+            if j >= offsets.len() || unsigned(&lifted, offsets[j])? != ((4*i) as u64) { return None; }
+            j += 1;
+        }
+    }
+    if j != offsets.len() { return None; }
+    Some(j)
+}
+
+fn raw(g: &Graph) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for k in 0usize..134 {
+        if k != 0 { put(&mut out, b", "); }
+        put(&mut out, b"[");
+        if g.first[k] != 536 { num(&mut out, g.first[k]); }
+        if g.second[k] != 536 {
+            put(&mut out, b", ");
+            num(&mut out, g.second[k]);
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn edges(g: &Graph, entry: bool, pruned: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut first = true;
+    for k in 0usize..134 {
+        if g.selected[k] == 536 || entry != (g.index[k] == 8) { continue; }
+        if !first { put(&mut out, b"\n"); }
+        first = false;
+        put(&mut out, b"  | ");
+        num(&mut out, 4*k);
+        put(&mut out, b" => ");
+        if !pruned {
+            put(&mut out, b"if ");
+            if entry {
+                if k == 28 { put(&mut out, b"endFits"); }
+                else if k == 37 { put(&mut out, b"posFits"); }
+                else { put(&mut out, b"widthFits"); }
+            } else {
+                put(&mut out, b"pos + ");
+                num(&mut out, g.index[k]);
+                put(&mut out, b" < len");
+            }
+            put(&mut out, b" then ");
+        }
+        put(&mut out, b"[");
+        num(&mut out, g.selected[k]);
+        if !pruned {
+            put(&mut out, b"] else [");
+            num(&mut out, g.other[k]);
+        }
+        put(&mut out, b"]");
+    }
+    finish(out)
+}
+
+fn report(g: &Graph, live: &[bool;134], n: usize, data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = encode(&data)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &text);
+    put(&mut out, b",{\"reachable_words\":");
+    num(&mut out, n);
+    put(&mut out, b",\"unreachable_word_offsets\":[");
+    let mut first = true;
+    for i in 0usize..134 {
+        if !live[i] {
+            if !first { put(&mut out, b","); }
+            num(&mut out, i*4);
+            first = false;
+        }
+    }
+    put(&mut out, b"],\"fixed_guard_edges\":[");
+    first = true;
+    for k in 0usize..134 {
+        if g.index[k] == 8 { continue; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        put(&mut out, b"{\"pc\":");
+        num(&mut out, k*4);
+        put(&mut out, b",\"offset\":");
+        num(&mut out, g.index[k]);
+        put(&mut out, b",\"when_below\":");
+        num(&mut out, g.selected[k]);
+        put(&mut out, b",\"when_above_or_equal\":");
+        num(&mut out, g.other[k]);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"],\"theorem\":\"Norito.Release.PrefixFlow.coverage\"}]");
+    finish(out)
+}
+
+pub fn coverage(code: &[u32], lifted: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if code.len() != 134 { return None; }
+    let g = graph(&code)?;
+    let mut live = [false;134];
+    let sets = admitted(&g, &mut live)?;
+    let n = check(&lifted, &live)?;
+    let mut offsets = writer();
+    list(&mut offsets, &live, true);
+    let pcs = finish(offsets)?;
+    let entries = edges(&g, true, false)?;
+    let data = edges(&g, false, false)?;
+    let pruned = edges(&g, false, true)?;
+    let graph_text = raw(&g)?;
+    let s1 = replace_unique(&template, b"ENTRY_GUARDS", &entries)?;
+    let s2 = replace_unique(&s1, b"ADMITTED_SETS", &sets)?;
+    let s3 = replace_unique(&s2, b"INDEX_GUARDS", b"[168, 184, 208, 228]")?;
+    let s4 = replace_unique(&s3, b"RAW_GRAPH", &graph_text)?;
+    let s5 = replace_unique(&s4, b"LIVE_PCS", &pcs)?;
+    let s6 = replace_unique(&s5, b"DATA_EDGES", &data)?;
+    let source = replace_unique(&s6, b"PRUNED_EDGES", &pruned)?;
+    report(&g, &live, n, &source)
+}

@@ -1,0 +1,327 @@
+// Render the two independently observed SVE decision graphs and encode
+// the EL3 observations from the original, separate Sail and C interpreters.
+use std::byte_index::compare;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store64;
+use std::source_text::replace_unique;
+
+struct Decision {
+    kind: u8,
+    term: Vec<u8>,
+}
+
+fn leaf(data: &[u8], pos: usize) -> Option<Decision> uses alloc {
+    let mut term = writer();
+    let mut kind = 0u8;
+    if is_value(&data, pos, b"true") { put(&mut term, b"true"); }
+    else if is_value(&data, pos, b"false") { put(&mut term, b"false"); }
+    else {
+        if count(&data, pos)? != 2 { return None; }
+        let cause = string(&data, item(&data, pos, 0))?;
+        let level = unsigned(&data, item(&data, pos, 1))?;
+        kind = 1;
+        if equal(&cause, b"normal") { put(&mut term, b".normal"); }
+        else if equal(&cause, b"undefined") { put(&mut term, b".undef"); }
+        else if equal(&cause, b"unsupported") {
+            kind = 2;
+            put(&mut term, b"none");
+        } else {
+            if !equal(&cause, b"sve") && !equal(&cause, b"sme") &&
+               !equal(&cause, b"fp") && !equal(&cause, b"uncategorized") &&
+               !equal(&cause, b"notStreaming") { return None; }
+            put(&mut term, b".access .");
+            put(&mut term, &cause);
+            put(&mut term, b" ");
+            number(&mut term, level);
+        }
+    }
+    Some(Decision { kind: kind, term: finish(term)? })
+}
+
+fn select(out: &mut Writer, data: &[u8], key: &[u8], column: usize,
+          roots: usize, fields: usize, names: &[u8]) -> Option<usize> uses alloc
+{
+    let flag = field(&names, field(&names, 0, b"flags"), &key);
+    if flag < names.len() {
+        let name = string(&names, flag)?;
+        put(&mut out, b"x.");
+        put(&mut out, &name);
+        return Some(2);
+    }
+    let pair = field(&data, roots, &key);
+    if pair < data.len() {
+        let id = unsigned(&data, item(&data, pair, column))?;
+        put(&mut out, b"v");
+        number(&mut out, id);
+        return Some(2);
+    }
+    if equal(&key, b"EL") {
+        put(&mut out, b"x.el.toNat");
+        return Some(4);
+    }
+    let mut split = key.len();
+    for i in 0usize..key.len() {
+        if key[i] == 95 { split = i; }
+    }
+    if split >= key.len() { return None; }
+    let bank = field(&data, fields, &key[0..split]);
+    let range = field(&data, bank, &key[split+1..key.len()]);
+    let start = unsigned(&data, item(&data, range, 0))?;
+    let width = unsigned(&data, item(&data, range, 1))?;
+    let reg = string(&names, field(&names, field(&names, 0, b"banks"), &key[0..split]))?;
+    if width == 1 { put(&mut out, b"("); }
+    put(&mut out, b"get x.");
+    put(&mut out, &reg);
+    put(&mut out, b".toNat ");
+    number(&mut out, start);
+    put(&mut out, b" ");
+    number(&mut out, width);
+    if width == 1 {
+        put(&mut out, b" == 1)");
+        return Some(2);
+    }
+    if width == 2 { return Some(4); }
+    if width == 6 { return Some(64); }
+    None
+}
+
+fn reference(id: usize, promote: bool) -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    if promote { put(&mut text, b"some "); }
+    put(&mut text, b"v");
+    number(&mut text, id as u64);
+    finish(text)
+}
+
+// On a tie the lexically first rendered reference is the default arm.
+// This orders v10 before v2 and counts a promoted action as "some vN".
+fn choose(refs: &[Vec<u8>]) -> Option<usize> {
+    if refs.len() == 0 { return None; }
+    let mut best = 0usize;
+    let mut most = 0usize;
+    for i in 0usize..refs.len() {
+        let mut hits = 0usize;
+        for j in 0usize..refs.len() {
+            if i >= refs.len() || j >= refs.len() { return None; }
+            if equal(&refs[i], &refs[j]) {
+                if hits >= refs.len() { return None; }
+                hits += 1;
+            }
+        }
+        if i >= refs.len() || best >= refs.len() { return None; }
+        if hits > most || (hits == most && compare(&refs[i], &refs[best]) < 0) {
+            best = i;
+            most = hits;
+        }
+    }
+    Some(best)
+}
+
+fn branch(data: &[u8], children: usize, types: &[u8], key: &[u8],
+          column: usize, roots: usize, fields: usize, names: &[u8]) -> Option<Decision> uses alloc
+{
+    let mut val = writer();
+    let width = select(&mut val, &data, &key, column, roots, fields, &names)?;
+    let lookup = finish(val)?;
+    let items = array_offsets(&data, children)?;
+    if items.len() != width || width < 2 { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    let mut kind = 0u8;
+    for j in 0usize..items.len() {
+        if j >= items.len() { return None; }
+        let id = unsigned(&data, items[j])? as usize;
+        if id >= types.len() { return None; }
+        if j != 0 && (types[id] == 0) != (kind == 0) { return None; }
+        if types[id] > kind { kind = types[id]; }
+        let ok = vec_try_reserve(&mut ids, 1);
+        if !ok { return None; }
+        vec_push(&mut ids, id);
+    }
+    let mut refs: Vec<Vec<u8>> = vec_new();
+    for j in 0usize..ids.len() {
+        if j >= ids.len() || ids[j] >= types.len() { return None; }
+        let text = reference(ids[j], kind != types[ids[j]])?;
+        let ok = vec_try_reserve(&mut refs, 1);
+        if !ok { return None; }
+        vec_push(&mut refs, text);
+    }
+    let mut term = writer();
+    if refs.len() == 2 {
+        put(&mut term, b"if ");
+        put(&mut term, &lookup);
+        put(&mut term, b" then ");
+        put(&mut term, &refs[1]);
+        put(&mut term, b" else ");
+        put(&mut term, &refs[0]);
+    } else {
+        let common = choose(&refs)?;
+        for n in 0usize..refs.len() {
+            if n >= refs.len() || common >= refs.len() { return None; }
+            if !equal(&refs[n], &refs[common]) {
+                put(&mut term, b"if ");
+                put(&mut term, &lookup);
+                put(&mut term, b" == ");
+                number(&mut term, n as u64);
+                put(&mut term, b" then ");
+                put(&mut term, &refs[n]);
+                put(&mut term, b" else ");
+            }
+        }
+        if common >= refs.len() { return None; }
+        put(&mut term, &refs[common]);
+    }
+    Some(Decision { kind: kind, term: finish(term)? })
+}
+
+fn function(data: &[u8], names: &[u8], column: usize) -> Option<Vec<u8>> uses alloc {
+    let columns = item(&data, 0, 0);
+    let roots = item(&data, 0, 1);
+    let fields = item(&data, 0, 2);
+    let nodes = array_offsets(&data, item(&data, columns, column))?;
+    let mut text = writer();
+    if column == 0 { put(&mut text, b"def source"); }
+    else { put(&mut text, b"def generated"); }
+    put(&mut text, b" (get : Nat \xe2\x86\x92 Nat \xe2\x86\x92 Nat \xe2\x86\x92 Nat) (x : Input) : Option Action :=");
+    let mut types: Vec<u8> = vec_new();
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() || count(&data, nodes[i])? != 2 { return None; }
+        let key = string(&data, item(&data, nodes[i], 0))?;
+        let children = item(&data, nodes[i], 1);
+        let node = if equal(&key, b"value") { leaf(&data, children)? }
+            else { branch(&data, children, &types, &key, column, roots, fields, &names)? };
+        put(&mut text, b"\n  let v");
+        number(&mut text, i as u64);
+        if node.kind == 0 { put(&mut text, b" : Bool := "); }
+        else if node.kind == 1 { put(&mut text, b" : Action := "); }
+        else { put(&mut text, b" : Option Action := "); }
+        put(&mut text, &node.term);
+        let ok = vec_try_reserve(&mut types, 1);
+        if !ok { return None; }
+        vec_push(&mut types, node.kind);
+    }
+    let pair = field(&data, roots, b"CheckSVEEnabled");
+    let root = unsigned(&data, item(&data, pair, column))?;
+    if root >= nodes.len() as u64 { return None; }
+    put(&mut text, b"\n  v");
+    number(&mut text, root);
+    finish(text)
+}
+
+fn cases() -> Option<Vec<u8>> uses alloc {
+    let mut text = writer();
+    put(&mut text, b"[");
+    for i in 0u64..24 {
+        if i != 0 { put(&mut text, b","); }
+        put(&mut text, b"{\"CPTR_EL3_ESM\":");
+        number(&mut text, (i/4)%2);
+        put(&mut text, b",\"CPTR_EL3_EZ\":");
+        number(&mut text, i%2);
+        put(&mut text, b",\"CPTR_EL3_TFP\":");
+        number(&mut text, (i/2)%2);
+        put(&mut text, b",\"EDSCR_SDD\":");
+        number(&mut text, i/16);
+        put(&mut text, b",\"EDSCR_STATUS\":");
+        number(&mut text, 1 - i/16);
+        put(&mut text, b",\"EL\":3,\"FEAT_SME\":1,\"FEAT_SVE\":1,\"SM\":");
+        number(&mut text, (i/8)%2);
+        put(&mut text, b"}");
+    }
+    put(&mut text, b"]\n");
+    finish(text)
+}
+
+fn observations(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&data, 0)?;
+    if rows.len() != 24 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || count(&data, rows[i])? != 2 { return None; }
+        let cause = string(&data, item(&data, rows[i], 0))?;
+        let level = unsigned(&data, item(&data, rows[i], 1))?;
+        let mut error = 1u64;
+        let mut syndrome = 0u64;
+        if equal(&cause, b"sve") { syndrome = 0x66000000; }
+        else if equal(&cause, b"sme") { syndrome = 0x76000000; }
+        else if equal(&cause, b"fp") { syndrome = 0x1fe00000; }
+        else if equal(&cause, b"normal") { error = 0; }
+        else if equal(&cause, b"undefined") { error = 6; }
+        else { return None; }
+        if level != (if error == 1 { 3u64 } else { 0u64 }) { return None; }
+        let mut row = [0u8; 32];
+        let a = store64(&mut row, 0, 1);
+        let b = store64(&mut row, 8, error);
+        let c = store64(&mut row, 16, syndrome);
+        let d = store64(&mut row, 24, 3);
+        if !a || !b || !c || !d { return None; }
+        put(&mut out, &row);
+    }
+    finish(out)
+}
+
+fn harness(model: &[u8], abi: &[u8], reset: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find(&model, b"\nenum kind_zexception {", 0);
+    let stop = find(&model, b"\nstatic void CREATE(zexception)", start);
+    if start >= stop || stop >= model.len() { return None; }
+    if find(&model, b"\nstruct zEDSCR_Type z_EDSCR;\n", 0) >= model.len() ||
+       find(&model, b"\nbool zHaveSME(unit);\n", 0) >= model.len() ||
+       find(&model, b"\nstruct zEDSCR_Type {uint64_t zbits;};\n", 0) >= model.len() ||
+       find(&model, b"\nstruct zCPTR_EL3_Type zCPTR_EL3;\n", 0) >= model.len() {
+        return None;
+    }
+    let mut c = writer();
+    put(&mut c, &abi);
+    put(&mut c, b"\n");
+    put(&mut c, &reset);
+    put(&mut c, b"\n");
+    put(&mut c, &model[start..stop]);
+    put(&mut c, b"\n");
+    put(&mut c, &body);
+    finish(c)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode, b"cases") { return cases(); }
+    if equal(&mode, b"harness") {
+        let model = read_argument(2, 512*1024*1024)?;
+        let abi = read_argument(3, 1024*1024)?;
+        let reset = read_argument(4, 1024*1024)?;
+        let body = read_argument(5, 1024*1024)?;
+        return harness(&model, &abi, &reset, &body);
+    }
+    let raw = read_argument(2, 16*1024*1024)?;
+    let data = compact(&raw)?;
+    if equal(&mode, b"observations") { return observations(&data); }
+    if !equal(&mode, b"table") { return None; }
+    let mapping = read_argument(3, 1024*1024)?;
+    let names = compact(&mapping)?;
+    let template = read_argument(4, 1024*1024)?;
+    let left = function(&data, &names, 0)?;
+    let right = function(&data, &names, 1)?;
+    let source = replace_unique(&template, b"@SOURCE@", &left)?;
+    replace_unique(&source, b"@GENERATED@", &right)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid SVE graph, EL3 observation or driver ABI\n"); 1 },
+    }
+}

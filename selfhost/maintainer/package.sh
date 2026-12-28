@@ -83,3 +83,9 @@ cmp "$out/package.seed.lock" "$out/self.seed.lock"
 "$out/package-c" build-locked "$pkg" "$out/self.seed.lock" > "$out/self.c"
 cmp "$out/driver.c" "$out/self.c"
 echo 'Rebuilt package driver produced identical source lock and C bytes.'
+
+# The verified and self-built drivers must also agree on the checked path.
+"$release" build-checked-locked "$pkg" "$out/package.seed.lock" > "$out/driver-checked.c"
+"$out/package-c" build-checked-locked "$pkg" "$out/self.seed.lock" > "$out/self-checked.c"
+cmp "$out/driver-checked.c" "$out/self-checked.c"
+echo 'Both package drivers emitted identical runtime checks.'

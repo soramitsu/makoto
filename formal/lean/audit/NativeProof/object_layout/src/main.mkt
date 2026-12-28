@@ -1,0 +1,612 @@
+mod names;
+use names::clean;
+use std::bytes::find;
+use std::bytes::equal;
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::decimal::canonical_u64;
+use std::integer::align_up;
+use std::file_args::read_argument;
+use std::json::member;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::boolean;
+use std::bytes::starts_with;
+use std::source_text::find_last;
+
+
+// Offsets into the reviewed declaration list. The first 67 entries are
+// scalar, record and union declarations. Subsequent Clang spellings are
+// aliases of one of those objects. Array and pointer shapes are derived.
+struct Table {
+    n: usize, names: [usize;128], stops: [usize;128], target: [usize;128],
+    sizes: [u64;128], aligns: [u64;128], first: [usize;128], last: [usize;128],
+    fields: usize, keys: [usize;128], types: [usize;128], ends: [usize;128], offsets: [u64;128],
+}
+
+struct Shape { id: usize, size: u64, align: u64 }
+
+fn lookup(t: &Table, d: &[u8], name: &[u8]) -> Option<usize> {
+    for i in 0usize..t.n {
+        if i >= 128 { return None; }
+        let p = t.names[i];
+        let q = t.stops[i];
+        if p >= q || q > d.len() { return None; }
+        if equal(&d[p..q],&name) { return Some(t.target[i]); }
+    }
+    None
+}
+
+fn unsupported(raw: &[u8], err: &mut Writer) -> Option<Shape> uses alloc {
+    put(&mut err,b"unsupported table object type '");
+    put(&mut err,&raw);
+    put(&mut err,b"'");
+    None
+}
+
+fn shape(t: &Table, d: &[u8], raw: &[u8], fuel: usize, err: &mut Writer)
+    -> Option<Shape> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let name = clean(&raw)?;
+    let n = name.len();
+    match lookup(&t,&d,&name) {
+        Some(id) => {
+            if id >= 128 || id >= t.n { return None; }
+            return Some(Shape { id:id, size:t.sizes[id], align:t.aligns[id] });
+        },
+        None => {},
+    }
+    if n != 0 && name[n-1] == 42 {
+        let mut stop = n-1;
+        while stop > 0
+            invariant stop < n
+            decreases stop
+        {
+            if name[stop-1] != 32 { break; }
+            stop -= 1;
+        }
+        if !equal(&name[0..stop],b"void") && !equal(&name[0..stop],b"FILE") {
+            let pointee = shape(&t,&d,&name[0..stop],fuel-1,&mut err)?;
+        }
+        let ptr = lookup(&t,&d,b"void *")?;
+        if ptr >= 128 || ptr >= t.n { return None; }
+        return Some(Shape { id:ptr, size:t.sizes[ptr], align:t.aligns[ptr] });
+    }
+    if n >= 4 && name[n-1] == 93 {
+        let mut p = n-1;
+        while p > 0
+            invariant p < n
+            decreases p
+        {
+            p -= 1;
+            if name[p] == 91 { break; }
+        }
+        if p > 0 && p < n-2 {
+            match canonical_u64(&name[p+1..n-1]) {
+                Some(length) => {
+                    if length > 0 {
+                        let element = shape(&t,&d,&name[0..p],fuel-1,&mut err)?;
+                        let width = (element.size as u128)*(length as u128);
+                        if width <= u64::MAX as u128 {
+                            return Some(Shape { id:128, size:width as u64, align:element.align });
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    let failure = unsupported(&raw,&mut err);
+    failure
+}
+
+fn aggregate(t: &mut Table, d: &[u8], start: usize, end: usize, union: bool) -> Option<()> uses alloc {
+    let mut width = 0u64;
+    let mut align = 1u64;
+    let mut p = start;
+    let id = t.n;
+    if id >= 128 || start >= end || end > d.len() { return None; }
+    t.first[id] = t.fields;
+    while p < end
+        invariant p <= end
+        decreases end-p
+    {
+        let key = separated(&d[0..end],p,9)?;
+        let ty = separated(&d[0..end],key.next,9)?;
+        if p >= key.end || key.end >= key.next || key.next >= ty.end || ty.end > end ||
+           ty.next <= p || ty.next > end { return None; }
+        let mut error = writer();
+        let field = shape(&t,&d,&d[key.next..ty.end],64,&mut error)?;
+        if field.align > align { align = field.align; }
+        let offset = if union { 0u64 } else { align_up(width,field.align)? };
+        if field.size > u64::MAX-offset { return None; }
+        let next = offset+field.size;
+        if next > width { width = next; }
+        let index = t.fields;
+        if index >= 128 { return None; }
+        t.keys[index] = p;
+        t.types[index] = key.next;
+        t.ends[index] = ty.end;
+        t.offsets[index] = offset;
+        t.fields = index+1;
+        p = ty.next;
+    }
+    t.last[id] = t.fields;
+    t.sizes[id] = align_up(width,align)?;
+    t.aligns[id] = align;
+    Some(())
+}
+
+fn declarations(d: &[u8]) -> Option<Table> uses alloc {
+    let mut t = Table {
+        n:0, names:[0usize;128], stops:[0usize;128], target:[0usize;128],
+        sizes:[0u64;128], aligns:[0u64;128], first:[0usize;128], last:[0usize;128],
+        fields:0, keys:[0usize;128], types:[0usize;128], ends:[0usize;128], offsets:[0u64;128],
+    };
+    let mut p = 0usize;
+    while p < d.len()
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let row = line(&d,p)?;
+        if row.end < p || row.end > d.len() || row.end-p < 5 || row.next <= p || row.next > d.len() ||
+           d[p+1] != 9 { return None; }
+        let name = separated(&d,p+2,9)?;
+        let i = t.n;
+        if i >= 104 || p+2 >= name.end || name.end >= name.next || name.next >= row.end { return None; }
+        match lookup(&t,&d,&d[p+2..name.end]) {
+            Some(_) => { return None; },
+            None => {},
+        }
+        t.names[i] = p+2;
+        t.stops[i] = name.end;
+        t.target[i] = i;
+        if i >= 67 {
+            if d[p] != 97 { return None; }
+            t.target[i] = lookup(&t,&d,&d[name.next..row.end])?;
+        } else if d[p] == 112 {
+            let size = canonical_u64(&d[name.next..row.end])?;
+            if size != 1 && size != 2 && size != 4 && size != 8 { return None; }
+            t.sizes[i] = size;
+            t.aligns[i] = size;
+        } else if d[p] == 114 || d[p] == 117 {
+            aggregate(&mut t,&d,name.next,row.end,d[p] == 117)?;
+        } else { return None; }
+        t.n = i+1;
+        p = row.next;
+    }
+    if t.n != 104 || t.fields != 97 { return None; }
+    Some(t)
+}
+
+fn query(t: &Table, d: &[u8], name: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let obj = shape(&t,&d,&name,64,&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    number(&mut w,obj.size);
+    put(&mut w,b",");
+    number(&mut w,obj.align);
+    put(&mut w,b",[");
+    if obj.id < 128 {
+        let first = t.first[obj.id];
+        let stop = t.last[obj.id];
+        if first > stop { return None; }
+        for i in first..stop {
+            if i >= 128 { return None; }
+            let p = t.keys[i];
+            let q = t.types[i];
+            let r = t.ends[i];
+            if p >= q || q >= r || r > d.len() { return None; }
+            let key = encode(&d[p..q-1])?;
+            let ty = encode(&d[q..r])?;
+            if i != t.first[obj.id] { put(&mut w,b","); }
+            put(&mut w,b"[");
+            put(&mut w,&key);
+            put(&mut w,b",");
+            put(&mut w,&ty);
+            put(&mut w,b",");
+            number(&mut w,t.offsets[i]);
+            put(&mut w,b"]");
+        }
+    }
+    put(&mut w,b"]]");
+    finish(w)
+}
+
+fn ctype(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dot = find(&name,b".",0);
+    let mut w = writer();
+    if dot >= name.len() { put(&mut w,&name); }
+    else {
+        put(&mut w,b"__typeof__(((");
+        put(&mut w,&name[0..dot]);
+        put(&mut w,b" *)0)->");
+        put(&mut w,&name[dot+1..name.len()]);
+        put(&mut w,b")");
+    }
+    finish(w)
+}
+
+fn width(w: &mut Writer, expr: &[u8], name: &[u8], size: u64) uses alloc {
+    put(&mut w,b"_Static_assert(");
+    put(&mut w,&expr);
+    put(&mut w,b"(");
+    put(&mut w,&name);
+    put(&mut w,b") == ");
+    number(&mut w,size);
+    put(&mut w,b", \"table layout\");\n");
+}
+
+fn emit_member(w: &mut Writer, name: &[u8], key: &[u8], ty: &[u8], offset: u64) uses alloc {
+    put(&mut w,b"_Static_assert(offsetof(");
+    put(&mut w,&name);
+    put(&mut w,b", ");
+    put(&mut w,&key);
+    put(&mut w,b") == ");
+    number(&mut w,offset);
+    put(&mut w,b", \"table layout\");\n");
+    put(&mut w,b"_Static_assert(__builtin_types_compatible_p(__typeof__(((");
+    put(&mut w,&name);
+    put(&mut w,b" *)0)->");
+    put(&mut w,&key);
+    put(&mut w,b"), ");
+    put(&mut w,&ty);
+    put(&mut w,b"), \"table layout\");\n");
+}
+
+fn include(name: &[u8], output: bool, readback: bool) -> bool {
+    if equal(&name,b"OutputChannel") { return output; }
+    if equal(&name,b"Readback") || equal(&name,b"off_t") { return readback; }
+    true
+}
+
+fn assertions(t: &Table, d: &[u8], output: bool, readback: bool) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut n = 0u64;
+    put(&mut w,b"#include \"table_cases.c\"\n");
+    for i in 0usize..67usize {
+        let a = t.names[i];
+        let b = t.stops[i];
+        if a >= b || b > d.len() || n > 400 { return None; }
+        if !include(&d[a..b],output,readback) { continue; }
+        let target = ctype(&d[a..b])?;
+        width(&mut w,b"sizeof",&target,t.sizes[i]);
+        width(&mut w,b"_Alignof",&target,t.aligns[i]);
+        n += 2;
+        let first = t.first[i];
+        let stop = t.last[i];
+        if first > stop { return None; }
+        for j in first..stop {
+            if j >= 128 || n > 400 { return None; }
+            let p = t.keys[j];
+            let q = t.types[j];
+            let r = t.ends[j];
+            if p >= q || q >= r || r > d.len() { return None; }
+            let qual = ctype(&d[q..r])?;
+            emit_member(&mut w,&target,&d[p..q-1],&qual,t.offsets[j]);
+            n += 2;
+        }
+    }
+    let checks = finish(w)?;
+    let quoted = encode(&checks)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,n);
+    put(&mut out,b",");
+    put(&mut out,&quoted);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Select definitions from the unmodified Clang tree. The normalized
+// memory-site reader supplies only the reachable function names. Keep
+// the original Clang IDs and source order for execution.
+struct Constants { names: [usize;6], values: [usize;6], bindings: [usize;6] }
+
+fn constants(expected: &[u8]) -> Option<Constants> {
+    if count(&expected,0)? != 6 { return None; }
+    let mut c = Constants { names:[0usize;6], values:[0usize;6], bindings:[0usize;6] };
+    let mut p = 1usize;
+    for i in 0usize..6usize {
+        let entry = member(&expected,p)?;
+        c.names[i] = entry.key;
+        c.values[i] = entry.value;
+        p = entry.next;
+    }
+    Some(c)
+}
+
+fn constant(c: &Constants, expected: &[u8], ast: &[u8], name: usize) -> usize {
+    for i in 0usize..6usize {
+        if same_encoded(&expected,c.names[i],&ast,name) { return i; }
+    }
+    6
+}
+
+fn qual(ast: &[u8], node: usize) -> Option<Vec<u8>> uses alloc {
+    string(&ast,field(&ast,field(&ast,node,b"type"),b"qualType"))
+}
+
+fn enum_value(ast: &[u8], decl: usize) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&ast,field(&ast,decl,b"kind"),b"\"EnumConstantDecl\"") { return None; }
+    let ty = qual(&ast,decl)?;
+    if !equal(&ty,b"int") { return None; }
+    let items = array_offsets(&ast,field(&ast,decl,b"inner"))?;
+    if items.len() != 1 || !is_value(&ast,field(&ast,items[0],b"kind"),b"\"ConstantExpr\"") {
+        return None;
+    }
+    string(&ast,field(&ast,items[0],b"value"))
+}
+
+fn enumeration(c: &mut Constants, expected: &[u8], ast: &[u8], node: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let inner = field(&ast,node,b"inner");
+    if inner == ast.len() { return Some(()); }
+    let children = array_offsets(&ast,inner)?;
+    for j in 0usize..children.len() {
+        if j >= children.len() { return None; }
+        let decl = children[j];
+        let name = field(&ast,decl,b"name");
+        let i = constant(&c,&expected,&ast,name);
+        if i >= 6 { continue; }
+        let correct = match enum_value(&ast,decl) {
+            Some(digits) => is_value(&expected,c.values[i],&digits),
+            None => false,
+        };
+        if c.bindings[i] != 0 || !correct {
+            let label = string(&ast,name)?;
+            put(&mut err,b"changed table constant ");
+            put(&mut err,&label);
+            return None;
+        }
+        let id = field(&ast,decl,b"id");
+        if id == 0 || id >= ast.len() { return None; }
+        c.bindings[i] = id;
+    }
+    Some(())
+}
+
+struct Selection {
+    names: [usize;128], found: [bool;128], wanted: usize, reached: usize,
+    definitions: [bool;2048], references: Vec<usize>,
+}
+
+fn reach(names: &[u8]) -> Option<Selection> uses alloc {
+    let all = array_offsets(&names,0)?;
+    let mut s = Selection { names:[0usize;128], found:[false;128], wanted:0, reached:all.len(),
+                            definitions:[false;2048], references:vec_new() };
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let f = string(&names,all[i])?;
+        if starts_with(&f,b"readback_") || starts_with(&f,b"output_") ||
+           equal(&f,b"destination") || equal(&f,b"save_submission") { continue; }
+        if s.wanted >= 128 { return None; }
+        s.names[s.wanted] = all[i];
+        s.wanted += 1;
+    }
+    Some(s)
+}
+
+fn definition(s: &mut Selection, names: &[u8], ast: &[u8], node: usize, i: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if i >= 2048 { return None; }
+    let name = field(&ast,node,b"name");
+    for j in 0usize..s.wanted {
+        if j >= 128 { return None; }
+        if !same_encoded(&names,s.names[j],&ast,name) { continue; }
+        let inner = field(&ast,node,b"inner");
+        if inner >= ast.len() { return Some(()); }
+        let body = array_offsets(&ast,inner)?;
+        for k in 0usize..body.len() {
+            if k >= body.len() { return None; }
+            if is_value(&ast,field(&ast,body[k],b"kind"),b"\"CompoundStmt\"") {
+                if s.found[j] {
+                    put(&mut err,b"missing table function definition");
+                    return None;
+                }
+                s.found[j] = true;
+                s.definitions[i] = true;
+                return Some(());
+            }
+        }
+    }
+    Some(())
+}
+
+fn member_type(t: &Table, d: &[u8], base: &[u8], key: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let obj = shape(&t,&d,&base,64,&mut err)?;
+    if obj.id < 128 {
+        let start = t.first[obj.id];
+        let stop = t.last[obj.id];
+        if start > stop { return None; }
+        for i in start..stop {
+            if i >= 128 { return None; }
+            let p = t.keys[i];
+            let q = t.types[i];
+            if p >= q || q > d.len() { return None; }
+            if equal(&d[p..q-1],&key) { return Some(()); }
+        }
+    }
+    put(&mut err,b"unknown table field '");
+    put(&mut err,&base);
+    put(&mut err,b"'.");
+    put(&mut err,&key);
+    None
+}
+
+fn walk(s: &mut Selection, c: &Constants, expected: &[u8], t: &Table, d: &[u8],
+        ast: &[u8], node: usize, fuel: usize, err: &mut Writer) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || node >= ast.len() { return None; }
+    let kind = field(&ast,node,b"kind");
+    let inner = field(&ast,node,b"inner");
+    if is_value(&ast,kind,b"\"DeclRefExpr\"") {
+        let decl = field(&ast,node,b"referencedDecl");
+        let tag = field(&ast,decl,b"kind");
+        let id = field(&ast,decl,b"id");
+        if id >= ast.len() { return None; }
+        if is_value(&ast,tag,b"\"VarDecl\"") {
+            let ready = vec_try_reserve(&mut s.references,1);
+            if !ready { return None; }
+            vec_push(&mut s.references,id);
+        } else if is_value(&ast,tag,b"\"EnumConstantDecl\"") {
+            let index = constant(&c,&expected,&ast,field(&ast,decl,b"name"));
+            if index >= 6 || !same(&ast,c.bindings[index],id) {
+                put(&mut err,b"unknown or shadowed table constant");
+                return None;
+            }
+        }
+    } else if is_value(&ast,kind,b"\"VarDecl\"") || is_value(&ast,kind,b"\"ParmVarDecl\"") ||
+              is_value(&ast,kind,b"\"InitListExpr\"") {
+        let ty = qual(&ast,node)?;
+        let checked = shape(&t,&d,&ty,64,&mut err)?;
+    } else if is_value(&ast,kind,b"\"MemberExpr\"") {
+        let base = qual(&ast,item(&ast,inner,0))?;
+        let key = string(&ast,field(&ast,node,b"name"))?;
+        let arrow = boolean(&ast,field(&ast,node,b"isArrow"))?;
+        let stop = if arrow { find_last(&base,b"*") } else { base.len() };
+        if stop > base.len() { return None; }
+        member_type(&t,&d,&base[0..stop],&key,&mut err)?;
+    } else if is_value(&ast,kind,b"\"UnaryExprOrTypeTraitExpr\"") {
+        let arg = field(&ast,node,b"argType");
+        if arg < ast.len() {
+            let ty = string(&ast,field(&ast,arg,b"qualType"))?;
+            let checked = shape(&t,&d,&ty,64,&mut err)?;
+        }
+    }
+    if inner < ast.len() {
+        let children = array_offsets(&ast,inner)?;
+        for i in 0usize..children.len() {
+            if i >= children.len() { return None; }
+            walk(&mut s,&c,&expected,&t,&d,&ast,children[i],fuel-1,&mut err)?;
+        }
+    }
+    Some(())
+}
+
+fn used(s: &Selection, ast: &[u8], node: usize) -> bool {
+    let id = field(&ast,node,b"id");
+    for i in 0usize..s.references.len() {
+        if i >= s.references.len() { return false; }
+        if same(&ast,s.references[i],id) { return true; }
+    }
+    false
+}
+
+fn select(t: &Table, d: &[u8], ast: &[u8], names: &[u8], expected: &[u8], err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let entries = array_offsets(&ast,0)?;
+    if entries.len() > 2048 { return None; }
+    let mut c = constants(&expected)?;
+    let mut s = reach(&names)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let node = entries[i];
+        let kind = field(&ast,node,b"kind");
+        if is_value(&ast,kind,b"\"EnumDecl\"") {
+            enumeration(&mut c,&expected,&ast,node,&mut err)?;
+        } else if is_value(&ast,kind,b"\"FunctionDecl\"") {
+            definition(&mut s,&names,&ast,node,i,&mut err)?;
+        }
+    }
+    for i in 0usize..6usize {
+        if c.bindings[i] == 0 { put(&mut err,b"missing table constants"); return None; }
+    }
+    for i in 0usize..s.wanted {
+        if i >= 128 || !s.found[i] { put(&mut err,b"missing table function definition"); return None; }
+    }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= 2048 { return None; }
+        if s.definitions[i] {
+            walk(&mut s,&c,&expected,&t,&d,&ast,entries[i],256,&mut err)?;
+        }
+    }
+    let mut w = writer();
+    put(&mut w,b"[[");
+    let mut comma = false;
+    let mut globals = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= 2048 { return None; }
+        let node = entries[i];
+        if !s.definitions[i] {
+            if !is_value(&ast,field(&ast,node,b"kind"),b"\"VarDecl\"") || !used(&s,&ast,node) { continue; }
+            let ty = qual(&ast,node)?;
+            let checked = shape(&t,&d,&ty,64,&mut err)?;
+            if globals >= 2048 { return None; }
+            globals += 1;
+        }
+        if comma { put(&mut w,b","); }
+        number(&mut w,i as u64);
+        comma = true;
+    }
+    put(&mut w,b"],{\"functions\":");
+    number(&mut w,s.wanted as u64);
+    put(&mut w,b",\"globals\":");
+    number(&mut w,globals);
+    put(&mut w,b",\"reachable\":");
+    number(&mut w,s.reached as u64);
+    put(&mut w,b",\"constants\":6}]");
+    finish(w)
+}
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let d = read_argument(2,131072)?;
+    let t = declarations(&d)?;
+    if arg(b"select") {
+        let ast = read_argument(3,33554432)?;
+        let names = read_argument(4,131072)?;
+        let constants = read_argument(5,1024)?;
+        let answer = select(&t,&d,&ast,&names,&constants,&mut err);
+        return answer;
+    }
+    let name = read_argument(3,1048576)?;
+    if arg(b"assertions") {
+        let output = find(&name,b"#include \"local_output_observe.c\"",0) < name.len();
+        if !output { return assertions(&t,&d,false,false); }
+        let observer = read_argument(4,1048576)?;
+        let readback = find(&observer,b"#include \"local_submission_observe.c\"",0) < observer.len();
+        return assertions(&t,&d,true,readback);
+    }
+    if !arg(b"layout") { return None; }
+    let answer = query(&t,&d,&name,&mut err);
+    answer
+}
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

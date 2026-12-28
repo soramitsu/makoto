@@ -36,9 +36,10 @@ def shortResult (m : Input) (r c : Nat) (s : Bucket) :=
 theorem accept_short (p : Nat → Option Fn) (fuel : Nat) {m : Input} (z : Cursor m)
     (s : Bucket) (st : Scratch) (tail : List Stmt) (range : bounded s (MatrixRead.row z))
     (sign : field m (MatrixRead.row z) (MatrixRead.col z) 0 ≤ 1)
+    (nz : weight m (MatrixRead.row z) ≠ 0)
     (eligible : MatrixClassify.eligible (field m (MatrixRead.row z) (MatrixRead.col z) 1)
       (field m (MatrixRead.row z) (MatrixRead.col z) 2) (weight m (MatrixRead.row z)) = true)
-    (accept : Matrix.result p (fuel+6) (MatrixClassify.frame m (MatrixRead.row z) (MatrixRead.col z)
+    (accept : Matrix.result p (fuel+12) (MatrixClassify.frame m (MatrixRead.row z) (MatrixRead.col z)
       (Addition.normalized s.pos) (Addition.normalized s.neg) s.a s.b s.wide (weight m (MatrixRead.row z))
       (field m (MatrixRead.row z) (MatrixRead.col z) 0) (field m (MatrixRead.row z) (MatrixRead.col z) 1)
       (field m (MatrixRead.row z) (MatrixRead.col z) 2) st) (Matrix.shortRow ++ tail) = some (.flag true)) :
@@ -66,7 +67,7 @@ theorem accept_short (p : Nat → Option Fn) (fuel : Nat) {m : Input} (z : Curso
     cases (cell m (MatrixRead.row z) (MatrixRead.col z)).negative <;> exact fun h => ⟨h,rfl,rfl⟩
   · by_cases negative : field m (MatrixRead.row z) (MatrixRead.col z) 0 = 1
     · have valid := MatrixFold.short_fits r s.b l w validIndex range.2 hl hw
-      let u : MatrixAccumulate.Small := ⟨s.b,l,w,valid.1,valid.2.1⟩
+      let u : MatrixAccumulate.Small := ⟨s.b,l,w,valid.1,valid.2.1,nz⟩
       have run := MatrixAccumulate.short_negative p u fuel m r c (Addition.normalized s.pos)
         (Addition.normalized s.neg) s.a s.wide (field m r c 2) st tail
       change Matrix.result p _ (MatrixClassify.frame _ r c _ _ _ _ _ _ (field m r c 0) _ _ _) _ = _ at accept
@@ -76,7 +77,7 @@ theorem accept_short (p : Nat → Option Fn) (fuel : Nat) {m : Input} (z : Curso
       exact ⟨_,survive⟩
     · have zero : field m (MatrixRead.row z) (MatrixRead.col z) 0 = 0 := by omega
       have valid := MatrixFold.short_fits r s.a l w validIndex range.1 hl hw
-      let u : MatrixAccumulate.Small := ⟨s.a,l,w,valid.1,valid.2.1⟩
+      let u : MatrixAccumulate.Small := ⟨s.a,l,w,valid.1,valid.2.1,nz⟩
       have run := MatrixAccumulate.short_positive p u fuel m r c (Addition.normalized s.pos)
         (Addition.normalized s.neg) s.b s.wide (field m r c 2) st tail
       change Matrix.result p _ (MatrixClassify.frame _ r c _ _ _ _ _ _ (field m r c 0) _ _ _) _ = _ at accept
@@ -143,6 +144,7 @@ theorem select (p : Nat → Option Fn) (pid aid fuel : Nat) (fn : p pid=some (Pr
     (adder : p aid=some Addition.compiled) {m : Input} (z : Cursor m) (s : Bucket)
     (st : Scratch) (tail : List Stmt) (range : bounded s (MatrixRead.row z))
     (sign : field m (MatrixRead.row z) (MatrixRead.col z) 0 ≤ 1)
+    (nz : weight m (MatrixRead.row z) ≠ 0)
     (accept : Matrix.result p (fuel+340) (MatrixClassify.frame m (MatrixRead.row z) (MatrixRead.col z)
       (Addition.normalized s.pos) (Addition.normalized s.neg) s.a s.b s.wide (weight m (MatrixRead.row z))
       (field m (MatrixRead.row z) (MatrixRead.col z) 0) (field m (MatrixRead.row z) (MatrixRead.col z) 1)
@@ -170,8 +172,8 @@ theorem select (p : Nat → Option Fn) (pid aid fuel : Nat) (fn : p pid=some (Pr
   | true =>
     rw [kind] at accept
     change Matrix.result p rest _ (Matrix.shortRow ++ tail) = _ at accept
-    rw [show rest=(rest-6)+6 by dsimp [rest]; omega] at accept
-    obtain ⟨hbound,change,memory,st',survive⟩ := accept_short p (rest-6) z s _ tail range sign kind accept
+    rw [show rest=(rest-12)+12 by dsimp [rest]; omega] at accept
+    obtain ⟨hbound,change,memory,st',survive⟩ := accept_short p (rest-12) z s _ tail range sign nz kind accept
     exact ⟨_,_,_,by dsimp [rest]; omega, by dsimp [rest]; omega, hbound, change,memory,survive⟩
   | false =>
     rw [kind] at accept

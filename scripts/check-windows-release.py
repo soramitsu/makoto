@@ -204,6 +204,8 @@ def main():
     parser.add_argument("--pair-statuses", type=Path,
                         help="run pair.exe on all 65,793 inputs of length 0–2 and save exit bytes to a new file")
     args = parser.parse_args()
+    # Use this compiler for the receipt checker as well as the release.
+    os.environ["KAMOTSU"] = str(args.kamotsu.resolve())
     if not __debug__:
         parser.error("the release checks require Python assertions")
     if args.pair_statuses is not None and args.pair_statuses.exists():

@@ -14,7 +14,7 @@ from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
 from release.composition_source import bind_source
-from release.module_identity import check_archive, objects, stale_archive_control
+from core_binding import check_archive, objects, stale_archive_control
 from release.normal_effects import proof_directory
 from text_object import bind, release_assign
 from utf8 import Routine

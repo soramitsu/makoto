@@ -1,0 +1,788 @@
+// Reconstruct the nested borrow fixtures and their Lean inputs separately
+// from the production observer. All byte offsets below are zero-based.
+mod link;
+use link::generate_link;
+use link::tree;
+mod replay;
+use replay::plan;
+mod observations;
+use observations::inspect;
+use observations::tagged;
+mod certificates;
+use certificates::render;
+mod tags;
+use tags::generate;
+use tags::bindings;
+mod archive;
+use archive::series;
+use archive::expectations;
+use archive::audit;
+use archive::review;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+use std::source_text::replace_all;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    match read(&p[0..n as usize], 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn text(out: &mut Vec<u8>, data: &[u8]) -> Option<bool> uses alloc {
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn digits(out: &mut Vec<u8>, k: u64) -> Option<bool> uses alloc {
+    let ok = append_decimal(&mut out, k);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn token(s: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    text(&mut out, &s[pos..stop])?;
+    Some(out)
+}
+
+fn value(s: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    decode(&s[pos..stop])
+}
+
+fn number(s: &[u8], pos: usize) -> Option<u64> {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    parse_u64(&s[pos..stop])
+}
+
+fn indexed(source: &[u8], k: u64) -> Option<Vec<u8>> uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    text(&mut dst, b"p.right.bytes[")?;
+    digits(&mut dst, k)?;
+    text(&mut dst, b"] =")?;
+    replace_unique(&source, b"p.right.bytes[1] =", &dst)
+}
+
+fn source(name: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let full = input(3)?;
+    if equal(&name, b"Copy") { return Some(full); }
+    if equal(&name, b"Empty") {
+        return replace_unique(&full, b"left.bytes[0..2]", b"left.bytes[0..0]");
+    }
+    if equal(&name, b"Wrong") {
+        let a = replace_unique(&full, b"a: &mut [u8]", b"a: &mut [u8; 2]")?;
+        let d = replace_unique(&a, b"d: &[u8]", b"d: &[u8; 2]")?;
+        return replace_unique(&d, b"    requires a.len() > 0\n    requires d.len() > 0\n", b"");
+    }
+    if equal(&name, b"Baseline") || equal(&name, b"Overlap") || equal(&name, b"PastEnd") {
+        let simple = replace_unique(&full,
+            b"\n    requires a.len() > 0\n    requires d.len() > 0\n{\n    a[0] = d[0];", b" {")?;
+        if equal(&name, b"Baseline") { return Some(simple); }
+        if equal(&name, b"Overlap") {
+            return replace_unique(&simple, b"left.bytes[2]", b"left.bytes[1]");
+        }
+        return replace_unique(&simple, b"left.bytes[2]", b"left.bytes[6]");
+    }
+    let mut relay = input(4)?;
+    let first = find(&relay, b"\n\n", 0);
+    if first >= relay.len() { return None; }
+    text(&mut relay, b"\nfn main() {}")?;
+    let extended = replace_unique(&full, b"fn main() {}", &relay)?;
+    if equal(&name, b"Dispatch") { return Some(extended); }
+    if equal(&name, b"Conflict") { return replace_unique(&extended, b"&p[0]", b"&p[1]"); }
+    if first >= relay.len() { return None; }
+    let body = input(5)?;
+    let series = replace_unique(&extended, &relay[0..first+1], &body)?;
+    if equal(&name, b"Series") { return Some(series); }
+    if equal(&name, b"Late") { return replace_unique(&series, b"right.bytes[1]", b"right.bytes[6]"); }
+    indexed(&series, parse_u64(&name)?)
+}
+
+fn statement_prefix(definitions: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = tagged(b"definitions", &definitions)?;
+    let p = tagged(b"prelude", &prelude)?;
+    let mut prefix: Vec<u8> = vec_new();
+    text(&mut prefix, b"{\"definitions\":")?;
+    text(&mut prefix, &d)?;
+    text(&mut prefix, b",\"prelude\":")?;
+    text(&mut prefix, &p)?;
+    text(&mut prefix, b",\"rules\":2,\"statement\":")?;
+    Some(prefix)
+}
+
+fn proof_digest(prefix: &[u8], statement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut payload: Vec<u8> = vec_new();
+    text(&mut payload, &prefix)?;
+    text(&mut payload, &statement)?;
+    text(&mut payload, b"}")?;
+    tagged(b"goal", &payload)
+}
+
+fn verified(info: &[u8], prefix: &[u8], count: usize) -> Option<bool> uses alloc {
+    let goals = field(&info, 0, b"goals");
+    if count == 0 || count > 16 || item(&info, goals, count) != info.len() { return None; }
+    for i in 0usize..count {
+        let row = item(&info, goals, i);
+        let key = token(&info, field(&info, row, b"id"))?;
+        for j in 0usize..i {
+            if is_value(&info, field(&info, item(&info, goals, j), b"id"), &key) { return None; }
+        }
+        let statement = token(&info, field(&info, row, b"statement"))?;
+        let digest = proof_digest(&prefix, &statement)?;
+        if !is_value(&info, field(&info, row, b"digest"), &digest) { return None; }
+    }
+    Some(true)
+}
+
+fn pinned(name: &[u8], pins: &[u8], raw: &[u8], info: &[u8],
+          definitions: &[u8], prefix: &[u8]) -> Option<bool> uses alloc {
+    let cfg = field(&pins, 0, &name);
+    let count = number(&pins, field(&pins, cfg, b"count"))?;
+    let core = value(&pins, field(&pins, cfg, b"core"))?;
+    let inventory = value(&pins, field(&pins, cfg, b"inventory"))?;
+    let decls = value(&pins, field(&pins, 0, b"definitions"))?;
+    let r = hex(&raw);
+    let i = hex(&info);
+    let d = hex(&definitions);
+    if !equal(&r, &core) || !equal(&i, &inventory) || !equal(&d, &decls) { return None; }
+    let tag = tagged(b"core", &raw)?;
+    if !is_value(&info, field(&info, 0, b"core"), &tag)
+        || !is_value(&info, field(&info, 0, b"rules"), b"2") || count > 16 { return None; }
+    verified(&info, &prefix, count as usize)
+}
+
+fn replace_token(s: &[u8], pos: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    text(&mut out, &s[0..pos])?;
+    text(&mut out, &replacement)?;
+    text(&mut out, &s[stop..s.len()])?;
+    Some(out)
+}
+
+// The offset is the first byte of the index literal in the baseline.
+// An endpoint exactly at the start of the edit must stay put.
+fn shifted(raw: &[u8], source: &[u8], k: u64) -> Option<Vec<u8>> uses alloc {
+    let marker = find(&source, b"p.right.bytes[1] =", 0);
+    if marker >= source.len() || marker > 16777216 { return None; }
+    let offset = (marker + 14) as u64;
+    let mut literal: Vec<u8> = vec_new();
+    text(&mut literal, b"\"")?;
+    digits(&mut literal, k)?;
+    text(&mut literal, b"\"")?;
+    if literal.len() < 3 || literal.len() > 22 { return None; }
+    let width = (literal.len()-3) as u64;
+    let f = item(&raw, field(&raw, 0, b"fns"), 7);
+    let stmt = item(&raw, field(&raw, f, b"body"), 7);
+    let check = field(&raw, field(&raw, stmt, b"kind"), b"BoundsCheck");
+    let n = field(&raw, field(&raw, field(&raw, check, b"index"), b"Const"), b"Int");
+    if !is_value(&raw, n, b"{\"ty\":\"Usize\",\"value\":\"1\"}") { return None; }
+    let data = replace_token(&raw, field(&raw, n, b"value"), &literal)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < data.len()
+        decreases data.len()-at
+    {
+        let span = find(&data, b"\"span\":{", at);
+        if span == data.len() {
+            text(&mut out, &data[at..data.len()])?;
+            return Some(out);
+        }
+        if span < at || span > data.len() || data.len()-span < 8 { return None; }
+        let hi = field(&data, span+7, b"hi");
+        let lo = field(&data, span+7, b"lo");
+        let stop = end(&data, hi);
+        let next = end(&data, lo);
+        if hi <= span || stop <= hi || lo <= stop || next <= lo || next > data.len() { return None; }
+        let h = number(&data, hi)?;
+        let l = number(&data, lo)?;
+        if h > 4294967295 || l > 4294967295 { return None; }
+        text(&mut out, &data[at..hi])?;
+        digits(&mut out, if h > offset { h+width } else { h })?;
+        text(&mut out, &data[stop..lo])?;
+        digits(&mut out, if l > offset { l+width } else { l })?;
+        at = next;
+    }
+    Some(out)
+}
+
+fn changed_statement(row: &[u8], bound: bool, destination: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let statement = token(&row, field(&row, 0, b"statement"))?;
+    let mut target: Vec<u8> = vec_new();
+    if !bound { text(&mut target, b"t3_0 = ")?; }
+    text(&mut target, b"(")?;
+    text(&mut target, &destination)?;
+    text(&mut target, b" : Int)")?;
+    let id = field(&row, 0, b"id");
+    if bound {
+        if !is_value(&row, id, b"\"main::relay#s7.bounds.1\"") { return None; }
+        text(&mut target, b" < (Makoto.Seq.len x4_p.f_right.f_bytes)")?;
+        return replace_unique(&statement, b"(1 : Int) < (Makoto.Seq.len x4_p.f_right.f_bytes)", &target);
+    }
+    if !is_value(&row, id, b"\"main::relay#s8.bounds.1\"") { return None; }
+    replace_unique(&statement, b"t3_0 = (1 : Int)", &target)
+}
+
+// The bound is in goal 12's claim and goal 13's eighteenth hypothesis.
+// Recompute the statement digest from scratch after changing both forms.
+fn changed_row(row: &[u8], bound: bool, k: u64, prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    digits(&mut dst, k)?;
+    let statement = changed_statement(&row, bound, &dst)?;
+    let digest = proof_digest(&prefix, &statement)?;
+    let mut literal: Vec<u8> = vec_new();
+    text(&mut literal, b"[\"int\",\"")?;
+    text(&mut literal, &dst)?;
+    text(&mut literal, b"\"]")?;
+    let pos = if bound { item(&row, field(&row, 0, b"claim"), 1) }
+        else { item(&row, item(&row, field(&row, 0, b"hyps"), 17), 2) };
+    if !is_value(&row, pos, b"[\"int\",\"1\"]") { return None; }
+    let a = replace_token(&row, pos, &literal)?;
+    let b = replace_token(&a, field(&a, 0, b"digest"), &digest)?;
+    replace_token(&b, field(&b, 0, b"statement"), &statement)
+}
+
+fn prediction(original: &[u8], raw: &[u8], k: u64, prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let tag = tagged(b"core", &raw)?;
+    text(&mut out, b"{\"core\":")?;
+    text(&mut out, &tag)?;
+    text(&mut out, b",\"goals\":[")?;
+    let goals = field(&original, 0, b"goals");
+    for i in 0usize..16 {
+        if i > 0 { text(&mut out, b",")?; }
+        let row = token(&original, item(&original, goals, i))?;
+        if i == 11 || i == 12 {
+            let changed = changed_row(&row, i == 11, k, &prefix)?;
+            text(&mut out, &changed)?;
+        } else {
+            text(&mut out, &row)?;
+        }
+    }
+    text(&mut out, b"],\"rules\":2}")?;
+    Some(out)
+}
+
+fn increment(n: usize) -> Option<usize> {
+    if n >= 16 { return None; }
+    Some(n+1)
+}
+
+fn coverage(name: &[u8], cfg: &[u8], inv: &[u8], rows: &[u8]) -> Option<bool> uses io, alloc {
+    let found = field(&cfg, 0, &name);
+    let index = found == cfg.len();
+    let k = if index { parse_u64(&name)? } else { 0u64 };
+    let count = if index { 16u64 } else { number(&cfg, field(&cfg, found, b"count"))? };
+    let goals = field(&inv, 0, b"goals");
+    if count > 16 || count == 0 || item(&rows, 0, count as usize) != rows.len()
+        || item(&inv, goals, count as usize) != inv.len() { return None; }
+    let missing = item(&cfg, field(&cfg, found, b"missing"), 0);
+    let mut selected = 0usize;
+    let mut replays = 0usize;
+    for i in 0usize..count as usize {
+        let goal = item(&inv, goals, i);
+        let row = item(&rows, 0, i);
+        let id = token(&inv, field(&inv, goal, b"id"))?;
+        let digest = token(&inv, field(&inv, goal, b"digest"))?;
+        if !is_value(&rows, field(&rows, row, b"id"), &id)
+            || !is_value(&rows, field(&rows, row, b"goal_digest"), &digest) { return None; }
+        if index {
+            let class = token(&inv, field(&inv, goal, b"class"))?;
+            if !is_value(&rows, field(&rows, row, b"class"), &class) { return None; }
+        }
+        let open = if index { k >= 6 && i == 11 } else { is_value(&cfg, missing, &id) };
+        let replayed = field(&rows, row, b"replayed");
+        if open {
+            if !is_value(&rows, replayed, b"false") { return None; }
+        } else {
+            if !is_value(&rows, replayed, b"true") { return None; }
+            replays = increment(replays)?;
+        }
+        if is_value(&rows, field(&rows, row, b"evidence_profile"), b"\"makoto-linear/4-field-slice/1\"") {
+            if selected == 0 && !equal(&name, b"Empty") {
+                if !equal(&id, b"\"main::fan#s3.precondition.1\"") { return None; }
+            } else if !equal(&id, b"\"main::fan#s3.precondition.2\"") { return None; }
+            selected = increment(selected)?;
+        }
+    }
+    let needed = if index || equal(&name, b"Copy") { 2usize }
+        else if equal(&name, b"Empty") { 1usize } else { 0usize };
+    if selected != needed { return None; }
+    print_uint(replays as u64);
+    Some(true)
+}
+
+fn statements(s: &[u8], name: &[u8], k: u64) -> Option<bool> uses alloc, io {
+    print_str("def "); print_bytes(&name); print_str(" : Prop := ");
+    let goals = field(&s, 0, b"goals");
+    for i in 0usize..16 {
+        if i != 0 { print_str(" ∧\n"); }
+        let row = item(&s, goals, i);
+        let statement = value(&s, field(&s, row, b"statement"))?;
+        print_str("("); print_bytes(&statement); print_str(")");
+    }
+    print_str("\n\ntheorem exact"); print_bytes(&name); print_str(" : ");
+    print_bytes(&name); print_str(" = Obligations "); print_uint(k); print_str(" := rfl\n\n");
+    Some(true)
+}
+
+fn claims(definitions: &[u8], left: &[u8], right: &[u8]) -> Option<bool> uses alloc, io {
+    print_str("import Makoto.V2\n"); print_bytes(&definitions);
+    print_str("\n\nnamespace Makoto.S1.Loans.Nested.Borrow.Sequence.Claims\n\n");
+    print_str("set_option maxRecDepth 32768\n\nset_option maxHeartbeats 9000000\n\n");
+    let goals = field(&left, 0, b"goals");
+    for i in 0usize..16 {
+        let row = token(&left, item(&left, goals, i))?;
+        print_str("def goal"); print_uint((i+1) as u64);
+        if i == 11 || i == 12 {
+            let changed = changed_statement(&row, i == 11, b"k")?;
+            let s = decode(&changed)?;
+            print_str(" (k : Nat) : Prop := "); print_bytes(&s);
+        } else {
+            let s = value(&row, field(&row, 0, b"statement"))?;
+            print_str(" : Prop := "); print_bytes(&s);
+        }
+        print_str("\n\n");
+    }
+    print_str("def Obligations (k : Nat) := ");
+    for i in 1u64..17 {
+        if i > 1 { print_str(" ∧ "); }
+        print_str("goal"); print_uint(i);
+        if i == 12 || i == 13 { print_str(" k"); }
+    }
+    print_str("\n\n");
+    statements(&left, b"Series", 1)?;
+    statements(&right, b"Late", 6)?;
+    print_str("end Makoto.S1.Loans.Nested.Borrow.Sequence.Claims\n");
+    Some(true)
+}
+
+fn bytes_nat(data: &[u8]) uses io {
+    let alphabet = b"0123456789abcdef";
+    let mut p = data.len();
+    while p > 0
+        invariant p <= data.len()
+        decreases p
+    {
+        p -= 1;
+        let n = data[p] as usize;
+        let pair = [alphabet[n / 16], alphabet[n % 16]];
+        print_bytes(&pair);
+    }
+}
+
+fn model(name: &[u8]) -> Option<bool> uses io {
+    if equal(&name, b"Baseline") { print_str("model false 2 2"); }
+    else if equal(&name, b"Overlap") { print_str("model false 2 1"); }
+    else if equal(&name, b"PastEnd") { print_str("model false 2 6"); }
+    else if equal(&name, b"Copy") { print_str("model true 2 2"); }
+    else if equal(&name, b"Empty") { print_str("model true 0 2"); }
+    else if equal(&name, b"Dispatch") { print_str("extended 0"); }
+    else if equal(&name, b"Conflict") { print_str("extended 1"); }
+    else if equal(&name, b"Series") { print_str("series 1"); }
+    else if equal(&name, b"Late") { print_str("series 6"); }
+    else {
+        if name.len() <= 5 || !equal(&name[0..5], b"Index") { return None; }
+        let k = parse_u64(&name[5..name.len()])?;
+        print_str("series "); print_uint(k);
+    }
+    Some(true)
+}
+
+fn flag(copy: bool) uses io {
+    if copy { print_str("true"); } else { print_str("false"); }
+}
+
+fn fixture_slot(key: &[u8], n: &[u8]) -> Option<bool> uses io {
+    let yes = equal(&n, b"Baseline") || equal(&n, b"Copy");
+    let empty = equal(&n, b"Empty");
+    let overlap = equal(&n, b"Overlap");
+    if !yes && !empty && !overlap && !equal(&n, b"PastEnd") { return None; }
+    let copy = equal(&n, b"Copy") || empty;
+    if equal(&key, b"flag") { flag(copy); }
+    else if equal(&key, b"expected") {
+        print_str("code "); flag(copy);
+        if yes { print_str(" 2 2"); }
+        else if empty { print_str(" 0 2"); }
+        else if overlap { print_str(" 2 1"); }
+        else { print_str(" 2 6"); }
+    } else if equal(&key, b"statement") {
+        if yes { print_str("Correct env f "); flag(copy); print_str(" x y"); }
+        else if empty { print_str("(f.prepare (input x y)).isSome = true ∧ f.invoke (input x y) = none"); }
+        else { print_str("f.prepare (input x y) = none"); }
+    } else if equal(&key, b"proof") {
+        if yes { print_str("declared.correct "); flag(copy); }
+        else if empty { print_str("Fixture.empty"); }
+        else if overlap { print_str("Fixture.overlap"); }
+        else { print_str("Fixture.pastEnd"); }
+        print_str(" x y");
+    } else if equal(&key, b"conclusion") {
+        if yes { print_str("Bridge.Full (Bridge.program env "); }
+        else { print_str("¬ AllGoals (Bridge.program env "); }
+        flag(copy); print_str(" f)");
+        if yes { print_str(" env "); flag(copy); print_str(" f"); }
+    } else if equal(&key, b"full") {
+        if yes { print_str("Bridge.full declared "); flag(copy); }
+        else if empty { print_str("Bridge.noEmpty env"); }
+        else if overlap { print_str("Bridge.noOverlap env"); }
+        else { print_str("Bridge.noPastEnd env"); }
+    } else { return None; }
+    Some(true)
+}
+
+fn witness(template: &[u8], name: &[u8], raw: &[u8]) -> Option<bool> uses alloc, io {
+    let mut pos = 0usize;
+    while pos < template.len()
+        decreases template.len()-pos
+    {
+        let marker = find(&template, b"@", pos);
+        if marker < pos || marker > template.len() { return None; }
+        print_bytes(&template[pos..marker]);
+        if marker == template.len() { return Some(true); }
+        let start = marker+1;
+        let stop = find(&template, b"@", start);
+        if stop <= start || stop >= template.len() { return None; }
+        if equal(&template[start..stop], b"name") { print_bytes(&name); }
+        else if equal(&template[start..stop], b"length") { print_uint(raw.len() as u64); }
+        else if equal(&template[start..stop], b"raw") { bytes_nat(&raw); }
+        else if equal(&template[start..stop], b"tree") {
+            let rendered = tree(&raw)?;
+            print_bytes(&rendered);
+        } else if equal(&template[start..stop], b"model") { model(&name)?; }
+        else { fixture_slot(&template[start..stop], &name)?; }
+        pos = stop+1;
+    }
+    Some(true)
+}
+
+fn fixture_claims(n: &[u8], s: &[u8]) -> Option<bool> uses alloc, io {
+    let goals = field(&s, 0, b"goals");
+    let copy = equal(&n, b"Copy") || equal(&n, b"Empty");
+    let count = if copy { 10usize } else { 6usize };
+    if item(&s, goals, count) < s.len() { return None; }
+    print_str("namespace "); print_bytes(&n);
+    for i in 0usize..count {
+        let row = item(&s, goals, i);
+        let id = field(&s, row, b"id");
+        let first = is_value(&s, id, b"\"main::fan#s3.precondition.1\"");
+        let second = is_value(&s, id, b"\"main::fan#s3.precondition.2\"");
+        let disjoint = is_value(&s, id, b"\"main::fan#s3.disjoint.1\"");
+        let bounds = is_value(&s, id, b"\"main::fan#s1.bounds.1\"");
+        let bad = (equal(&n, b"Overlap") && disjoint) || (equal(&n, b"Empty") && first)
+               || (equal(&n, b"PastEnd") && bounds);
+        let term = value(&s, field(&s, row, b"statement"))?;
+        print_str("\n\n");
+        if bad { print_str("\n"); }
+        print_str("theorem goal"); print_uint((i+1) as u64); print_str(" : ");
+        if bad {
+            print_str("¬ ("); print_bytes(&term);
+            print_str(") := by\n  intro h\n  specialize h sample ");
+            if disjoint { print_str("0 2 1 0 2"); }
+            else if bounds { print_str("0 2"); }
+            else { print_str("0 0 2 0 2"); }
+            print_str(" ⟨⟨⟨rfl,valid⟩,by decide⟩,⟨⟨rfl,valid⟩,by decide⟩⟩\n  simp [Makoto.Seq.len,");
+            if first { print_str("Makoto.V2.list_slice,"); }
+            print_str("sample,bytes] at h\n");
+        } else {
+            print_bytes(&term); print_str(" := by\n  intros\n");
+            if first || second { print_str("  simp [Makoto.Seq.len,Makoto.V2.list_slice] at *\n"); }
+            print_str("  omega");
+        }
+    }
+    print_str("\n\nend "); print_bytes(&n);
+    Some(true)
+}
+
+// In the fixed-array control both slice arguments must independently
+// produce E0654. A coverage report here is itself a failed control.
+fn rejected(events: &[u8]) -> Option<bool> uses alloc {
+    let mut count = 0usize;
+    for i in 0usize..1024 {
+        let row = item(&events, 0, i);
+        if row == events.len() { return Some(count == 2); }
+        let kind = field(&events, row, b"kind");
+        if is_value(&events, kind, b"\"proof-coverage\"") { return None; }
+        if is_value(&events, kind, b"\"diagnostic\"")
+            && is_value(&events, field(&events, row, b"severity"), b"\"error\"") {
+            if !is_value(&events, field(&events, row, b"code"), b"\"E0654\"") { return None; }
+            let message = value(&events, field(&events, row, b"message"))?;
+            if find(&message, b"\x60[u8]\x60", 0) == message.len()
+                || find(&message, b"\x60[u8; 2]\x60", 0) == message.len() { return None; }
+            count = increment(count)?;
+        }
+    }
+    None
+}
+
+fn indices() uses io {
+    // Establish the baseline first. The saved report is numerically sorted.
+    for i in 0usize..12 { print_uint(series(i)); print_str("\n"); }
+}
+
+// The sibling array/vector fixtures share release verification and the Core
+// printer with the nested-loan audit. Validate the entire canonical inventory
+// before emitting any original statement as a Lean proposition.
+fn region_source(name: &[u8], base: &[u8]) -> Option<bool> uses io, alloc {
+    if equal(&name,b"Conflict") {
+        let conflict = replace_unique(&base,b"&mut q[5]",b"&mut q[3]")?;
+        print_bytes(&conflict);
+    } else if equal(&name,b"Empty") {
+        let empty = replace_unique(&base,b"&mut p[0..2]",b"&mut p[0..0]")?;
+        print_bytes(&empty);
+    } else { print_bytes(&base); }
+    Some(true)
+}
+
+fn region_profile(vector: bool, inv: &[u8], rows: &[u8]) -> Option<bool> uses io, alloc {
+    let goals = field(&inv,0,b"goals");
+    if count(&rows,0)? != 18 { return None; }
+    let mut found = false;
+    for i in 0usize..18 {
+        let goal = item(&inv,goals,i);
+        let row = item(&rows,0,i);
+        let id = token(&inv,field(&inv,goal,b"id"))?;
+        let digest = token(&inv,field(&inv,goal,b"digest"))?;
+        let selector = field(&rows,row,b"evidence_profile");
+        if selector >= rows.len() || !is_value(&rows,field(&rows,row,b"id"),&id)
+            || !is_value(&rows,field(&rows,row,b"goal_digest"),&digest)
+            || !is_value(&rows,field(&rows,row,b"replayed"),b"true") { return None; }
+        if is_value(&rows,selector,b"\"makoto-linear/4-vector-slice/1\"") {
+            if found || !vector || !equal(&id,b"\"main::fan#s5.precondition.2\"") { return None; }
+            found = true;
+        }
+    }
+    if found != vector { return None; }
+    if found { print_str("[\"main::fan#s5.precondition.2\"]"); } else { print_str("[]"); }
+    Some(true)
+}
+
+fn region_claims(vector: bool, name: &[u8], inv: &[u8]) -> Option<bool> uses io, alloc {
+    let goals = field(&inv,0,b"goals");
+    if equal(&name,b"Baseline") {
+        for i in 0usize..18 {
+            let row = item(&inv,goals,i);
+            let statement = value(&inv,field(&inv,row,b"statement"))?;
+            if i > 0 { print_str("\n\n"); }
+            print_str("theorem goal"); print_uint((i+1) as u64); print_str(" : ");
+            print_bytes(&statement); print_str(" := by\n  intros\n");
+            if i >= 15 { print_str("  simp [Makoto.Seq.len, Makoto.V2.list_slice] at *\n"); }
+            print_str("  omega");
+        }
+        return Some(true);
+    }
+    let conflict = equal(&name,b"Conflict");
+    let mut found = inv.len();
+    for i in 0usize..18 {
+        let row = item(&inv,goals,i);
+        let key = field(&inv,row,b"id");
+        let matches = if conflict { is_value(&inv,key,b"\"main::fan#s5.disjoint.3\"") }
+            else { is_value(&inv,key,b"\"main::fan#s5.precondition.1\"") };
+        if matches {
+            if found != inv.len() { return None; }
+            found = row;
+        }
+    }
+    let statement = value(&inv,field(&inv,found,b"statement"))?;
+    if conflict { print_str("\ntheorem conflict"); } else { print_str("\ntheorem empty"); }
+    print_str(" : ¬ ("); print_bytes(&statement); print_str(") := by\n  intro h\n  specialize h bytes ");
+    if vector { print_str("⟨bytes,12⟩ "); } else { print_str("bytes "); }
+    if conflict { print_str("0 2 2 4 2 3 3 5"); } else { print_str("0 0 2 4 2 5 3 5"); }
+    print_str(" ⟨rfl,valid⟩ ");
+    if vector { print_str("⟨by decide,by decide,valid⟩"); } else { print_str("⟨rfl,valid⟩"); }
+    print_str("\n  simp [");
+    if !conflict { print_str("Makoto.V2.list_slice,"); }
+    print_str("Makoto.Seq.len,bytes] at h\n");
+    Some(true)
+}
+
+fn region_witness(vector: bool, name: &[u8], raw: &[u8]) -> Option<bool> uses env, fs, io, alloc {
+    let template = input(6)?;
+    let theorem = input(7)?;
+    let link = replace_unique(&template,b"@lemma@",&theorem)?;
+    let sample = if equal(&name,b"Conflict") { b"2 3" }
+        else if equal(&name,b"Empty") { b"0 5" } else { b"2 5" };
+    let joined = replace_exact(&link,b"@sample@",&sample,2)?;
+    let typed = if vector { replace_exact(&joined,b"@vector@",b"true",2)? }
+        else { replace_exact(&joined,b"@vector@",b"false",2)? };
+    let introduced = if vector { replace_unique(&typed,b"@args@",b"(x z : Six) (n : Nat)")? }
+        else { replace_unique(&typed,b"@args@",b"(x z : Six)")? };
+    let bound = if vector { replace_all(&introduced,b"@capacity@",b"some n")? }
+        else { replace_all(&introduced,b"@capacity@",b"none")? };
+    witness(&bound,&name,&raw)
+}
+
+fn regions(mode: &[u8], key: &[u8]) -> Option<bool> uses env, fs, io, alloc {
+    if key.len() <= 6 { return None; }
+    region_case(&mode,&key[0..6],&key[6..key.len()])
+}
+
+fn region_case(mode: &[u8], variant: &[u8], name: &[u8]) -> Option<bool> uses env, fs, io, alloc {
+    let vector = equal(&variant,b"Vector");
+    if !vector && !equal(&variant,b"Arrays") { return None; }
+    if !equal(&name,b"Baseline") && !equal(&name,b"Conflict") && !equal(&name,b"Empty") { return None; }
+    let request = input(3)?;
+    if equal(&mode,b"region-source") {
+        if vector { return region_source(&name,&request); }
+        let array = replace_unique(&request,b"Vec<u8>",b"[u8; 6]")?;
+        let unrestricted = replace_unique(&array,b"    requires q.len() == 6\n",b"")?;
+        return region_source(&name,&unrestricted);
+    }
+    let cfg = compact(&request)?;
+    let digest = value(&cfg,field(&cfg,field(&cfg,field(&cfg,0,b"pins"),&variant),&name))?;
+    let inv = input(4)?;
+    let measured = hex(&inv);
+    if !equal(&digest,&measured) || count(&inv,field(&inv,0,b"goals"))? != 18
+        || !is_value(&inv,field(&inv,0,b"rules"),b"2") { return None; }
+    let raw = input(5)?;
+    if equal(&mode,b"region-profile") {
+        if !equal(&name,b"Baseline") { return None; }
+        return region_profile(vector,&inv,&raw);
+    }
+    let expected = tagged(b"core",&raw)?;
+    if !is_value(&inv,field(&inv,0,b"core"),&expected) { return None; }
+    if equal(&mode,b"region-claims") { return region_claims(vector,&name,&inv); }
+    if !equal(&mode,b"region-witness") { return None; }
+    region_witness(vector,&name,&raw)
+}
+
+fn run(mode: &[u8], name: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    if find(&mode,b"region-",0) == 0 { return regions(&mode,&name); }
+    if equal(&mode,b"link") {
+        let cfg = input(3)?;
+        let doc = input(4)?;
+        let text = generate_link(&name,&cfg,&doc)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"observe") {
+        let doc = input(3)?;
+        let data = input(4)?;
+        let text = inspect(&name,&doc,&data)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"replay") {
+        let doc = input(3)?;
+        let log = input(4)?;
+        let text = plan(&name,&doc,&log)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"cert") {
+        let plan = input(3)?;
+        let doc = input(4)?;
+        let text = render(&name,&plan,&doc)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"tag-sources") || equal(&mode,b"tag-report") {
+        let doc = input(3)?;
+        let other = input(4)?;
+        let generated = if equal(&mode,b"tag-sources") { generate(&doc,&other)? }
+            else { bindings(&doc,&other)? };
+        print_bytes(&generated);
+        return Some(true);
+    }
+    if equal(&mode,b"archive-rows") {
+        let doc = input(3)?;
+        let k = parse_u64(&name)?;
+        let rows = expectations(k,&doc)?;
+        print_bytes(&rows);
+        return Some(true);
+    }
+    if equal(&mode,b"archive-log") {
+        let metadata = input(3)?;
+        let log = input(4)?;
+        return review(equal(&name,b"indices"),&metadata,&log);
+    }
+    if equal(&mode,b"archive-audit") {
+        let metadata = input(3)?;
+        let source = audit(&metadata)?;
+        print_bytes(&source);
+        return Some(true);
+    }
+    if equal(&mode, b"indices") { indices(); return Some(true); }
+    if equal(&mode, b"reject") { let events = input(3)?; return rejected(&events); }
+    if equal(&mode, b"source") {
+        let src = source(&name)?;
+        print_bytes(&src);
+        return Some(true);
+    }
+    if equal(&mode, b"witness") {
+        let raw = input(3)?;
+        let template = input(4)?;
+        return witness(&template, &name, &raw);
+    }
+    if equal(&mode, b"fixture") {
+        let raw = input(3)?;
+        let template = input(4)?;
+        let link = input(5)?;
+        let joined = replace_unique(&template, b"@link@", &link)?;
+        return witness(&joined, &name, &raw);
+    }
+    let request = input(3)?;
+    let pins = compact(&request)?;
+    let raw = input(4)?;
+    let info = input(5)?;
+    if equal(&mode, b"coverage") { return coverage(&name, &pins, &raw, &info); }
+    let definitions = input(6)?;
+    let prelude = input(7)?;
+    let prefix = statement_prefix(&definitions, &prelude)?;
+    if equal(&mode, b"check") || equal(&mode, b"claims") {
+        pinned(&name, &pins, &raw, &info, &definitions, &prefix)?;
+        if equal(&mode, b"claims") { return fixture_claims(&name, &info); }
+        return Some(true);
+    }
+    if !equal(&mode, b"index") && !equal(&mode, b"gate") { return None; }
+    pinned(b"Series", &pins, &raw, &info, &definitions, &prefix)?;
+    let source = input(8)?;
+    let other = input(9)?;
+    let observed = input(10)?;
+    let k = parse_u64(&name)?;
+    let expected_core = shifted(&raw, &source, k)?;
+    if !equal(&expected_core, &other) { eprint_bytes(b"changed Core\n"); return None; }
+    let ledger = prediction(&info, &other, k, &prefix)?;
+    if !equal(&ledger, &observed) { eprint_bytes(b"changed inventory\n"); return None; }
+    if k == 6 { pinned(b"Late", &pins, &other, &observed, &definitions, &prefix)?; }
+    if equal(&mode, b"gate") {
+        if k != 6 { return None; }
+        return claims(&definitions, &info, &observed);
+    }
+    Some(true)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8; 64];
+    let mut name = [0u8; 64];
+    let m = os_arg(1, &mut mode);
+    let n = os_arg(2, &mut name);
+    if m <= 0 || n <= 0 { return 2; }
+    match run(&mode[0..m as usize], &name[0..n as usize]) {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"S1 nested loan observation or projection differs\n"); 1 },
+    }
+}

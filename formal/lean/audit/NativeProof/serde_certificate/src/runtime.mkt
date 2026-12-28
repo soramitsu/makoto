@@ -1,0 +1,154 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::template::render_one;
+
+fn selectors(schema: &Schema) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..schema.selectors.len() {
+        if i >= schema.selectors.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&schema.selectors[i].tag);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn steps(schema: &Schema) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..schema.steps.len() {
+        if i >= schema.steps.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if equal(&schema.steps[i].payload,b"(Translation)") {
+            for j in 0usize..schema.selectors.len() {
+                if i >= schema.steps.len() || j >= schema.selectors.len() { return None; }
+                if j > 0 { put(&mut out,b","); }
+                put(&mut out,b"{\"");
+                put(&mut out,&schema.steps[i].tag);
+                put(&mut out,b"\":\"");
+                put(&mut out,&schema.selectors[j].tag);
+                put(&mut out,b"\"}");
+            }
+        } else if schema.steps[i].payload.len() == 0 {
+            put(&mut out,b"\"");
+            put(&mut out,&schema.steps[i].tag);
+            put(&mut out,b"\"");
+        } else {
+            put(&mut out,b"{\"");
+            put(&mut out,&schema.steps[i].tag);
+            if equal(&schema.steps[i].payload,b"(u16,u16)") { put(&mut out,b"\":[65535,0]}"); }
+            else if equal(&schema.steps[i].payload,b"(i16)") { put(&mut out,b"\":-32768}"); }
+            else if equal(&schema.steps[i].payload,b"(u16)") { put(&mut out,b"\":65535}"); }
+            else { return None; }
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn begin(out: &mut Writer) uses alloc {
+    put(&mut out,b"{\"base\":\"sha256:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\",");
+}
+
+fn identity(out: &mut Writer, id: &[u8]) uses alloc {
+    put(&mut out,b"\"goal\":\"sha256:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\",\"id\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\",");
+}
+
+fn profile(out: &mut Writer) uses alloc {
+    put(&mut out,b"\"profile\":\"a\\n\\\"\\\\é\",");
+}
+
+fn end(out: &mut Writer, weights: &[u8]) uses alloc {
+    put(&mut out,b"\"translation\":\"direct\",\"weights\":");
+    put(&mut out,&weights);
+    put(&mut out,b"}\n");
+}
+
+fn optional(out: &mut Writer, mask: usize, expected: bool, components: &[u8], arms: &[u8]) uses alloc {
+    begin(&mut out);
+    if mask % 2 == 1 {
+        put(&mut out,b"\"components\":");
+        put(&mut out,&components);
+        put(&mut out,b",");
+    } else if !expected { put(&mut out,b"\"components\":[],"); }
+    if (mask/2) % 2 == 1 { put(&mut out,b"\"cuts\":[0,4294967295],"); }
+    else if !expected { put(&mut out,b"\"cuts\":[],"); }
+    identity(&mut out,b"zero\\u0000語");
+    if mask >= 8 { put(&mut out,b"\"prepared\":true,"); }
+    else if !expected { put(&mut out,b"\"prepared\":false,"); }
+    profile(&mut out);
+    if (mask/4) % 2 == 1 {
+        put(&mut out,b"\"steps\":");
+        put(&mut out,&arms);
+        put(&mut out,b",");
+    } else if !expected { put(&mut out,b"\"steps\":[],"); }
+    end(&mut out,b"[]");
+}
+
+fn weight(out: &mut Writer, values: &[u8], refused: bool) uses alloc {
+    if refused { put(&mut out,b"REFUSED\n"); return; }
+    begin(&mut out);
+    identity(&mut out,b"zero\\u0000語");
+    profile(&mut out);
+    end(&mut out,&values);
+}
+
+fn sized(id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    begin(&mut out);
+    identity(&mut out,&id);
+    profile(&mut out);
+    end(&mut out,b"[]");
+    finish(out)
+}
+
+pub fn corpus(schema: &Schema, expected: bool) -> Option<Vec<u8>> {
+    if schema.steps.len() == 0 || schema.selectors.len() == 0 { return None; }
+    let components = selectors(&schema)?;
+    let arms = steps(&schema)?;
+    let mut out = writer();
+    for mask in 0usize..16usize {
+        optional(&mut out,mask,expected,&components,&arms);
+    }
+    for group in 0usize..8usize {
+        begin(&mut out);
+        identity(&mut out,b"zero\\u0000語");
+        profile(&mut out);
+        put(&mut out,b"\"steps\":[");
+        for j in 0usize..8192usize {
+            if group >= 8 { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"{\"exists\":");
+            integer(&mut out,((group*8192+j) as i64)-32768);
+            put(&mut out,b"}");
+        }
+        put(&mut out,b"],");
+        end(&mut out,b"[]");
+    }
+    weight(&mut out,b"[[],[0,9223372036854775807],[]]",false);
+    weight(&mut out,b"[[],[9223372036854775808],[]]",expected);
+    weight(&mut out,b"[[],[18446744073709551615],[]]",expected);
+    // The emitted newline does not count against the payload limit.
+    let empty = sized(b"")?;
+    if empty.len() == 0 || empty.len() > 1048576 { return None; }
+    let padding = repeat(120,1048577-empty.len())?;
+    let at_limit = sized(&padding)?;
+    put(&mut out,&at_limit);
+    if expected { put(&mut out,b"REFUSED\n"); }
+    else {
+        let longer = render_one(b"@0@x",&padding)?;
+        let over_limit = sized(&longer)?;
+        put(&mut out,&over_limit);
+    }
+    finish(out)
+}

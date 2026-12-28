@@ -1,0 +1,104 @@
+// Reflected form of the CRC-32/ISO-HDLC polynomial 0x04c11db7.
+const POLYNOMIAL: u32 = 0xedb88320;
+
+pub fn new() -> Hasher {
+    new_with_initial(0)
+}
+
+pub fn new_with_initial(initial: u32) -> Hasher {
+    new_with_initial_len(initial, 0)
+}
+
+pub fn new_with_initial_len(initial: u32, length: u64) -> Hasher {
+    Hasher { crc: initial, bytes: length }
+}
+
+pub fn total_len(state: &Hasher) -> u64 {
+    state.bytes
+}
+
+pub fn finalize(state: &Hasher) -> u32 {
+    state.crc
+}
+
+pub fn reset(state: &mut Hasher) {
+    state.crc = 0;
+    state.bytes = 0;
+}
+
+fn next_bit(word: u32) -> u32 {
+    if (word & 1) == 0 { word >> 1 } else { (word >> 1) ^ POLYNOMIAL }
+}
+
+pub fn update(state: &mut Hasher, input: &[u8]) {
+    if input.len() == 0 {
+        return;
+    }
+    let mut crc = !state.crc;
+    let mut i: usize = 0;
+    while i < input.len()
+        invariant i <= input.len()
+        decreases input.len() - i
+    {
+        crc ^= input[i] as u32;
+        let mut bit: u32 = 0;
+        while bit < 8
+            invariant bit <= 8
+            decreases 8 - bit
+        {
+            crc = next_bit(crc);
+            bit += 1;
+        }
+        i += 1;
+    }
+    state.crc = !crc;
+    state.bytes += input.len() as u64;
+}
+
+pub fn hash(input: &[u8]) -> u32 {
+    let mut state = new();
+    update(&mut state, &input);
+    finalize(&state)
+}
+
+// Multiply two polynomials modulo the generator. In this reflected encoding
+// the high bit represents one and next_bit multiplies by x.
+fn multiply(factor: u32, value: u32) -> u32 {
+    let mut product: u32 = 0;
+    let mut term = value;
+    let mut bits = factor;
+    let mut i: u32 = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        if (bits & 0x80000000) != 0 {
+            product ^= term;
+        }
+        bits = bits <<% 1;
+        term = next_bit(term);
+        i += 1;
+    }
+    product
+}
+
+pub fn combine(state: &mut Hasher, suffix: &Hasher) {
+    if suffix.bytes == 0 {
+        return;
+    }
+    let mut value = state.crc;
+    let mut length = suffix.bytes;
+    // x^8 appends one zero byte. Each squaring doubles the shift distance.
+    let mut factor: u32 = 0x00800000;
+    while length != 0
+        decreases length
+    {
+        if (length & 1) != 0 {
+            value = multiply(factor, value);
+        }
+        length = length >> 1;
+        factor = multiply(factor, factor);
+    }
+    state.crc = value ^ suffix.crc;
+    state.bytes += suffix.bytes;
+}

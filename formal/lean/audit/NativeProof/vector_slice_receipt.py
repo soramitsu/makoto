@@ -9,14 +9,15 @@ import subprocess
 import sys
 import tempfile
 
-from evidence_decoder import MODULE, require
+from runtime_arithmetic import ROOT, require
 import mixed_receipt as mixed
 import receipt_identity as identity
 
 S1 = Path(__file__).resolve().parent.parent / "S1"
+MODULE = ROOT / "crates/kamotsu/src/native_proof/mod.rs"
 sys.path.insert(0, str(S1))
 try:
-    import loan_regions as loans
+    import nested_loans as loans
 finally:
     sys.path.pop(0)
 
@@ -24,7 +25,7 @@ GOAL = "main::fan#s5.precondition.2"
 
 
 def original(info):
-    if sha256(identity.canonical(info)).hexdigest() != loans.VECTOR_DIGESTS["Baseline"]:
+    if sha256(identity.canonical(info)).hexdigest() != loans.REGION_PLAN["pins"]["Vector"]["Baseline"]:
         raise ValueError("changed vector fixture, Core or original obligation list")
     g = info["goals"][16]
     elems = ["proj", ["var", 1], "elems"]

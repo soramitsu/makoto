@@ -24,13 +24,19 @@ def proof_sources():
     lean = HERE.parent / "lean"
     files = [p for p in HERE.iterdir() if p.suffix in {".py", ".lean", ".inc", ".cpp"}]
     files.append(HERE / "benchmark_result.sh")
-    for package in ("core_tables", "diagnostics", "image", "inventory", "length_loops",
-                    "padding_goals", "portable_goals", "tail_goals", "timings", "unit_proofs"):
+    files.append(HERE / "core_lrat.sh")
+    files.append(HERE / "binding_controls/cases.json")
+    for package in ("binding_controls", "copy_loop", "core_controls", "core_tables", "diagnostics",
+                    "encoder_controls", "frame_obligations", "image", "image_controls", "inventory", "length_loops",
+                    "padding_goals", "portable_goals", "rup_check", "signed_abi", "signed_abi/probe",
+                    "tail_goals", "timings", "unit_proofs"):
         files.extend(checker_sources(HERE / package))
     files.append(HERE / "diagnostics/windows.json")
     files.extend((HERE / "diagnostics/templates").glob("*.lean.in"))
     files.extend(p for p in (HERE / "saniwa").iterdir() if p.suffix in {".py", ".inc"})
     files.extend(checker_sources(HERE / "saniwa/counterexamples"))
+    files.extend(checker_sources(HERE / "saniwa/scalar_checks"))
+    files.extend(checker_sources(HERE / "saniwa/span_checks"))
     files.extend((HERE / "saniwa/counterexamples").glob("*.json"))
     files.append(HERE / "saniwa/entries.json")
     files.append(HERE / "saniwa/length_loop.sh")

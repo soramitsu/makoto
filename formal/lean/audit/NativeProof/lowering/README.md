@@ -54,3 +54,22 @@ historical tool names, to preserve the bytes of audited modules.
 successful compilation of each changed source lift, and a located error
 in the intended downstream proof. The sequence constructor audit also
 checks three unsupported argument changes with `--source-controls`.
+
+The statement printer lifts use the [restricted write parser](src/printer.mkt).
+It accepts only instructions for the current binder, premise or claim and
+round-trips the producer's string literals through the UTF-8 string decoder.
+The operator table must match the reviewed Rust enum, in order.
+The recursive descent lift reads the [comparison and bound tables](src/interval.mkt)
+from Ukehi, including both polarities, endpoint order and the move limit.
+
+```sh
+bash audit/NativeProof/lowering.sh statement_frame --mutations
+bash audit/NativeProof/lowering.sh statement_carriers --mutations
+bash audit/NativeProof/lowering.sh recursive_descent --mutations
+```
+
+The three commands challenge 11 statement assembly decisions, 12 carrier
+and operator decisions, and four recursive decisions. Each altered
+recursive lift must fail in the designated consumer. The [inventory
+checks](../runner/README.md) also exercise the compiled countdown walkers,
+intrinsic ledger and datatype consumers.

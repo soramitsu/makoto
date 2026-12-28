@@ -1,3 +1,10 @@
+pub fn load16(data: &[u8], start: usize) -> u16 {
+    if start > data.len() || data.len() - start < 2 {
+        return 0;
+    }
+    (data[start] as u16) + (data[start + 1] as u16) * 256
+}
+
 pub fn load32(data: &[u8], start: usize) -> u32 {
     if start > data.len() || data.len() - start < 4 {
         return 0;
@@ -15,6 +22,15 @@ pub fn load64(data: &[u8], start: usize) -> u64 {
     (load32(&data, start) as u64) + (load32(&data, start + 4) as u64) * 4294967296
 }
 
+pub fn store16(data: &mut [u8], start: usize, value: u16) -> bool {
+    if start > data.len() || data.len() - start < 2 {
+        return false;
+    }
+    data[start] = (value % 256) as u8;
+    data[start + 1] = (value / 256) as u8;
+    true
+}
+
 pub fn store32(data: &mut [u8], start: usize, value: u32) -> bool {
     if start > data.len() || data.len() - start < 4 {
         return false;
@@ -23,5 +39,65 @@ pub fn store32(data: &mut [u8], start: usize, value: u32) -> bool {
     data[start + 1] = ((value / 256) % 256) as u8;
     data[start + 2] = ((value / 65536) % 256) as u8;
     data[start + 3] = (value / 16777216) as u8;
+    true
+}
+
+pub fn store64(data: &mut [u8], start: usize, value: u64) -> bool {
+    if start > data.len() || data.len() - start < 8 {
+        return false;
+    }
+    data[start] = (value % 256) as u8;
+    data[start + 1] = ((value / 256) % 256) as u8;
+    data[start + 2] = ((value / 65536) % 256) as u8;
+    data[start + 3] = ((value / 16777216) % 256) as u8;
+    data[start + 4] = ((value / 4294967296) % 256) as u8;
+    data[start + 5] = ((value / 1099511627776) % 256) as u8;
+    data[start + 6] = ((value / 281474976710656) % 256) as u8;
+    data[start + 7] = (value / 72057594037927936) as u8;
+    true
+}
+
+pub fn load_uint(data: &[u8], start: usize, width: usize) -> Option<u128> {
+    if width == 0 || width > 16 || start > data.len() || width > data.len()-start {
+        return None;
+    }
+    let mut n = 0u128;
+    for i in 0usize..width {
+        n = n | ((data[start+i] as u128) <<% ((i*8) as u32));
+    }
+    Some(n)
+}
+
+pub fn store_uint(data: &mut [u8], start: usize, width: usize, value: u128) -> bool {
+    if width == 0 || width > 16 || start > data.len() || width > data.len()-start {
+        return false;
+    }
+    let mut n = value;
+    for i in 0usize..width {
+        data[start+i] = (n % 256) as u8;
+        n = n >> 8;
+    }
+    true
+}
+
+pub fn append_words64(out: &mut Vec<u8>, words: &[u64]) -> bool {
+    let start = out.len();
+    if words.len() > (usize::MAX - start) / 8 { return false; }
+    let ready = vec_try_reserve(&mut out, words.len() * 8);
+    if !ready { return false; }
+    let mut i = 0usize;
+    while i < words.len()
+        invariant i <= words.len()
+        invariant out.len() == start + i * 8
+        invariant capacity(out) >= start + words.len() * 8
+        decreases words.len() - i
+    {
+        let mut field = [0u8;8];
+        let full = store64(&mut field, 0, words[i]);
+        assert full;
+        proof { appended_size(out@, field@); }
+        vec_extend_from_slice(&mut out, &field);
+        i += 1;
+    }
     true
 }

@@ -1,15 +1,11 @@
 """Reconstruct the unique predicate search in both PNEXT execution bodies."""
 import argparse
-from hashlib import shake_256
 import json
 from pathlib import Path
-import struct
 import re
 
-import effect_dataflow as data
 import effect_graph as graph
-import effect_predicate_trials as trials
-import effect_value_rows as encoding
+import effect_vector as trials
 import operand_proofs as proof
 from open_operands import abi, base, check, dims, read
 
@@ -88,7 +84,7 @@ def project(sig,text,c):
     # The short-circuit test and the back edge are checked separately from
     # the symbolic substitution. An extra destination or fallthrough fails.
     check(space(text).count(space(C_LOOP if c else SAIL_LOOP))==1,"unexpected search")
-    block = graph.syntax.body(text,c)
+    block = graph.body(text,c)
     if c:
         labels = [k for k,x in enumerate(block) if x[0]=="label" and x[1].startswith("while_")]
         check(labels==[60] and block[74]==("label","wend_96366"),"loop location")
@@ -99,20 +95,16 @@ def project(sig,text,c):
                   for x in graph.walk(block))==3,"other transfers")
     else:
         check([i for i,x in enumerate(block) if x[0]=="while"]==[8],"other search")
-    reader = (data.C if c else data.Sail)(sig,READS,FLAGS)
-    reader.block(block)
-    return data.normalize(reader.out)
+    return graph.project(sig,READS,FLAGS,block,c).normalized
 
 
 def bind(program,source):
     # Number the isolated loop first, so the proof is independent of the
     # traversal order in the full instruction inventory.
-    r = encoding.Rows()
-    check(program[4][0]=="loop","missing search")
-    loop = r.step(program[4])
-    full = r.block(program)
-    check(list(r.symbols)==SYMBOLS and list(r.actions)==ACTIONS,"primitive assignment")
-    check(r.lines==re.findall(r"^def e\d+ : Expr := .*$",source,re.M),"expression table")
+    raw = proof.run_checker("reconciliation/effect_programs",["search"],[proof.serialized(program)])
+    header,loop,full,*lines = raw.decode().splitlines()
+    check(header.encode()==proof.serialized([SYMBOLS,ACTIONS]).rstrip(b"\n"),"primitive assignment")
+    check(lines==re.findall(r"^def e\d+ : Expr := .*$",source,re.M),"expression table")
     def stmt(name):
         return space(source.split("def "+name+" : Stmt :=",1)[1].split("\n\n",1)[0])
     check(loop==stmt("emitted"),"wrong loop")
@@ -148,49 +140,7 @@ def mutations(sig,s,c,lean):
 
 
 def records(domain):
-    """One packed register case for every legal argument vector."""
-    inputs,expected = bytearray(),bytearray()
-    outcomes = dict(first=0,middle=0,last=0,absent=0,alias=0)
-    for vl in domain["VL"]:
-        low = (1 << (vl//8))-1
-        for width in domain["esize"]:
-            positions = range(0,vl//8,width//8)
-            for dn in domain["dn"]:
-                for v in domain["v"]:
-                    header = struct.pack("<12q",0,dn,width,v^dn,vl,dn,width,v,0,0,0,0)
-                    # The common predicate driver initializes four 256-bit bank
-                    # patterns, indexed by register number modulo four.
-                    raw = shake_256(header).digest(1152)
-                    p = [int.from_bytes(raw[i:i+32],"little") for i in range(1024,1152,32)]
-                    x = (dn*7+v)%8
-                    if x<6:
-                        p[dn%4] &= ~low
-                        if x==1:
-                            p[dn%4] |= 1
-                        if x==2:
-                            p[dn%4] |= 1<<positions[-1]
-                        if x==3:
-                            p[v%4] = 0
-                        if x==4:
-                            p[v%4] = 1<<positions[-1]
-                        if x==5:
-                            p[v%4] = low
-                    inputs.extend(header+raw[:1024]+b"".join(z.to_bytes(32,"little") for z in p))
-                    prev = max((i for i in positions if (p[dn%4]>>i)&1),default=-1)
-                    active = [i for i in positions if (p[v%4]>>i)&1]
-                    i = next((i for i in active if i>prev),None)
-                    if i is None:
-                        bits,nzcv = 0,6
-                        outcomes["absent"] += 1
-                    else:
-                        bits = 1<<i
-                        nzcv = (8 if i==active[0] else 0) | (2 if i!=active[-1] else 0)
-                        outcomes["first" if i==active[0] else "last" if i==active[-1] else "middle"] += 1
-                    outcomes["alias"] += int(v==dn)
-                    expected.extend(((p[dn%4]&~low)|bits).to_bytes(32,"little"))
-                    expected.extend(nzcv.to_bytes(8,"little"))
-    check(len(expected)==5120*40 and min(outcomes.values())>0,"coverage")
-    return bytes(inputs),bytes(expected),outcomes
+    return trials.trial_records("search",domain)
 
 
 def native(a,sig,info):
@@ -200,7 +150,7 @@ def native(a,sig,info):
     # Generated parameter order and carrier types are checked by the driver.
     row = dict(target=TARGET,domain={names.get(k,k):v for k,v in sig["finite"].items()},
                parameters=[[names.get(k,k),*tail] for k,*tail in sig["parameters"]])
-    driver = trials.harness(model,[row])
+    driver = trials.trial_harness("search",model,[row])
     inputs,expected,outcomes = records(sig["finite"])
     runtime = base.values.runtime(a.packet)
     if a.archive:
@@ -211,9 +161,7 @@ def native(a,sig,info):
         observed,binary = trials.setup.native.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),
                                                   driver,inputs)
     def verify(output):
-        ref,trap = output[:336],output[336:672]
-        check(ref==trap and struct.unpack("<QQ",trap[:16])==(1,0x66000000),"disabled exception")
-        check(output[672:]==expected,"predicate result")
+        trials.native("verify-predicate",[1,5120],expected,output[672:],output[:672])
     verify(observed)
     offsets = [336,672,703,704,len(observed)-1]
     for pos in offsets:
@@ -261,7 +209,7 @@ def main():
     check(src==dst,"unmatched bodies")
     bind(src,files["EffectSearch"])
     edits = mutations(sig,s,c,files["EffectSearch"])
-    info = dict(target=TARGET,model=abi.dec.MODEL,join=graph.join.REPORT,signatures=abi.REPORT,
+    info = dict(target=TARGET,model=abi.dec.MODEL,join=proof.JOIN_REPORT,signatures=abi.REPORT,
                 sail=proof.digest(s.encode()),c=proof.digest(c.encode()),sites=len(calls),
                 arguments=sum(len(x[1]) for x in calls),expressions=37,changes=len(edits))
     tables = dict(sail=src,generated=dst,labels=selected,arguments=calls,symbols=SYMBOLS,

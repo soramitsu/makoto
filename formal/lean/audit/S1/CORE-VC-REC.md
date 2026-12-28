@@ -40,11 +40,11 @@ Use Python 3.11 or later with the pinned Lean 4.30.0 and matching
 dependencies and a matching immutable release compiler. From its root run
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc_rec.py --release --jobs 2 \
+python3 -OB formal/lean/audit/S1/core_vc.py --rec --release --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc-rec.json
 ```
 
-The [driver](core_vc_rec.py) replays 45 modules before the transitive
+The [driver](core_vc.py) replays 45 modules before the transitive
 assumption audit of 59 conclusions. Every module, including the audit,
 passes through `leanchecker`. The assumption allowlist contains
 `propext`, `Classical.choice` and `Quot.sound`. The report records the

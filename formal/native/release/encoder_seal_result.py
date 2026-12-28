@@ -14,9 +14,9 @@ sys.path.insert(0, str(HERE.parent))
 from flow import PIN, words
 from macho import Image, require
 from norito import digest, sha, write_json
-from release import frame_primitives, header_writer_callers
+from release import frame_primitives, header_writer
 from release.acyclic_progress import compile_module
-from release.module_identity import objects, stale_archive_control
+from core_binding import objects, stale_archive_control
 from release.composition_source import bind_source, signed_clauses
 from release.header_writer import sat_module
 
@@ -70,14 +70,14 @@ def run(inputs, out):
     entries = image.core_entries(core)
     fid = ids['encoder','seal']
     entry, child = entries[fid], entries[ids['frame','seal_frame']]
-    module, projected, _, _ = header_writer_callers.native(image,core,'seal_frame')
+    module, projected, _, _ = header_writer.writer_refusal(image,core,'seal_frame')
     sat = sat_module(callee,module,projected,paths)
     compile('SealDispatch',dispatcher(entry,child[0]))
     post = signed_clauses(core, 'seal', fid)
     compile('EncoderSealResult',(HERE/'encoder_seal_result.lean.inc').read_text().replace('SIGNED_POST',post))
 
     changed, child_pc = changed_callee(image,child)
-    _, other, _, _ = header_writer_callers.native(changed,core,'seal_frame')
+    _, other, _, _ = header_writer.writer_refusal(changed,core,'seal_frame')
     prefix = other.split('theorem outcome')[0].replace('namespace SealWriterRefusal','namespace ChangedFrameSeal')
     require(other!=projected,'failed to read the altered X1 from the callee refusal')
     bad = dict(core,fns=list(core['fns']))

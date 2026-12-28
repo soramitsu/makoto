@@ -1,0 +1,227 @@
+// Render the 34 proposed retail checkpoints. A snapshot keeps the
+// entire visible state and both byte buffers. The host authenticates
+// the generated source before submitting it to Lean.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::hex::decode_spaced;
+use std::json_text::compact;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::json_value::array_offsets;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::little_endian::store_uint;
+
+fn missing() uses io {
+    eprint_bytes(b"incomplete retail register file\n");
+}
+
+fn scalar(doc: &[u8], regs: &Index, name: &[u8]) -> Option<u64> uses io {
+    let pos = match get(&regs,&name) {
+        Some(p) => p,
+        None => { missing(); return None; },
+    };
+    match unsigned(&doc,pos) {
+        Some(n) => Some(n),
+        None => { eprint_bytes(b"out-of-range retail register\n"); None },
+    }
+}
+
+fn packed(out: &mut Writer, data: &[u8]) uses alloc {
+    put(&mut out,b", 0x");
+    hex_integer(&mut out,&data,true);
+}
+
+fn snapshot(out: &mut Writer, doc: &[u8], pos: usize) -> Option<u64> uses io, alloc {
+    let state = index(&doc,pos)?;
+    let regs = index(&doc,get(&state,b"registers")?)?;
+    if regs.keys.len() != 66 { missing(); return None; }
+    let stack_hex = string(&doc,get(&state,b"stack")?)?;
+    let result_hex = string(&doc,get(&state,b"result")?)?;
+    let stack = decode(&stack_hex)?;
+    let output = decode(&result_hex)?;
+    if stack.len() != 4096 || output.len() != 96 {
+        eprint_bytes(b"wrong retail memory extent\n");
+        return None;
+    }
+    let pc = scalar(&doc,&regs,b"pc")?;
+    let sp = scalar(&doc,&regs,b"sp")?;
+    let flags = scalar(&doc,&regs,b"nzcv")?;
+    if (flags & 0xffffffff0fffffff) != 0 { eprint_bytes(b"unexpected NZCV bits\n"); return None; }
+    let mut x = [0u8;248];
+    let mut q = [0u8;512];
+    for i in 0usize..32 {
+        let suffix = digits(i as u64)?;
+        if i < 31 {
+            let name = concat(b"x",&suffix)?;
+            let value = scalar(&doc,&regs,&name)?;
+            let ok = store64(&mut x,8*i,value);
+            if !ok { return None; }
+        }
+        let name = concat(b"q",&suffix)?;
+        let field = match get(&regs,&name) {
+            Some(p) => p,
+            None => { missing(); return None; },
+        };
+        let value = match unsigned128(&doc,field) {
+            Some(n) => n,
+            None => { eprint_bytes(b"out-of-range retail register\n"); return None; },
+        };
+        let ok = store_uint(&mut q,16*i,16,value);
+        if !ok { return None; }
+    }
+    put(&mut out,b"\xe2\x9f\xa80x");
+    hexadecimal(&mut out,pc,0);
+    put(&mut out,b", 0x");
+    hexadecimal(&mut out,sp,0);
+    put(&mut out,b", 0x");
+    hexadecimal(&mut out,flags >> 28,0);
+    packed(&mut out,&x);
+    packed(&mut out,&q);
+    packed(&mut out,&stack);
+    packed(&mut out,&output);
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(pc)
+}
+
+fn costs(out: &mut Writer, plan: &[u8], offsets: &[usize], pcs: &[u64;34]) -> Option<()> uses io, alloc {
+    if offsets.len() != 33 { return None; }
+    let mut total = 0u64;
+    for i in 0usize..33
+        invariant total <= i*2000000
+    {
+        let item = index(&plan,offsets[i])?;
+        let steps = match unsigned(&plan,get(&item,b"steps")?) {
+            Some(n) => n,
+            None => 0u64,
+        };
+        if steps == 0 || steps > 2000000 { eprint_bytes(b"wrong segment steps\n"); return None; }
+        let name = string(&plan,get(&item,b"name")?)?;
+        let valid = if i%2 == 0 { equal(&name,b"caller") } else { equal(&name,b"batch") };
+        let start = unsigned(&plan,get(&item,b"start")?);
+        let stop = unsigned(&plan,get(&item,b"stop")?);
+        if !valid || start != Some(pcs[i]) || stop != Some(pcs[i+1]) {
+            eprint_bytes(b"wrong retail checkpoint\n");
+            return None;
+        }
+        total += steps;
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,steps);
+    }
+    let root = index(&plan,0)?;
+    if total != 20069979 || unsigned(&plan,get(&root,b"steps")?) != Some(total) {
+        eprint_bytes(b"wrong total steps\n");
+        return None;
+    }
+    Some(())
+}
+
+fn render(plan: &[u8], doc: &[u8]) -> Option<Vec<u8>> uses io, alloc {
+    let root = index(&plan,0)?;
+    let segments = array_offsets(&plan,get(&root,b"segments")?)?;
+    let states = array_offsets(&doc,0)?;
+    if states.len() != 34 || segments.len() != 33 {
+        eprint_bytes(b"wrong retail partition\n");
+        return None;
+    }
+    let mut records = writer();
+    let mut pcs = [0u64;34];
+    for i in 0usize..34 {
+        if i >= states.len() { return None; }
+        if i != 0 { put(&mut records,b",\n   "); }
+        let pc = snapshot(&mut records,&doc,states[i])?;
+        pcs[i] = pc;
+    }
+    let rows = finish(records)?;
+    let mut out = writer();
+    put(&mut out,b"import Std\nnamespace NiuePay.SegmentRetailData\nstructure Snapshot where\n");
+    put(&mut out,b"  pc : Nat\n  sp : Nat\n  flags : Nat\n  x : Nat\n  q : Nat\n  stack : Nat\n  result : Nat\n");
+    put(&mut out,b"def costs : List Nat := [");
+    costs(&mut out,&plan,&segments,&pcs)?;
+    put(&mut out,b"]\ndef snapshots : List Snapshot :=\n  [");
+    put(&mut out,&rows);
+    put(&mut out,b"]\nend NiuePay.SegmentRetailData\n");
+    finish(out)
+}
+
+// Compare the independently recorded 96-byte totals to the single Lean
+// definition. Five high words must vanish for this seeded workload.
+fn check_records(source: &[u8], prefixes: &[u8]) -> Option<Vec<u8>> uses io, alloc {
+    let rows = array_offsets(&prefixes,0)?;
+    if rows.len() != 17 { eprint_bytes(b"wrong number of retail ledgers\n"); return None; }
+    let mut out = writer();
+    put(&mut out,b"def records : List BlockedTotals.Totals :=\n  [");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let field = string(&prefixes,rows[i])?;
+        let raw = decode_spaced(&field)?;
+        if raw.len() != 96 { eprint_bytes(b"wrong retail ledger length\n"); return None; }
+        if i != 0 { put(&mut out,b",\n   "); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        for j in 0usize..12 {
+            let n = load64(&raw,8*j);
+            if j == 1 || j == 3 || j == 5 || j == 8 || j == 10 {
+                if n != 0 { eprint_bytes(b"nonzero high word in retail fixture\n"); return None; }
+            } else {
+                if j != 0 { put(&mut out,b", "); }
+                number(&mut out,n);
+            }
+        }
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]\n");
+    let expected = finish(out)?;
+    if occurrences(&source,b"def records ") != 1 || find(&source,&expected,0) == source.len() {
+        eprint_bytes(b"different retail prefix sums\n");
+        return None;
+    }
+    copy(b"ok\n")
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses io, fs, env, alloc {
+    let input = read_argument(2,1048576)?;
+    if equal(&mode,b"records") {
+        let data = read_argument(3,1048576)?;
+        let prefixes = compact(&data)?;
+        return check_records(&input,&prefixes);
+    }
+    let doc = compact(&input)?;
+    if equal(&mode,b"snapshot") {
+        let mut out = writer();
+        let pc = snapshot(&mut out,&doc,0)?;
+        return finish(out);
+    }
+    if equal(&mode,b"render") {
+        let data = read_argument(3,1048576)?;
+        let states = compact(&data)?;
+        return render(&doc,&states);
+    }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid retail projection input\n"); 1 },
+    }
+}

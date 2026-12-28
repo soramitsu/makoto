@@ -1,16 +1,15 @@
 """Prove linked payload alignment and finalized one-byte CRC results against signed source definitions."""
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from core_arm import run as machine
-from core_expr import Terms, typename
+from core_expr import Terms
 from core_source import inputs
-from core_lrat import replay
+from core_binding import replay
 from flow import PIN
 from macho import require
 from norito import sha, write_json
@@ -25,15 +24,8 @@ def project(image, core, fn, pc, raw, name):
     _, registers, domain = inputs(core, fn, terms)
     paths, rejected = machine(raw, registers, terms, domain, 64, False, pc, image)
     require(paths and not rejected,'partial primitive machine model')
-    covers, value = terms.outcomes(paths,64)
-    live = {covers.name,value.name}
-    lines=[]
-    for v, expr in reversed(terms.lines):
-        if v.name in live:
-            lines.append(f'  let {v.name} : {typename(v.width)} := {expr}')
-            live.update(re.findall(r'\b\w+\b',expr))
-    require(set(terms.vars) & live <= {'a0','a1'},'primitive result depends on another register')
-    return '\n'.join([f'def {name} (a0 a1 : BitVec 64) : Bool × BitVec 64 :=',*reversed(lines),f'  ({covers.name},{value.name})'])
+    from release.header_writer import projection
+    return projection("primitive", terms, [terms.outcomes(paths, 64)], name=name)
 
 
 def equality_clause(core,fn,target):
@@ -88,7 +80,7 @@ def run(image,core,stage,definitions):
              f'\nrun_cmd checkCoreAxioms `Norito.Release.FramePrimitives.{name}Correct true\nend {module}.Audit\n')
         file=folder/(module+'.lean');file.write_text(src)
         paths.insert(0,folder);env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,paths)),MAKOTO_CORE_LRAT_DIR=str(folder),MAKOTO_CORE_CADICAL=sat)
-        subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.py"}','-DwarningAsError=true','-R',folder,'-o',file.with_suffix('.olean'),file],cwd=PIN,env=env,check=True)
+        subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.sh"}','-DwarningAsError=true','-R',folder,'-o',file.with_suffix('.olean'),file],cwd=PIN,env=env,check=True)
         subprocess.run(['leanchecker',module],cwd=PIN,env=env,check=True);replay(folder/'problem.cnf',folder/'refutation.lrat')
         checks[name]={'theorem_sha256':sha(file.read_bytes()),'cnf_sha256':sha((folder/'problem.cnf').read_bytes()),'lrat_sha256':sha((folder/'refutation.lrat').read_bytes())}
     # The regenerated Defs and the existing checked polynomial recurrence are compiled in the same Lean environment.

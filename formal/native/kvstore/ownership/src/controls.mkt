@@ -1,0 +1,161 @@
+// Create independent, single-edit observations of four real executions.
+// The host sends each altered document back through the normal checker.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::hex::decode;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_edit::replace_value;
+use std::json_edit::remove_item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store64;
+
+fn record(out: &mut Writer, d: &[u8], changed: &[u8], label: &[u8], error: &[u8]) -> Option<()> uses alloc {
+    if equal(&d,&changed) { return None; }
+    put(&mut out,b"[\"drop ");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&error);
+    put(&mut out,b"\",");
+    put(&mut out,&changed);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn edit(out: &mut Writer, d: &[u8], pos: usize, value: &[u8], label: &[u8], error: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_value(&d,pos,&value)?;
+    record(&mut out,&d,&changed,&label,&error)?;
+    Some(())
+}
+
+fn buffer(out: &mut Writer, d: &[u8], pos: usize, data: &[u8], label: &[u8], error: &[u8]) -> Option<()> uses alloc {
+    let mut value = writer();
+    put(&mut value,b"\"");
+    hex_bytes(&mut value,&data,false);
+    put(&mut value,b"\"");
+    let text = finish(value)?;
+    edit(&mut out,&d,pos,&text,&label,&error)?;
+    Some(())
+}
+
+fn block(d: &[u8], event: usize, address: u64) -> Option<usize> uses alloc {
+    let key = digits(address)?;
+    let pos = field(&d,field(&d,event,b"heap"),&key);
+    if pos >= d.len() { return None; }
+    Some(pos)
+}
+
+fn raw(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let hex = string(&d,pos)?;
+    decode(&hex)
+}
+
+fn flip(out: &mut Writer, d: &[u8], pos: usize, offset: usize, label: &[u8], error: &[u8]) -> Option<()> uses alloc {
+    let mut data = raw(&d,pos)?;
+    if offset >= data.len() { return None; }
+    data[offset] = data[offset] ^ 1;
+    buffer(&mut out,&d,pos,&data,&label,&error)?;
+    put(&mut out,b",");
+    Some(())
+}
+
+fn heap_controls(out: &mut Writer, d: &[u8], e: &[usize], grants: &[u64]) -> Option<()> uses alloc {
+    if e.len() < 4 || grants.len() != 29 { return None; }
+    let head = e[0];
+    let pos = block(&d,head,grants[20])?;
+    flip(&mut out,&d,pos,8,b"key length",b"vector header")?;
+    flip(&mut out,&d,pos,16,b"key capacity",b"vector header")?;
+    flip(&mut out,&d,pos,24,b"option tag",b"saved option")?;
+    flip(&mut out,&d,pos,32,b"value pointer",b"vector header")?;
+    flip(&mut out,&d,pos,48,b"value capacity",b"vector header")?;
+    flip(&mut out,&d,pos,56,b"tail",b"history tail")?;
+    flip(&mut out,&d,pos,64,b"depth",b"history tail")?;
+    let ptr = grants[13];
+    buffer(&mut out,&d,block(&d,head,ptr)?,b"black\x00\x00\x00",b"saved bytes",b"payload")?;
+    put(&mut out,b",");
+    let sp = unsigned(&d,field(&d,head,b"sp"))?;
+    if sp < 16 { return None; }
+    let size = digits(sp-16)?;
+    edit(&mut out,&d,item(&d,e[1],2),&size,b"frame size",b"stack effect")?;
+    put(&mut out,b",");
+
+    let mut first = d.len();
+    let mut second = d.len();
+    for i in 0usize..e.len() {
+        if is_value(&d,field(&d,e[i],b"event"),b"\"free\"") {
+            let id = unsigned(&d,field(&d,e[i],b"pointer"))?;
+            if id == grants[19] || id == ptr {
+                if first == d.len() { first = e[i]; }
+                else if second == d.len() { second = e[i]; }
+                else { return None; }
+            }
+        }
+    }
+    let stop = end(&d,second);
+    if first >= second || second >= stop || stop > d.len() { return None; }
+    edit(&mut out,&d,first,&d[second..stop],b"free order",b"free edge")?;
+    put(&mut out,b",");
+    buffer(&mut out,&d,block(&d,first,grants[2])?,b"purple",b"unrelated heap write",b"unrelated heap")?;
+    put(&mut out,b",");
+    edit(&mut out,&d,field(&d,first,b"allocations"),b"22",b"extra allocation",b"allocated or performed")?;
+    put(&mut out,b",");
+    let stack = field(&d,first,b"stack");
+    let bytes = raw(&d,stack)?;
+    if bytes.len() == 0 { return None; }
+    flip(&mut out,&d,stack,bytes.len()-1,b"caller stack write",b"caller stack")?;
+
+    let ret = e[e.len()-2];
+    let link = unsigned(&d,field(&d,head,b"link"))?;
+    if link > u64::MAX-4 { return None; }
+    let target = digits(link+4)?;
+    edit(&mut out,&d,field(&d,ret,b"target"),&target,b"wrong return",b"destructor return")?;
+    put(&mut out,b",");
+    edit(&mut out,&d,item(&d,field(&d,ret,b"saved"),10),b"0",b"saved register",b"saved registers")?;
+    put(&mut out,b",");
+    let removed = remove_item(&d,field(&d,0,b"events"),e.len()-1)?;
+    record(&mut out,&d,&removed,b"missing outer free",b"expected drop free")?;
+    Some(())
+}
+
+pub fn controls(d: &[u8], failure: usize, grants: &[u64]) -> Option<Vec<u8>> {
+    if grants.len() != 29 { return None; }
+    let events = field(&d,0,b"events");
+    let e = array_offsets(&d,events)?;
+    if e.len() < 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    if failure == 21 {
+        heap_controls(&mut out,&d,&e,&grants)?;
+    } else if failure == 15 {
+        let pos = field(&d,e[0],b"initialized");
+        let mut data = raw(&d,pos)?;
+        for i in 0usize..data.len() {
+            if i >= data.len() { return None; }
+            data[i] = 0;
+        }
+        buffer(&mut out,&d,pos,&data,b"uninitialized stack node",b"uninitialized unboxed")?;
+    } else if failure == 7 {
+        let removed = remove_item(&d,events,e.len()-2)?;
+        record(&mut out,&d,&removed,b"box release skipped",b"expected drop free")?;
+    } else if failure == 0 {
+        let head = block(&d,e[0],grants[20])?;
+        let mut bytes = raw(&d,head)?;
+        let written = store64(&mut bytes,56,grants[6]);
+        if !written { return None; }
+        buffer(&mut out,&d,head,&bytes,b"detach tail",b"wrong history tail")?;
+        put(&mut out,b",");
+        let stack = raw(&d,field(&d,e[0],b"stack"))?;
+        buffer(&mut out,&d,field(&d,e[1],b"stack"),&stack,b"detach slot",b"wrong detach slot")?;
+    } else { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}

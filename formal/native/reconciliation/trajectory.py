@@ -12,16 +12,13 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 if __package__:
-    from . import retail_kernel as kernel, trajectory_blocks, trajectory_data, trajectory_join
     from .path_evidence import check, digest, read_regular
 else:
-    import retail_kernel as kernel
-    import trajectory_blocks
-    import trajectory_data
-    import trajectory_join
     from path_evidence import check, digest, read_regular
 
 
@@ -29,6 +26,8 @@ else:
 SOURCES = "53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b"
 REPORTS = "4218c87e683ea20a8fd7130aec3d0ee17d4316a9e41d1a90b5193615418344d5"
 CHECKPOINTS = "1ea83db269bd3b432f62a959186026169412af54f9fa26992fd7904bc9023ac0"
+BOOT = "eeeacff2fd1bbebe83e5f15a0f6f00f34b95dbe00135defb48bd09dc9ad45dec"
+STREAM = "365bb50d3349777e42fa3f2c55e4c2510e9e90604680e1ef13b5c2563db6fd27"
 HANDLER_MODULES = (
     "SailAddition", "SailAddSites", "SailMemoryRead", "SailMemorySites", "SailMemory",
     "SailMemoryAccess", "SailScalar", "SailScalarSites", "SailVectorLane", "SailVector",
@@ -39,6 +38,27 @@ HANDLER_REPORTS = "e9d96995a8c84d60f45129f0398b791a1b37d57e03970ec3f330ae1d6866a
 MAX_SOURCE = 192 << 20
 LOCAL = Path(__file__).resolve().parent
 ROOT = "TrajectoryLoaded"
+
+sys.path.insert(0, str(LOCAL.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
+
+def canonical(table):
+    return encoded(table) + b"\n"
+
+
+def proposals(mode, *inputs):
+    package = {"blocks": "trajectory_blocks", "pages": "trajectory_pages",
+               "joins": "trajectory_sources"}[mode]
+    if mode == "joins":
+        inputs += tuple((LOCAL / package / (name + ".lean.in")).read_bytes()
+                        for name in ("Section", "Call", "Closed"))
+    raw = run_checker("reconciliation/" + package, [mode], inputs)
+    check(raw.endswith(b"\0"), "incomplete trajectory module")
+    for item in raw[:-1].split(b"\0"):
+        name, text = item.split(b"\n", 1)
+        yield name.decode("ascii"), text.decode()
 
 
 def closure(files, root=ROOT):
@@ -57,12 +77,16 @@ def closure(files, root=ROOT):
     return needed
 
 
-def assemble(base, boot, stream, checkpoint):
+def assemble(base, boot, stream, states):
+    check(len(boot) == 50542768 and digest(boot) == BOOT, "wrong boot request")
+    check(len(stream) == 1303714456 and digest(stream) == STREAM, "wrong step capture")
+    check(len(states) == 33 and all(len(s) == 4976 for s in states), "wrong checkpoint length")
     handwritten = {path.stem: read_regular(path, 1 << 20, "bad local source").decode("utf-8")
                    for path in LOCAL.glob("Trajectory*.lean")}
     files = dict(base)
-    for group in (handwritten.items(), trajectory_blocks.generate(boot),
-                  trajectory_data.generate(boot, stream, checkpoint), trajectory_join.generate(boot)):
+    for group in (handwritten.items(), proposals("blocks", boot),
+                  proposals("pages", boot, stream, b"".join(states)),
+                  proposals("joins", boot)):
         for name, src in group:
             check(name not in files, f"repeated module {name}")
             files[name] = src
@@ -85,7 +109,8 @@ def checkpoints(run):
 
 
 def export(prior, measure, run):
-    base = kernel.checked(read_regular(prior, 12 << 20, "bad base sources"))["retail"]
+    raw = run_checker("reconciliation/kernel_bundle", ["base", prior], [])
+    base = json.loads(raw)["retail"]
     if __package__:
         from .step_replay import continuous
     else:
@@ -95,7 +120,7 @@ def export(prior, measure, run):
     stream = read_regular(run/"instructions.bin", 1303714456, "bad step capture")
 
     states = checkpoints(run)
-    return kernel.canonical(assemble(base, boot, stream, states.__getitem__))
+    return canonical(assemble(base, boot, stream, states))
 
 
 def checked(raw):
@@ -107,7 +132,7 @@ def handler_sources():
     """The local extension has its own identity and cannot replace a base module."""
     extra = {name: read_regular(LOCAL/(name+".lean"), 1 << 20, "bad handler module").decode()
              for name in HANDLER_MODULES}
-    check(digest(kernel.canonical(extra)) == HANDLER_SOURCES, "changed handler sources")
+    check(digest(canonical(extra)) == HANDLER_SOURCES, "changed handler sources")
     return extra
 
 
@@ -122,12 +147,12 @@ def with_handlers(files):
 def verify(reports, handlers=False):
     if handlers:
         extension = {name: output for name, output in reports.items() if name in HANDLER_MODULES}
-        check(digest(kernel.canonical(extension)) == HANDLER_REPORTS, "changed handler proof reports")
+        check(digest(canonical(extension)) == HANDLER_REPORTS, "changed handler proof reports")
         for name in ("faithful", "everyStep", "retail"):
             check(f"'NiuePay.SailDirect.{name}' depends on axioms: [propext, Classical.choice, Quot.sound]"
                   in extension["SailDirect"].splitlines(), "missing handler conclusion or changed axioms")
         reports = {name: output for name, output in reports.items() if name not in HANDLER_MODULES}
-    check(digest(kernel.canonical(reports)) == REPORTS, "changed proof dependency reports")
+    check(digest(canonical(reports)) == REPORTS, "changed proof dependency reports")
     for module, ns, names in (
         ("RetailTrajectory", "RetailTrajectory", ("agreement", "byteAgreement")),
         (ROOT, "Flat", ("retail", "everyStep")),
@@ -141,6 +166,29 @@ def verify(reports, handlers=False):
 def progress(name, count, total):
     if count % 25 == 0 or count == total:
         print(f"Replayed {count}/{total} modules through {name}.", flush=True)
+
+
+def replay(files, directory, lean_bin, jobs, *, stack=262144, progress=progress):
+    """Prepare the authenticated modules and collect both checkers' output."""
+    directory.mkdir()
+    plan = run_checker("reconciliation/kernel_bundle", ["plan"], [encoded(files)], trailing=[directory])
+    (directory/"plan").write_bytes(plan)
+    command = ["sh", LOCAL/"kernel_bundle/replay.sh", lean_bin, str(jobs), str(stack)]
+    reports = {}
+    with subprocess.Popen(command, cwd=directory, stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            name = line.strip()
+            check(name in files and name not in reports, "unexpected kernel completion")
+            reports[name] = (directory/(name+".log")).read_text(encoding="utf-8")
+            if progress:
+                progress(name, len(reports), len(files))
+        check(proc.wait() == 0 and reports.keys() == files.keys(), "incomplete kernel replay")
+    return reports
+
+
+# The issued ARM security manifest pins regenerated_replay.py byte for
+# byte. Its cold replay still calls trajectory.kernel.replay.
+kernel = SimpleNamespace(replay=replay)
 
 
 def main():
@@ -177,8 +225,7 @@ def main():
     version = subprocess.check_output([lean_bin/"lean", "--version"], text=True)
     check(version.startswith("Lean (version 4.30.0,"), "requires Lean 4.30.0")
     with TemporaryDirectory(prefix="retail-trajectory-") as tmp:
-        reports = kernel.replay(files, Path(tmp)/"proof", lean_bin, args.jobs,
-                                stack=262144, progress=progress)
+        reports = replay(files, Path(tmp)/"proof", lean_bin, args.jobs)
     verify(reports, args.handlers)
     print("Kernel and leanchecker verified all 20,069,979 steps and the checked Core publication.")
     if args.handlers:

@@ -1,0 +1,658 @@
+// Bind the report to the exact source closure, producer, definitions
+// and ordered inventory, independently of the report's own counters.
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::bytes::starts_with;
+use std::source_text::find_last;
+use std::fs::read;
+use std::sha256::hex;
+use std::json_string::encode;
+use std::json_string::decode;
+use std::byte_writer::number;
+use std::json_text::compact;
+use std::json::item;
+use std::json::member;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn input(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+fn join(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn tagged(domain: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = join(b"makoto.", &domain, b".v1\0")?;
+    let bytes = join(&head, &raw, b"")?;
+    let digest = hex(&bytes);
+    join(b"sha256:", &digest, b"")
+}
+
+fn ends(data: &[u8], tail: &[u8]) -> bool {
+    if data.len() < tail.len() { return false; }
+    equal(&data[data.len() - tail.len()..data.len()], &tail)
+}
+
+fn record(out: &mut Writer, path: &[u8], role: &[u8], bytes: &[u8]) -> Option<()> uses alloc {
+    let digest = tagged(b"source", &bytes)?;
+    let key = encode(&path)?;
+    put(&mut out, b"{\"digest\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"path\":");
+    put(&mut out, &key);
+    put(&mut out, b",\"role\":\"");
+    put(&mut out, &role);
+    put(&mut out, b"\"}");
+    Some(())
+}
+
+// Imported std modules share one compiler-generated manifest, even
+// when the source closure contains more than one library.
+fn manifest(modules: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[package]\nname = \"std\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n");
+    put(&mut out, b"[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n");
+    put(&mut out, b"[dependencies]\n\n[library]\nmodules = [");
+    put(&mut out, &modules);
+    put(&mut out, b"]\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\n");
+    put(&mut out, b"functional_correctness = \"required\"\nconcurrency_safety = \"required\"\n\n");
+    put(&mut out, b"[capabilities]\nalloc = true\nenv = true\nfs = true\nio = true\nnet = true\nrand = true\nthread = true\ntime = true\n");
+    finish(out)
+}
+
+fn tree(index: &[u8], start: usize, linked: bool) -> Option<Vec<u8>> uses alloc, fs {
+    let mut out = writer();
+    let mut files = writer();
+    let mut names = writer();
+    let mut prior: Vec<u8> = vec_new();
+    let mut modules = false;
+    let mut p = start;
+    put(&mut out, b"[");
+    while p < index.len()
+        decreases index.len() - p
+    {
+        let s = line(&index, p)?;
+        if s.end - p <= 2 || index[p + 1] != 9 || (index[p] != 48 && index[p] != 49) { return None; }
+        let imported = index[p] == 49;
+        let a = p + 2;
+        let mut b = s.end;
+        while b > a && b <= index.len() && index[b - 1] != 47
+            decreases b
+        { b -= 1; }
+        if b < a || b >= s.end || s.end > index.len() { return None; }
+        let data = match read(&index[a..s.end], 67108864) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        let key = join(b"\n", &index[b..s.end], b"\n")?;
+        if find(&prior, &key, 0) != prior.len() { return None; }
+        let ok = append(&mut prior, &key);
+        if !ok { return None; }
+        if p == start {
+            if !equal(&index[b..s.end], b"Kamotsu.toml") || imported { return None; }
+            record(&mut out, b"Kamotsu.toml", b"manifest", &data)?;
+        } else if equal(&index[b..s.end], b"Kotowari.toml") {
+            put(&mut out, b",");
+            record(&mut out, b"Kotowari.toml", b"policy", &data)?;
+        } else {
+            if s.end - b < 5 || !ends(&index[b..s.end], b".mkt") { return None; }
+            let path = join(b"src/", &index[b..s.end], b"")?;
+            put(&mut files, b",");
+            if ends(&path, b".proof.mkt") { record(&mut files, &path, b"proof", &data)?; }
+            else if ends(&path, b".spec.mkt") { record(&mut files, &path, b"spec", &data)?; }
+            else {
+                record(&mut files, &path, b"module", &data)?;
+                if imported {
+                    if modules { put(&mut names, b", "); }
+                    modules = true;
+                    let quoted = encode(&index[b..s.end - 4])?;
+                    put(&mut names, &quoted);
+                }
+            }
+        }
+        p = s.next;
+    }
+    if modules != linked || p <= start { return None; }
+    if linked {
+        let ids = finish(names)?;
+        let bytes = manifest(&ids)?;
+        put(&mut out, b",");
+        record(&mut out, b"dependencies/std/Kamotsu.toml", b"manifest", &bytes)?;
+    }
+    let sources = finish(files)?;
+    put(&mut out, &sources);
+    put(&mut out, b"]");
+    let closure = finish(out)?;
+    tagged(b"source-tree", &closure)
+}
+
+fn fingerprint(version: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = b"kamotsu ";
+    if find(&version, &prefix, 0) != 0 { return None; }
+    let token = b" (stage S0, build ";
+    let head = find(&version, &token, prefix.len());
+    if head <= prefix.len() || head >= version.len() || token.len() > version.len() - head { return None; }
+    for i in prefix.len()..head {
+        if version[i] <= 32 { return None; }
+    }
+    let p = head + token.len();
+    if version.len() - p < 72 || find(&version, b"sha256:", p) != p { return None; }
+    let stop = p + 71;
+    if !equal(&version[stop..version.len()], b")") && !equal(&version[stop..version.len()], b")\n") { return None; }
+    for j in p + 7..stop {
+        let c = version[j];
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return None; }
+    }
+    join(b"", &version[p..stop], b"")
+}
+
+struct Binding {
+    package: Vec<u8>,
+    source: Vec<u8>,
+    base: Vec<u8>,
+    ids: Vec<u8>,
+    rows: usize,
+    rules: Vec<u8>,
+}
+
+fn replay_rules(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name, b"makoto_text") { return join(b"sha256:4a946bc25d38c33eea6f8e30c77a40a52f81acdbef9e5bbe641b244c09deee94", b"", b""); }
+    if equal(&name, b"makoto_collections") { return join(b"sha256:619481fa673495bdf054811dd9fe04feccb111059c0ae73a7bfc0b20dc132ad0", b"", b""); }
+    if equal(&name, b"kvstore") { return join(b"sha256:ce7e51c8b3d040115133ff737051aedee066a18c99becb80abe61f189e7fc95a", b"", b""); }
+    None
+}
+
+fn bind(index: &[u8], inventory: &[u8], definitions: &[u8], prelude: &[u8], version: &[u8]) -> Option<Binding> uses alloc, fs {
+    let first = line(&index, 0)?;
+    let package = join(&index[0..first.end], b"", b"")?;
+    let rules = replay_rules(&package)?;
+    let source = tree(&index, first.next, !equal(&package, b"makoto_text"))?;
+    let kernel = fingerprint(&version)?;
+    let defs = tagged(b"definitions", &definitions)?;
+    let pre = tagged(b"prelude", &prelude)?;
+    let mut out = writer();
+    let mut ids = writer();
+    let mut seen: Vec<u8> = vec_new();
+    put(&mut out, b"{\"definitions\":\"");
+    put(&mut out, &defs);
+    put(&mut out, b"\",\"goals\":[");
+    let mut p = 0usize;
+    let mut rows = 0usize;
+    while p < inventory.len()
+        decreases inventory.len() - p
+    {
+        let s = line(&inventory, p)?;
+        let a = find(&inventory, b"\t", p);
+        if a <= p || a >= s.end { return None; }
+        let b = find(&inventory, b"\t", a + 1);
+        if b <= a + 1 || b >= s.end || s.end - b != 72 { return None; }
+        let name = encode(&inventory[p..a])?;
+        let kind = encode(&inventory[a + 1..b])?;
+        let digest = encode(&inventory[b + 1..s.end])?;
+        let key = join(b"\n", &name, b"\n")?;
+        if find(&seen, &key, 0) != seen.len() { return None; }
+        let kept = append(&mut seen, &key);
+        if !kept || rows == usize::MAX { return None; }
+        if rows != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        put(&mut out, &name);
+        put(&mut out, b",");
+        put(&mut out, &digest);
+        put(&mut out, b"]");
+        put(&mut ids, &name);
+        put(&mut ids, b"\t");
+        put(&mut ids, &kind);
+        put(&mut ids, b"\t");
+        put(&mut ids, &digest);
+        put(&mut ids, b"\n");
+        rows += 1;
+        p = s.next;
+    }
+    if rows == 0 { return None; }
+    put(&mut out, b"],\"kernel\":\"");
+    put(&mut out, &kernel);
+    put(&mut out, b"\",\"prelude\":\"");
+    put(&mut out, &pre);
+    put(&mut out, b"\",\"support\":[]}");
+    let raw = finish(out)?;
+    let base = tagged(b"base", &raw)?;
+    let records = finish(ids)?;
+    Some(Binding { package: package, source: source, base: base, ids: records, rows: rows, rules: rules })
+}
+
+const FIELDS: usize = 14;
+const COUNT: usize = 15;
+const ROW_FIELDS: usize = 16;
+const DIFFERENT: usize = 17;
+const INCOMPLETE: usize = 18;
+const PROFILE: usize = 19;
+const SELECTOR: usize = 20;
+const HISTOGRAM: usize = 21;
+const RULES: usize = 22;
+const DUPLICATE: usize = 23;
+
+fn field_id(key: &[u8], row: bool) -> usize {
+    if row {
+        if equal(&key, b"id") { return 1; }
+        if equal(&key, b"class") { return 2; }
+        if equal(&key, b"goal_digest") { return 3; }
+        if equal(&key, b"replayed") { return 4; }
+        if equal(&key, b"open_reason") { return 5; }
+        if equal(&key, b"translation") { return 6; }
+        if equal(&key, b"evidence_profile") { return 7; }
+    } else {
+        if equal(&key, b"package") { return 1; }
+        if equal(&key, b"profile") { return 2; }
+        if equal(&key, b"source_tree") { return 3; }
+        if equal(&key, b"base") { return 4; }
+        if equal(&key, b"replayed") { return 5; }
+        if equal(&key, b"total") { return 6; }
+        if equal(&key, b"open") { return 7; }
+        if equal(&key, b"open_reasons") { return 8; }
+        if equal(&key, b"definition_admission_error") { return 9; }
+        if equal(&key, b"unadmitted_definitions") { return 10; }
+        if equal(&key, b"generic_items") { return 11; }
+        if equal(&key, b"obligations") { return 12; }
+        if equal(&key, b"translation_counts") { return 13; }
+    }
+    0
+}
+
+// Slot zero carries a structural refusal. A present value always has
+// a nonzero byte offset because the opening brace comes before it.
+fn fields(d: &[u8], start: usize, row: bool) -> Option<[usize; 14]> {
+    let mut pos = [0usize; 14];
+    let mut size = 13usize;
+    let mut error = FIELDS;
+    if row { size = 7; error = ROW_FIELDS; }
+    if start >= d.len() || d[start] != 123 { return None; }
+    let mut p = start + 1;
+    while p < d.len() && d[p] != 125
+        decreases d.len() - p
+    {
+        let m = member(&d, p)?;
+        let slot = field_id(&d[m.key + 1..m.value - 2], row);
+        if slot == 0 || slot >= 14 {
+            pos[0] = error;
+            return Some(pos);
+        }
+        if pos[slot] != 0 {
+            pos[0] = DUPLICATE;
+            return Some(pos);
+        }
+        pos[slot] = m.value;
+        p = m.next;
+    }
+    for i in 1usize..14 {
+        if i <= size && pos[i] == 0 { pos[0] = error; }
+    }
+    Some(pos)
+}
+
+fn literal(d: &[u8], p: usize, value: &[u8]) -> bool {
+    let q = end(&d, p);
+    if q <= p || q > d.len() || q - p < 2 || d[p] != 34 { return false; }
+    equal(&d[p + 1..q - 1], &value)
+}
+
+fn natural(d: &[u8], p: usize) -> Option<u64> {
+    if is_value(&d, p, b"-0") { return Some(0); }
+    unsigned(&d, p)
+}
+
+fn metadata(d: &[u8], at: &[usize; 14], binding: &Binding) -> usize {
+    if at[0] != 0 { return at[0]; }
+    if !literal(&d, at[1], &binding.package) { return 1; }
+    if !literal(&d, at[2], b"makoto-linear/4") { return 2; }
+    if !literal(&d, at[3], &binding.source) { return 3; }
+    if !literal(&d, at[4], &binding.base) { return 4; }
+    if natural(&d, at[5]) != Some(binding.rows as u64) { return 5; }
+    if natural(&d, at[6]) != Some(binding.rows as u64) { return 6; }
+    if natural(&d, at[7]) != Some(0) { return 7; }
+    if !is_value(&d, at[8], b"{}") { return 8; }
+    if !is_value(&d, at[9], b"null") { return 9; }
+    if !is_value(&d, at[10], b"[]") { return 10; }
+    if !is_value(&d, at[11], b"[]") { return 11; }
+    0
+}
+
+fn index(schema: &[u8], list: &[usize], d: &[u8], p: usize) -> usize {
+    let q = end(&d, p);
+    if q <= p || q > d.len() || d[p] != 34 { return list.len(); }
+    for i in 0usize..list.len() {
+        if is_value(&schema, list[i], &d[p..q]) { return i; }
+    }
+    list.len()
+}
+
+fn histogram(schema: &[u8], selectors: &[usize], d: &[u8], start: usize,
+             totals: &[u64; 128]) -> Option<usize> {
+    if start >= d.len() || d[start] != 123 || selectors.len() > 128 { return Some(HISTOGRAM); }
+    let mut seen = [false; 128];
+    let mut p = start + 1;
+    while p < d.len() && d[p] != 125
+        decreases d.len() - p
+    {
+        let m = member(&d, p)?;
+        let i = index(&schema, &selectors, &d, m.key);
+        if i >= selectors.len() || i >= 128 { return Some(HISTOGRAM); }
+        if seen[i] { return Some(DUPLICATE); }
+        if totals[i] == 0 || natural(&d, m.value) != Some(totals[i]) { return Some(HISTOGRAM); }
+        seen[i] = true;
+        p = m.next;
+    }
+    for j in 0usize..128 {
+        if !seen[j] && totals[j] > 0 { return Some(HISTOGRAM); }
+    }
+    Some(0)
+}
+
+fn row(choices: &mut Writer, d: &[u8], pos: usize, id: &[u8], schema: &[u8],
+       selectors: &[usize], profiles: &[usize], totals: &mut [u64; 128]) -> Option<usize> uses alloc {
+    let at = fields(&d, pos, true)?;
+    if at[0] != 0 { return Some(at[0]); }
+    let a = find(&id, b"\t", 0);
+    if a >= id.len() { return None; }
+    let b = find(&id, b"\t", a + 1);
+    if b <= a + 1 || b >= id.len() { return None; }
+    if !is_value(&d, at[1], &id[0..a]) || !is_value(&d, at[2], &id[a + 1..b])
+        || !is_value(&d, at[3], &id[b + 1..id.len()]) { return Some(DIFFERENT); }
+    if !is_value(&d, at[4], b"true") || !is_value(&d, at[5], b"null") { return Some(INCOMPLETE); }
+    let profile = index(&schema, &profiles, &d, at[7]);
+    if profile >= profiles.len() { return Some(PROFILE); }
+    let selector = index(&schema, &selectors, &d, at[6]);
+    if selector >= selectors.len() || selector >= 128 { return Some(SELECTOR); }
+    if totals[selector] == u64::MAX { return None; }
+    totals[selector] += 1;
+    let t = end(&d, at[6]);
+    let u = end(&d, at[7]);
+    if t <= at[6] || t > d.len() || u <= at[7] || u > d.len() { return None; }
+    put(&mut choices, b"[");
+    put(&mut choices, &id[0..a]);
+    put(&mut choices, b",");
+    put(&mut choices, &d[at[6]..t]);
+    put(&mut choices, b",");
+    put(&mut choices, &d[at[7]..u]);
+    put(&mut choices, b"]");
+    Some(0)
+}
+
+fn validate(d: &[u8], binding: &Binding, schema: &[u8]) -> Option<usize> uses alloc {
+    let at = fields(&d, 0, false)?;
+    let error = metadata(&d, &at, &binding);
+    if error != 0 { return Some(error); }
+    let observations = array_offsets(&d, at[12])?;
+    if observations.len() != binding.rows { return Some(COUNT); }
+    let selectors = array_offsets(&schema, item(&schema, 0, 0))?;
+    let profiles = array_offsets(&schema, item(&schema, 0, 1))?;
+    if selectors.len() > 128 { return None; }
+    let mut totals = [0u64; 128];
+    let mut choices = writer();
+    put(&mut choices, b"[");
+    let mut p = 0usize;
+    for i in 0usize..observations.len() {
+        if i >= observations.len() { return None; }
+        let position = observations[i];
+        let s = line(&binding.ids, p)?;
+        if i > 0 { put(&mut choices, b","); }
+        let reason = row(&mut choices, &d, position, &binding.ids[s.start..s.end],
+                         &schema, &selectors, &profiles, &mut totals)?;
+        if reason != 0 { return Some(reason); }
+        p = s.next;
+    }
+    if p != binding.ids.len() { return None; }
+    let counts = histogram(&schema, &selectors, &d, at[13], &totals)?;
+    if counts != 0 { return Some(counts); }
+    put(&mut choices, b"]");
+    let raw = finish(choices)?;
+    let digest = tagged(b"replay-rules", &raw)?;
+    if !equal(&digest, &binding.rules) { return Some(RULES); }
+    Some(0)
+}
+
+// Controls change the validated document itself. The refusal code must
+// identify the precise field or comparison exercised by each change.
+fn reject(data: &[u8], binding: &Binding, schema: &[u8], start: usize, stop: usize,
+          replacement: &[u8], reason: usize) -> Option<()> uses alloc {
+    if start > stop || stop > data.len() || equal(&data[start..stop], &replacement) { return None; }
+    let changed = join(&data[0..start], &replacement, &data[stop..data.len()])?;
+    if validate(&changed, &binding, &schema) != Some(reason) { return None; }
+    Some(())
+}
+
+fn alter(data: &[u8], binding: &Binding, schema: &[u8], pos: usize,
+         replacement: &[u8], reason: usize) -> Option<()> uses alloc {
+    reject(&data, &binding, &schema, pos, end(&data, pos), &replacement, reason)
+}
+
+fn value(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    join(&d[p..q], b"", b"")
+}
+
+fn swap(d: &[u8], binding: &Binding, schema: &[u8], a: usize, b: usize, reason: usize) -> Option<()> uses alloc {
+    let first = value(&d, a)?;
+    let second = value(&d, b)?;
+    let stop = end(&d, b);
+    if a >= b || b > d.len() || stop > d.len() { return None; }
+    let changed = join(&d[0..b], &first, &d[stop..d.len()])?;
+    alter(&changed, &binding, &schema, a, &second, reason)
+}
+
+fn decimal(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out, n);
+    finish(out)
+}
+
+fn controls(d: &[u8], binding: &Binding, schema: &[u8]) -> Option<()> uses alloc {
+    let top = fields(&d, 0, false)?;
+    if binding.rows < 2 || binding.rows >= 1000000 { return None; }
+    let base = value(&d, top[4])?;
+    let source = value(&d, top[3])?;
+    let fewer = decimal((binding.rows - 1) as u64)?;
+    let more = decimal((binding.rows + 1) as u64)?;
+    alter(&d, &binding, &schema, top[1], b"\"other\"", 1)?;
+    alter(&d, &binding, &schema, top[2], b"\"makoto-linear/3\"", 2)?;
+    alter(&d, &binding, &schema, top[4], &source, 4)?;
+    alter(&d, &binding, &schema, top[3], &base, 3)?;
+    alter(&d, &binding, &schema, top[5], &fewer, 5)?;
+    alter(&d, &binding, &schema, top[6], &more, 6)?;
+    alter(&d, &binding, &schema, top[7], b"1", 7)?;
+    alter(&d, &binding, &schema, top[7], b"false", 7)?;
+    alter(&d, &binding, &schema, top[8], b"{\"unsupported\":1}", 8)?;
+    alter(&d, &binding, &schema, top[9], b"\"unsupported\"", 9)?;
+    alter(&d, &binding, &schema, top[10], b"[\"unverified\"]", 10)?;
+    alter(&d, &binding, &schema, top[11], b"[{}]", 11)?;
+
+    let rows = array_offsets(&d, top[12])?;
+    if rows.len() != binding.rows || rows.len() < 2 { return None; }
+    let first = fields(&d, rows[0], true)?;
+    let second = fields(&d, rows[1], true)?;
+    alter(&d, &binding, &schema, first[4], b"false", INCOMPLETE)?;
+    alter(&d, &binding, &schema, first[4], b"1", INCOMPLETE)?;
+    alter(&d, &binding, &schema, first[5], b"\"unsupported\"", INCOMPLETE)?;
+    alter(&d, &binding, &schema, first[7], b"null", PROFILE)?;
+    alter(&d, &binding, &schema, first[7], b"\"makoto-linear/3\"", PROFILE)?;
+    alter(&d, &binding, &schema, first[6], b"null", SELECTOR)?;
+    alter(&d, &binding, &schema, first[6], b"\"invented\"", SELECTOR)?;
+    if literal(&d, first[7], b"makoto-linear/4") {
+        alter(&d, &binding, &schema, first[7], b"\"makoto-linear/4-closed-store/1\"", RULES)?;
+    } else { alter(&d, &binding, &schema, first[7], b"\"makoto-linear/4\"", RULES)?; }
+    let translation = value(&d, first[6])?;
+    let mut other = 0usize;
+    for i in 1usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let candidate = fields(&d, rows[i], true)?;
+        if !is_value(&d, candidate[6], &translation) {
+            other = candidate[6];
+            break;
+        }
+    }
+    if other == 0 { return None; }
+    swap(&d, &binding, &schema, first[6], other, RULES)?;
+    let second_id = value(&d, second[1])?;
+    alter(&d, &binding, &schema, first[3], &base, DIFFERENT)?;
+    alter(&d, &binding, &schema, first[2], b"\"other\"", DIFFERENT)?;
+    alter(&d, &binding, &schema, first[1], &second_id, DIFFERENT)?;
+    if rows.len() < 2 || rows[0] >= d.len() || rows[1] == 0 { return None; }
+    let inside = rows[0] + 1;
+    reject(&d, &binding, &schema, inside, inside, b"\"extra\":true,", ROW_FIELDS)?;
+    swap(&d, &binding, &schema, rows[0], rows[1], DIFFERENT)?;
+    reject(&d, &binding, &schema, rows[1] - 1, end(&d, rows[1]), b"", COUNT)?;
+    alter(&d, &binding, &schema, top[13], b"{}", HISTOGRAM)?;
+    reject(&d, &binding, &schema, 1, 1, b"\"extra\":true,", FIELDS)?;
+    reject(&d, &binding, &schema, 1, 1, b"\"open\":0,", DUPLICATE)?;
+    reject(&d, &binding, &schema, inside, inside, b"\"replayed\":false,", DUPLICATE)?;
+    if validate(&d, &binding, &schema) != Some(0) { return None; }
+    Some(())
+}
+
+// Canonicalize just the strings when a producer chose JSON escapes,
+// including escaped object keys. Duplicate checks then compare names.
+fn normalized(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let d = compact(&raw)?;
+    if find(&d, b"\\", 0) == d.len() { return Some(d); }
+    let mut p = 0usize;
+    let mut out = writer();
+    while p < d.len()
+        decreases d.len() - p
+    {
+        let q = find(&d, b"\"", p);
+        if q < p || q > d.len() { return None; }
+        put(&mut out, &d[p..q]);
+        if q == d.len() { break; }
+        let stop = end(&d, q);
+        if stop <= q || stop > d.len() { return None; }
+        let text = decode(&d[q..stop])?;
+        let quoted = encode(&text)?;
+        put(&mut out, &quoted);
+        p = stop;
+    }
+    finish(out)
+}
+
+fn report(binding: &Binding, test: bool) -> Option<Vec<u8>> uses alloc, env, fs {
+    let registry = input(7)?;
+    let schema = normalized(&registry)?;
+    let raw = input(8)?;
+    let d = normalized(&raw)?;
+    if validate(&d, &binding, &schema) != Some(0) { return None; }
+    if test { controls(&d, &binding, &schema)?; }
+    let mut out = writer();
+    put(&mut out, b"Matched the source tree, base and all ");
+    number(&mut out, binding.rows as u64);
+    put(&mut out, b" ordered ");
+    put(&mut out, &binding.package);
+    put(&mut out, b" goals with full reported replay.\n");
+    if test {
+        put(&mut out, b"Rejected 31 changes to the ");
+        put(&mut out, &binding.package);
+        put(&mut out, b" coverage report.\n");
+    }
+    finish(out)
+}
+
+// The host enumerates the files. Classify them relative to the package
+// manifest and sort by module filename, independently of directory order.
+fn paths(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pkg = line(&data,0)?;
+    let rules = replay_rules(&data[0..pkg.end])?;
+    let root = line(&data,pkg.next)?;
+    let needle = b"/Kamotsu.toml";
+    if !ends(&data[root.start..root.end],&needle) || root.end-root.start <= needle.len() { return None; }
+    let dir = root.end-needle.len()+1;
+    let mut out = writer();
+    put(&mut out,&data[0..pkg.end]);
+    put(&mut out,b"\n0\t");
+    put(&mut out,&data[root.start..root.end]);
+    put(&mut out,b"\n");
+    let mut keys: Vec<Key> = vec_new();
+    let mut p = root.next;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let s = line(&data,p)?;
+        let slash = find_last(&data[p..s.end],b"/");
+        if slash >= s.end-p || find(&data[p..s.end],b"\t",0) < s.end-p { return None; }
+        if equal(&data[p+slash+1..s.end],b"Kotowari.toml") {
+            if p != root.next || dir > data.len() || !equal(&data[p..p+slash+1],&data[root.start..dir]) { return None; }
+            put(&mut out,b"0\t");
+            put(&mut out,&data[p..s.end]);
+            put(&mut out,b"\n");
+        } else {
+            if !ends(&data[p..s.end],b".mkt") { return None; }
+            let ok = vec_try_reserve(&mut keys,1);
+            if !ok { return None; }
+            vec_push(&mut keys,Key { start:p+slash+1, end:s.end, value:p });
+        }
+        p = s.next;
+    }
+    let sorted = sort_unique(&data,&mut keys);
+    if !sorted || keys.len() == 0 || dir < root.start || dir > data.len() { return None; }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].value;
+        let b = keys[i].end;
+        if a >= b || b > data.len() { return None; }
+        if starts_with(&data[a..b],&data[root.start..dir]) { put(&mut out,b"0\t"); }
+        else { put(&mut out,b"1\t"); }
+        put(&mut out,&data[a..b]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let index = input(2)?;
+    if equal(&mode,b"paths") { return paths(&index); }
+    let inventory = input(3)?;
+    let defs = input(4)?;
+    let prelude = input(5)?;
+    let version = input(6)?;
+    let binding = bind(&index, &inventory, &defs, &prelude, &version)?;
+    if equal(&mode, b"coverage") || equal(&mode, b"controls") {
+        return report(&binding, equal(&mode, b"controls"));
+    }
+    if !equal(&mode, b"pins") { return None; }
+    let mut out = writer();
+    put(&mut out, b"{\"base\":\"");
+    put(&mut out, &binding.base);
+    put(&mut out, b"\",\"source_tree\":\"");
+    put(&mut out, &binding.source);
+    put(&mut out, b"\"}");
+    finish(out)
+}
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid coverage inputs\n"); 1 },
+    }
+}

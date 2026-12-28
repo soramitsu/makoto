@@ -107,6 +107,18 @@ fn number_read(s: &[u8], p: usize, classify: bool) -> u64 {
         }
         i = i + 1;
     }
+    // Handle the narrow signed minima before the common suffix chain.
+    // A positive literal is range checked again when its type is known.
+    if digits < stop && at(&s, digits, b"i8") {
+        if n > 128 { return 0; }
+        if classify { return 60; }
+        return n;
+    }
+    if digits < stop && at(&s, digits, b"i16") {
+        if n > 32768 { return 0; }
+        if classify { return 61; }
+        return n;
+    }
     let mut kind: u64 = 9;
     if digits < stop {
         if at(&s, digits, b"u8") && n <= 255 {
@@ -164,6 +176,47 @@ pub fn big_literal(s: &[u8], p: usize) -> usize {
 // The semicolon offset is nonzero on success. Request that offset
 // before reading the value, since zero is itself a legal total.
 pub fn unsigned_total(s: &[u8], first: usize, kind: usize, end_only: bool) -> u64 {
+    return unsigned_sum(&s, first, kind, end_only, false);
+}
+
+pub fn unsigned_field(s: &[u8], first: usize, kind: usize, end_only: bool) -> u64 {
+    return unsigned_sum(&s, first, kind, end_only, true);
+}
+
+fn unsigned_name(s: &[u8], p: usize, kind: usize) -> bool {
+    if kind == 3 { return at(&s, p, b"u8"); }
+    if kind == 27 { return at(&s, p, b"u16"); }
+    if kind == 4 { return at(&s, p, b"u32"); }
+    if kind == 5 { return at(&s, p, b"u64"); }
+    return kind == 6 && at(&s, p, b"usize");
+}
+
+// The two reads share the same literal and suffix validation. Zero
+// is a valid value but never a valid offset after a token.
+fn unsigned_term(s: &[u8], p: usize, kind: usize, limit: u64, end_only: bool) -> u64 {
+    let op = next(&s, p);
+    if at(&s, op, b"::") {
+        if !unsigned_name(&s, p, kind) { return 0; }
+        let member = next(&s, op);
+        if !at(&s, member, b"MAX") && !at(&s, member, b"MIN") { return 0; }
+        if end_only { return next(&s, member) as u64; }
+        if at(&s, member, b"MAX") { return limit; }
+        return 0;
+    }
+    let tag = number_type(&s, p);
+    if tag != 9 && tag != kind { return 0; }
+    if end_only { return op as u64; }
+    return number_value(&s, p);
+}
+
+fn sum_end(s: &[u8], op: usize, field: bool) -> bool {
+    if field { return at(&s, op, b",") || at(&s, op, b"}"); }
+    return at(&s, op, b";");
+}
+
+// A field expression cannot consume the next label or terminate a
+// declaration with a partial value.
+fn unsigned_sum(s: &[u8], first: usize, kind: usize, end_only: bool, field: bool) -> u64 {
     if first >= s.len() || ((kind < 3 || kind > 6) && kind != 27) { return 0; }
     let mut limit: u64 = 18446744073709551615;
     if kind == 3 { limit = 255; }
@@ -176,9 +229,8 @@ pub fn unsigned_total(s: &[u8], first: usize, kind: usize, end_only: bool) -> u6
         invariant total <= limit
         decreases s.len() - p
     {
-        let tag: usize = number_type(&s, p);
-        if tag != 9 && tag != kind { return 0; }
-        let term: u64 = number_value(&s, p);
+        let op = unsigned_term(&s, p, kind, limit, true) as usize;
+        let term = unsigned_term(&s, p, kind, limit, false);
         if term > limit { return 0; }
         if subtract {
             if total < term { return 0; }
@@ -187,9 +239,8 @@ pub fn unsigned_total(s: &[u8], first: usize, kind: usize, end_only: bool) -> u6
             if term > limit - total { return 0; }
             total += term;
         }
-        let op: usize = next(&s, p);
         if op <= p || op >= s.len() { return 0; }
-        if at(&s, op, b";") {
+        if sum_end(&s, op, field) {
             if end_only { return op as u64; }
             return total;
         }

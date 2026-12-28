@@ -6,10 +6,14 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/inventory.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+if [ "$#" -eq 0 ]; then
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    checker="$tmp/target/debug/inventory"
+else
+    checker=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
 cd "$tmp"
-"${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
-checker=./target/debug/inventory
 record() {
     printf '%b\001\000\000\000\000\000\000' "$1"
     printf '\004\000\000\000\000\000\000\000'
@@ -59,4 +63,35 @@ refuse good truncated truncation
 # The helper branches back to a, forming a linked cycle.
 { head -c 52 code; printf '\377\377\377\027'; tail -c 56 code; } > cycle
 refuse good cycle cycle
+
+# The ranges point straight at the code in the same fixture, bypassing
+# the headers. Core slots are ordered independently of function starts.
+cat > linked.json <<JSON
+{"functions":[[256,24,4],[260,52,4],[264,80,4],[268,108,4]],
+ "fns":[{"module":"m","name":"c"},null,{"module":"m","name":"b"},{"module":"m","name":"a"}],
+ "bound":[[0,268],[2,264],[3,256]],
+ "labels":["first","empty","second"],
+ "groups":[[{"name":"m::a","id":3,"address":256,"bytes":4,"machine_sha256":"$digest",
+             "requires_entries":["m::c","m::b"],"assumes":["certified m::b","Darwin memcpy"]},
+            {"name":"m::b","assumes":["m::a"]},
+            {"name":"m::c","extra":{"number":18446744073709551617}}],
+           [],[{"name":"m::b","anchor":true}]]}
+JSON
+cat > full <<JSON
+[{"m::a":[{"address":256,"assumes":["certified m::b","Darwin memcpy"],"bytes":4,"id":3,"machine_sha256":"$digest","name":"m::a","checker":"first","requires_entries":["m::b","m::c"]}],"m::b":[{"assumes":["m::a"],"name":"m::b","checker":"first","requires_entries":["m::a"]},{"anchor":true,"name":"m::b","checker":"second","requires_entries":[]}],"m::c":[{"extra":{"number":18446744073709551617},"name":"m::c","checker":"first","requires_entries":[]}]},{"m::a":["m::b"],"m::b":[],"m::c":["m::b"]}]
+JSON
+"$checker" linked linked.json code > result
+diff -u full result
+for edit in 's/0,268/0,269/' 's/0,268/2,268/' 's/2,264/2,256/' \
+    's/,\[3,256\]//' 's/108,4/109,4/' 's/52,4/25,4/' 's/260,52,4/260/' \
+    's/"empty","second"/"empty"/' 's/"second"/"first"/' \
+    's/"anchor":true/"requires_entries":["m::a"]/' 's/"id":3/"id":4/' \
+    's/"anchor":true/"checker":false/' 's/"anchor":true/"anchor":true,"anchor":1/'; do
+    sed "$edit" linked.json > bad
+    if cmp -s bad linked.json; then echo "ineffective mutation $edit" >&2; exit 1; fi
+    if "$checker" linked bad code > out 2> err || [ -s out ]; then
+        echo "linked inventory accepted $edit or published a partial result" >&2
+        exit 1
+    fi
+done
 echo 'inventory identity, dependency and machine graph checks passed'

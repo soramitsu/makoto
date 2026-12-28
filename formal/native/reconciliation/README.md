@@ -41,7 +41,7 @@ panic setup, the shared increment and both branches up to their next
 calls. The [timing history](../../../crates/makoto-cgen/benchmarks/reconciliation/order.md)
 includes a 36/36 result at both 120 and 600 pairs per block. The
 same-binary repeat scored 18/36 at 120 pairs. [Replaying all four
-short studies](consistency.py) gives 123/144 blocks passing both checks.
+short studies](study_reports/README.md) gives 123/144 blocks passing both checks.
 
 ### Reproduce the independent checks
 
@@ -726,6 +726,29 @@ panic implementation, other compiler outputs or timing privacy.
 The installed S0 verifier still reports canonical Core evidence.
 
 
+### Decoder and operand regressions
+
+For the Sail packet commands below and in the individual proof guides,
+put `kamotsu` and `makotoc` built from this checkout on PATH. Use a jq
+build that preserves integer literals. The following fixtures compare
+generated tables with the independent pre-port results. They exercise
+the published population sizes and changed inputs without requiring
+a signed Arm packet. Only the packet commands check its source bindings.
+
+```sh
+r=formal/native/reconciliation
+for package in vector_tables vector_projection effect_programs effect_index \
+               ordered_sites decoder_join enable_matrix mask_requests expand_requests count_chain count_trials predicate_trials conversion_trials packets; do
+  sh "$r/$package/test.sh"
+done
+leanbin=$(cd formal/lean && dirname "$(elan which lean)")
+PATH="$leanbin:$PATH" sh "$r/operand_audit/test.sh" "$leanbin"
+PATH="$leanbin:$PATH" WRITE_CHECK_LEAN=1 sh "$r/write_traces/test.sh"
+```
+
+The [guarded-write regression](write_traces/README.md) also describes
+how to run just the table comparisons without Lean.
+
 ## Reproduce
 
 Run from the repository root with Python 3.12. Set `TOOLS` to the trusted
@@ -811,7 +834,7 @@ and a per-module log. A failed run may leave intermediate files.
    succeed, every receipt is valid, the totals equal the seven sums
    over the entire ledger, and scheduled maintenance fees equal collected
    plus waived fees. The failure path stops at the assertion handler.
-8. [Makoto timing replay](replay/src/main.mkt) regenerates the seven sums independently
+8. [Makoto timing replay](replay/src/replay.mkt) regenerates the seven sums independently
    from the receipt generator, checks every trial and execution order,
    and recomputes the paired medians, wins, balanced cycles and speed
    gate. A hash and an internally consistent log cannot authenticate a
@@ -830,9 +853,14 @@ Run [the standalone regression](replay/test.sh) without a retained archive.
 It first checks that the production reader rejects a synthetic self-check
 prefix. It then builds a temporary copy pinned to that fixture to exercise
 both clocks, rounding ties, digest mismatches and altered input fields.
+To run the timing controls alone on a verified input directory, use
+`formal/native/reconciliation/timing.sh --archive DIR --mutations`.
+The native controls refresh both file hashes before changing trial values
+or output lines. They also check a wall-only tie and a one-nanosecond win
+that rounds to a printed speedup of 1.000000x.
 
 Run with `--mutations` to check [source](source_tests.py), [archive and
-image](archive_tests.py), [timing](timing_tests.py) and [instruction](arm_tests.py)
+image](archive_tests.py), [timing](replay/src/controls.mkt) and [instruction](arm_tests.py)
 controls. The latter include both structural rejections and decodable
 changes. For the decodable changes, Lean checks an explicit input that
 disagrees with the independent rule. These include late overflow in
@@ -912,7 +940,7 @@ python3.12 -OB "$audit/carry_verify.py" --base batch-run --archive carry-run \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output carry-check --mutations
 python3.12 -OB "$audit/carry_run_tests.py" --base batch-run --archive carry-run \
   --output carry-controls.json
-python3.12 -OB "$audit/compare_batches.py" --base batch-run --archive carry-run \
+python3.12 -OB "$audit/carry_verify.py" --compare --base batch-run --archive carry-run \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output paired-check
 for run in batch-run carry-run; do
   python3.12 -OB "$audit/compare_decode.py" --image "$run/measure" \
@@ -990,7 +1018,7 @@ python3.12 -OB "$audit/compare_decode.py" --image pay-run/measure \
   --output pay-llvm --lean-bin "$LEAN_BIN"
 python3.12 -OB "$audit/carry_run_tests.py" --base batch-run --archive pay-run \
   --pay --output pay-controls.json
-python3.12 -OB "$audit/column_tests.py" --imports pay-check \
+sh "$audit/column_tests.sh" --imports pay-check \
   --lean-bin "$LEAN_BIN" --output column-controls
 ```
 
@@ -1091,11 +1119,11 @@ python3.12 -OB "$audit/room_tests.py" --archive room-run --tools "$TOOLS" \
   --base batch-run --payment pay-run --output projection-controls.json
 python3.12 -OB "$audit/input_tests.py" --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run
-python3.12 -OB "$audit/build_tests.py"
+sh "$audit/lean_schedule/test.sh"
 python3.12 -OB "$audit/room_verify.py" --archive room-run --tools "$TOOLS" \
   --base batch-run --carry carry-run --payment pay-run \
   --lean-bin "$LEAN_BIN" --output room-proof
-python3.12 -OB "$audit/column_tests.py" --imports room-proof \
+sh "$audit/column_tests.sh" --imports room-proof \
   --lean-bin "$LEAN_BIN" --output memory-controls
 ```
 
@@ -1226,8 +1254,11 @@ or at 290 on a malformed shape. Every stopped trace determines a
 unique write decision and CPU. The observer requires x0 to still hold
 the tagged totals pointer. This detects a one-word shift past the
 idempotent `mov x0,x8`, even when repeating the move leaves the same
-return value. The [five projection controls](count_trace_tests.py)
+return value. The [five projection controls](count_trace_tests.sh)
 also change the first store, bypass, count read and unsigned condition.
+The [Makoto checker](count_projection/src/main.mkt) checks that each
+edit elicits a single error at the final `rfl` with the expected goal.
+The archive reader checks the transcript without loading Lean objects.
 
 [CountReturns](CountReturns.lean) finds the reached last edge of
 an execution. [CountLedger](CountLedger.lean) uses that CPU to
@@ -1250,12 +1281,13 @@ tree and then check changed projections against that local build.
 ```sh
 audit=formal/native/reconciliation
 v=target/services-02/7f2d9dfc-validation
+export KAMOTSU="$PWD/target/release/kamotsu"
 python3.12 -OB "$audit/count_archive.py" --archive "$v"
 python3.12 -OB "$audit/count_tests.py" --archive "$v"
 python3.12 -OB "$audit/count_run.py" --archive "$v" --tools "$TOOLS" --output count-replay.json
 python3.12 -OB "$audit/count_verify.py" --archive "$v" --tools "$TOOLS" \
   --lean-bin "$LEAN_BIN" --output checked
-python3.12 -OB "$audit/count_trace_tests.py" --proof checked --lean-bin "$LEAN_BIN"
+sh "$audit/count_trace_tests.sh" --proof checked --lean-bin "$LEAN_BIN"
 ```
 
 The [timing and validation notes](../../../crates/makoto-cgen/benchmarks/reconciliation/count.md)
@@ -1694,7 +1726,7 @@ the native source release and locked rebuild separately. Omit
 
 ## Receipt array to closure
 
-The [driver qualification](capture_verify.py) moves the entry point of
+The [driver qualification](projection_verify.py) moves the entry point of
 the deferred [stack proof](#deferred-stack-bytes) back to a receipt
 array. It uses the same measured Apple ARM64 executable and the same
 million-row workload. The executable [driver model](CaptureDriver.lean)
@@ -1839,13 +1871,13 @@ the pinned Apple ARM64 clang and rustc. Use new output paths.
 ```sh
 audit=formal/native/reconciliation
 run="$v/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/capture_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v"
 python3.12 -OB "$audit/capture_tests.py" --archive "$v"
 python3.12 -OB "$audit/capture_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
 python3.12 -OB "$audit/capture_probe.py" --run "$run" --output new-probe.json
-python3.12 -OB "$audit/capture_verify.py" --archive "$v/stack" \
+python3.12 -OB "$audit/projection_verify.py" --stage capture --archive "$v/stack" \
   --lean-bin "$LEAN_BIN" --output fresh-capture --jobs 4
-python3.12 -OB "$audit/capture_archive.py" --archive "$v" --rebuilt fresh-capture --observed new-probe.json
+python3.12 -OB "$audit/lifetime_archive.py" --stage capture --archive "$v" --rebuilt fresh-capture --observed new-probe.json
 python3.12 -OB "$audit/capture_tests.py" --archive "$v" --rebuilt fresh-capture --lean-bin "$LEAN_BIN"
 ```
 
@@ -1930,14 +1962,14 @@ uses a local Rust compiler with overflow checks enabled.
 ```sh
 audit=formal/native/reconciliation
 run="$v/capture/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/seed_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v"
 python3.12 -OB "$audit/seed_tests.py" --archive "$v"
 python3.12 -OB "$audit/seed_image.py" --run "$run" --controls
 python3.12 -OB "$audit/seed_probe.py" --run "$run" --report "$v/probe.json" --independent --controls
 python3.12 -OB "$audit/seed_probe.py" --run "$run" --output new-seed.json
-python3.12 -OB "$audit/seed_verify.py" --archive "$v/capture" \
+python3.12 -OB "$audit/projection_verify.py" --stage seed --archive "$v/capture" \
   --lean-bin "$LEAN_BIN" --output fresh-seed --jobs 4
-python3.12 -OB "$audit/seed_archive.py" --archive "$v" --rebuilt fresh-seed --observed new-seed.json
+python3.12 -OB "$audit/lifetime_archive.py" --stage seed --archive "$v" --rebuilt fresh-seed --observed new-seed.json
 python3.12 -OB "$audit/seed_tests.py" --archive "$v" --rebuilt fresh-seed --lean-bin "$LEAN_BIN"
 ```
 
@@ -2031,15 +2063,15 @@ for the proof mutation checks.
 audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 run="$v/seeded/capture/stack/caller/arm/validation/delta-run"
-python3.12 -OB "$audit/projection_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v"
 python3.12 -OB "$bench/projection_stats_test.py"
 python3.12 -OB "$bench/projection_cases.py" --run "$run" --study "$v/study"
 python3.12 -OB "$bench/projection.py" --run "$run" --observe fresh-observation.json
 python3.12 -OB "$audit/projection_verify.py" --archive "$v/seeded" \
   --lean-bin "$LEAN_BIN" --output fresh-projection --jobs 4
-python3.12 -OB "$audit/projection_controls.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage projection --archive "$v" \
   --rebuilt fresh-projection --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/projection_archive.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_archive.py" --stage projection --archive "$v" \
   --rebuilt fresh-projection --observed fresh-observation.json
 ```
 
@@ -2154,14 +2186,14 @@ the new relink as data.
 audit=formal/native/reconciliation
 prior="$v/projection"
 base="$prior/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/boundary_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v"
 python3.12 -OB "$audit/boundary_tests.py" --archive "$v"
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
-python3.12 -OB "$audit/boundary_verify.py" --archive "$prior" --image fresh-observed/project \
+python3.12 -OB "$audit/projection_verify.py" --stage boundary --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/boundary_controls.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/boundary_archive.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_archive.py" --stage boundary --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed
 python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -2265,7 +2297,7 @@ produce 800,218 payments and 199,782 maintenance receipts, including
 20,062 fourth draws. Four further inputs have lengths 1, 65,534,
 65,535 and 65,536 with distinct seeds.
 
-The [archive reader](refill_archive.py) compares every retail chunk
+The [archive reader](lifetime_archive.py) compares every retail chunk
 and column digest with the compiled observation, and the state
 sequence, decisions and totals with the earlier seeded run. Physical
 slot hashes may differ across initial patterns. The eight columns
@@ -2281,7 +2313,7 @@ agree over all 50,000,000 live bytes.
 | Lean theorem with a specified failing goal | 5 |
 
 The bit checks cover the generator again with a semantic reader.
-They overlap earlier whole-caller byte checks. The [Lean controls](refill_controls.py)
+They overlap earlier whole-caller byte checks. The [Lean controls](proof_series/refill.json)
 alter a branch destination, tariff placement, payment count,
 assessment field and waiver subtraction.
 
@@ -2297,17 +2329,17 @@ retained code and proof objects as data.
 audit=formal/native/reconciliation
 prior="$v/boundary"
 base="$prior/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/refill_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v"
 python3.12 -OB "$audit/refill_tests.py" --archive "$v"
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/refill_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
   --output fresh-replay.json --controls
-python3.12 -OB "$audit/refill_verify.py" --archive "$prior" --image fresh-observed/project \
+python3.12 -OB "$audit/projection_verify.py" --stage refill --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/refill_controls.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage refill --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/refill_archive.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
   --rebuilt fresh-proof --observed fresh-observed --replay fresh-replay.json
 python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -2442,7 +2474,7 @@ stops at the calls and makes no claim about their results.
 
 The bit checks overlap the previous storage inventory. The
 [comparison tests](push_tests.py) exercise the checks separately
-from the archive digest. The [Lean controls](push_controls.py)
+from the archive digest. The [Lean controls](proof_series/push.json)
 require the expected diagnostic at the edited theorem.
 
 ### Reproducing the bounded store qualification
@@ -2457,7 +2489,7 @@ as data and rebuild proof objects locally.
 audit=formal/native/reconciliation
 prior="$v/refill"
 base="$prior/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/push_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v"
 python3.12 -OB "$audit/push_tests.py" --archive "$v"
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
@@ -2465,11 +2497,11 @@ python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
 python3.12 -OB "$audit/push_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
-python3.12 -OB "$audit/push_verify.py" --archive "$prior" --image fresh-observed/project \
+python3.12 -OB "$audit/projection_verify.py" --stage push --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/push_controls.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage push --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN"
-python3.12 -OB "$audit/push_archive.py" --archive "$v" --rebuilt fresh-proof \
+python3.12 -OB "$audit/lifetime_archive.py" --stage push --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json
 python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
@@ -2638,7 +2670,7 @@ Treat the retained programs and proof objects as data.
 audit=formal/native/reconciliation
 prior="$v/push"
 base="$prior/refill/boundary/projection/seeded/capture/stack/caller/arm/validation"
-python3.12 -OB "$audit/bridge_archive.py" --archive "$v"
+python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v"
 python3.12 -OB "$audit/bridge_tests.py" --archive "$v"
 python3.12 -OB "$audit/boundary_probe.py" --run "$base/delta-run" --output fresh-observed
 python3.12 -OB "$audit/refill_probe.py" --image fresh-observed/project \
@@ -2647,11 +2679,11 @@ python3.12 -OB "$audit/push_probe.py" --image fresh-observed/project \
   --output fresh-push.json --refill fresh-generator.json --controls
 python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
-python3.12 -OB "$audit/bridge_verify.py" --archive "$prior" --image fresh-observed/project \
+python3.12 -OB "$audit/projection_verify.py" --stage bridge --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
-python3.12 -OB "$audit/bridge_controls.py" --archive "$v" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage bridge --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
-python3.12 -OB "$audit/bridge_archive.py" --archive "$v" --rebuilt fresh-proof \
+python3.12 -OB "$audit/lifetime_archive.py" --stage bridge --archive "$v" --rebuilt fresh-proof \
   --observed fresh-observed --generator fresh-generator.json --replay fresh-push.json \
   --compiled fresh-bridge.json
 python3.12 -OB "$audit/delta_run.py" --archive "$base" --tools "$TOOLS" --output native-replay.json
@@ -2799,7 +2831,7 @@ python3.12 -OB "$audit/bridge_image.py" --image fresh-observed/project --control
 python3.12 -OB "$audit/bridge_probe.py" --run "$base/delta-run" --output fresh-bridge.json --controls
 python3.12 -OB "$audit/lifetime_image.py" --image fresh-observed/project --controls
 python3.12 -OB "$audit/lifetime_probe.py" --run "$base/delta-run" --output fresh-drops.json --controls
-python3.12 -OB "$audit/lifetime_verify.py" --archive "$prior" --image fresh-observed/project \
+python3.12 -OB "$audit/projection_verify.py" --stage lifetime --archive "$prior" --image fresh-observed/project \
   --lean-bin "$LEAN_BIN" --output fresh-proof --jobs 4
 python3.12 -OB "$audit/lifetime_controls.py" --archive "$v" \
   --rebuilt fresh-proof --lean-bin "$LEAN_BIN" --jobs 3
@@ -3017,7 +3049,7 @@ obs="$v/bridge/push/refill/boundary/observed"
 python3.12 -OB "$audit/acquire_tests.py" --lifetime "$v" --observed "$obs"
 python3.12 -OB "$audit/acquire_verify.py" --lifetime "$v" --base fresh-proof \
   --observed "$obs" --lean-bin "$LEAN_BIN" --output fresh-acquire --jobs 4
-python3.12 -OB "$audit/acquire_controls.py" --lifetime "$v" --observed "$obs" \
+python3.12 -OB "$audit/lifetime_controls.py" --stage acquire --lifetime "$v" --observed "$obs" \
   --rebuilt fresh-acquire --lean-bin "$LEAN_BIN" --jobs 3
 ```
 

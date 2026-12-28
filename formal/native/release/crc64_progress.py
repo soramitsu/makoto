@@ -139,6 +139,65 @@ def run(imagefile,corefile,out,previous=None):
     return result
 
 
+TEMPLATES = HERE / 'crc_bindings'
+
+
+def prefix_progress(image, core, out, previous=None):
+    import crc16
+
+    counts = crc16.run(image, core, release=True)
+    entries = image.core_entries(core)
+    named = {f['name']['name']: entries[i] for i, f in enumerate(core['fns'])
+             if f['name']['module'] == 'literal'}
+    addr, code = named['prefix_crc']
+    location, wrapper = named['checksum']
+    template = (HERE/'crc16_progress.lean.inc').read_bytes() + (TEMPLATES/'prefix.lean.inc').read_bytes()
+    result = run_checker('release/crc_bindings', ['prefix'], [
+        code, encoded([addr, location, counts['prefix_crc']]), template, wrapper
+    ])
+    record, source = result.split(b'\n', 1)
+    report = json.loads(record)
+    require(sha(source) == report['obligation_sha256'], 'CRC16 proof digest differs from generated source')
+    lean(out.resolve(), 'Crc16Progress', source.decode())
+    report.update(image_sha256=sha(image.data), core_identity=sha(json.dumps(core, sort_keys=True).encode()))
+    if previous is not None:
+        require(json.loads(previous.read_bytes()) == report and
+                sha((previous.parent/'Crc16Progress.lean').read_bytes()) == report['obligation_sha256'],
+                'stale CRC16 progress evidence')
+    write_json(out/'progress.json', report)
+    return report
+
+
+def check_span(image, core, helper, out):
+    index = next(i for i, fn in enumerate(core['fns'])
+                 if fn['name'] == {'module': 'frame', 'name': 'crc64_xz'})
+    spec = next(i for i, fn in enumerate(core['spec_fns'])
+                if fn['name'] == {'module': 'frame', 'name': 'checksum'})
+    start, code = image.core_entries(core)[index]
+    dest, machine = image.symbol('_mk_crc64_xz_copy')
+    facts = dict(fn=core['fns'][index], spec=spec, helper=helper, start=start, dest=dest, size=len(machine))
+    generated = run_checker('release/crc_bindings', ['span'], [
+        code, encoded(facts), (TEMPLATES/'span.lean.inc').read_bytes(), image.data
+    ])
+    record, source = generated.split(b'\n', 1)
+    out = out.resolve()
+    out.mkdir()
+    lean(out, 'CrcSpan', (HERE/'CrcSpan.lean').read_text())
+    lean(out, 'Candidate', source.decode())
+    return json.loads(record)
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['--prefix']:
+    parser = argparse.ArgumentParser(prog='crc16_progress.sh', description='Check linked PMULL CRC16 progress.')
+    for arg in ('image', 'core', 'out'):
+        parser.add_argument('--' + arg, type=Path, required=True)
+    parser.add_argument('--replay', type=Path)
+    args = parser.parse_args(sys.argv[2:])
+    result = prefix_progress(Image(args.image), json.loads(args.core.read_bytes()), args.out, args.replay)
+    print('Proved CRC16 returns:', list(result['entries']))
+    sys.exit(0)
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for arg in ("image","out"):

@@ -10,7 +10,7 @@ sys.path.insert(0, str(HERE.parent))
 from macho import require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
-from release.frame_success import missing_call_controls
+from release.header_writer import missing_call_controls
 from release.header_contract import inputs as bind_inputs
 from release.header_writer import PIN
 

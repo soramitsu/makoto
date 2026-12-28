@@ -1,0 +1,191 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+use std::bytes::starts_with;
+use std::byte_writer::put_json;
+
+pub fn raw(code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,load32(&code,4*i) as u64);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn num(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn lookup(d: &[u8], rows: &[usize], key: u64) -> Option<usize> {
+    let mut at = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&d,item(&d,rows[i],0))? == key {
+            if at != d.len() { return None; }
+            at = rows[i];
+        }
+    }
+    Some(at)
+}
+
+fn slots(src: &mut Writer, d: &[u8], list: usize, depth: u64, model: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,list)?;
+    if rows.len() == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let delta = num(&d,row,b"displacement")?;
+        let size = num(&d,row,b"length")?;
+        let align = num(&d,row,b"alignment")?;
+        if size > delta || delta > depth || (align != 1 && align != 8) || delta%align != 0 { return None; }
+        let fields = [digits(depth)?,digits(delta)?,digits(size)?,digits(align)?];
+        let text = render(&model,&fields)?;
+        put(&mut src,&text);
+    }
+    Some(())
+}
+
+struct Packet {
+    src: Writer, rows: Writer, first: bool,
+}
+
+fn record(packet: &mut Packet, d: &[u8], at: usize, pc: u64, target: u64,
+          caller: &[u8], callee: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    if !packet.first { put(&mut packet.rows,b","); }
+    packet.first = false;
+    put(&mut packet.rows,b"{\"caller\":");
+    put(&mut packet.rows,&caller);
+    put(&mut packet.rows,b",\"callee\":");
+    put(&mut packet.rows,&callee);
+    put(&mut packet.rows,b",\"pc\":");
+    number(&mut packet.rows,pc);
+    put(&mut packet.rows,b",\"target\":");
+    number(&mut packet.rows,target);
+    if at == d.len() {
+        put(&mut packet.rows,b",\"status\":\"unreachable\",\"private_slots\":[]}");
+        return Some(());
+    }
+    let depth = unsigned(&d,item(&d,at,1))?;
+    let list = item(&d,at,2);
+    slots(&mut packet.src,&d,list,depth,&model)?;
+    put(&mut packet.rows,b",\"status\":\"reached\",\"frame_bytes\":");
+    number(&mut packet.rows,depth);
+    put(&mut packet.rows,b",\"private_slots\":");
+    put_json(&mut packet.rows,&d,list)?;
+    put(&mut packet.rows,b"}");
+    Some(())
+}
+
+// Only Core entries are qualified here. The separate progress proof also
+// covers transfers to runtime helpers. A tail jump within the current
+// routine contributes no new callee.
+fn trace(packet: &mut Packet, d: &[u8], row: usize, entries: &[usize],
+         code: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    let fid = num(&d,row,b"fid")?;
+    let start = num(&d,row,b"start")?;
+    if start > 0xffffffff || start%4 != 0 || code.len() > 67108864 { return None; }
+    let entry = lookup(&d,&entries,start)?;
+    let name = string(&d,item(&d,entry,1))?;
+    if !starts_with(&name,b"frame::") { return None; }
+    let caller = encode(&name)?;
+    let unit = string(&d,field(&d,row,b"unit"))?;
+    let words = raw(&code)?;
+    put(&mut packet.src,&unit);
+    put(&mut packet.src,b"\nprivate def frame");
+    number(&mut packet.src,fid);
+    put(&mut packet.src,b" : Array Nat := #");
+    put(&mut packet.src,&words);
+    put(&mut packet.src,b"\n");
+    let observed = array_offsets(&d,field(&d,row,b"observed"))?;
+    let seen = array_offsets(&d,field(&d,row,b"seen"))?;
+    let mut logged = 0usize;
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        let w = load32(&code,4*i);
+        let tag = w >> 26;
+        if tag == 5 || tag == 37 {
+            let pc = start+(4*i) as u64;
+            let offset = (w & 0x3ffffff) as u64;
+            let target = relative(pc,offset,26,2)?;
+            let found = lookup(&d,&entries,target)?;
+            if found < d.len() && !(tag == 5 && start <= target && target < start+code.len() as u64) {
+                let label = string(&d,item(&d,found,1))?;
+                if tag != 37 || !starts_with(&label,b"frame::") { return None; }
+                let callee = encode(&label)?;
+                put(&mut packet.src,b"example : frame");
+                number(&mut packet.src,fid);
+                put(&mut packet.src,b"[");
+                number(&mut packet.src,i as u64);
+                put(&mut packet.src,b"]! = 37*2^26+");
+                number(&mut packet.src,offset);
+                put(&mut packet.src,b" := by decide +kernel\n");
+                let site = lookup(&d,&observed,pc)?;
+                if site < d.len() {
+                    if logged >= observed.len() { return None; }
+                    logged += 1;
+                } else {
+                    for j in 0usize..seen.len() {
+                        if j >= seen.len() || unsigned(&d,seen[j])? == i as u64 { return None; }
+                    }
+                }
+                record(&mut packet,&d,site,pc,target,&caller,&callee,&model)?;
+            }
+        }
+    }
+    if logged != observed.len() { return None; }
+    Some(())
+}
+
+pub fn domains(d: &[u8], code: &[u8], prefix: &[u8], check: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || prefix.len() == 0 || check.len() == 0 { return None; }
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    let fixtures = array_offsets(&d,field(&d,0,b"fixtures"))?;
+    let mut count = 5usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&d,item(&d,entries[i],1))?;
+        if equal(&name,b"frame::inspect_header_bounded") { count = 7; }
+    }
+    if fixtures.len() != count { return None; }
+    let mut packet = Packet {src:writer(),rows:writer(),first:true};
+    put(&mut packet.src,&prefix);
+    let mut start = 0usize;
+    for i in 0usize..fixtures.len() {
+        if i >= fixtures.len() { return None; }
+        let row = fixtures[i];
+        let size = num(&d,row,b"size")? as usize;
+        if start > code.len() || size > code.len()-start { return None; }
+        trace(&mut packet,&d,row,&entries,&code[start..start+size],&check)?;
+        start += size;
+    }
+    if start != code.len() { return None; }
+    let src = take(&mut packet.src)?;
+    let rows = take(&mut packet.rows)?;
+    let text = encode(&src)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",[");
+    put(&mut out,&rows);
+    put(&mut out,b"]]");
+    finish(out)
+}

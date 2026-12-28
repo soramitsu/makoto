@@ -125,3 +125,46 @@ pub fn member(json: &[u8], pos: usize) -> Option<Member> {
     }
     Some(Member { key: pos, value: value, limit: limit, next: next })
 }
+
+pub fn only_member(json: &[u8], pos: usize) -> Option<Member> {
+    if pos >= json.len() || json[pos] != 123 { return None; }
+    let m = member(&json, pos + 1)?;
+    if m.next != m.limit { return None; }
+    Some(m)
+}
+
+pub fn element(json: &[u8], pos: usize) -> Option<Element> {
+    if pos >= json.len() { return None; }
+    let limit = end(&json, pos);
+    if limit <= pos || limit >= json.len() { return None; }
+    let mut next = limit;
+    if json[limit] == 44 {
+        next += 1;
+        if next >= json.len() || json[next] == 93 || json[next] == 44 { return None; }
+    } else if json[limit] != 93 {
+        return None;
+    }
+    Some(Element { start: pos, limit: limit, next: next })
+}
+
+pub fn count(json: &[u8], pos: usize) -> Option<usize> {
+    if pos >= json.len() || (json[pos] != 91 && json[pos] != 123) { return None; }
+    let array = json[pos] == 91;
+    let mut p = pos + 1;
+    let mut n = 0usize;
+    while p < json.len()
+        invariant n <= p
+        decreases json.len() - p
+    {
+        if (array && json[p] == 93) || (!array && json[p] == 125) { return Some(n); }
+        if array {
+            let entry = element(&json, p)?;
+            p = entry.next;
+        } else {
+            let pair = member(&json, p)?;
+            p = pair.next;
+        }
+        n += 1;
+    }
+    None
+}

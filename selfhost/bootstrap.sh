@@ -98,11 +98,14 @@ done
 "$here/wide-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 "$here/result-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 "$here/recipe-test.sh" "$work/makoto-package"
+"$here/source-pins-test.sh" "$work/makoto-package"
+"$here/port-pins-test.sh" "$work/makoto-package"
+"$here/contract-attribute-test.sh" "$work/makoto-seed" "$work/makoto-checked" "$work/makoto-package"
 "$here/collections-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
-for suite in standard environment owned-results string-import numeric-import net-import; do
+for suite in standard environment owned-results string-import numeric-import standard-client net-import; do
     "$here/$suite-test.sh" "$work/makoto-package" "$work/makoto-checked"
 done
-for suite in predicate-name extent measure model-integer owner model-chain budget signed-wide field-array enum-record job-vector message vector-range optional-resource nested-match repeat-name slot removal body-close transitions pattern operand payload forward snapshot magnitude loop-clauses array-examples match-fields branch-values record-index pair bigint mutable-bytes field-options local-shadow record-return nested-statement nested-init const-imports array-fields constant-index projection-match scoped-arrays const-totals owned-branch optional-fields methods private-lemma record-vectors call-member index-sequence sample-record record-series record-series-index scalar-call model-capacity checked-propagation generic-record array-contract word-vector signed-vector slot-option word-vector-fields optional-result indexed-section pair-alias pair-owner pair-vector array-clause pair-move later-import pair-replace pair-loan pair-exchange pair-removal pair-rows ghost-input ghost-series optional-owner insert-owner owned-arms map-model chain-view shared-field task-permit; do
+for suite in predicate-name companion-site foreign-model model-scalar model-record optional-array-example match-arithmetic borrowed-snapshot match-field-array matched-argument range-table wide-entry pattern-copy assert-implication field-snapshot array-store empty-array-contract empty-optional bound-array match-field-repeat guarded-option record-loan quantified-record bounded-integer integer-exists index-shadow prefix-model conditional-word model-array-left linear-direct-acquisition linear-error-transfer proof-pattern scalar-snapshot last-record payload-scope contract-arm contract-branch clause-arithmetic nested-snapshot assert-chain model-array-update option-slots grouped-guard optional-model-equal optional-absence match-statement call-copy constant-component closed-result-example clause-let grouped-array grouped-compare typed-model-let boolean-sequence model-field-equal extent measure array-example array-assign array-model model-integer owner model-chain budget signed-wide field-array enum-record linear-enum quantified-match job-vector message vector-range choice guarded-owner exchange-field optional-resource nested-match repeat-name slot removal body-close transitions pattern operand narrow loan-copy model-copy model-index model-projection optional-model optional-argument prior-member linear-example fixed-rows fixed-snapshot array-pair record-snapshot proof-locals optional-flag proof-repeat proof-subrange index-binding index-hint qualified-assert assert-hint slice-records scalar-traits scalar-pair call-index integer-push sequence-branch integer-update fixed-update fixed-branch field-equality index-option qualified-example table-rows row-return request-dispatch empty-proposal empty-contract payload forward snapshot magnitude loop-clauses array-examples match-fields branch-values record-index pair bigint mutable-bytes field-options local-shadow record-return nested-statement nested-init const-imports array-fields constant-index projection-match scoped-arrays const-totals field-totals qualified-table optional-enum array-lemma qualified-header local-example option-lemma byte-join affine-scope byte-projection empty-word-field return-buffer maintainer/linear-handover maintainer/companion-data maintainer/proof-namespace maintainer/clear-buffer maintainer/selected-buffer maintainer/buffer-assembly maintainer/branch-result maintainer/entry-buffer maintainer/nested-handles maintainer/optional-propagation maintainer/retained-members companion-import owned-branch optional-fields methods private-lemma record-vectors call-member index-sequence sample-record grouped-record record-series record-series-index scalar-call model-capacity checked-propagation generic-record array-contract word-vector signed-vector slot-option word-vector-fields optional-result indexed-section pair-alias pair-owner pair-vector array-clause pair-move later-import pair-replace pair-loan pair-exchange pair-removal pair-rows ghost-input ghost-example table-update model-loan parameter-move model-slice record-input error-arm mutex-name ghost-series optional-owner insert-owner owned-arms byte-return import-constant index-option map-model chain-view shared-field task-permit; do
     "$here/$suite-test.sh" "$work/makoto-seed" "$work/makoto-checked"
 done
 "$here/shared-mutex-test.sh" "$work/makoto-seed" "$work/makoto-checked" "$work/makoto-package"
@@ -117,15 +120,27 @@ done
 "$here/claims-test.sh" "$work/makoto-claims"
 "$here/examples-test.sh" "$work/makoto-examples"
 "$here/derive-test.sh" "$work/makoto-derive"
+"$here/frame-index-test.sh" "$work/makoto-derive"
+"$here/profile-number-test.sh" "$work/makoto-derive"
+"$here/body-scope-test.sh" "$work/makoto-derive"
+"$here/body-walk-test.sh" "$work/makoto-derive"
+"$here/product-measure-test.sh" "$work/makoto-derive" "$work/makoto-package"
 "$here/argument-order-test.sh" "$work/makoto-derive"
 "$here/catalog-bound-test.sh" "$work/makoto-derive"
 for suite in frames classes splits; do
     "$here/$suite-test.sh" "$work/makoto-seed"
 done
-for suite in archive-coverage archive-data archive-options archive-models archive-forward archive-cases archive-domain archive-refinement archive-radix archive-ground archive-tables archive-context archive-masks archive-initial archive-transfer archive-empty archive-stored archive-region archive-growing archive-interval archive-guards archive-folds archive-lengths archive-composed archive-prefixes archive-agreements archive-records archive-constants archive-entries archive-powers archive-scales archive-reads archive-evaluated archive-wide archive-outputs archive-ranged archive-paired archive-probe archive-width archive-stripe archive-carry archive-selected archive-layout archive-stride archive-padded archive-checked archive-stepped archive-slots archive-returned archive-packed archive-writes archive-extended archive-finished archive-word archive-lookups archive-matched archive-seven archive-inlined archive-choices archive-headers archive-routed archive-walking archive-tails archive-leading archive-bulk archive-flags archive-utf archive-room archive-wrapped archive-offsets archive-packet archive-joint archive-octets archive-visible archive-opened; do
+for suite in archive-coverage archive-data archive-options archive-models archive-forward archive-cases archive-domain archive-refinement archive-radix archive-ground archive-tables archive-context archive-masks archive-initial archive-transfer archive-empty archive-stored archive-region archive-growing archive-interval archive-guards archive-folds archive-lengths archive-composed archive-prefixes archive-agreements archive-records archive-constants archive-entries archive-powers archive-scales archive-reads archive-evaluated archive-wide archive-outputs archive-ranged archive-paired archive-probe archive-width archive-stripe archive-carry archive-selected archive-layout archive-stride archive-padded archive-checked archive-stepped archive-slots archive-returned archive-packed archive-writes archive-extended archive-finished archive-word archive-lookups archive-matched archive-seven archive-inlined archive-choices archive-headers archive-routed archive-walking archive-tails archive-leading archive-bulk archive-flags archive-utf archive-room archive-wrapped archive-offsets archive-packet archive-joint archive-octets archive-visible archive-opened archive-inspected archive-sealed archive-folded archive-rounds archive-observed archive-pairings archive-limits archive-subranges archive-counted archive-marked archive-spelling archive-formatted archive-covered archive-descending archive-framing archive-encoded archive-decoded archive-capacities archive-prefixed archive-characters archive-textual archive-spanned archive-tagged archive-refused archive-resized archive-nested archive-framed archive-mismatch archive-viewed archive-damaged archive-segmented archive-compared archive-streaming archive-delivered archive-sealing archive-prepared archive-interrupted archive-stalled archive-owned archive-fitted archive-spliced archive-advanced archive-reserved archive-reverted archive-joined archive-doubled archive-flagged archive-tagwidth archive-filtered archive-restored archive-delimited archive-validated archive-tagstore archive-tagread archive-fixedprefix archive-continuations archive-lastgroup archive-backfilled archive-childterms archive-mapterms archive-iterators archive-wrapping archive-dense archive-sizes archive-forwarding archive-presets archive-samefield archive-opening archive-advancing archive-elements archive-inherited archive-accrued archive-consumed archive-packing archive-digitstep archive-layoutcheck; do
     "$here/$suite-test.sh" "$work/makoto-derive"
 done
 "$here/sliced-focus-test.sh" "$work/makoto-seed"
+"$here/grounded-slices-test.sh" "$work/makoto-seed"
+"$here/intro-classes-test.sh" "$work/makoto-seed"
+"$here/relational-context-test.sh" "$work/makoto-seed"
+"$here/premise-splits-test.sh" "$work/makoto-seed"
+"$here/context-slices-test.sh" "$work/makoto-seed"
+"$here/prepared-classes-test.sh" "$work/makoto-seed"
+"$here/computed-bounds-test.sh" "$work/makoto-seed" --computed
 "$here/countdown-test.sh" "$work/makoto-seed"
 "$here/observed-data-test.sh" "$work/makoto-seed"
 "$here/focused-data-test.sh" "$work/makoto-seed"
@@ -133,11 +148,54 @@ done
 "$here/cases-test.sh" "$work/makoto-seed"
 "$here/archive-test.sh" "$work/makoto-seed" "$work/makoto-claims" "$work/makoto-derive"
 "$here/norito-definitions-test.sh" "$work/makoto-models" "$work/makoto-package"
+"$here/source-archive-test.sh" "$work/makoto-derive"
+"$here/source-binary-test.sh" "$work/makoto-derive"
+"$here/source-weakening-test.sh" "$work/makoto-seed"
+"$here/source-model-test.sh" "$work/makoto-derive"
+"$here/source-model-v2-test.sh" "$work/makoto-derive"
+"$here/source-library-v4-test.sh" "$work/makoto-derive"
+"$here/source-library-v5-test.sh" "$work/makoto-derive"
+"$here/source-library-v6-test.sh" "$work/makoto-derive"
+"$here/source-library-v7-test.sh" "$work/makoto-derive"
+"$here/source-library-v8-test.sh" "$work/makoto-derive"
+"$here/source-library-v9-test.sh" "$work/makoto-derive"
+"$here/source-library-v10-test.sh" "$work/makoto-derive"
+"$here/source-library-v11-test.sh" "$work/makoto-derive"
+"$here/source-library-v12-test.sh" "$work/makoto-derive"
+"$here/source-library-test.sh" "$work/makoto-derive"
+"$here/source-library-v2-test.sh" "$work/makoto-derive"
+"$here/source-library-v3-test.sh" "$work/makoto-derive"
+"$here/source-build-test.sh" "$work/makoto-derive" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
 "$here/archive-replay-test.sh" "$work/makoto-derive" "$work/makoto-models"
+"$here/complete-replay-test.sh" "$work/makoto-derive" "$work/makoto-package" "$work/makoto-reissue"
 "$here/revision-test.sh" "$work/makoto-derive"
 if [ "$1" = --snapshot ]; then
     "$work/makoto-derive" qualified "$work/input" "$here/seed.qualification"
     "$work/makoto-derive" qualified "$work/tool-build/resolved" "$here/package.qualification"
+    # Bind the qualified streams to their original manifests and
+    # source logs too. The verifier releases bytes only after proof.
+    "$work/makoto-derive" source-binary-input-v1 "$pkg" "$here/source-pinned/compiler.binary" > "$work/compiler.verified"
+    cmp "$work/compiler.verified" "$work/input"
+    "$work/makoto-derive" source-binary-input-v1 "$work/tool-build/package" "$here/source-pinned/package.binary" > "$work/driver.verified"
+    cmp "$work/driver.verified" "$work/tool-build/resolved"
+    # Independently rebuild each translation from the source bytes
+    # held by the verifier. A failed proof must stop before codegen.
+    "$work/makoto-derive" source-binary-build-v1 "$pkg" "$here/source-pinned/compiler.binary" > "$work/verified-seed.c"
+    cmp "$work/verified-seed.c" "$work/seed.c"
+    "$work/makoto-derive" source-binary-build-v1 "$work/tool-build/package" "$here/source-pinned/package.binary" > "$work/verified-driver.c"
+    cmp "$work/verified-driver.c" "$work/tool-build/package.c"
+    # Compare every ordered group, including the final example group,
+    # with the independent inventory before emitting either translation.
+    "$work/makoto-derive" verify-stream-v1 "$work/compiler.verified" "$here/source-pinned/compiler.stream" --build > "$work/stream-seed.c"
+    cmp "$work/stream-seed.c" "$work/seed.c"
+    "$work/makoto-derive" verify-stream-v1 "$work/driver.verified" "$here/source-pinned/package.stream" --build > "$work/stream-driver.c"
+    cmp "$work/stream-driver.c" "$work/tool-build/package.c"
+    # Resolve, authenticate, prove and compile in one process.
+    "$work/makoto-derive" verify-locked-v1 "$pkg" "$work/compiler.seed.lock" "$here/source-pinned/compiler.stream" --build > "$work/locked-seed.c"
+    cmp "$work/locked-seed.c" "$work/seed.c"
+    "$work/makoto-derive" verify-locked-v1 "$work/tool-build/package" "$work/package.seed.lock" "$here/source-pinned/package.stream" --build > "$work/locked-driver.c"
+    cmp "$work/locked-driver.c" "$work/tool-build/package.c"
+    echo 'Verified both source packages and reproduced both C translations.'
     "$here/verifier-test.sh" "$work"
 fi
 for suite in enum-test extended-test records-test; do
@@ -166,7 +224,7 @@ done
 "$here/flate-test.sh" "$work/makoto-seed" "$work/makoto-package"
 "$here/prove-test.sh" "$work/makoto-prove" "$work/makoto-direct"
 "$here/bundle-test.sh" "$work/makoto-seed" "$work/makoto-audit"
-"$here/package-test.sh" "$work/makoto-seed" "$work/makoto-package"
+"$here/package-test.sh" "$work/makoto-seed" "$work/makoto-package" "$work/makoto-checked"
 "$here/parent-test.sh" "$work/makoto-package"
 "$here/explicit-test.sh" "$work/makoto-seed" "$work/makoto-package"
 if [ "$1" = --qualify ]; then

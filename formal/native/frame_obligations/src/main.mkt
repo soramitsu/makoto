@@ -1,0 +1,155 @@
+// Shared source writer and disjoint-copy controls for linked frame proofs.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::bit_fields::sign_extend;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn identifier(name: &[u8], qualified: bool) -> bool {
+    let mut first = true;
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if qualified && !first && c == 46 {
+            first = true;
+            continue;
+        }
+        if c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) &&
+            (first || (c != 39 && !(c >= 48 && c <= 57))) { return false; }
+        first = false;
+    }
+    !first
+}
+
+fn render(d: &[u8], body: &[u8], audit: &[u8], scoped: bool) -> Option<Vec<u8>> uses alloc {
+    let name = string(&d,field(&d,0,b"module"))?;
+    let claim = string(&d,field(&d,0,b"theorem"))?;
+    if !identifier(&name,false) || !identifier(&claim,true) || body.len() == 0 ||
+        audit.len() == 0 { return None; }
+    let mut out = writer();
+    // The first line tells the host which local import to build and replay.
+    if find(&body,b"Norito.SliceDistance.word_distance",0) < body.len() {
+        put(&mut out,b"distance\nimport audit.Norito.SliceDistance\n");
+    } else { put(&mut out,b"plain\n"); }
+    put(&mut out,b"import Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\n");
+    put(&mut out,b"set_option linter.unusedVariables false\nset_option maxHeartbeats 4000000\n");
+    put(&mut out,&body);
+    if scoped {
+        put(&mut out,b"\nnamespace ");
+        put(&mut out,&name);
+        put(&mut out,b".Audit\n");
+    }
+    put(&mut out,&audit);
+    put(&mut out,b"\nrun_cmd checkCoreAxioms `");
+    put(&mut out,&claim);
+    put(&mut out,b" true\n");
+    if scoped {
+        put(&mut out,b"\nend ");
+        put(&mut out,&name);
+        put(&mut out,b".Audit\n");
+    }
+    finish(out)
+}
+
+fn instruction(d: &[u8], i: usize) -> Option<u64> {
+    let w = unsigned(&d,item(&d,0,i))?;
+    if w > 0xffffffff { return None; }
+    Some(w)
+}
+
+fn register(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b",");
+}
+
+// SUB/SUBS select the unsigned absolute distance. CMP/B.HI take the
+// disjoint path. A preceding CMP/B.EQ must compare the same two pointers.
+fn branch(d: &[u8], guarded: bool) -> Option<Vec<u8>> uses alloc, io {
+    let i = if guarded { 2usize } else { 0usize };
+    if count(&d,0)? != i + 5 { return None; }
+    if guarded {
+        let eq = instruction(&d,0)?;
+        let b = instruction(&d,1)?;
+        if (eq & 0xffe0fc1f) != 0xeb00001f || (b & 0xff00001f) != 0x54000000 {
+            eprint_bytes(b"invalid prior CMP;B.EQ\n");
+            return None;
+        }
+    }
+    let sub = instruction(&d,i)?;
+    let subs = instruction(&d,i+1)?;
+    let mux = instruction(&d,i+2)?;
+    let cmp = instruction(&d,i+3)?;
+    let bhi = instruction(&d,i+4)?;
+    let rs = (sub >> 5) & 31;
+    let rd = (sub >> 16) & 31;
+    let diff = sub & 31;
+    let neg = subs & 31;
+    let length = (cmp >> 16) & 31;
+    if rs == rd || diff == neg || diff >= 18 || neg >= 18 ||
+        (sub & 0xffe0fc00) != 0xcb000000 ||
+        subs != (0xeb000000 | (rs <<% 16) | (rd <<% 5) | neg) ||
+        mux != (0x9a808000 | (diff <<% 16) | (neg <<% 5) | diff) ||
+        cmp != (0xeb00001f | (length <<% 16) | (diff <<% 5)) ||
+        (bhi & 0xff00001f) != 0x54000002 {
+        eprint_bytes(b"malformed disjoint-copy distance branch\n");
+        return None;
+    }
+    if guarded && instruction(&d,0)? != (0xeb00001f | (rs <<% 16) | (rd <<% 5)) {
+        eprint_bytes(b"equality shortcut uses the wrong pointers\n");
+        return None;
+    }
+    if diff == rs || diff == rd || diff == length || neg == rs || neg == rd || neg == length {
+        eprint_bytes(b"scratch-register alias\n");
+        return None;
+    }
+    let step = sign_extend((bhi >> 5) & 0x7ffff,19)?;
+    if step < -262144 || step > 262143 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"inputs\":[");
+    register(&mut out,rs);
+    register(&mut out,rd);
+    number(&mut out,length);
+    put(&mut out,b"],\"discard\":[");
+    register(&mut out,diff);
+    number(&mut out,neg);
+    put(&mut out,b"],\"count\":");
+    number(&mut out,(i+5) as u64);
+    put(&mut out,b",\"delta\":");
+    integer(&mut out,step + (i as i64) + 4);
+    // Initial slots are zero, offset, capacity, size and source length.
+    // Preserve the symbolic executor's term order. Slot 7 is capacity minus offset.
+    put(&mut out,b",\"terms\":[[3,\"!=\",0],[1,\"<=\",2],[2,\"-\",1],[3,\"<=\",7],[3,\"<=\",4]],\"premises\":[5,6,8,9]}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let raw = read_argument(2,65536)?;
+    let d = compact(&raw)?;
+    let guarded = equal(&mode,b"guarded");
+    if guarded || equal(&mode,b"branch") { return branch(&d,guarded); }
+    let scoped = equal(&mode,b"scoped");
+    if !scoped && !equal(&mode,b"theorem") { return None; }
+    let body = read_argument(3,268435456)?;
+    let audit = read_argument(4,1048576)?;
+    render(&d,&body,&audit,scoped)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid frame obligation\n"); 1 },
+    }
+}

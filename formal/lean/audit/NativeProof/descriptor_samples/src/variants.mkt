@@ -1,0 +1,93 @@
+use std::bytes::find;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+// Insert a transient change just before the sampled value is logged.
+// Restore the original assignment before its next generated use.
+fn change(code: &[u8], variant: u64, row: u64, needle: &[u8], stmt: &[u8], replacement: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if !unique(&code,&needle) { return None; }
+    let pos = find(&code,&needle,0);
+    if pos >= code.len() { return None; }
+    let mut start = pos;
+    while start > 0
+        invariant start <= pos
+        decreases start
+    {
+        if code[start-1] == 10 { break; }
+        start -= 1;
+    }
+    let mut stop = pos;
+    while stop < code.len()
+        invariant pos <= stop && stop <= code.len()
+        decreases code.len()-stop
+    {
+        if code[stop] == 10 { break; }
+        stop += 1;
+    }
+    if start >= stop || stop > code.len() { return None; }
+    let mut before = writer();
+    put(&mut before,b" ");
+    put(&mut before,&stmt);
+    put(&mut before,b"\n");
+    put(&mut before,&code[start..stop]);
+    let anchor = finish(before)?;
+    let mut after = writer();
+    put(&mut after,b" ");
+    put(&mut after,&stmt);
+    put(&mut after,b"\n        if (variant == ");
+    number(&mut after,variant);
+    put(&mut after,b" && row == ");
+    number(&mut after,row);
+    put(&mut after,b") ");
+    put(&mut after,&replacement);
+    put(&mut after,b"\n");
+    put(&mut after,&code[start..stop]);
+    put(&mut after,b"\n        ");
+    put(&mut after,&stmt);
+    let changed = finish(after)?;
+    replace_unique(&code,&anchor,&changed)
+}
+
+fn program(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = change(&code,1,5,b"local_sample(5,",b"v15 = (mk_s6){ v1, v2 };",b"v15 = (mk_s6){ {v2}, v1.f0 };")?;
+    let b = change(&a,2,16,b"local_sample(13,",b"v4 = previous;",b"v4 = v1;")?;
+    let c = change(&b,3,23,b"local_sample(28,",b"v5 = v4;",b"v5.f1 = (mk_vec_uint8_t){0};")?;
+    let d = change(&c,4,26,b"local_sample(34,",b"v10.f1 = v12;",b"v10.f1 = previous;")?;
+    change(&d,5,28,b"local_sample(35,",b"v13 = previous;",b"v13 = v12;")
+}
+
+pub fn variants(source: &[u8], caller: bool, err: &mut [u8;1]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    if !caller {
+        return match program(&source) {
+            Some(data) => Some(data),
+            None => { err[0] = 1; None },
+        };
+    }
+
+    // Redirect a real destructor to a copy holding identical bytes.
+    let v = b"mk_drop_mk_vec_uint8_t(&old.value);";
+    let k = b"mk_drop_mk_s5(&key);";
+    if !unique(&source,&v) || !unique(&source,&k) {
+        err[0] = 2;
+        return None;
+    }
+    let a = replace_unique(&source,&v,
+        b"if (variant == 6 && row == 16) { mk_vec_uint8_t twin = old.value; mk_drop_mk_vec_uint8_t(&twin); } else mk_drop_mk_vec_uint8_t(&old.value);")?;
+    let b = replace_unique(&a,&k,
+        b"if (variant == 7 && row == 23) { mk_s5 twin = key; mk_drop_mk_s5(&twin); } else mk_drop_mk_s5(&key);")?;
+    let header = b"#define main store_entry";
+    let loop_row = b"    for (row = 1; row <= count; ++row) {";
+    if !unique(&b,&header) || !unique(&b,&loop_row) {
+        err[0] = 3;
+        return None;
+    }
+    let c = replace_unique(&b,&header,b"static size_t variant;\n#define main store_entry")?;
+    replace_unique(&c,&loop_row,b"    variant = number();\n    for (row = 1; row <= count; ++row) {")
+}

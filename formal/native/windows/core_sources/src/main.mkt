@@ -1,0 +1,256 @@
+mod controls;
+use controls::mutations;
+use core_tree::tree;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_unique;
+use std::template::render;
+
+// The sealed file literal carries every original byte, including CR and
+// empty lines on either side of LF. Do not decode the source as text.
+fn lines(out: &mut Writer, bytes: &[u8]) uses alloc {
+    put(&mut out, b"[[");
+    let mut first = true;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i];
+        if b == 10 {
+            put(&mut out, b"], [");
+            first = true;
+        } else {
+            if !first { put(&mut out, b", "); }
+            number(&mut out, b as u64);
+            first = false;
+        }
+    }
+    put(&mut out, b"]]");
+}
+
+fn specs(d: &[u8], mutate: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"files"))?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut paths: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if count(&d, p)? != 2 { return None; }
+        let path = string(&d, item(&d, p, 0))?;
+        for j in 0usize..path.len() {
+            if j >= path.len() { return None; }
+            let b = path[j];
+            if b < 32 || b > 126 || b == 34 || b == 92 { return None; }
+        }
+        let start = paths.len();
+        let ok = append(&mut paths, &path);
+        if !ok { return None; }
+        let k = Key { start: start, end: paths.len(), value: item(&d, p, 1) };
+        let room = vec_try_reserve(&mut keys, 1);
+        if !room { return None; }
+        vec_push(&mut keys, k);
+    }
+    let unique = sort_unique(&paths, &mut keys);
+    if !unique { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut changed = false;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let start = keys[i].start;
+        let stop = keys[i].end;
+        if start > stop || stop > paths.len() { return None; }
+        let raw = string(&d, keys[i].value)?;
+        let bytes = decode(&raw)?;
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"(\"");
+        put(&mut out, &paths[start..stop]);
+        put(&mut out, b"\", ");
+        if mutate && equal(&paths[start..stop], b"src/main.spec.mkt") {
+            let edited = replace_unique(&bytes, b"result == 77", b"result == 78")?;
+            lines(&mut out, &edited);
+            changed = true;
+        } else {
+            lines(&mut out, &bytes);
+        }
+        put(&mut out, b")");
+    }
+    if mutate && !changed { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn push(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values, 1);
+    if !room { return None; }
+    vec_push(&mut values, value);
+    Some(())
+}
+
+fn text(values: &mut Vec<Vec<u8>>, data: &[u8]) -> Option<()> uses alloc {
+    let mut value: Vec<u8> = vec_new();
+    let ok = append(&mut value, &data);
+    if !ok { return None; }
+    push(&mut values, value)
+}
+
+fn model(values: &mut Vec<Vec<u8>>, writes: bool) -> Option<()> uses alloc {
+    if writes { text(&mut values, b"Writer") } else { text(&mut values, b"Source") }
+}
+
+fn contract(name: &[u8], writes: bool, files: Vec<u8>, raw: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut values: Vec<Vec<u8>> = vec_new();
+    model(&mut values, writes)?;
+    let core = tree(&raw)?;
+    push(&mut values, core)?;
+    let mut numeral = writer();
+    put(&mut numeral, b"(");
+    number(&mut numeral, raw.len() as u64);
+    put(&mut numeral, b", 0x");
+    hex_bytes(&mut numeral, &raw, true);
+    put(&mut numeral, b")");
+    let bytes = finish(numeral)?;
+    push(&mut values, bytes)?;
+    push(&mut values, files)?;
+    text(&mut values, &name)?;
+    let mut witness = writer();
+    if equal(&name, b"octet") { put(&mut witness, b"Source.octet_boundary"); }
+    else if equal(&name, b"pair") { put(&mut witness, b"Source.pair_difference"); }
+    else if equal(&name, b"workspace") {
+        put(&mut witness, b"And.intro Source.workspace_accumulate Source.workspace_visit");
+    } else {
+        put(&mut witness, b"Writer.");
+        put(&mut witness, &name);
+        put(&mut witness, b"_contract");
+    }
+    let candidate = finish(witness)?;
+    push(&mut values, candidate)?;
+    render(&template, &values)
+}
+
+fn write_proof(values: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    text(&mut values, b"Writer.RefinesEntry p program chunks")?;
+    let mut theorem = writer();
+    put(&mut theorem, &name);
+    put(&mut theorem, b"_core.refinement");
+    let term = finish(theorem)?;
+    push(&mut values, term)?;
+    text(&mut values, b"Writer.Validated releasedCore program chunks")?;
+    // Share the graph closure with the checked machine proof.
+    let mut v = writer();
+    put(&mut v, b"Writer.checkTranslation_sound (depth := 128) (tree := tree) (frames := frames) (by\n");
+    put(&mut v, b"    simp only [Writer.checkTranslation, Bool.and_eq_true, decide_eq_true_eq]\n");
+    put(&mut v, b"    exact ⟨⟨encoded,\n      Option.bind_eq_some_iff.mpr ⟨");
+    put(&mut v, &name);
+    put(&mut v, b"Source, decoded, by decide +kernel⟩⟩, closed_graph⟩)");
+    let validator = finish(v)?;
+    push(&mut values, validator)
+}
+
+fn read_proof(values: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let reads = if equal(&name, b"pair") { 2u64 } else if equal(&name, b"octet") { 1u64 } else { 0u64 };
+    let mut relation = writer();
+    let mut claim = writer();
+    put(&mut relation, b"∀ input, Source.RefinesEntry p program input (");
+    put(&mut claim, b"Source.Validated releasedCore program ");
+    if reads == 2 {
+        put(&mut relation, b"pairStream");
+        put(&mut claim, b"pairStream ");
+    } else {
+        put(&mut relation, b"fromStream");
+        put(&mut claim, b"fromStream ");
+    }
+    put(&mut relation, b" input) ");
+    number(&mut relation, reads);
+    number(&mut claim, reads);
+    let agreement = finish(relation)?;
+    push(&mut values, agreement)?;
+    let mut proof_term = writer();
+    put(&mut proof_term, b"fun input => (");
+    put(&mut proof_term, &name);
+    put(&mut proof_term, b"_core input).refinement");
+    let term = finish(proof_term)?;
+    push(&mut values, term)?;
+    let validation = finish(claim)?;
+    push(&mut values, validation)?;
+    let mut v = writer();
+    if reads == 0 {
+        put(&mut v, b"Source.checkTranslation_sound (depth := 128) (tree := tree) (suffix := [.eof])\n    (by decide +kernel)");
+    } else {
+        put(&mut v, b"Source.validatePrefixes (tree := tree) (depth := 128) (suffix := [.eof");
+        if reads == 2 { put(&mut v, b", .eof"); }
+        put(&mut v, b"])\n    (p := ");
+        put(&mut v, &name);
+        put(&mut v, b"Source) encoded decoded (fun input _ => ");
+        put(&mut v, &name);
+        put(&mut v, b"_core input)");
+    }
+    let validator = finish(v)?;
+    push(&mut values, validator)
+}
+
+fn release(name: &[u8], writes: bool, checked: Vec<u8>, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 || name[0] < 97 || name[0] > 122 { return None; }
+    let mut capital = writer();
+    let upper = [name[0]-32];
+    put(&mut capital, &upper);
+    put(&mut capital, &name[1..name.len()]);
+    let title = finish(capital)?;
+    let mut values: Vec<Vec<u8>> = vec_new();
+    push(&mut values, title)?;
+    push(&mut values, checked)?;
+    text(&mut values, &name)?;
+    model(&mut values, writes)?;
+    if writes { write_proof(&mut values, &name)?; }
+    else { read_proof(&mut values, &name)?; }
+    render(&template, &values)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let request = read_argument(1, 67108864)?;
+    let d = compact(&request)?;
+    let mode = field(&d, 0, b"mode");
+    if is_value(&d, mode, b"\"spec\"") { return specs(&d, false); }
+    let raw = read_argument(2, 67108864)?;
+    if is_value(&d, mode, b"\"tree\"") { return tree(&raw); }
+    if is_value(&d, mode, b"\"mutations\"") {
+        let second = read_argument(3, 67108864)?;
+        let group = field(&d, 0, b"writers");
+        if is_value(&d, group, b"true") { return mutations(true, &raw, &second, b""); }
+        if !is_value(&d, group, b"false") { return None; }
+        let files = specs(&d, true)?;
+        return mutations(false, &raw, &second, &files);
+    }
+    let name = string(&d, field(&d, 0, b"name"))?;
+    let writes = equal(&name, b"mask") || equal(&name, b"codec") || equal(&name, b"ledger")
+        || equal(&name, b"fill") || equal(&name, b"search") || equal(&name, b"divrem") || equal(&name, b"transfer");
+    if !writes && !equal(&name, b"workspace") && !equal(&name, b"octet") && !equal(&name, b"pair") { return None; }
+    let files = specs(&d, false)?;
+    let template = read_argument(3, 65536)?;
+    let public = contract(&name, writes, files, &raw, &template)?;
+    if is_value(&d, mode, b"\"contract\"") { return Some(public); }
+    if !is_value(&d, mode, b"\"release\"") { return None; }
+    let full = read_argument(4, 65536)?;
+    release(&name, writes, public, &full)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Core proof input\n"); 1 },
+    }
+}

@@ -99,11 +99,14 @@ of the complete history, final frame, cursor and result under every
 permitted permutation. It also compares all finite prefixes and every
 evaluation bound.
 
-The [nested receipt audit](loan_nested_claims.py) reads all 27 files
+The [nested receipt audit](loan_nested_sparse.py) reads all 27 files
 and checks the first 16 transfers against their original borrower
 formulas and observations. Lean replays the remaining 11 scalar files
 on the observed signed matrices and confirms all 16 calls to the
-embedded matrix interface, totaling 426 rows. The proof of these 11
+embedded matrix interface, totaling 426 rows. The [Makoto reader](loan_cases/src/receipts.mkt) compares the observer’s
+display profile `makoto-linear/3` separately from the canonical
+`makoto-linear/4` evidence bytes. It reconstructs every selected row
+as a sign and two unsigned limbs per coefficient. The proof of these 11
 literal statements uses arithmetic in Lean independently. It retains
 the original aggregate premises, including the conditional equalities
 omitted by the direct reader. This distinguishes validity of the complete
@@ -116,8 +119,12 @@ Its binding, flow and sparse drivers use `--work` for fresh proofs.
 
 ## Reproduction
 
+For a local check of the signed row conversion, replay and rejection
+cases, run `sh formal/lean/audit/S1/loan_cases/check.sh`. This uses a
+synthetic receipt independently of the archived proof closure.
+
 Use the extracted `prior` and `packet` from [the counter guide](LOAN-COUNTER.md).
-The following data checks need Python 3.12. For full rechecking replace
+The following data checks need Python 3.12 and Kamotsu built from this checkout. For full rechecking replace
 each `--archive` directory with `--out` and a fresh directory, and put
 Lean 4.30.0 and leanchecker on the path. Repeated `--trusted DIR`
 arguments enable incremental proofs with matching proof sources.
@@ -125,12 +132,12 @@ arguments enable incremental proofs with matching proof sources.
 ```sh
 x=formal/lean/audit/S1
 s="$packet/s1"
-python3.12 -OBS "$x/loan_control.py" --bundle "$prior/s1" \
+python3.12 -OBS "$x/loan_counter_final.py" --stage control --bundle "$prior/s1" \
   --combined "$s/combined" --trace "$s/rust.json" --archive "$s/control"
-python3.12 -OBS "$x/loan_nested.py" --bundle "$prior/s1" \
+python3.12 -OBS "$x/loan_counter_final.py" --stage nested --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --trace "$s/nested-rust.json" --archive "$s/nested-proof"
-python3.12 -OBS "$x/loan_nested_claims.py" --bundle "$prior/s1" \
+python3.12 -OBS "$x/loan_nested_sparse.py" --stage claims --bundle "$prior/s1" \
   --nested "$s/nested" --observed "$s/nested-observed.json.gz" --archive "$s/nested-claims"
 ```
 
@@ -139,7 +146,7 @@ set `work` to a new directory and use the same compiler and observer as
 the first release.
 
 ```sh
-python3.12 -OB "$x/loan_nested.py" --release --kamotsu "$compiler" \
+python3.12 -OB "$x/loan_counter_final.py" --stage nested --release --kamotsu "$compiler" \
   --observer "$observer" --nested "$work/nested" --trace "$work/nested-rust.json"
 diff -qr "$work/nested" "$s/nested"
 cmp "$work/nested-rust.json" "$s/nested-rust.json"

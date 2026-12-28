@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check reservation proofs against the relink and a trusted lifetime rebuild.
 
-Run lifetime_verify.py first to rebuild the prior modules from local sources.
+Run projection_verify.py --stage lifetime first to rebuild the prior modules from local sources.
 --base must be the trusted rebuild. Retained proof objects are comparison
 data only. Both the base directory and the prior archive stay unchanged.
 """
@@ -12,9 +12,9 @@ from pathlib import Path
 import shutil
 
 if __package__:
-    from . import lifetime_verify as previous, reservation_image, reservation_replay
+    from . import projection_verify as previous, reservation_image, reservation_replay
 else:
-    import lifetime_verify as previous
+    import projection_verify as previous
     import reservation_image
     import reservation_replay
 
@@ -24,7 +24,7 @@ BASE_PROOF = "d0885668dccc868fd301ef63deb73088b1a2a1007053019a1e5d692f55feba13"
 # Independent builds with Lean 4.30.0 produced this identical report. It
 # covers the new compiled objects, local sources, logs and linked ranges.
 ACQUIRE_REPORT = "12695dd04eadc95caa62f1f9233ef2372a59b9f0eea8e5d6344bc6e8d0c10947"
-NS = previous.NS.removesuffix(".Lifetime") + ".Acquire"
+NS = previous.PLAN["projection"]["namespace"] + ".Acquire"
 PRINTS = {
     "AcquireAttempt": (NS, "direct evaluated retained"),
     "AcquireCopy": (NS, "matched decoded sources executed untouched copyByte copied"),

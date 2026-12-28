@@ -21,6 +21,7 @@ use lex::end;
 use lex::skip;
 use lex::valid_source;
 use lex::ident;
+use lex::contract_attribute;
 use symbols::record_name;
 
 // Resolution is local. Never run a generator, invoke a shell, fetch a
@@ -42,7 +43,7 @@ fn resolver_grants(m: &[u8]) -> usize {
 // verbatim in the lock and compiler stream. Only the compiler decides
 // whether the requested declarations can be compiled.
 fn resolver_attribute(s: &[u8], p: usize) -> bool {
-    if record_name(&s, p) < s.len() { return true; }
+    if record_name(&s, p) < s.len() || contract_attribute(&s, p) { return true; }
     let open: usize = next(&s, p);
     let attr: usize = next(&s, open);
     let close: usize = next(&s, attr);
@@ -82,7 +83,7 @@ fn standard_reserved(s: &[u8], p: usize) -> bool {
 
 // 0 = unseen, 1 = requested, 2 = emitted. A companion may itself
 // introduce new dependencies. Every module is emitted at most once.
-fn standard_rewrite(s: &[u8], seen: &mut [u64; 32], dst: &mut Vec<u8>) -> bool uses alloc {
+fn standard_rewrite(s: &[u8], seen: &mut [u64; 64], dst: &mut Vec<u8>) -> bool uses alloc {
     let mut pos: usize = skip(&s, 0);
     let mut first: usize = 0;
     let mut after_use = false;
@@ -104,7 +105,7 @@ fn standard_rewrite(s: &[u8], seen: &mut [u64; 32], dst: &mut Vec<u8>) -> bool u
             let b: usize = end(&s, a);
             if a >= b || b > s.len() || !ident(&s, a) || !at(&s, next(&s, a), b"::") { return false; }
             let id: usize = carried_id(&s[a..b]);
-            if id == 0 || id > 32 { return false; }
+            if id == 0 || id > seen.len() { return false; }
             if seen[id - 1] == 0 { seen[id - 1] = 1; }
             let written = resolver_join(&mut dst, &s[first..pos], b"__std_", &s[a..b]);
             if !written { return false; }
@@ -118,10 +119,10 @@ fn standard_rewrite(s: &[u8], seen: &mut [u64; 32], dst: &mut Vec<u8>) -> bool u
     return append_bytes(&mut dst, &s[first..s.len()]);
 }
 
-fn standard_pending(seen: &[u64; 32]) -> usize {
+fn standard_pending(seen: &[u64; 64]) -> usize {
     let mut i: usize = 0;
-    while i < 32
-        decreases 32 - i
+    while i < seen.len()
+        decreases seen.len() - i
     {
         if seen[i] == 1 { return i + 1; }
         i += 1;
@@ -129,7 +130,7 @@ fn standard_pending(seen: &[u64; 32]) -> usize {
     0
 }
 
-fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut [u64; 32],
+fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut [u64; 64],
     log: &mut Vec<u8>, out: &mut Vec<u8>) -> bool uses alloc
 {
     let mut data: Vec<u8> = vec_new();
@@ -143,7 +144,7 @@ fn standard_part(id: usize, part: usize, name: &[u8], marker: &[u8], seen: &mut 
     return standard_rewrite(&data, &mut seen, &mut out);
 }
 
-fn standard_module(id: usize, seen: &mut [u64; 32], log: &mut Vec<u8>, stream: &mut Vec<u8>,
+fn standard_module(id: usize, seen: &mut [u64; 64], log: &mut Vec<u8>, stream: &mut Vec<u8>,
     bodies: &mut Vec<u8>, specs: &mut Vec<u8>) -> bool uses alloc
 {
     let mut name: Vec<u8> = vec_new();
@@ -189,7 +190,7 @@ fn implicit_string(root: &[u8]) -> bool {
 }
 
 fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, stream: &mut Vec<u8>) -> bool uses alloc {
-    let mut seen: [u64; 32] = [0; 32];
+    let mut seen: [u64; 64] = [0; 64];
     let mut code: Vec<u8> = vec_new();
     let mut interfaces: Vec<u8> = vec_new();
     let entry = standard_rewrite(&root, &mut seen, &mut code);
@@ -203,11 +204,11 @@ fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, st
         let domain = resolver_record(&mut log, b"makoto.seed.std.v1");
         if !domain { return false; }
     }
-    let mut remaining: usize = 32;
+    let mut remaining: usize = seen.len();
     while id > 0
         decreases remaining
     {
-        if remaining == 0 || id > 32 { return false; }
+        if remaining == 0 || id > seen.len() { return false; }
         seen[id - 1] = 2;
         let linked = standard_module(id, &mut seen, &mut log, &mut stream, &mut code, &mut interfaces);
         if !linked { return false; }
@@ -215,7 +216,7 @@ fn standard_link(root: &[u8], bodies: &[u8], specs: &[u8], log: &mut Vec<u8>, st
         id = standard_pending(&seen);
     }
     let text = carried_id(b"string");
-    if text > 0 && text <= 32 && seen[text - 1] == 2 && implicit_string(&root) {
+    if text > 0 && text <= seen.len() && seen[text - 1] == 2 && implicit_string(&root) {
         let imported = append_bytes(&mut stream, b"use __std_string::String;\n");
         if !imported { return false; }
     }

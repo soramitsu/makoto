@@ -1,0 +1,365 @@
+use std::little_endian::store32;
+use std::source_text::replace_all;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::json::field;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::source_text::replace_unique;
+use std::bytes::find;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn field_num(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    num(&d, item(&d, row, index))
+}
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+// Anchors for the two previously published modules. A changed projection
+// must be reviewed independently before it can replace either source.
+fn pinned(header: bool, source: &[u8]) -> bool {
+    let h = hex(&source);
+    if header {
+        return equal(&h, b"1149d60d5e0679c2f743a8b5cc414d83ff378a56ab96a1f2cf64a05742e8e700");
+    }
+    equal(&h, b"abca93a1d7c11874421c07f991637dfde2c51437c42dd2f417db8dccb1d4e67b")
+}
+fn replacement(out: &mut Buffer, header: bool, source: &[u8], body: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    if !pinned(header, &source) {
+        if header {
+            eprint_bytes(b"unexpected archived HeaderWordStore source\n");
+        } else {
+            eprint_bytes(b"unexpected archived FrameWordRange source\n");
+        }
+        return None;
+    }
+    let original = b"  unfold run\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 180})\n";
+    let changed = replace_unique(&source, &original, &body)?;
+    if header {
+        let checked = replace_unique(
+            &changed,
+            b"run_cmd checkCoreAxioms `HeaderWordStore.normal true",
+            b"run_cmd checkCoreAxioms `HeaderWordStore.normal false",
+        )?;
+        put(&mut out, &checked);
+        put(&mut out, b"\n#print axioms HeaderWordStore.normal\n");
+    } else {
+        let checked = replace_unique(
+            &changed,
+            b"run_cmd checkCoreAxioms `FrameWordRange.normal true",
+            b"run_cmd checkCoreAxioms `FrameWordRange.normal false",
+        )?;
+        put(&mut out, &checked);
+        put(&mut out, b"\n#print axioms FrameWordRange.normal\n");
+    }
+    Some(true)
+}
+// Load both declarations in distinct namespaces. The Lean comparison
+// checks equality of their complete types and the run definitions.
+fn interface_source(out: &mut Buffer, header: bool, source: &[u8], template: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if header {
+        if !pinned(true, &source) {
+            return None;
+        }
+        let renamed = replace_all(&source, b"HeaderWordStore", b"ArchivedHeaderWordStore")?;
+        put(&mut out, &renamed);
+    } else {
+        let renamed = replace_all(&source, b"FrameWordRange", b"KernelFrameWordRange")?;
+        let compare = replace_unique(&template, b"REPLACEMENT", &renamed)?;
+        put(&mut out, &compare);
+    }
+    Some(true)
+}
+fn control(out: &mut Buffer, header: bool, source: &[u8], template: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    if pinned(header, &source) {
+        if header {
+            eprint_bytes(b"changed ARM64 store did not change the projection\n");
+        } else {
+            eprint_bytes(b"different register did not change word range projection\n");
+        }
+        return None;
+    }
+    let stop = find(&source, b"theorem normal", 0);
+    if stop >= source.len() {
+        return None;
+    }
+    if header {
+        let changed = replace_all(&source[0..stop], b"HeaderWordStore", b"ChangedHeaderWordStore")?;
+        put(&mut out, &changed);
+    } else {
+        let changed = replace_all(&source[0..stop], b"FrameWordRange", b"ChangedFrameWordRange")?;
+        put(&mut out, &changed);
+    }
+    put(&mut out, &template);
+    Some(true)
+}
+fn bind(out: &mut Buffer, header: bool, image: &[u8], core: &[u8], receipt: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let d = compact(&receipt)?;
+    let image_sha = hex(&image);
+    let declared = text(&d, field(&d, 0, b"image_sha256"))?;
+    if !equal(&image_sha, &declared)
+        || !equal(&image_sha, b"25b4ccf4b1b1364ea2479dfe7aae998ab6f159b6ad8a9695d0fa4e6066e268cb") {
+        eprint_bytes(b"different prepared CRC image\n");
+        return None;
+    }
+    let signed = field(&d, 0, b"signed");
+    let core_sha = hex(&core);
+    let expected = text(&d, field(&d, signed, b"checked_core_sha256"))?;
+    if !equal(&core_sha, &expected) {
+        eprint_bytes(b"different signed Core\n");
+        return None;
+    }
+    let stop = end(&d, signed);
+    if signed >= stop || stop > d.len() {
+        return None;
+    }
+    put(&mut out, b"{\"image_sha256\":\"");
+    put(&mut out, &image_sha);
+    put(&mut out, b"\",\"core_sha256\":\"");
+    put(&mut out, &core_sha);
+    put(&mut out, b"\",\"signed\":");
+    put(&mut out, &d[signed..stop]);
+    put(&mut out, b",\"bytes\":8,\"native_reflection_axioms\":0,\"theorem\":");
+    if header {
+        put(
+            &mut out,
+            b"\"HeaderWordStore.normal\",\"fixed_offset\":23,\"capacity_lower_bound\":40,\"axioms\":[\"propext\",\"Quot.sound\"]}",
+        );
+    } else {
+        put(
+            &mut out,
+            b"\"FrameWordRange.normal\",\"domain\":\"arbitrary unsigned offset and capacity with off \xE2\x89\xA4 cap and 8 \xE2\x89\xA4 cap-off\",\"axioms\":[\"propext\",\"Classical.choice\",\"Quot.sound\"]}",
+        );
+    }
+    Some(true)
+}
+fn store_site(code: &[u8]) -> Option<usize> {
+    if code.len() % 4 != 0 {
+        return None;
+    }
+    let mut seen = code.len();
+    for i in 0usize..code.len() / 4 {
+        if code.len() < 4 || 4 * i > code.len() - 4 {
+            return None;
+        }
+        if load32(&code, i * 4) == 0xf8216902 {
+            if seen != code.len() {
+                return None;
+            }
+            seen = i * 4;
+        }
+    }
+    if seen == code.len() {
+        return None;
+    }
+    Some(seen)
+}
+fn mutate(
+    out: &mut Buffer,
+    header: bool,
+    image: &mut [u8],
+    code: &[u8],
+    meta: &[u8],
+) -> Option<bool>
+    uses alloc, io
+{
+    let d = compact(&meta)?;
+    let pc = field_num(&d, 0, 0)?;
+    let offset = field_num(&d, 0, 1)?;
+    let base = field_num(&d, 0, 2)?;
+    if pc < base
+        || offset > 67108864
+        || pc - base > 67108864
+        || code.len() > 67108864
+        || pc > u64::MAX - 67108864 {
+        return None;
+    }
+    let index = match store_site(&code) {
+        Some(i) => i,
+        None => {
+            if header {
+                eprint_bytes(b"original full-width store missing or ambiguous\n");
+            } else {
+                eprint_bytes(b"unique source-value store missing from word routine\n");
+            }
+            return None;
+        },
+    };
+    if index > 67108864 {
+        return None;
+    }
+    let loc = (offset + (pc - base)) as usize + index;
+    if loc > image.len() || image.len() - loc < 4 || load32(&image, loc) != 0xf8216902 {
+        if header {
+            eprint_bytes(b"bad store file offset\n");
+        } else {
+            eprint_bytes(b"unexpected store file offset\n");
+        }
+        return None;
+    }
+    let saved = store32(&mut image, loc, 0xf8216901);
+    if !saved {
+        return None;
+    }
+    let changed = hex(&image);
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, pc + index as u64);
+    put(&mut out, b",\"original\":");
+    number(&mut out, 0xf8216902);
+    put(&mut out, b",\"changed\":");
+    number(&mut out, 0xf8216901);
+    put(&mut out, b",\"image_sha256\":\"");
+    put(&mut out, &changed);
+    put(&mut out, b"\",\"expected\":165,\"actual\":");
+    number(&mut out, if header { 23 } else { 17 });
+    put(&mut out, b"}\n");
+    put(&mut out, &image);
+    Some(true)
+}
+fn verify_axioms(out: &mut Buffer, header: bool, log: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    if header && find(&log, b"[propext, Quot.sound]", 0) == log.len() {
+        eprint_bytes(b"unexpected dependencies of HeaderWordStore.normal\n");
+        return None;
+    }
+    if !header && find(&log, b"[propext, Classical.choice, Quot.sound]", 0) == log.len() {
+        eprint_bytes(b"unexpected variable-offset proof dependencies\n");
+        return None;
+    }
+    put(&mut out, b"ok\n");
+    Some(true)
+}
+fn dispatch(out: &mut Buffer) -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let mut cmd = [0u8; 16];
+    let mut mode = [0u8; 16];
+    let count = os_arg(1, &mut cmd);
+    let n = os_arg(2, &mut mode);
+    if n <= 0 || count <= 0 {
+        return None;
+    }
+    let header = equal(&mode[0..n as usize], b"header");
+    if !header && !equal(&mode[0..n as usize], b"frame") {
+        return None;
+    }
+    let gate = equal(&cmd[0..count as usize], b"bind");
+    let patch = equal(&cmd[0..count as usize], b"mutate");
+    let log = equal(&cmd[0..count as usize], b"axioms");
+    let mut extra = [0u8; 1];
+    let more = os_arg(if gate || patch { 6 } else if log { 4 } else { 5 }, &mut extra);
+    if more != -2 {
+        return None;
+    }
+    let mut source = input(3)?;
+    if log {
+        verify_axioms(&mut out, header, &source)?;
+        return Some(true);
+    }
+    let b = input(4)?;
+    if gate || patch {
+        let d = input(5)?;
+        if gate {
+            bind(&mut out, header, &source, &b, &d)?;
+        } else {
+            mutate(&mut out, header, &mut source, &b, &d)?;
+        }
+    } else if equal(&cmd[0..count as usize], b"replace") {
+        replacement(&mut out, header, &source, &b)?;
+    } else if equal(&cmd[0..count as usize], b"interface") {
+        interface_source(&mut out, header, &source, &b)?;
+    } else if equal(&cmd[0..count as usize], b"control") {
+        control(&mut out, header, &source, &b)?;
+    } else {
+        return None;
+    }
+    Some(true)
+}
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut out = buffer();
+    let status = dispatch(&mut out);
+    match status {
+        Some(ok) => {
+            if ok && out.ok {
+                print_bytes(&out.data);
+                return 0;
+            }
+            1
+        },
+        None => { 1 },
+    }
+}

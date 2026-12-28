@@ -13,13 +13,14 @@ sys.path.insert(0, str(HERE.parent))
 from flow import linkage, signed, words
 from macho import Image, require
 from norito import PACKAGE, ROOT, command, parse_source_verification, sha, snapshot_source, write_json
+from package_closed import PackageCalls
 from release import (
-    checksum_domains, checksum_domains_fixtures, composition_guards, compose_sha, compose_sha_final_domains,
-    compose_sha_loops, control_bounds, fixture_domains, forward_domains, frame_domains,
-    guards, literal_domains, memory_domains, stack_probes, text_fixture_domains, text_imports,
+    checksum_domains, frame_seal_progress, composition_guards, compose_sha, compose_sha_final_domains,
+    compose_sha_loops, control_bounds, frame_domains,
+    guards, literal_domains, memory_domains, physical_returns, text_fixture_progress, utf8_progress,
 )
 from release.composition_source import bind_revision_receipt, bind_source
-from release.containers import run as check_containers
+from release.normal_effects import check_containers, writer_domains
 from release.verify import build_release, verification_sources
 
 
@@ -123,16 +124,112 @@ def outcomes(sites):
 
 
 def rules():
+    from native_suite import checker_sources
+
     stems = {
         "compose_sha", "compose_sha_final_domains", "compose_sha_loops", "control_bounds",
-        "ControlBounds", "checksum_domains", "checksum_domains_fixtures", "fixture_domains",
+        "ControlBounds", "checksum_domains", "frame_seal_progress",
         "forward_domains", "frame_domains", "guards", "literal_domains", "memory_domains",
-        "stack_probes", "text_fixture_domains", "text_imports", "composition", "composition_source",
+        "physical_returns", "text_fixture_progress", "text_imports", "utf8_progress",
+        "composition", "composition_source",
         "composition_guards",
     }
     files = [p for p in HERE.iterdir() if p.name.partition(".")[0] in stems and
              p.suffix in {".py", ".inc", ".lean"}]
+    generator = HERE / "return_sites"
+    files.extend([generator / "Kamotsu.toml", generator / "StackProbes.lean.inc", *sorted((generator / "src").glob("*.mkt"))])
+    files.extend(checker_sources(HERE / "writer_domains"))
+    files.extend(checker_sources(HERE / "closed_calls"))
+    for package in ("text_calls", "text_loans", "frame_paths", "term_bindings"):
+        files.extend(checker_sources(HERE / package))
+        files.extend((HERE / package).glob("*.lean.inc"))
     return verification_sources() | {str(p.relative_to(ROOT)): sha(p.read_bytes()) for p in files}
+
+
+class FixtureDomains(PackageCalls):
+    """Expose the fetched instruction to the independent closed fixture evaluator."""
+    helper_total = True
+
+    def __init__(self, core, image, terms, available, address, raw):
+        super().__init__(core, image, terms, available)
+        self.start, self.code = address, words(raw)
+        self.calls = {}
+
+    def step(self, word, regs, get, put):
+        self.instruction = word
+        return super().step(word, regs, get, put)
+
+    def site(self, dest):
+        # Guard and progress observers need the exact PC before invocation.
+        word = self.instruction
+        require(word >> 26 == 37, "fixture handoff is not a BL instruction")
+        pc = dest - 4 * signed(word % 2**26, 26)
+        index = (pc - self.start) // 4
+        require(pc % 4 == 0 and 0 <= index < len(self.code) and self.code[index] == word,
+                "fixture call does not resolve to this callee")
+        return pc
+
+    def invoke(self, dest, regs, get):
+        condition = super().invoke(dest, regs, get)
+        self.calls.setdefault((self.instruction, dest), []).append(condition)
+        return condition
+
+
+def check_closed_calls(image, core, out):
+    from core_binding import encoded, run_checker
+    from core_closed import CASES, execute
+    from core_expr import Terms, boolean
+    from package_closed import NAMES, reject_bad_loans
+    from release.normal_effects import qualified
+
+    selected = CASES | NAMES
+    entries = image.core_entries(core)
+    names = {i: qualified(core["fns"][i]) for i in entries}
+    targets = {pc: image.function(pc)[0] for pc in image.starts}
+    targets.update({pc: names[i] for i, (pc, _) in entries.items()})
+    fixtures, code = [], bytearray()
+    for fid, (base, body) in entries.items():
+        if names[fid] not in selected:
+            continue
+        fn = core["fns"][fid]
+        terms = Terms()
+        terms.concrete_stack = True
+        calls = FixtureDomains(core, image, terms, set(names.values()), base, body)
+        paths, excluded = execute(body, {}, terms, boolean(True), 1, True, base, image, calls=calls)
+        total, _ = terms.outcomes(paths, 1)
+        observed = []
+        for (word, dest), guards in calls.calls.items():
+            claim = boolean(True)
+            for guard in guards:
+                claim = terms.both(claim, guard)
+            observed.append([word, dest, claim.name])
+        code.extend(body)
+        fixtures.append([names[fid], base, len(code), fid, fn["ret"], fn["effects"], fn["params"],
+                         fn["requires"], len(paths), len(excluded), total.name, list(terms.vars.items()),
+                         [[v.name, v.width, expr] for v, expr in terms.lines], observed])
+    doc = dict(selected=sorted(selected), fixtures=fixtures,
+               targets=[[pc, name, pc in image.starts] for pc, name in sorted(targets.items())],
+               controls=reject_bad_loans(image, core, literals_only=True))
+    report, source = json.loads(run_checker("release/closed_calls", [], [encoded(doc), code]))
+    checksum_domains.lean(out.resolve(), "FixtureDomains", source)
+    report.update(image_sha256=sha(image.data), source_sha256=sha((out/"FixtureDomains.lean").read_bytes()))
+    write_json(out/"domains.json", report)
+    return report
+
+
+def check_forward(imagefile, corefile, out, previous=None):
+    image = Image(imagefile)
+    raw = corefile.read_bytes()
+    sites, source = writer_domains(image, json.loads(raw))
+    checksum_domains.lean(out.resolve(), "ForwardDomains", source)
+    report = dict(image_sha256=sha(image.data), core_sha256=sha(raw), sites=sites,
+                  assumptions=["valid caller-owned initialized buffers and typed ABI values",
+                               "exclusive writable output and Writer disjoint from all readable loans",
+                               "aligned incoming descriptors and private nonwrapping disjoint stack"])
+    if previous is not None:
+        require(json.loads(previous.read_bytes()) == report, "stale writer argument-domain evidence")
+    write_json(out / "domains.json", report)
+    return report
 
 
 def compose_results(image, core, checked, out):
@@ -255,17 +352,17 @@ def run(args, stage):
             "sha": pool.submit(compose_sha.run, image, core, stage / "sha"),
             "bounds": pool.submit(control_bounds.prove, image, core, stage / "bounds",
                                   replay / "bounds/bounds.json" if replay else None),
-            "fixtures": pool.submit(fixture_domains.run, image, core, stage / "fixtures"),
+            "fixtures": pool.submit(check_closed_calls, image, core, stage / "fixtures"),
             "readers": pool.submit(readers),
-            "frame_fixtures": pool.submit(checksum_domains_fixtures.run, imagefile, corefile, stage / "frame-fixtures",
+            "frame_fixtures": pool.submit(frame_seal_progress.fixture_domains, imagefile, corefile, stage / "frame-fixtures",
                                           replay / "frame-fixtures/fixture-domains.json" if replay else None),
             "crc": pool.submit(checksum_domains.run, imagefile, corefile, stage / "crc", replay / "crc" if replay else None),
-            "forward": pool.submit(forward_domains.run, imagefile, corefile, stage / "forward",
+            "forward": pool.submit(check_forward, imagefile, corefile, stage / "forward",
                                    replay / "forward/domains.json" if replay else None),
             "frame": pool.submit(frame_domains.run, image, core, stage / "frame", replay / "frame" if replay else None),
             "literal": pool.submit(literal_domains.run, image, core, stage / "literal", replay / "literal" if replay else None),
-            "text": pool.submit(text_imports.run, image, core, stage / "text"),
-            "text_fixtures": pool.submit(text_fixture_domains.run, image, core, stage / "text-fixtures"),
+            "text": pool.submit(utf8_progress.run_imports, image, core, stage / "text"),
+            "text_fixtures": pool.submit(text_fixture_progress.run_domains, image, core, stage / "text-fixtures"),
             "memory": pool.submit(memory_domains.run, imagefile, corefile, stage / "memory",
                                   replay / "memory/memory-domains.json" if replay else None),
             "sha_final": pool.submit(compose_sha_final_domains.run, image, core, stage / "sha-final"),
@@ -273,7 +370,7 @@ def run(args, stage):
         }
         certificate.result()
         checked = {name: task.result() for name, task in work.items()}
-    checked["probes"] = stack_probes.run(image, checked["guards"], stage / "probes")
+    checked["probes"] = physical_returns.probes(image, checked["guards"], stage / "probes")
     report = compose_results(image, core, checked, stage)
     report["source_binding"] = bind_source(image, corefile.read_bytes(), artifact.read_bytes(), ofuda.read_bytes(),
                                             (stage / "source-replay.log").read_bytes())
@@ -290,6 +387,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--index-replays", type=Path, help="index completed proof reports in a path-and-digest manifest")
     mode.add_argument("--library", type=Path, help="proof directory containing source/ and build/")
+    mode.add_argument("--closed", action="store_true", help="verify only closed Unit fixture calls")
+    mode.add_argument("--forward", action="store_true", help="verify only public writer call domains")
     parser.add_argument("--image", type=Path, help="linked Mach-O for a domain index")
     parser.add_argument("--core", type=Path, help="Core JSON for that linked image")
     parser.add_argument("--package", type=Path, default=PACKAGE, help="Norito checkout used for the source certificate")
@@ -302,13 +401,25 @@ if __name__ == "__main__":
         if isinstance(value, Path):
             setattr(args, name, value.resolve())
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.closed:
+        if not args.image or not args.core or args.review_flags or args.replay:
+            parser.error("--closed requires --image and --core and regenerates all fixture goals")
+        report = check_closed_calls(Image(args.image), json.loads(args.core.read_bytes()), args.out)
+        print(f"Accepted callee domains at {len(report['sites'])} reachable fixture call sites")
+        sys.exit(0)
+    if args.forward:
+        if not args.image or not args.core or args.review_flags:
+            parser.error("--forward requires --image and --core and does not run source verification")
+        report = check_forward(args.image, args.core, args.out, args.replay)
+        print("Verified writer call domains:", len(report["sites"]))
+        sys.exit(0)
     if args.index_replays:
         if not args.image or not args.core or args.replay:
             parser.error("--index-replays requires --image and --core; --replay is for fresh proofs")
         report = index_replays(args.image, args.core, args.index_replays, args.out)
     else:
         if args.image or args.core:
-            parser.error("--image and --core require --index-replays")
+            parser.error("--image and --core require --index-replays, --closed or --forward")
         with tempfile.TemporaryDirectory(dir=args.out, prefix=".checking-") as temporary:
             stage = Path(temporary) / "proofs"
             stage.mkdir()

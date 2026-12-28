@@ -251,3 +251,138 @@ pub fn compact(data: &[u8]) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+// Reuse the validating scanner and skip strings as whole tokens. A
+// comma or colon in a quoted key or value must never gain a space.
+pub fn spaced(data: &[u8]) -> Option<Vec<u8>> {
+    let text = compact(&data)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant start <= i && i <= text.len()
+        decreases text.len() - i
+    {
+        if text[i] == 34 {
+            let stop = quoted(&text, i);
+            if stop <= i || stop > text.len() { return None; }
+            i = stop;
+        } else {
+            if text[i] == 44 || text[i] == 58 {
+                let prefix = append(&mut out, &text[start..i+1]);
+                let space = append(&mut out, b" ");
+                if !prefix || !space { return None; }
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+    if start > text.len() { return None; }
+    let rest = append(&mut out, &text[start..text.len()]);
+    if !rest || out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn from_lines(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out, b"[");
+    if !ok { return None; }
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let mut stop = pos;
+        while stop < data.len()
+            invariant pos <= stop && stop <= data.len()
+            decreases data.len() - stop
+        {
+            if data[stop] == 10 || data[stop] == 13 { break; }
+            stop += 1;
+        }
+        // Validate each line separately. A comma between two values on
+        // one line would become invisible if we only checked the array.
+        let record = compact(&data[pos..stop])?;
+        if pos > 0 {
+            ok = append(&mut out, b",");
+            if !ok { return None; }
+        }
+        ok = append(&mut out, &record);
+        if !ok { return None; }
+        if stop >= data.len() { break; }
+        pos = stop + 1;
+        if data[stop] == 13 && pos < data.len() && data[pos] == 10 {
+            pos += 1;
+        }
+    }
+    ok = append(&mut out, b"]");
+    if !ok { return None; }
+    // The enclosing array counts toward the document's nesting limit.
+    compact(&out)
+}
+
+fn new_line(out: &mut Vec<u8>, depth: usize, spaces: usize) -> bool uses alloc {
+    let mut width = 0usize;
+    for i in 0usize..depth {
+        if width > usize::MAX - spaces { return false; }
+        width += spaces;
+    }
+    let line = append(&mut out, b"\n");
+    if !line { return false; }
+    let room = vec_try_reserve(&mut out, width);
+    if !room { return false; }
+    let block = [32u8; 64];
+    while width > 64
+        decreases width
+    {
+        let ok = append(&mut out, &block);
+        if !ok { return false; }
+        width -= 64;
+    }
+    append(&mut out, &block[0..width])
+}
+
+pub fn indented(data: &[u8], spaces: usize) -> Option<Vec<u8>> {
+    let text = compact(&data)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < text.len()
+        invariant depth <= 512
+        decreases text.len() - i
+    {
+        let c = text[i];
+        // Skip each complete string so its punctuation and escapes survive.
+        let mut stop = i + 1;
+        if c == 34 {
+            stop = quoted(&text, i);
+            if stop <= i || stop > text.len() { return None; }
+        }
+        if c == 93 || c == 125 {
+            if depth == 0 || i == 0 { return None; }
+            depth -= 1;
+            if text[i - 1] != 91 && text[i - 1] != 123 {
+                let line = new_line(&mut out, depth, spaces);
+                if !line { return None; }
+            }
+        }
+        let ok = append(&mut out, &text[i..stop]);
+        if !ok { return None; }
+        if c == 91 || c == 123 {
+            if depth >= 512 || stop >= text.len() { return None; }
+            depth += 1;
+            if text[stop] != 93 && text[stop] != 125 {
+                let line = new_line(&mut out, depth, spaces);
+                if !line { return None; }
+            }
+        } else if c == 44 {
+            let line = new_line(&mut out, depth, spaces);
+            if !line { return None; }
+        } else if c == 58 {
+            let gap = append(&mut out, b" ");
+            if !gap { return None; }
+        }
+        i = stop;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}

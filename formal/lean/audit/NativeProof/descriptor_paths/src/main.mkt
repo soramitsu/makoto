@@ -1,0 +1,1008 @@
+mod control;
+mod tree;
+use control::OPTIONAL;
+use control::OUTCOME;
+use control::FLAG;
+use control::TAG;
+use control::SEARCH_RESULT;
+use control::RESERVE_RESULT;
+use control::SEARCH;
+use control::GROW;
+use control::Instruction;
+use control::operand;
+use control::guard;
+use control::evaluate;
+use tree::tree;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json_string::encode;
+use std::source_text::unique;
+
+const KEY: u8 = 1;
+const VECTOR: u8 = 2;
+const ENTRY: u8 = 3;
+const WORD: u8 = 8;
+const ERROR: u8 = 11;
+const TABLE: u8 = 12;
+const CHAIN: u8 = 13;
+const VOID: u8 = 14;
+const INT: u8 = 15;
+
+fn type_code(d: &[u8]) -> u8 {
+    if equal(&d,b"mk_s5") { return KEY; }
+    if equal(&d,b"mk_vec_uint8_t") { return VECTOR; }
+    if equal(&d,b"mk_s6") { return ENTRY; }
+    if equal(&d,b"mk_opt_mk_vec_uint8_t") { return OPTIONAL; }
+    if equal(&d,b"mk_e8") { return OUTCOME; }
+    if equal(&d,b"uint8_t") { return FLAG; }
+    if equal(&d,b"uint32_t") { return TAG; }
+    if equal(&d,b"uint64_t") { return WORD; }
+    if equal(&d,b"mk_opt_uint64_t") { return SEARCH_RESULT; }
+    if equal(&d,b"mk_e9") { return RESERVE_RESULT; }
+    if equal(&d,b"mk_s7") { return ERROR; }
+    if equal(&d,b"mk_s4") { return TABLE; }
+    if equal(&d,b"mk_vec_mk_s6") { return CHAIN; }
+    if equal(&d,b"void") { return VOID; }
+    if equal(&d,b"int") { return INT; }
+    0
+}
+
+fn descriptor(t: u8) -> bool { t >= KEY && t <= OUTCOME }
+
+fn scalar(t: u8) -> bool {
+    t == OPTIONAL || t == OUTCOME || t == FLAG || t == TAG || t == SEARCH_RESULT || t == RESERVE_RESULT
+}
+
+fn function(d: &[u8]) -> usize {
+    if equal(&d,b"main") { return 0; }
+    if equal(&d,b"mk_drop_mk_s5") { return 1; }
+    if equal(&d,b"mk_drop_mk_vec_uint8_t") { return 2; }
+    if equal(&d,b"mk_drop_mk_s6") { return 3; }
+    if equal(&d,b"mk_fn22") { return 22; }
+    if equal(&d,b"mk_fn24") { return 24; }
+    if equal(&d,b"mk_fn28") { return 28; }
+    if equal(&d,b"mk_fn29") { return 29; }
+    if equal(&d,b"mk_fn30") { return 30; }
+    if equal(&d,b"mk_fn31") { return 31; }
+    if equal(&d,b"mk_fn32") { return 32; }
+    33
+}
+
+fn function_name(w: &mut Writer, f: usize) uses alloc {
+    if f == 0 { put(&mut w,b"main"); }
+    else if f == 1 { put(&mut w,b"mk_drop_mk_s5"); }
+    else if f == 2 { put(&mut w,b"mk_drop_mk_vec_uint8_t"); }
+    else if f == 3 { put(&mut w,b"mk_drop_mk_s6"); }
+    else { put(&mut w,b"mk_fn"); number(&mut w,f as u64); }
+}
+
+const OLD: usize = 100;
+const FAIL: usize = 101;
+const ANSWER: usize = 102;
+const KEY_ARG: usize = 103;
+const VALUE_ARG: usize = 104;
+const OK: usize = 105;
+const RETURN: usize = 109;
+const DISCARD: usize = 110;
+
+// The direct helpers use numbered temporaries and a small set of
+// descriptive names. Never conflate a named slot with a numeric slot.
+fn slot(name: &[u8]) -> Option<usize> {
+    if name.len() > 1 && name[0] == 118 && name[1] >= 48 && name[1] <= 57 {
+        let n = canonical_u64(&name[1..name.len()])?;
+        if n >= 100 { return None; }
+        return Some(n as usize);
+    }
+    if equal(&name,b"old") { return Some(OLD); }
+    if equal(&name,b"error") { return Some(FAIL); }
+    if equal(&name,b"r") { return Some(ANSWER); }
+    if equal(&name,b"key") { return Some(KEY_ARG); }
+    if equal(&name,b"value") { return Some(VALUE_ARG); }
+    if equal(&name,b"ok") { return Some(OK); }
+    if equal(&name,b"previous") { return Some(106); }
+    if equal(&name,b"removed") { return Some(107); }
+    if equal(&name,b"at") { return Some(108); }
+    if equal(&name,b"x") { return Some(111); }
+    None
+}
+
+fn register(f: usize, name: usize) -> Option<usize> {
+    if f == 0 {
+        if name == OLD { return Some(1); }
+        if name == FAIL { return Some(2); }
+        if name == ANSWER { return Some(3); }
+        return None;
+    }
+    if f != 22 && f != 24 && f != 28 && f != 29 { return None; }
+    if f >= 30 { return None; }
+    if name == RETURN { return Some(f*100); }
+    if f == 28 && name == OK { return Some(2899); }
+    if name == 0 || name >= 99 { return None; }
+    Some(f*100+name)
+}
+
+fn program(src: &[u8], caller: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = b"mk_opt_mk_vec_uint8_t old = {0};";
+    let stop = b"if (insert) c->entries[at].value = incoming.value;";
+    if !unique(&caller,b"mk_s5 key = {input(&incoming.key)};") ||
+       !unique(&caller,b"mk_vec_uint8_t value = {0};") ||
+       !unique(&caller,b"if (insert) value = input(&incoming.value);") ||
+       !unique(&caller,b"int main(void) {") || !unique(&caller,&start) || !unique(&caller,&stop) {
+        return None;
+    }
+    let left = find(&caller,&start,0);
+    let right = find(&caller,&stop,0);
+    if left >= right || right >= caller.len() || find(&caller,b"int main(void) {",0) >= left {
+        return None;
+    }
+    let mut w = writer();
+    put(&mut w,&src);
+    put(&mut w,b"\nint main(void) {\n");
+    put(&mut w,&caller[left..right]);
+    put(&mut w,b"}\n}\n");
+    finish(w)
+}
+
+struct Header { index: usize, ty: u8, left: usize, right: usize }
+
+fn signature(d: &[u8]) -> Option<Header> {
+    if d.len() < 8 || !ends_with(&d,b") {") { return None; }
+    let start = if starts_with(&d,b"static ") { 7usize } else { 0usize };
+    let ty = identifier(&d,start)?;
+    if ty.start != start || ty.end <= start || ty.end >= d.len() || d[ty.end] != 32 { return None; }
+    let name = identifier(&d,ty.end+1)?;
+    if name.start != ty.end+1 || name.end <= name.start || name.end >= d.len()-3 ||
+       d[name.end] != 40 { return None; }
+    let f = function(&d[name.start..name.end]);
+    if f == 33 { return None; }
+    let kind = type_code(&d[start..ty.end]);
+    Some(Header { index:f, ty:kind, left:name.end+1, right:d.len()-3 })
+}
+
+struct Program {
+    types: [u8;33], params: [usize;33], stop: [usize;33],
+    start: [usize;33], close: [usize;33],
+}
+
+fn catalog(d: &[u8], program_end: usize) -> Option<Program> {
+    let mut program = Program { types:[0u8;33], params:[0usize;33], stop:[0usize;33],
+                                start:[0usize;33], close:[0usize;33] };
+    let mut active = 33usize;
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < d.len()
+        invariant p <= d.len()
+        decreases d.len()-p
+    {
+        let row = line(&d,p)?;
+        if row.end < p || row.end > d.len() || row.next <= p || row.next > d.len() { return None; }
+        if active < 33 && equal(&d[p..row.end],b"}") {
+            program.close[active] = p;
+            active = 33;
+        } else {
+            match signature(&d[p..row.end]) {
+                Some(h) => {
+                    let f = h.index;
+                    if f == 0 && p < program_end { p = row.next; continue; }
+                    if active != 33 || f >= 33 || program.types[f] != 0 || h.ty == 0 || count >= 11 ||
+                        h.left > h.right || h.right > row.end-p { return None; }
+                    program.types[f] = h.ty;
+                    program.params[f] = p+h.left;
+                    program.stop[f] = p+h.right;
+                    program.start[f] = row.next;
+                    active = f;
+                    count += 1;
+                },
+                None => {},
+            }
+        }
+        p = row.next;
+    }
+    if active != 33 || count != 11 { return None; }
+    Some(program)
+}
+
+fn trim(d: &[u8], start: usize, end: usize) -> Option<Span> {
+    if start > end || end > d.len() { return None; }
+    let mut left = start;
+    let mut right = end;
+    while left < end && (d[left] == 32 || d[left] == 9)
+        invariant left <= end
+        decreases end-left
+    { left += 1; }
+    while right > left && (d[right-1] == 32 || d[right-1] == 9)
+        invariant left <= right && right <= end
+        decreases right-left
+    { right -= 1; }
+    Some(Span { start:left, end:right, next:end })
+}
+
+// One invocation owns a fresh set of local descriptor bindings. The
+// scalar registers are disjoint between the four returning helpers.
+struct State {
+    path: usize, registers: [u8;3000], active: [bool;33], searched: bool, reserved: bool,
+    events: Writer, paths: Writer, orders: Writer, sampled: bool, ordered: bool,
+}
+
+fn state() -> State uses alloc {
+    State { path:0, registers:[0u8;3000], active:[false;33], searched:false, reserved:false,
+            events:writer(), paths:writer(), orders:writer(), sampled:false, ordered:false }
+}
+
+// A descriptor field link is twice the source site plus its field index.
+// Site zero denotes an incoming value independent of previous samples.
+struct Fields { width: u8, first: u64, second: u64 }
+
+fn empty() -> Fields { Fields { width:0, first:0, second:0 } }
+fn single(a: u64) -> Fields { Fields { width:1, first:a, second:0 } }
+fn pair(a: u64, b: u64) -> Fields { Fields { width:2, first:a, second:b } }
+
+struct Frame {
+    function: usize, types: [u8;112], pointers: [bool;112], levels: [usize;112],
+    valid: [bool;112], widths: [u8;112], left: [u64;112], right: [u64;112],
+    enabled: bool, previous: u8, level: usize, active: [bool;32], decisions: [bool;32],
+}
+
+fn frame(f: usize) -> Frame {
+    Frame { function:f, types:[0u8;112], pointers:[false;112], levels:[0usize;112],
+            valid:[false;112], widths:[0u8;112], left:[0u64;112], right:[0u64;112],
+            enabled:true, previous:0, level:0, active:[false;32], decisions:[false;32] }
+}
+
+fn declare(t: &mut Frame, id: usize, ty: u8, pointer: bool) -> Option<()> {
+    if id >= 112 || t.types[id] != 0 || ty == 0 { return None; }
+    t.types[id] = ty;
+    t.pointers[id] = pointer;
+    t.levels[id] = t.level;
+    t.valid[id] = false;
+    Some(())
+}
+
+fn bind(t: &mut Frame, id: usize, fields: &Fields) -> Option<()> {
+    if id >= 112 || t.types[id] == 0 { return None; }
+    t.valid[id] = true;
+    t.widths[id] = fields.width;
+    t.left[id] = fields.first;
+    t.right[id] = fields.second;
+    Some(())
+}
+
+fn order(c: &mut State, site: usize, event: u64) uses alloc {
+    if c.ordered { put(&mut c.orders,b","); }
+    c.ordered = true;
+    put(&mut c.orders,b"[");
+    number(&mut c.orders,site as u64);
+    put(&mut c.orders,b",");
+    number(&mut c.orders,event);
+    put(&mut c.orders,b"]");
+}
+
+fn process(c: &mut State, op: &Instruction, dest: usize, err: &mut Writer) -> Option<bool> uses alloc {
+    if op.reg >= 3000 || dest >= 3000 { return None; }
+    let source = c.registers[op.reg];
+    if op.reg != 0 && source == 0 {
+        put(&mut err,b"uninitialized control register ");
+        number(&mut err,op.reg as u64);
+        return None;
+    }
+    if op.op == SEARCH {
+        if c.searched { return None; }
+        c.searched = true;
+    }
+    if op.op == GROW {
+        if !c.searched || c.reserved { return None; }
+        c.reserved = true;
+    }
+    let step = evaluate(&op,c.path,source,c.registers[3])?;
+    let take = step.value == 2;
+    if op.site == 0 {
+        if dest == 0 { return None; }
+        c.registers[dest] = step.value;
+        put(&mut c.events,b"2put ");
+        number(&mut c.events,dest as u64);
+    } else {
+        if take { put(&mut c.events,b"1branch "); }
+        else { put(&mut c.events,b"0branch "); }
+        number(&mut c.events,op.site as u64);
+        let bit = if take { 1u64 } else { 0u64 };
+        order(&mut c,op.site,bit);
+    }
+    put(&mut c.events,b" (.");
+    put(&mut c.events,&step.expression);
+    put(&mut c.events,b")\n");
+    Some(take)
+}
+
+fn test(c: &mut State, f: usize, d: &[u8], err: &mut Writer) -> Option<bool> uses alloc {
+    if f >= 1 && f <= 3 && equal(&d,b"row <= ROWS") { return Some(true); }
+    let op = match guard(f,&d) {
+        Some(b) => b,
+        None => {
+            put(&mut err,b"unknown guard in ");
+            function_name(&mut err,f);
+            return None;
+        },
+    };
+    process(&mut c,&op,0,&mut err)
+}
+
+fn scalar_source(t: &Frame, ty: u8, d: &[u8], err: &mut Writer) -> Option<usize> uses alloc {
+    if d.len() == 0 { return None; }
+    if d[0] >= 48 && d[0] <= 57 { return Some(0); }
+    let name = match identifier(&d,0) { Some(n) => n, None => { return Some(0); }, };
+    if name.start != 0 || name.end != d.len() { return Some(0); }
+    let i = slot(&d)?;
+    if i >= 112 { return None; }
+    if t.types[i] != ty {
+        if t.types[i] == 0 { put(&mut err,b"unavailable scalar "); }
+        else { put(&mut err,b"incorrect scalar type for "); }
+        function_name(&mut err,t.function);
+        put(&mut err,b".");
+        put(&mut err,&d);
+        return None;
+    }
+    register(t.function,i)
+}
+
+fn assign(c: &mut State, t: &Frame, id: usize, ty: u8, rhs: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc {
+    if !scalar(ty) { return Some(()); }
+    let mut local = 0usize;
+    if rhs.len() >= 4 && starts_with(&rhs,b"!(") && ends_with(&rhs,b")") {
+        local = scalar_source(&t,ty,&rhs[2..rhs.len()-1],&mut err)?;
+    } else { local = scalar_source(&t,ty,&rhs,&mut err)?; }
+    let op = operand(t.function,ty,&rhs,local)?;
+    let dest = register(t.function,id)?;
+    let ignored = process(&mut c,&op,dest,&mut err)?;
+    Some(())
+}
+
+fn put_link(out: &mut Writer, code: u64, lean: bool) uses alloc {
+    if lean { put(&mut out,b"("); } else { put(&mut out,b"["); }
+    number(&mut out,code/2);
+    if lean { put(&mut out,b", "); } else { put(&mut out,b","); }
+    number(&mut out,code%2);
+    if lean { put(&mut out,b")"); } else { put(&mut out,b"]"); }
+}
+
+fn instruction(out: &mut Writer, site: u64, fields: &Fields, lean: bool) uses alloc {
+    if lean { put(&mut out,b"2sample ("); } else { put(&mut out,b"["); }
+    number(&mut out,site);
+    if lean { put(&mut out,b", ["); } else { put(&mut out,b",["); }
+    put_link(&mut out,fields.first,lean);
+    if fields.width == 2 {
+        if lean { put(&mut out,b", "); } else { put(&mut out,b","); }
+        put_link(&mut out,fields.second,lean);
+    }
+    if lean { put(&mut out,b"])\n"); } else { put(&mut out,b"]]"); }
+}
+
+fn fail(err: &mut Writer, f: usize, message: &[u8], expr: &[u8]) uses alloc {
+    put(&mut err,&message);
+    put(&mut err,&expr);
+    put(&mut err,b" in ");
+    function_name(&mut err,f);
+}
+
+fn read(t: &Frame, d: &[u8], ty: u8, err: &mut Writer) -> Option<Fields> uses alloc {
+    if d.len() == 0 { return None; }
+    let deref = d[0] == 42;
+    let start = if deref { 1usize } else { 0usize };
+    let name = identifier(&d,start)?;
+    if name.start != start || name.end <= start || name.end > d.len() { return None; }
+    let i = slot(&d[start..name.end])?;
+    if i >= 112 || !t.valid[i] {
+        fail(&mut err,t.function,b"unavailable ",&d[start..name.end]);
+        return None;
+    }
+    let arrow = starts_with(&d[name.end..d.len()],b"->");
+    if t.pointers[i] != (deref || arrow) {
+        put(&mut err,b"bad pointer use in ");
+        function_name(&mut err,t.function);
+        return None;
+    }
+    let mut kind = t.types[i];
+    let mut fields = Fields { width:t.widths[i], first:t.left[i], second:t.right[i] };
+    if name.end < d.len() {
+        if deref || (!arrow && d[name.end] != 46) { return None; }
+        let p = if arrow { name.end+2 } else { name.end+1 };
+        if p >= d.len() { return None; }
+        if kind == ENTRY && equal(&d[p..d.len()],b"f0") {
+            fields = single(t.left[i]);
+            kind = KEY;
+        } else if kind == ENTRY && equal(&d[p..d.len()],b"f1") {
+            fields = single(t.right[i]);
+            kind = VECTOR;
+        } else if kind == KEY && equal(&d[p..d.len()],b"f0") {
+            kind = VECTOR;
+        } else if kind == OUTCOME && equal(&d[p..d.len()],b"u.v0.f0") {
+            kind = OPTIONAL;
+        } else if fields.width != 0 && ((kind == OPTIONAL && equal(&d[p..d.len()],b"value")) ||
+                 (kind == OUTCOME && equal(&d[p..d.len()],b"u.v0.f0.value"))) {
+            kind = VECTOR;
+        } else { return None; }
+    }
+    if kind != ty {
+        fail(&mut err,t.function,b"wrong type for ",&d);
+        return None;
+    }
+    Some(fields)
+}
+
+fn sample(c: &mut State, t: &mut Frame, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let prefix = b"local_sample(";
+    let suffix = b")); /* local observation */";
+    if !starts_with(&d,&prefix) || !ends_with(&d,&suffix) || suffix.len() >= d.len() { return None; }
+    let comma = separated(&d,prefix.len(),44)?;
+    if comma.end <= prefix.len() || comma.end >= d.len() || d.len()-comma.end < 4 ||
+       !starts_with(&d[comma.end..d.len()],b", &(") { return None; }
+    let site = canonical_u64(&d[prefix.len()..comma.end])?;
+    if site == 0 || site > 41 { return None; }
+    let start = comma.end+4;
+    let sep = b"), sizeof(";
+    let stop = find(&d,&sep,start);
+    if start >= stop || stop >= d.len() || sep.len() > d.len()-stop ||
+       stop+sep.len() > d.len()-suffix.len() ||
+       !equal(&d[start..stop],&d[stop+sep.len()..d.len()-suffix.len()]) { return None; }
+    let name = identifier(&d,start)?;
+    if name.start >= name.end || name.end > stop { return None; }
+    let id = slot(&d[name.start..name.end])?;
+    if id >= 112 { return None; }
+    let ty = if name.end == stop { t.types[id] } else { VECTOR };
+    if ty != t.types[id] && t.types[id] != OPTIONAL && t.types[id] != OUTCOME { return None; }
+    let fields = read(&t,&d[start..stop],ty,&mut err)?;
+    if fields.width == 0 || (ty != ENTRY && ty != VECTOR && ty != KEY) { return None; }
+    if c.sampled { put(&mut c.paths,b","); }
+    c.sampled = true;
+    instruction(&mut c.paths,site,&fields,false);
+    instruction(&mut c.events,site,&fields,true);
+    order(&mut c,0,site);
+    let links = if fields.width == 1 { single(2*site) } else { pair(2*site,2*site+1) };
+    bind(&mut t,id,&links)
+}
+
+// Descriptor reads are evaluated from the concrete C field and type.
+// Unobserved bucket addresses are checked in the independent byte replay.
+fn fields(t: &Frame, ty: u8, rhs: &[u8], err: &mut Writer) -> Option<Fields> uses alloc {
+    if !descriptor(ty) {
+        if ty < FLAG || ty > ERROR || find(&rhs,b";",0) != rhs.len() { return None; }
+        if starts_with(&rhs,b"mk_fn") && !starts_with(&rhs,b"mk_fn25(") && !starts_with(&rhs,b"mk_fn27(") {
+            put(&mut err,b"unsupported scalar expression in ");
+            function_name(&mut err,t.function);
+            return None;
+        }
+        if !starts_with(&rhs,b"(mk_e9){") {
+            for i in 0usize..rhs.len() {
+                if rhs[i] == 61 && (i == 0 || rhs[i-1] != 61) &&
+                   (i+1 == rhs.len() || rhs[i+1] != 61) { return None; }
+            }
+        }
+        return Some(empty());
+    }
+    if ty == VECTOR && ((t.function == 30 && equal(&rhs,b"(*v0).f1")) ||
+                        (t.function == 24 && equal(&rhs,b"(mk_vec_uint8_t){0}"))) {
+        return Some(single(0));
+    }
+    if ty == ENTRY {
+        if t.function == 32 && equal(&rhs,b"((*v0)).ptr[at]") { return Some(pair(0,1)); }
+        let entry = b"(mk_s6){ ";
+        if starts_with(&rhs,&entry) && ends_with(&rhs,b" }") {
+            let split = find(&rhs,b", ",entry.len());
+            if split <= entry.len() || split >= rhs.len() || rhs.len()-split <= 4 { return None; }
+            let a = read(&t,&rhs[entry.len()..split],KEY,&mut err)?;
+            let b = read(&t,&rhs[split+2..rhs.len()-2],VECTOR,&mut err)?;
+            if a.width != 1 || b.width != 1 { return None; }
+            return Some(pair(a.first,b.first));
+        }
+    }
+    if ty == OPTIONAL {
+        if equal(&rhs,b"{0}") || equal(&rhs,b"(mk_opt_mk_vec_uint8_t){0}") { return Some(empty()); }
+        let prefix = b"(mk_opt_mk_vec_uint8_t){ .tag = 1, .value = ";
+        if starts_with(&rhs,&prefix) && ends_with(&rhs,b" }") {
+            if rhs.len() < 2 || prefix.len() >= rhs.len()-2 { return None; }
+            return read(&t,&rhs[prefix.len()..rhs.len()-2],VECTOR,&mut err);
+        }
+    }
+    if ty == OUTCOME {
+        if equal(&rhs,b"(mk_e8){ .tag = UINT32_C(1), .u = { .v1 = { v19 } } }") { return Some(empty()); }
+        let prefix = b"(mk_e8){ .tag = UINT32_C(0), .u = { .v0 = { ";
+        if starts_with(&rhs,&prefix) && ends_with(&rhs,b" } } }") {
+            if rhs.len() < 6 || prefix.len() >= rhs.len()-6 { return None; }
+            return read(&t,&rhs[prefix.len()..rhs.len()-6],OPTIONAL,&mut err);
+        }
+    }
+    read(&t,&rhs,ty,&mut err)
+}
+
+fn parameter(child: &mut Frame, parent: &Frame, formal: &[u8], arg: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc {
+    let ty = identifier(&formal,0)?;
+    if ty.start != 0 || ty.end >= formal.len() || formal[ty.end] != 32 { return None; }
+    let kind = type_code(&formal[0..ty.end]);
+    let mut p = ty.end+1;
+    if p >= formal.len() { return None; }
+    let pointer = formal[p] == 42;
+    if pointer {
+        p += 1;
+        if starts_with(&formal[p..formal.len()],b"restrict ") {
+            if formal.len()-p < 9 { return None; }
+            p += 9;
+        }
+    }
+    if p >= formal.len() { return None; }
+    let id = slot(&formal[p..formal.len()])?;
+    declare(&mut child,id,kind,pointer)?;
+    if id != 0 && descriptor(kind) {
+        let mut left = 0usize;
+        let mut stop = arg.len();
+        if pointer {
+            if arg.len() <= 1 || arg[0] != 38 { return None; }
+            left = 1;
+            if arg[1] == 40 && arg[arg.len()-1] == 41 { left = 2; stop -= 1; }
+        }
+        if left >= stop || stop > arg.len() { return None; }
+        let fields = read(&parent,&arg[left..stop],kind,&mut err)?;
+        bind(&mut child,id,&fields)?;
+    }
+    Some(())
+}
+
+fn parameters(child: &mut Frame, parent: &Frame, formals: &[u8], args: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < formals.len()
+        invariant i <= formals.len()
+        decreases formals.len()-i
+    {
+        let x = find(&formals,b", ",i);
+        let y = find(&args,b", ",j);
+        if x <= i || x > formals.len() || y <= j || y > args.len() { return None; }
+        parameter(&mut child,&parent,&formals[i..x],&args[j..y],&mut err)?;
+        if x == formals.len() && y == args.len() { return Some(()); }
+        if formals.len()-x <= 2 || args.len()-y <= 2 { return None; }
+        i = x+2;
+        j = y+2;
+    }
+    None
+}
+
+fn ignored(d: &[u8], f: usize) -> bool {
+    if ends_with(&d,b" /* transfer observation */") || ends_with(&d,b" /* header observation */") ||
+       ends_with(&d,b" /* plain observation */") {
+        return starts_with(&d,b"transfer_") || starts_with(&d,b"header_") ||
+               starts_with(&d,b"plain_") || starts_with(&d,b"#");
+    }
+    if f == 0 {
+        return starts_with(&d,b"#") || starts_with(&d,b"CHECK(") || starts_with(&d,b"record_reply(") ||
+               starts_with(&d,b"check_bytes(") || starts_with(&d,b"printf(") ||
+               starts_with(&d,b"if (request) printf(") || starts_with(&d,b"bytes(") ||
+               equal(&d,b"inside = 1;") || equal(&d,b"inside = 0;");
+    }
+    if starts_with(&d,b"(void)&") {
+        let name = match identifier(&d,7) { Some(n) => n, None => { return false; }, };
+        return name.start == 7 && name.end < d.len() && name.end+1 == d.len() && d[name.end] == 59;
+    }
+    starts_with(&d,b"if (((*v0)).len >=") || starts_with(&d,b"if (at >= ") ||
+    starts_with(&d,b"memmove(") || starts_with(&d,b"if (x->cap) mk_heap_free(") ||
+    equal(&d,b"((*v0)).ptr[((*v0)).len] = v1;") || equal(&d,b"(*v0).f1 = v1;") ||
+    equal(&d,b"((*v0)).len += 1;") || equal(&d,b"((*v0)).len -= 1;")
+}
+
+struct Action { dest: usize, ty: u8, rhs: usize }
+fn skip() -> Action { Action { dest:DISCARD, ty:0, rhs:0 } }
+
+fn exit_block(t: &mut Frame) -> Option<()> {
+    if t.level == 0 || t.level > 32 { return None; }
+    let next = t.level-1;
+    t.level = next;
+    for i in 0usize..112usize {
+        if t.levels[i] > next {
+            t.types[i] = 0;
+            t.valid[i] = false;
+        }
+    }
+    t.enabled = t.active[next];
+    t.previous = if t.decisions[next] { 2u8 } else { 1u8 };
+    Some(())
+}
+
+fn enter(c: &mut State, t: &mut Frame, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let mut take = false;
+    if equal(&d,b"else {") || equal(&d,b"} else {") {
+        if t.previous == 0 { return None; }
+        take = t.previous == 1;
+    } else if equal(&d,b"{") { take = true; }
+    else {
+        if d.len() <= 7 || !starts_with(&d,b"if (") || !ends_with(&d,b") {") { return None; }
+        if t.enabled { take = test(&mut c,t.function,&d[4..d.len()-3],&mut err)?; }
+    }
+    let i = t.level;
+    if i >= 32 { return None; }
+    t.active[i] = t.enabled;
+    t.decisions[i] = take;
+    t.level = i+1;
+    t.enabled = t.enabled && take;
+    t.previous = 0;
+    Some(())
+}
+
+fn statement(t: &mut Frame, d: &[u8], pos: usize, output: u8, err: &mut Writer)
+    -> Option<Action> uses alloc {
+    if pos >= d.len() || d[d.len()-1] != 59 { return None; }
+    if starts_with(&d[pos..d.len()],b"mk_drop_") {
+        return Some(Action { dest:DISCARD, ty:VOID, rhs:pos });
+    }
+    if starts_with(&d[pos..d.len()],b"return ") {
+        if d.len()-pos <= 8 { return None; }
+        return Some(Action { dest:RETURN, ty:output, rhs:pos+7 });
+    }
+    let mut i = pos;
+    if starts_with(&d[pos..d.len()],b"MK_UNUSED_LOCAL ") {
+        if d.len()-pos <= 16 { return None; }
+        i += 16;
+    }
+    let word = identifier(&d,i)?;
+    if word.start != i || word.end <= i || word.end >= d.len() { return None; }
+    let ty = type_code(&d[i..word.end]);
+    if ty != 0 {
+        if ty > ERROR || d[word.end] != 32 { return None; }
+        let mut p = word.end+1;
+        let mut many = false;
+        while p < d.len()
+            invariant p <= d.len()
+            decreases d.len()-p
+        {
+            let name = identifier(&d,p)?;
+            if name.start != p || name.end <= p || name.end >= d.len() { return None; }
+            let id = slot(&d[p..name.end])?;
+            declare(&mut t,id,ty,false)?;
+            if name.end == d.len()-1 { return Some(skip()); }
+            if starts_with(&d[name.end..d.len()],b" = ") {
+                if many || d.len()-name.end <= 4 { return None; }
+                return Some(Action { dest:id, ty:ty, rhs:name.end+3 });
+            }
+            if !starts_with(&d[name.end..d.len()],b", ") || d.len()-name.end <= 2 { return None; }
+            many = true;
+            p = name.end+2;
+        }
+        return None;
+    }
+    let id = slot(&d[i..word.end])?;
+    if id >= 112 || t.types[id] == 0 { return None; }
+    if starts_with(&d[word.end..d.len()],b".f1 = ") {
+        if d.len()-word.end <= 7 { return None; }
+        let entry = read(&t,&d[i..word.end],ENTRY,&mut err)?;
+        let replacement = read(&t,&d[word.end+6..d.len()-1],VECTOR,&mut err)?;
+        if entry.width != 2 || replacement.width != 1 { return None; }
+        let parts = pair(entry.first,replacement.first);
+        bind(&mut t,id,&parts)?;
+        return Some(skip());
+    }
+    if !starts_with(&d[word.end..d.len()],b" = ") || d.len()-word.end <= 4 { return None; }
+    Some(Action { dest:id, ty:t.types[id], rhs:word.end+3 })
+}
+
+fn command(c: &mut State, t: &mut Frame, d: &[u8], output: u8, err: &mut Writer)
+    -> Option<Action> uses alloc {
+    if d.len() == 0 { return Some(skip()); }
+    let semi = find(&d,b";",0);
+    if semi < d.len() && find(&d,b";",semi+1) < d.len() {
+        put(&mut err,b"multiple statements in ");
+        function_name(&mut err,t.function);
+        return None;
+    }
+    let end = equal(&d,b"}");
+    if end || equal(&d,b"} else {") {
+        exit_block(&mut t)?;
+        if end { return Some(skip()); }
+    }
+    if ends_with(&d,b"{") {
+        enter(&mut c,&mut t,&d,&mut err)?;
+        return Some(skip());
+    }
+    t.previous = 0;
+    if !t.enabled { return Some(skip()); }
+    if starts_with(&d,b"((*v0)).ptr = mk_vec_grow(") {
+        if t.types[OK] != FLAG || t.function != 28 || !equal(&d,
+            b"((*v0)).ptr = mk_vec_grow(((*v0)).ptr, ((*v0)).len, &((*v0)).cap, UINT64_C(1), sizeof(mk_s6), _Alignof(mk_s6), &ok);") {
+            put(&mut err,b"unexpected growth operand");
+            return None;
+        }
+        let op = Instruction { site:0, op:GROW, reg:0 };
+        let taken = process(&mut c,&op,2899,&mut err)?;
+        return Some(skip());
+    }
+    if ignored(&d,t.function) { return Some(skip()); }
+    let marked = ends_with(&d,b" /* local observation */");
+    let mut p = 0usize;
+    if starts_with(&d,b"if (") && (marked || t.function == 0) {
+        let close = find(&d,b") ",4);
+        if close <= 4 || close >= d.len() || d.len()-close <= 2 { return None; }
+        let take = test(&mut c,t.function,&d[4..close],&mut err)?;
+        if !take { return Some(skip()); }
+        p = close+2;
+    }
+    if p >= d.len() { return None; }
+    if marked {
+        sample(&mut c,&mut t,&d[p..d.len()],&mut err)?;
+        return Some(skip());
+    }
+    statement(&mut t,&d,p,output,&mut err)
+}
+
+struct Call { function: usize, args: usize }
+
+fn invocation(rhs: &[u8]) -> Option<Call> {
+    if !ends_with(&rhs,b")") || !starts_with(&rhs,b"mk_") { return None; }
+    let name = identifier(&rhs,0)?;
+    if name.start != 0 || name.end >= rhs.len() || rhs[name.end] != 40 { return None; }
+    let f = function(&rhs[0..name.end]);
+    if f == 33 { return None; }
+    Some(Call { function:f, args:name.end+1 })
+}
+
+fn execute(c: &mut State, prog: &Program, d: &[u8], t: &mut Frame, fuel: usize, err: &mut Writer)
+    -> Option<Fields> uses alloc
+    decreases fuel
+{
+    let f = t.function;
+    if f >= 33 || fuel == 0 || c.active[f] { return None; }
+    c.active[f] = true;
+    let mut p = prog.start[f];
+    let stop = prog.close[f];
+    let output = prog.types[f];
+    if p >= stop || stop > d.len() { return None; }
+    while p < stop
+        invariant p <= stop
+        decreases stop-p
+    {
+        let row = line(&d,p)?;
+        if row.next <= p || row.next > stop { return None; }
+        let span = trim(&d,p,row.end)?;
+        p = row.next;
+        if span.start > span.end || span.end > d.len() { return None; }
+        let act = command(&mut c,&mut t,&d[span.start..span.end],output,&mut err)?;
+        if act.ty != 0 {
+            if span.start >= span.end || act.rhs >= span.end-span.start { return None; }
+            let a = span.start+act.rhs;
+            let b = span.end-1;
+            if a >= b || b > d.len() { return None; }
+            let mut data = empty();
+            match invocation(&d[a..b]) {
+                Some(call) => {
+                    let k = call.function;
+                    if k >= 33 || prog.types[k] != act.ty || call.args >= b-a { return None; }
+                    let begin = prog.params[k];
+                    let end = prog.stop[k];
+                    let args = a+call.args;
+                    if begin >= end || end > d.len() || args >= b-1 { return None; }
+                    let mut child = frame(k);
+                    parameters(&mut child,&t,&d[begin..end],&d[args..b-1],&mut err)?;
+                    data = execute(&mut c,&prog,&d,&mut child,fuel-1,&mut err)?;
+                    c.active[k] = false;
+                },
+                None => { data = fields(&t,act.ty,&d[a..b],&mut err)?; },
+            }
+            if act.dest != DISCARD {
+                assign(&mut c,&t,act.dest,act.ty,&d[a..b],&mut err)?;
+                if act.dest == RETURN { return Some(data); }
+                if descriptor(act.ty) { bind(&mut t,act.dest,&data)?; }
+            }
+        }
+    }
+    if f > 3 || t.level != 0 { return None; }
+    if f == 0 && ((t.widths[OLD] != 0) != (c.path == 3 || c.path == 4)) { return None; }
+    Some(empty())
+}
+
+fn paths(src: &[u8], caller: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let d = program(&src,&caller)?;
+    let prog = catalog(&d,src.len())?;
+    let mut c = state();
+    put(&mut c.paths,b"[");
+    put(&mut c.orders,b"[");
+    for i in 0usize..5usize {
+        c.path = i;
+        c.registers = [0u8;3000];
+        c.active = [false;33];
+        c.searched = false;
+        c.reserved = false;
+        c.sampled = false;
+        c.ordered = false;
+        if i > 0 { put(&mut c.paths,b","); put(&mut c.orders,b","); }
+        put(&mut c.paths,b"[");
+        put(&mut c.orders,b"[");
+        let mut root = frame(0);
+        declare(&mut root,KEY_ARG,KEY,false)?;
+        declare(&mut root,VALUE_ARG,VECTOR,false)?;
+        let input = single(0);
+        bind(&mut root,KEY_ARG,&input)?;
+        bind(&mut root,VALUE_ARG,&input)?;
+        let returned = execute(&mut c,&prog,&d,&mut root,12,&mut err)?;
+        if !c.searched || c.reserved != (i == 1 || i == 2) ||
+           (c.registers[1] == 2) != (i == 3 || i == 4) { return None; }
+        put(&mut c.events,b"\n");
+        put(&mut c.paths,b"]");
+        put(&mut c.orders,b"]");
+    }
+    put(&mut c.paths,b"]");
+    put(&mut c.orders,b"]");
+    let traces = take(&mut c.events)?;
+    let branches = tree(&traces)?;
+    let quoted = encode(&branches)?;
+    let routes = take(&mut c.paths)?;
+    let orders = take(&mut c.orders)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&routes);
+    put(&mut out,b",");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    put(&mut out,&orders);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+
+fn projection(out: &mut Writer, code: &[u8], caller: &[u8], baseline: bool) -> Option<()> uses alloc {
+    let mut err = writer();
+    let output = paths(&code,&caller,&mut err);
+    match output {
+        Some(raw) => {
+            // The independent assignment checker consumes only the paths
+            // and scalar tree. Guard order is compared in a separate run.
+            let q = end(&raw,item(&raw,0,1));
+            if q == 0 || q >= raw.len() { return None; }
+            put(&mut out,&raw[0..q]);
+            put(&mut out,b"]");
+        },
+        None => {
+            let msg = finish(err)?;
+            if baseline || msg.len() == 0 { return None; }
+            let quoted = encode(&msg)?;
+            put(&mut out,&quoted);
+        },
+    }
+    Some(())
+}
+
+fn variants(code: &[u8], caller: &[u8], edits: &[u8], inverted: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 26 || end(&edits,0) != edits.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    projection(&mut out,&code,&caller,true)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let n = count(&edits,p)?;
+        if n != 2 { return None; }
+        let harness = boolean(&edits,item(&edits,p,0))?;
+        let changed = string(&edits,item(&edits,p,1))?;
+        put(&mut out,b",");
+        if harness { projection(&mut out,&code,&changed,false)?; }
+        else { projection(&mut out,&changed,&caller,false)?; }
+    }
+    put(&mut out,b",");
+    projection(&mut out,&inverted,&caller,true)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn link(d: &[u8], p: usize) -> Option<u64> {
+    let n = count(&d,p)?;
+    if n != 2 { return None; }
+    let site = unsigned(&d,item(&d,p,0))?;
+    let index = unsigned(&d,item(&d,p,1))?;
+    if site > 41 || index > 1 { return None; }
+    Some(site*2+index)
+}
+
+fn path_text(w: &mut Writer, d: &[u8], start: usize) -> Option<()> uses alloc {
+    let route = array_offsets(&d,start)?;
+    put(&mut w,b"[");
+    for j in 0usize..route.len() {
+        if j >= route.len() { return None; }
+        let p = route[j];
+        let n = count(&d,p)?;
+        let site = unsigned(&d,item(&d,p,0))?;
+        let links = array_offsets(&d,item(&d,p,1))?;
+        if n != 2 || site == 0 || site > 41 || links.len() == 0 || links.len() > 2 { return None; }
+        if j != 0 { put(&mut w,b", "); }
+        put(&mut w,b"(");
+        number(&mut w,site);
+        put(&mut w,b", [");
+        for k in 0usize..links.len() {
+            if k >= links.len() { return None; }
+            let code = link(&d,links[k])?;
+            if k != 0 { put(&mut w,b", "); }
+            put_link(&mut w,code,true);
+        }
+        put(&mut w,b"])");
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn lean(d: &[u8], edited: bool) -> Option<Vec<u8>> uses alloc {
+    let paths = array_offsets(&d,0)?;
+    let expected = if edited { 15usize } else { 5usize };
+    if paths.len() != expected || end(&d,0) != d.len() { return None; }
+    let mut w = writer();
+    put(&mut w,b"[\n    ");
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if i != 0 { put(&mut w,b",\n    "); }
+        let p = paths[i];
+        if edited {
+            let n = count(&d,p)?;
+            let k = unsigned(&d,item(&d,p,0))?;
+            if n != 2 || k >= 5 { return None; }
+            put(&mut w,b"(");
+            number(&mut w,k);
+            put(&mut w,b", ");
+            path_text(&mut w,&d,item(&d,p,1))?;
+            put(&mut w,b")");
+        } else { path_text(&mut w,&d,p)?; }
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+fn arg(name: &[u8]) -> bool uses env {
+    let mut d = [0u8;32];
+    let n = os_arg(1,&mut d);
+    n > 0 && n <= 32 && equal(&d[0..n as usize],&name)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let d = read_argument(2,4194304)?;
+    if arg(b"tree") { return tree(&d); }
+    if arg(b"paths") { return lean(&d,false); }
+    if arg(b"bypasses") { return lean(&d,true); }
+    let caller = read_argument(3,4194304)?;
+    if arg(b"project") { return paths(&d,&caller,&mut err); }
+    if arg(b"variants") {
+        let edits = read_argument(4,4194304)?;
+        let inverted = read_argument(5,4194304)?;
+        return variants(&d,&caller,&edits,&inverted);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let data = run(&mut err);
+    match data {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            match finish(err) {
+                Some(message) => { eprint_bytes(&message); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

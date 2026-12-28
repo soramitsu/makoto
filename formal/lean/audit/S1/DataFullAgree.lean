@@ -546,7 +546,9 @@ theorem upInit (ok : Data.init p f args = some s) : init p f (args.map up) = som
       lift ⟨args ++ List.replicate (f.locals.length - args.length) Data.empty,[],[]⟩ := by
     simp [lift,upEmpty]
   rw [same]
-  refine ⟨(),len,(),params,(),ghosts,(),?_,(),?_,rfl⟩
+  have plain : (f.locals.all fun d => !d.ghost) = true := by simpa [guard] using ghosts
+  refine ⟨(),len,(),params,(),?_,(),?_,(),?_,rfl⟩
+  · simp [guard,slotKindsPlain plain]
   · have all : args.all Data.Value.live = true := by simpa [guard] using live
     have : (args.map up).all Value.live = true := by
       simp only [List.all_eq_true,List.mem_map] at all ⊢

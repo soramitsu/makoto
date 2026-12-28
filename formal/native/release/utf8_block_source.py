@@ -9,7 +9,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from flow import PIN
-from frame_kernel import verify
+from core_binding import verify_frame as verify
 from macho import Image, require
 from norito import digest, sha, write_json
 from release.acyclic_progress import compile_module

@@ -114,13 +114,13 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     result = sc.inventory(tables, additional, sites)
     definitions = {tag: bodies.extract(text, model, spans, name)
                    for name, (_, tag) in calls.items() if str(tag) in result["first_tags"]}
-    programs, requests = bodies.decode_export.compare(sites, tables, definitions)
+    programs, requests = bodies.compare_decoders(sites, tables, definitions)
     check(len(programs) == 62 and len(requests) == 971 and
           canonical(requests) == canonical(obs["requests"]), "changed instruction requests")
-    hashes["decode"] = same_files(proofs, bodies.decode_export.render(programs))
+    hashes["decode"] = same_files(proofs, bodies.render_decoders(programs))
     print("Re-executed both decoders at all 971 sites.", flush=True)
     routines = {i: bodies.extract(text, model, spans, execute_bodies.symbol(k))
-                for k,i in bodies.decode_export.TARGETS.items()}
+                for k,i in bodies.TARGETS.items()}
     effects = {}
     result["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
     result["definitions"] = {

@@ -1,0 +1,37 @@
+import LocalOperands
+import LocalLookupPlan
+namespace NativeProof.LookupEdits
+open LocalCaller (Observation plan)
+
+def frames : List PlainTrace.Frame := @frames@
+def reversedCalls : LocalOperands.Calls := @comparisons@
+def exits : List (Nat × Nat) := @exits@
+def actual : List (List LocalCapacity.Probe) := @bounds@
+
+theorem arguments :
+    LocalOperands.check frames reversedCalls = false ∧
+    LocalOperands.check frames (reversedCalls.map (List.map LocalOperands.swap)) = true := by
+  decide +kernel
+
+def finish (o : Observation) := (o.stop, if o.hit then 1 else 0)
+
+theorem cursors :
+    exits = plan.map (fun o => finish (LocalLookupPlan.overshoot o)) ∧
+    exits ≠ plan.map finish ∧ exits.map Prod.snd = (plan.map finish).map Prod.snd := by
+  decide +kernel
+
+def fallback (p : LocalCapacity.Probe) : LocalCapacity.Probe :=
+  let (site, i, n, _) := p
+  if site = 31 then (site, i, n, if i ≥ n then 1 else 0) else p
+
+theorem replacements :
+    actual = LocalLimits.plan.map (List.map fallback) ∧ actual ≠ LocalLimits.plan ∧
+    actual.flatten.countP (fun p => p.1 == 31 && p.2.2.2 == 0) = 6 := by
+  decide +kernel
+
+run_cmd do
+  checkNativeProofAxioms ``arguments
+  checkNativeProofAxioms ``cursors
+  checkNativeProofAxioms ``replacements
+
+end NativeProof.LookupEdits

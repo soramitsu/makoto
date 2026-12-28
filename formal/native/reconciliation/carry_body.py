@@ -213,7 +213,7 @@ def main():
     def progress(name, n, total):
         print(f"{n}/{total} rechecked {name}", flush=True)
 
-    reports = trajectory.kernel.replay(files, out/"lean", lean, args.jobs,
+    reports = trajectory.replay(files, out/"lean", lean, args.jobs,
                                        stack=131072, progress=progress)
     verify(reports, sites, names)
     for name, report in reports.items():
@@ -225,7 +225,7 @@ def main():
         "base_sha256": sail_correspondence.BASE,
         "prelude_sha256": PRELUDE,
         "sections_sha256": {key: sha256(value.encode()).hexdigest() for key, value in parts.items()},
-        "files_sha256": sha256(trajectory.kernel.canonical(files)).hexdigest(),
+        "files_sha256": sha256(trajectory.canonical(files)).hexdigest(),
         "modules": len(files),
         "sail_rows": len(observed["source"]),
         "c_rows": {key: {k: len(lines) for k, lines in observed[key].items()}

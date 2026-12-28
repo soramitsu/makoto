@@ -53,12 +53,17 @@ and four changed receipts with recomputed evidence and Ofuda digests.
 Those four change the first ID, profile, base or goal.
 
 `earlierComplete` joins the 27-position result to the prior checked
-contracts. For the 29-position release, the [driver](loan_recognize_release.py)
+contracts. For the 29-position release, the [driver](loan_loops_receipt.py)
 generates Lean declarations from the actual files and 29 production
 verifier observations. It reuses 16 borrowing and five scalar statement
 identities. Lean checks eight additional statement hashes, every new
 receipt hash, the ordered base, Core and Ofuda. Intermediate SHA-256
 states are supplied as hints. Lean proves both sides of every split.
+The [Makoto binder](loan_cases/src/binding.mkt) emits the 24 support
+modules. The [receipt reader](loan_cases/src/receipts.mkt) checks the
+571 signed rows and reconstructs all 13 scalar runs. The
+[active-row generator](loan_cases/src/support.mkt) uses the original
+premises for both releases, including the two unreachable branches.
 To stay within the kernel memory budget, the [payload proof](LoanRecognizeReleasePayload.lean)
 rewrites the ordered base to a stream of UTF-8 bytes and proves agreement
 with the original JSON renderer for every manifest.
@@ -111,7 +116,7 @@ the reconstructed source closure and audit scripts to a new directory.
 pack=target/services-02/qualification-sail-20261221
 packet=target/services-02/qualification-dispatch-20261221
 check_counter_release() {
-  python3.12 -OBS formal/lean/audit/S1/loan_recognize_release.py \
+  python3.12 -OBS formal/lean/audit/S1/loan_loops_receipt.py --stage issuance \
     --bundle "$pack/s1" --dispatch "$packet/s1" "$@"
 }
 check_counter_release --archive "$evidence"

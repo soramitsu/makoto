@@ -5,8 +5,6 @@ import json
 from pathlib import Path
 
 import combined
-import combined_census as census
-import loan_forward
 import loan_lengths
 
 machine, scalar, check, digest = combined.machine, combined.scalar, combined.check, combined.digest
@@ -27,7 +25,7 @@ verified ledger prefixes ordinary
 """) + within(E, "dispatched sound excludes unsupported")
 PIN = "a76a1c0c2914e0393d89eba213eeb49ca20a034ac1dde56a8e5506c0360ffb75"
 SKIP = {"dispatch/" + k for k in ("canonical/release", "combined", "nested")}
-SAMPLES = {"dispatch/" + k: n for k, n in census.DISPATCH.items() if "dispatch/" + k not in SKIP}
+SAMPLES = {"dispatch/" + k: n for k, n in combined.CENSUS["dispatch"].items() if "dispatch/" + k not in SKIP}
 VMS = [P + "VM.lean", P + "CensusVM.lean"]
 
 
@@ -51,15 +49,15 @@ def walk():
         (E + "unsupported", [E + "sound", A + "ordinary"], sealed),
     ]
     rows = ",\n    ".join(f"({chr(96)}{key}, {vector(need)}, {vector(skip)})" for key, need, skip in cases)
-    head, body = combined.prior.boxes.prior.scalar_parent.walk().split("  for (root,need,skip) in #[", 1)
+    head, body = combined.scalar_parent.walk().split("  for (root,need,skip) in #[", 1)
     return head.replace("import OpenCore", "\n".join("import " + name for name in ENDPOINTS)) + (
         "  for (root,need,skip) in #[" + rows + "] do\n" + body.split("] do\n", 1)[1])
 
 
 def folders(args):
     return (combined.folders(args)
-            | {"fixtures/" + k: args.bundle / "mixed/fixtures" / k for k in census.FIXTURES}
-            | {"dispatch/" + k: args.dispatch / k for k in census.DISPATCH})
+            | {"fixtures/" + k: args.bundle / "mixed/fixtures" / k for k in combined.CENSUS["fixtures"]}
+            | {"dispatch/" + k: args.dispatch / k for k in combined.CENSUS["dispatch"]})
 
 
 def inventory(args):
@@ -115,12 +113,12 @@ def projection(args):
     raw = (args.integrated / "report.json").read_bytes()
     check(digest(raw) == combined.PIN and json.loads(raw)["inputs"] == prior, "wrong combined proof")
     raw = (args.integrated / "census.json").read_bytes()
-    check(digest(raw) == census.PIN and json.loads(raw) == census.inputs(args.bundle, args.dispatch),
+    check(digest(raw) == combined.CENSUS["pin"] and json.loads(raw) == combined.census_inputs(args.bundle, args.dispatch),
           "wrong previous census")
-    source, forward, _, _, inputs = loan_forward.projection(
+    source, forward, _, _, inputs = loan_lengths.forward_projection(
         args.bundle / "ownership", args.dispatch, args.dispatch / "forward")
     r = (args.dispatch / "forward/report.json").read_bytes()
-    check(digest(r) == loan_forward.PIN and json.loads(r)["inputs"] == inputs, "wrong call replay")
+    check(digest(r) == loan_lengths.SEMANTIC["forward"]["pin"] and json.loads(r)["inputs"] == inputs, "wrong call replay")
     pool = old | original
     for name, text in (source | forward).items():
         check(pool.setdefault(name, text) == text, "conflicting proof " + name)
@@ -133,7 +131,7 @@ def projection(args):
     vm = {f: (machine.HERE / f).read_text() for f in VMS}
     for script in vm.values():
         check(set(scalar.imports(script)) <= new.keys(), "unexpected VM imports")
-    info = dict(prior=[combined.PIN, census.PIN, loan_forward.PIN],
+    info = dict(prior=[combined.PIN, combined.CENSUS["pin"], loan_lengths.SEMANTIC["forward"]["pin"]],
                 imports=machine.digests(before), proof=machine.digests(new),
                 scripts=machine.digests(dict(audit=audit, walk=scan, **vm)),
                 production={name: {k: digest(v) for k, v in data.items()}

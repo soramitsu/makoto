@@ -130,14 +130,17 @@ plan. This last check bypasses the package file-name test. There are
 
 ## Reproduction
 
-Run from the repository root with Python 3.12. Set `evidence` to the
-directory containing `s1/report.json` and `s1/releases` for this audit.
+Run from the repository root with Python 3.12 and a Kamotsu built from
+this checkout. The [sample and audit drivers](open_cases/README.md)
+run in temporary packages and have focused tests with synthetic inputs.
+Set `evidence` to the directory containing `s1/report.json` and
+`s1/releases` for this audit.
 The offline comparison reconstructs the input inventory, parent
 sources, generated proofs and audit scripts without running Lean.
 
 ```sh
 check_open_loans() {
-  python3.12 -OBS formal/lean/audit/S1/open_loans.py \
+  python3.12 -OBS formal/lean/audit/S1/combined.py --stage loans \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 "$@"
 }

@@ -1,0 +1,302 @@
+// Check observed entry and schedule reports independently of the proof
+// source generators. The host supplies sorted JSON after the strict reader,
+// checks signed producer identities and verifies the local module hashes.
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::read_argument;
+use std::decimal::is_canonical_positive;
+use std::hex::decode;
+use std::hex::is_lowercase;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn reject(message: &[u8], name: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&message);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let stop = end(&d, a);
+    if stop <= a || stop > d.len() { return false; }
+    is_value(&d, b, &d[a..stop])
+}
+
+fn matches(d: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    same(&d, field(&d, a, &key), field(&d, b, &key))
+}
+
+fn object(d: &[u8], p: usize, length: usize) -> bool {
+    if p >= d.len() || d[p] != 123 { return false; }
+    match count(&d, p) { Some(n) => n == length, None => false, }
+}
+
+// Frame and transition counts are positive JSON integers, including
+// values larger than a machine word. Booleans must never count as one.
+fn positive(d: &[u8], p: usize) -> bool {
+    let stop = end(&d, p);
+    if stop <= p || stop > d.len() { return false; }
+    is_canonical_positive(&d[p..stop])
+}
+
+fn digest(d: &[u8], p: usize, key: &[u8]) -> Option<()> uses alloc {
+    let tag = string(&d, field(&d, p, &key))?;
+    if tag.len() != 71 || !starts_with(&tag, b"sha256:") || !is_lowercase(&tag[7..71]) { return None; }
+    Some(())
+}
+
+fn step(d: &[u8], steps: usize, name: &[u8]) -> bool {
+    positive(&d, field(&d, steps, &name))
+}
+
+fn cases(d: &[u8], steps: usize, name: &[u8], inputs: &[usize]) -> Option<()> uses alloc {
+    if !step(&d, steps, b"entry") { return None; }
+    if equal(&name, b"pair") {
+        if inputs.len() == 0 || inputs.len() > 65536 || !object(&d, steps, inputs.len() + 3)
+            || !step(&d, steps, b"second_read_error") || !step(&d, steps, b"second_pipe_eof")
+            || !step(&d, steps, b"second_allocation_error") { return None; }
+        for i in 0usize..inputs.len() {
+            let data = string(&d, inputs[i])?;
+            if i == 0 {
+                if data.len() != 0 { return None; }
+            } else {
+                let title = concat(b"pair_", &data)?;
+                if !step(&d, steps, &title) { return None; }
+            }
+        }
+    } else if equal(&name, b"octet") {
+        if !object(&d, steps, 4) || !step(&d, steps, b"eof_38") || !step(&d, steps, b"eof_109")
+            || !step(&d, steps, b"read_error") { return None; }
+    } else if equal(&name, b"workspace") {
+        if !object(&d, steps, 2) || !step(&d, steps, b"allocation_error") { return None; }
+    } else if equal(&name, b"mask") {
+        if !object(&d, steps, 7) || !step(&d, steps, b"short_writes")
+            || !step(&d, steps, b"no_progress") || !step(&d, steps, b"write_error_0")
+            || !step(&d, steps, b"write_error_1") || !step(&d, steps, b"varying_writes")
+            || !step(&d, steps, b"transient_error") { return None; }
+    } else if !object(&d, steps, 1) { return None; }
+    Some(())
+}
+
+fn entry(d: &[u8], p: usize, name: &[u8], obligations: usize, inputs: &[usize]) -> Option<()> uses alloc {
+    digest(&d, p, b"core")?;
+    digest(&d, p, b"toolchain")?;
+    digest(&d, p, b"artifact")?;
+    digest(&d, p, b"ofuda")?;
+    let samples = if equal(&name, b"pair") { inputs.len() as u64 }
+        else if equal(&name, b"octet") { 257u64 } else { 1u64 };
+    let status = if equal(&name, b"pair") { 16u64 } else if equal(&name, b"octet") { 77u64 }
+        else if equal(&name, b"workspace") { 36u64 } else { 0u64 };
+    if unsigned(&d, field(&d, p, b"reference_cases"))? != samples
+        || unsigned(&d, field(&d, p, b"exit_status"))? != status
+        || !same(&d, field(&d, p, b"obligations"), obligations) { return None; }
+    let data = string(&d, field(&d, p, b"stdout_hex"))?;
+    if (data.len() > 0 && !is_lowercase(&data)) || data.len() % 2 != 0 || (status != 0 && data.len() != 0) { return None; }
+    if equal(&name, b"mask") {
+        let bytes = decode(&data)?;
+        let line = find(&bytes, b"\n", 0);
+        if line >= bytes.len() || line + 1 == bytes.len() { return None; }
+    }
+    cases(&d, field(&d, p, b"steps"), &name, &inputs)
+}
+
+fn report(d: &[u8], p: usize, arch: &[u8], size: usize) -> Option<usize> {
+    let rows = field(&d, p, b"entries");
+    if !is_value(&d, field(&d, p, b"architecture"), &arch) || !object(&d, rows, size)
+        || !is_value(&d, field(&d, p, b"mutations"), b"true")
+        || !is_value(&d, field(&d, p, b"stream_theorems"), b"{\"octet\":\"stream_entry\",\"pair\":\"pair_stream_entry\"}")
+        || !is_value(&d, field(&d, p, b"read_theorems"), b"{\"octet\":\"octet_read_entry\",\"pair\":\"pair_read_entry\"}") {
+        return None;
+    }
+    Some(rows)
+}
+
+fn pair(d: &[u8]) -> Option<()> uses alloc, io {
+    let fixtures = array_offsets(&d, field(&d, 0, b"fixtures"))?;
+    let inputs = array_offsets(&d, field(&d, 0, b"inputs"))?;
+    if fixtures.len() == 0 { return None; }
+    let x86 = report(&d, field(&d, 0, b"left"), b"\"x86_64\"", fixtures.len())?;
+    let arm = report(&d, field(&d, 0, b"right"), b"\"aarch64\"", fixtures.len())?;
+    let mut first_x86 = 0usize;
+    let mut first_arm = 0usize;
+    for i in 0usize..fixtures.len() {
+        if i >= fixtures.len() { return None; }
+        let row = fixtures[i];
+        let name = string(&d, item(&d, row, 0))?;
+        let obligations = item(&d, row, 1);
+        let a = field(&d, x86, &name);
+        let b = field(&d, arm, &name);
+        if i == 0 { first_x86 = a; first_arm = b; }
+        if !matches(&d, first_x86, a, b"toolchain") || !matches(&d, first_arm, b, b"toolchain") {
+            return reject(b"mixed compiler builds for ", &name);
+        }
+        if !matches(&d, a, b, b"core") || !matches(&d, a, b, b"stdout_hex")
+            || !matches(&d, a, b, b"exit_status") || !matches(&d, a, b, b"obligations")
+            || !matches(&d, a, b, b"reference_cases") { return reject(b"Windows targets disagree on ", &name); }
+        match entry(&d, a, &name, obligations, &inputs) {
+            Some(_) => {}, None => { return reject(b"invalid x86_64 entry for ", &name); },
+        }
+        match entry(&d, b, &name, obligations, &inputs) {
+            Some(_) => {}, None => { return reject(b"invalid aarch64 entry for ", &name); },
+        }
+    }
+    Some(())
+}
+
+fn title(d: &[u8], p: usize, key: &[u8], name: &[u8], suffix: &[u8]) -> Option<()> uses alloc {
+    let expected = concat(&name, &suffix)?;
+    let label = string(&d, field(&d, p, &key))?;
+    if !equal(&label, &expected) { return None; }
+    Some(())
+}
+
+fn conclusions(d: &[u8], report: usize, key: &[u8], names: &[usize], suffix: &[u8]) -> Option<()> uses alloc {
+    let map = field(&d, report, &key);
+    if !object(&d, map, names.len()) { return None; }
+    for i in 0usize..names.len() {
+        let name = string(&d, names[i])?;
+        title(&d, map, &name, &name, &suffix)?;
+    }
+    Some(())
+}
+
+// Reconstruct stdout in order from the reported chunks, checking the
+// length of each write and the entire concatenation independently.
+fn writer_row(d: &[u8], p: usize, name: &[u8], row: usize, entries: usize) -> Option<()> uses alloc {
+    let entry = field(&d, entries, &name);
+    if !matches(&d, entry, p, b"artifact") { return None; }
+    let lengths = array_offsets(&d, item(&d, row, 1))?;
+    let chunks = array_offsets(&d, field(&d, p, b"chunks"))?;
+    if chunks.len() != lengths.len() { return None; }
+    let raw = string(&d, field(&d, entry, b"stdout_hex"))?;
+    let data = decode(&raw)?;
+    let mut pos = 0usize;
+    for i in 0usize..chunks.len() {
+        if i >= chunks.len() || i >= lengths.len() { return None; }
+        let chunk = array_offsets(&d, chunks[i])?;
+        if chunk.len() as u64 != unsigned(&d, lengths[i])? { return None; }
+        for j in 0usize..chunk.len() {
+            if j >= chunk.len() || pos >= data.len() || unsigned(&d, chunk[j])? != data[pos] as u64 { return None; }
+            pos += 1;
+        }
+    }
+    if pos != data.len() { return None; }
+    title(&d, p, b"theorem", &name, b"_writes")?;
+    title(&d, p, b"success_theorem", &name, b"_successful_writes")?;
+    title(&d, p, b"mixed_theorem", &name, b"_mixed_writes")
+}
+
+fn diagnostic_row(d: &[u8], p: usize, name: &[u8], row: usize, entries: usize) -> Option<()> uses alloc {
+    let fixture = string(&d, item(&d, row, 1))?;
+    let entry = field(&d, entries, &fixture);
+    if !matches(&d, entry, p, b"artifact")
+        || !same(&d, field(&d, p, b"trigger"), item(&d, row, 2))
+        || !same(&d, field(&d, p, b"message_hex"), item(&d, row, 3))
+        || !same(&d, field(&d, p, b"live"), item(&d, row, 4)) { return None; }
+    title(&d, p, b"theorem", &name, b"_diagnostic")
+}
+
+fn diagnostics(d: &[u8], controls: usize) -> bool {
+    object(&d, controls, 9)
+        && is_value(&d, field(&d, controls, b"octet"), b"\"octet_all\"")
+        && is_value(&d, field(&d, controls, b"octet_read"), b"\"octet_read_fatal\"")
+        && is_value(&d, field(&d, controls, b"pair"), b"\"pair_normal\"")
+        && is_value(&d, field(&d, controls, b"pair_all"), b"\"pair_all\"")
+        && is_value(&d, field(&d, controls, b"pair_first_alloc"), b"\"pair_first_alloc_failure\"")
+        && is_value(&d, field(&d, controls, b"pair_first_read"), b"\"pair_first_read_fatal\"")
+        && is_value(&d, field(&d, controls, b"pair_second_alloc"), b"\"pair_second_alloc_failure\"")
+        && is_value(&d, field(&d, controls, b"pair_second_read"), b"\"pair_second_read_fatal\"")
+        && is_value(&d, field(&d, controls, b"workspace"), b"\"workspace_all\"")
+}
+
+fn schedules(d: &[u8], writes: bool) -> Option<()> uses alloc, io {
+    let parent = field(&d, 0, b"parent");
+    let report = field(&d, 0, b"report");
+    if !matches(&d, parent, report, b"architecture")
+        || !same(&d, field(&d, 0, b"digest"), field(&d, report, b"report_sha256")) {
+        return reject(b"wrong entry report for ", b"Windows schedules");
+    }
+    if !writes && !diagnostics(&d, field(&d, report, b"controls")) {
+        return reject(b"missing diagnostic control proofs", b"");
+    }
+    let names = array_offsets(&d, field(&d, 0, b"targets"))?;
+    match conclusions(&d, report, b"core_theorems", &names, b"_core") {
+        Some(_) => {}, None => { return reject(b"missing Core equivalence proofs", b""); },
+    }
+    match conclusions(&d, report, b"release_theorems", &names, b"_release") {
+        Some(_) => {}, None => { return reject(b"missing Core byte correspondence proofs", b""); },
+    }
+    match conclusions(&d, report, b"contract_theorems", &names, b"_certified") {
+        Some(_) => {}, None => { return reject(b"missing sealed public contract proofs", b""); },
+    }
+    let entries = field(&d, parent, b"entries");
+    let rows = field(&d, report, b"entries");
+    let cases = array_offsets(&d, field(&d, 0, b"cases"))?;
+    if names.len() == 0 || cases.len() == 0 || !object(&d, rows, cases.len()) { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let name = string(&d, item(&d, row, 0))?;
+        let p = field(&d, rows, &name);
+        if !object(&d, p, 7) || !positive(&d, field(&d, p, b"frames")) || !positive(&d, field(&d, p, b"responses")) {
+            return reject(b"invalid linked schedule counts or fields for ", &name);
+        }
+        let checked = if writes { writer_row(&d, p, &name, row, entries) }
+            else { diagnostic_row(&d, p, &name, row, entries) };
+        match checked {
+            Some(_) => {}, None => { return reject(b"wrong linked Windows proof for ", &name); },
+        }
+    }
+    Some(())
+}
+
+// Equal archives can both be incomplete. Check every ordered pair,
+// the 256 single-byte prefixes and the final empty prefix.
+fn statuses(raw: &[u8]) -> Option<()> uses alloc, io {
+    if raw.len() != 65793 { return reject(b"incomplete pair sweep", b""); }
+    for i in 0usize..raw.len() {
+        let first = if i < 65536 { i / 256 } else if i < 65792 { i-65536 } else { 23usize };
+        let second = if i < 65536 { i % 256 } else { 7usize };
+        if raw[i] as usize != (256 + first - second) % 256 {
+            let mut out = writer();
+            number(&mut out, i as u64);
+            let index = finish(out)?;
+            return reject(b"incorrect pair status at index ", &index);
+        }
+    }
+    Some(())
+}
+
+fn check() -> Option<()> uses env, fs, alloc, io {
+    let request = read_argument(1, 67108864)?;
+    let d = compact(&request)?;
+    let mode = field(&d, 0, b"mode");
+    if is_value(&d, mode, b"\"statuses\"") {
+        let raw = read_argument(2, 1048576)?;
+        return statuses(&raw);
+    }
+    if is_value(&d, mode, b"\"entries\"") { return pair(&d); }
+    if is_value(&d, mode, b"\"writes\"") { return schedules(&d, true); }
+    if is_value(&d, mode, b"\"diagnostics\"") { return schedules(&d, false); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match check() {
+        Some(_) => { print_bytes(b"ok"); 0 },
+        None => { eprint_bytes(b"invalid Windows proof report\n"); 1 },
+    }
+}

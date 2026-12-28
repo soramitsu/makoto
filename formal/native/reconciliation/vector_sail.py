@@ -12,10 +12,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import vector_isa, vector_studies, vector_sail_steps, vector_sail_batch, vector_retail
+    from . import vector_isa, qualify_collected, vector_sail_steps, vector_sail_batch, vector_retail
 else:
     import vector_isa
-    import vector_studies
+    import qualify_collected
     import vector_sail_steps
     import vector_sail_batch
     import vector_retail
@@ -146,7 +146,7 @@ def inputs(evidence, kind):
             frozen = Path(tmp)/"measure"
             frozen.write_bytes(data)
             digest, bodies = vector_isa.regions(frozen, kind)
-        check(digest == vector_studies.IMAGES[index][kind], "wrong Sail trial link")
+        check(digest == qualify_collected.IMAGES[index][kind], "wrong Sail trial link")
         versions.append((digest, bodies, data))
     check(versions[0][1] == versions[1][1], "different batch or fallback on rebuild")
     if kind == "chain":
@@ -225,11 +225,11 @@ def summary(reports):
     check(set(reports) == {"chain", "slices"}, "missing linked driver")
     checks = []
     for kind, report in reports.items():
-        check(report["images"] == [r[kind] for r in vector_studies.IMAGES], "wrong image set")
+        check(report["images"] == [r[kind] for r in qualify_collected.IMAGES], "wrong image set")
         single = report["individual"]
         batches = report["batches"]
         check(single["words"] == 1949 and single["regions"]["batch"]["sha256"] ==
-              vector_studies.blocked.BUILD.batch[kind] and batches["hashes"] ==
+              qualify_collected.blocked.BUILD.batch[kind] and batches["hashes"] ==
               {k: v["sha256"] for k, v in single["regions"].items()}, "inconsistent trial regions")
         trials = batches["trials"]
         check(len(trials) == batches["cases"] == (253 if batches["extended"] else 12) and

@@ -56,7 +56,7 @@ def source_record(root):
         "baseline_manifest_sha256": manifests["run"],
         "count_manifest_sha256": manifests["count-run"],
         "manifest_sha256": manifests["delta-run"],
-        "timing": verify.timing.check(run, load(run / "manifest.json")),
+        "timing": verify.check_timing(run, load(run / "manifest.json")),
         "source": {**current, "c_sha256": fixture.source, "locked_files": locked},
         "rebuild": {
             "object_sha256": fixture.obj, "function_sha256": verify.digest(raw),

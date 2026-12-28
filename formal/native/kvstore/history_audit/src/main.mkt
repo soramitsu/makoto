@@ -1,0 +1,500 @@
+// Generate the Lean history images from executable bytes and observed
+// drop events. Decode direct BLs separately from the LLVM operand listing.
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same;
+use std::little_endian::load32;
+use std::source_text::replace_unique;
+
+const STACK: u64 = 0x700000000;
+
+fn require(yes: bool, message: &[u8]) -> Option<()> uses io {
+    if yes { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn literal(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+}
+
+fn comma(out: &mut Writer, i: usize) uses alloc {
+    if i > 0 { put(&mut out,b", "); }
+}
+
+fn numbers(out: &mut Writer, data: &[u8], pos: usize) -> Option<()> uses alloc {
+    let items = array_offsets(&data,pos)?;
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        comma(&mut out,i);
+        literal(&mut out,unsigned(&data,items[i])?);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Section {
+    base: u64,
+    offset: usize,
+    length: usize,
+}
+
+fn section(info: &[u8], name: &[u8], length: usize) -> Option<Section> {
+    let pos = field(&info,0,&name);
+    let base = unsigned(&info,field(&info,pos,b"addr"))?;
+    let start = unsigned(&info,field(&info,pos,b"offset"))?;
+    let n = unsigned(&info,field(&info,pos,b"size"))?;
+    if start > length as u64 || n > (length as u64)-start || n > u64::MAX-base || n%4 != 0 {
+        return None;
+    }
+    Some(Section { base: base, offset: start as usize, length: n as usize })
+}
+
+fn at(s: &Section, pc: u64, n: usize) -> Option<usize> uses io {
+    require(pc >= s.base,b"instruction range outside linked section")?;
+    if pc < s.base { return None; }
+    let delta = pc - s.base;
+    require(delta%4 == 0 && delta <= s.length as u64 && n <= (s.length-(delta as usize))/4,
+            b"instruction range outside linked section")?;
+    if delta > (usize::MAX-s.offset) as u64 { return None; }
+    Some(s.offset + delta as usize)
+}
+
+fn words(out: &mut Writer, data: &[u8], s: &Section, pc: u64, n: usize) -> Option<()> uses alloc,io {
+    let first = at(&s,pc,n)?;
+    if first > data.len() || n > (data.len()-first)/4 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i > (usize::MAX-first)/4 { return None; }
+        comma(&mut out,i);
+        number(&mut out,load32(&data,first+4*i) as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Image {
+    text: Section,
+    stubs: Section,
+    box_pc: u64,
+    node: u64,
+    stub: u64,
+    binding: u64,
+    start: u64,
+}
+
+fn layout(info: &[u8], length: usize) -> Option<Image> uses alloc,io {
+    let text = section(&info,b"text",length)?;
+    let stubs = section(&info,b"stubs",length)?;
+    let box_pc = unsigned(&info,field(&info,0,b"box"))?;
+    let node = unsigned(&info,field(&info,0,b"node"))?;
+    let stop = unsigned(&info,field(&info,0,b"end"))?;
+    let start = unsigned(&info,field(&info,0,b"entry"))?;
+    let slots = array_offsets(&info,field(&info,0,b"free"))?;
+    if slots.len() != 1 || stubs.base > u64::MAX-48 { return None; }
+    require(node >= 44 && node-44 == box_pc && stop >= 100 && stop-100 == node,
+            b"review changed destructor boundaries")?;
+    Some(Image { text: text, stub: stubs.base+48, stubs: stubs, box_pc: box_pc, node: node,
+                 binding: unsigned(&info,slots[0])?, start: start })
+}
+
+fn extract(img: &Image, data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"{\"box\":");
+    number(&mut out,img.box_pc);
+    put(&mut out,b",\"node\":");
+    number(&mut out,img.node);
+    put(&mut out,b",\"stub\":");
+    number(&mut out,img.stub);
+    put(&mut out,b",\"binding\":");
+    number(&mut out,img.binding);
+    put(&mut out,b",\"code\":");
+    words(&mut out,&data,&img.text,img.box_pc,36)?;
+    put(&mut out,b",\"veneer\":");
+    words(&mut out,&data,&img.stubs,img.stub,3)?;
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    compact(&raw)
+}
+
+// Match a signed imm26 displacement without adding it to the PC. The
+// magnitude fits 28 bits after scaling, including the most negative BL.
+fn targets(pc: u64, word: u32, target: u64) -> bool {
+    let imm = (word as u64)%0x4000000;
+    if imm >= 0x2000000 {
+        pc >= target && pc-target == (0x4000000-imm)*4
+    } else {
+        target >= pc && target-pc == imm*4
+    }
+}
+
+fn callers(img: &Image, data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut nested = writer();
+    let mut outer = 0usize;
+    let mut inner = 0usize;
+    let mut shared = 0u64;
+    put(&mut out,b"{\"outer\":[");
+    if img.node > u64::MAX-100 { return None; }
+    for i in 0usize..img.text.length/4 {
+        if i > (usize::MAX-img.text.offset)/4 || i > ((u64::MAX-img.text.base)/4) as usize {
+            return None;
+        }
+        let pc = img.text.base + (i as u64)*4;
+        let word = load32(&data,img.text.offset+4*i);
+        if word >> 26 != 0x25 { continue; }
+        if !targets(pc,word,img.box_pc) && !targets(pc,word,img.node) { continue; }
+        if pc >= img.box_pc && pc < img.node+100 {
+            comma(&mut nested,inner);
+            put(&mut nested,b"[");
+            number(&mut nested,pc);
+            put(&mut nested,b",");
+            number(&mut nested,word as u64);
+            put(&mut nested,b"]");
+            if inner == usize::MAX { return None; }
+            inner += 1;
+        } else {
+            if pc < 4 || pc > u64::MAX-8 { return None; }
+            let first = at(&img.text,pc-4,6)?;
+            comma(&mut out,outer);
+            put(&mut out,b"[");
+            number(&mut out,pc);
+            put(&mut out,b",");
+            number(&mut out,load32(&data,first) as u64);
+            put(&mut out,b",");
+            number(&mut out,word as u64);
+            put(&mut out,b",");
+            words(&mut out,&data,&img.text,pc+4,4)?;
+            put(&mut out,b"]");
+            if pc >= img.start && pc-img.start == 0xa4 { shared = pc+8; }
+            if outer == usize::MAX { return None; }
+            outer += 1;
+        }
+    }
+    require(shared != 0,b"missing shared destructor return")?;
+    let index = at(&img.text,shared,1)?;
+    put(&mut out,b"],\"inner\":[");
+    let internal = finish(nested)?;
+    put(&mut out,&internal);
+    put(&mut out,b"],\"shared\":");
+    number(&mut out,shared);
+    put(&mut out,b",\"word\":");
+    number(&mut out,load32(&data,index) as u64);
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    compact(&raw)
+}
+
+fn value(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,pos,&key))
+}
+
+fn site(doc: &[u8], at: usize, i: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,at,i))
+}
+
+fn render_callers(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"def external : List Site :=\n  [");
+    let external = array_offsets(&doc,field(&doc,0,b"outer"))?;
+    for i in 0usize..external.len() {
+        if i >= external.len() { return None; }
+        if i > 0 { put(&mut out,b",\n   "); }
+        put(&mut out,b"\xe2\x9f\xa8");
+        let row = external[i];
+        for j in 0usize..3 {
+            literal(&mut out,site(&doc,row,j)?);
+            put(&mut out,b", ");
+        }
+        numbers(&mut out,&doc,item(&doc,row,3))?;
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]\ndef internal : List (Nat \xc3\x97 Word) := [");
+    let internal = array_offsets(&doc,field(&doc,0,b"inner"))?;
+    for i in 0usize..internal.len() {
+        if i >= internal.len() { return None; }
+        comma(&mut out,i);
+        put(&mut out,b"(");
+        literal(&mut out,site(&doc,internal[i],0)?);
+        put(&mut out,b", ");
+        literal(&mut out,site(&doc,internal[i],1)?);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\ndef sharedPC : Nat := ");
+    literal(&mut out,value(&doc,0,b"shared")?);
+    put(&mut out,b"\ndef sharedWord : Word := ");
+    literal(&mut out,value(&doc,0,b"word")?);
+    let body = finish(out)?;
+    replace_unique(&template,b"@sites@",&body)
+}
+
+fn packed(out: &mut Writer, doc: &[u8], pos: usize, count: usize) -> Option<()> uses alloc,io {
+    let nodes = array_offsets(&doc,field(&doc,pos,b"node_bytes"))?;
+    require(nodes.len() == count,b"incomplete node memory")?;
+    put(&mut out,b"[");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let text = string(&doc,nodes[i])?;
+        let data = decode(&text)?;
+        require(data.len() == 72,b"incomplete node memory")?;
+        comma(&mut out,i);
+        put(&mut out,b"0x");
+        hex_integer(&mut out,&data,true);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn capture(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let helper = field(&doc,pos,b"helper");
+    put(&mut out,b"\xe2\x9f\xa8\xe2\x9f\xa8");
+    if is_value(&doc,helper,b"\"box\"") {
+        put(&mut out,b"true");
+    } else {
+        require(is_value(&doc,helper,b"\"node\""),b"unknown helper")?;
+        put(&mut out,b"false");
+    }
+    let nodes = array_offsets(&doc,field(&doc,pos,b"nodes"))?;
+    put(&mut out,b", [");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let fields = array_offsets(&doc,nodes[i])?;
+        if fields.len() != 7 { return None; }
+        comma(&mut out,i);
+        put(&mut out,b"\xe2\x9f\xa8");
+        // The seventh field is the simulator's depth, outside the Lean record.
+        for j in 0usize..6 {
+            if j >= fields.len() { return None; }
+            comma(&mut out,j);
+            literal(&mut out,unsigned(&doc,fields[j])?);
+        }
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    let used = value(&doc,pos,b"stack_bytes")?;
+    if used > STACK { return None; }
+    put(&mut out,b"], ");
+    literal(&mut out,STACK-used);
+    put(&mut out,b", ");
+    literal(&mut out,value(&doc,pos,b"peak_bytes")?);
+    put(&mut out,b", ");
+    numbers(&mut out,&doc,field(&doc,pos,b"released"))?;
+    put(&mut out,b"\xe2\x9f\xa9, ");
+    packed(&mut out,&doc,pos,nodes.len())?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+fn linked(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"def linked : Image :=\n  \xe2\x9f\xa8");
+    literal(&mut out,value(&raw,0,b"box")?);
+    put(&mut out,b",\n   ");
+    literal(&mut out,value(&raw,0,b"node")?);
+    put(&mut out,b",\n   ");
+    literal(&mut out,value(&raw,0,b"stub")?);
+    put(&mut out,b",\n   ");
+    literal(&mut out,value(&raw,0,b"binding")?);
+    put(&mut out,b",\n   ");
+    numbers(&mut out,&raw,field(&raw,0,b"code"))?;
+    put(&mut out,b",\n   ");
+    numbers(&mut out,&raw,field(&raw,0,b"veneer"))?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+struct Captures {
+    count: usize,
+    calls: Vec<u8>,
+    source: Vec<u8>,
+}
+
+// Intern only the complete Lean inputs. Repeated calls remain in order
+// in both the Lean index and the numeric JSON report.
+fn render_image(raw: &[u8], runs: &[u8], template: &[u8]) -> Option<Captures> uses alloc,io {
+    let mut unique = pool();
+    let mut calls = writer();
+    let mut total = 0usize;
+    let records = array_offsets(&runs,0)?;
+    require(records.len() == 29,b"changed release schedule")?;
+    put(&mut calls,b"[");
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let drops = array_offsets(&runs,field(&runs,records[i],b"drops"))?;
+        if total > 50 || drops.len() > 50-total { return None; }
+        total += drops.len();
+        comma(&mut calls,i);
+        put(&mut calls,b"[");
+        for j in 0usize..drops.len() {
+            if j >= drops.len() { return None; }
+            let term = capture(&runs,drops[j])?;
+            let id = intern(&mut unique,&term)?;
+            comma(&mut calls,j);
+            number(&mut calls,id as u64);
+        }
+        put(&mut calls,b"]");
+    }
+    require(total == 50,b"changed release schedule")?;
+    put(&mut calls,b"]");
+    let indices = finish(calls)?;
+    let doc = compact(&indices)?;
+    let count = size(&unique);
+    let mut out = writer();
+    put(&mut out,b"def snapshots : List Capture :=\n  [");
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b",\n   "); }
+        let term = entry(&unique,i)?;
+        put(&mut out,&term);
+    }
+    put(&mut out,b"]\n\ndef calls : List (List Nat) :=\n  [");
+    for i in 0usize..29 {
+        if i > 0 { put(&mut out,b",\n   "); }
+        numbers(&mut out,&doc,item(&doc,0,i))?;
+    }
+    put(&mut out,b"]");
+    let body = finish(out)?;
+    let image = linked(&raw)?;
+    let stage = replace_unique(&template,b"@image@",&image)?;
+    let source = replace_unique(&stage,b"@calls@",&body)?;
+    Some(Captures { count: count, calls: doc, source: source })
+}
+
+fn address(doc: &[u8], pos: usize, key: &[u8], pc: u64) -> Option<bool> uses alloc {
+    let mut out = writer();
+    literal(&mut out,pc);
+    let spelling = finish(out)?;
+    let text = string(&doc,field(&doc,pos,&key))?;
+    Some(equal(&text,&spelling))
+}
+
+// The same detached history must occur on the successful run and on
+// both failures that happen after undo. The host sorts object keys.
+fn undo(runs: &[u8], pc: u64) -> Option<usize> uses alloc,io {
+    if pc < 16 { return None; }
+    let records = array_offsets(&runs,0)?;
+    let mut first = runs.len();
+    let mut count = 0usize;
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let record = records[i];
+        let fault = field(&runs,record,b"fail_at");
+        let drops = array_offsets(&runs,field(&runs,record,b"drops"))?;
+        for j in 0usize..drops.len() {
+            if j >= drops.len() { return None; }
+            let row = drops[j];
+            let point = field(&runs,row,b"detach");
+            if point >= runs.len() { continue; }
+            if count == 0 {
+                require(is_value(&runs,fault,b"null"),b"changed undo schedule")?;
+                first = point;
+            } else {
+                require((count == 1 && is_value(&runs,fault,b"27")) ||
+                        (count == 2 && is_value(&runs,fault,b"28")),b"changed undo schedule")?;
+            }
+            require(same(&runs,point,first) && address(&runs,row,b"call_pc",pc)? &&
+                    address(&runs,point,b"load_pc",pc-16)?,b"wrong undo call or input")?;
+            if count >= 3 { return None; }
+            count += 1;
+        }
+    }
+    require(count == 3,b"changed undo schedule")?;
+    Some(first)
+}
+
+struct Detach {
+    words: Vec<u8>,
+    source: Vec<u8>,
+}
+
+fn render_detach(img: &Image, data: &[u8], edges: &[u8], runs: &[u8], template: &[u8])
+    -> Option<Detach> uses alloc,io {
+    let outer = field(&edges,0,b"outer");
+    let pc = site(&edges,item(&edges,outer,4),0)?;
+    if pc < 16 { return None; }
+    let mut code = writer();
+    words(&mut code,&data,&img.text,pc-16,3)?;
+    let bytes = finish(code)?;
+    let doc = compact(&bytes)?;
+    let mut opcodes = writer();
+    numbers(&mut opcodes,&doc,0)?;
+    let text = finish(opcodes)?;
+    let stage = replace_unique(&template,b"@detach@",&text)?;
+    let first = undo(&runs,pc)?;
+    let mut nodes = writer();
+    packed(&mut nodes,&runs,first,3)?;
+    let list = finish(nodes)?;
+    let source = replace_unique(&stage,b"@before@",&list)?;
+    Some(Detach { words: doc, source: source })
+}
+
+fn source(out: &mut Writer, body: &[u8]) -> Option<()> uses alloc {
+    let quoted = encode(&body)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,io,alloc {
+    let layout_bytes = read_argument(1,65536)?;
+    let info = compact(&layout_bytes)?;
+    let data = read_argument(2,16*1024*1024)?;
+    let events = read_argument(3,16*1024*1024)?;
+    let runs = compact(&events)?;
+    let image_template = read_argument(4,1024*1024)?;
+    let caller_template = read_argument(5,1024*1024)?;
+    let detach_template = read_argument(6,1024*1024)?;
+    let img = layout(&info,data.len())?;
+    let raw = extract(&img,&data)?;
+    let history = render_image(&raw,&runs,&image_template)?;
+    let sites = callers(&img,&data)?;
+    let calls = render_callers(&sites,&caller_template)?;
+    let detach = render_detach(&img,&data,&sites,&runs,&detach_template)?;
+    let mut out = writer();
+    put(&mut out,b"{\"image\":");
+    put(&mut out,&raw);
+    put(&mut out,b",\"callers\":");
+    put(&mut out,&sites);
+    put(&mut out,b",\"detach\":");
+    put(&mut out,&detach.words);
+    put(&mut out,b",\"calls\":");
+    put(&mut out,&history.calls);
+    put(&mut out,b",\"snapshots\":");
+    number(&mut out,history.count as u64);
+    put(&mut out,b",\"generated\":{\"DropImage\":");
+    source(&mut out,&history.source)?;
+    put(&mut out,b",\"DropCallers\":");
+    source(&mut out,&calls)?;
+    put(&mut out,b",\"DropDetach\":");
+    source(&mut out,&detach.source)?;
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn main() -> u8 uses fs,env,io,alloc {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid linked history or Lean template\n"); 1 },
+    }
+}

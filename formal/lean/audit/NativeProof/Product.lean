@@ -163,9 +163,9 @@ theorem unit_weight (p : Nat → Option Fn) (id aid : Nat) (fn : p id = some (co
     observe p (extra+200) id [.words (Addition.normalized x), .word lo, .word hi, .word 1] (some 0) =
       some (.flag ((l.1 == 0) && (h.1 == 0)),some (.words (Addition.normalized h.2))) := by
   rw [intro_fast p id aid (extra+198) fn]
-  have low := Addition.all_digits p aid adder x 0 lo (extra+47) lowWord
+  have low := Addition.all_digits p aid adder x 0 lo (extra+19) lowWord
   rw [call_low p aid (extra+196) lo hi _ _ _ low]
-  have high := Addition.all_digits p aid adder (Addition.model 7 x 0 lo).2 2 hi (extra+85) highWord
+  have high := Addition.all_digits p aid adder (Addition.model 7 x 0 lo).2 2 hi (extra+65) highWord
   exact call_high p aid (extra+190) lo hi _ _ _ _ high
 
 theorem unit_value (p : Nat → Option Fn) (id aid : Nat) (fn : p id = some (compiled aid))

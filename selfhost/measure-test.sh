@@ -50,10 +50,42 @@ for compiler in "$@"; do
     run stationary 101
     sed 's/8 \* (3 - at_byte) + bits/at_byte - 1/' "$tmp/program" > "$tmp/input"
     run negative 101
+    # A true edge compares the next measure with its nonnegative
+    # predecessor. A final short block may carry it below zero.
+    cat > "$tmp/input" <<'MKT'
+fn main() {
+    let mut bits: usize = 0;
+    while bits < 13 invariant bits <= 20 decreases 13 - bits {
+        bits += 8;
+    }
+    assert bits == 16;
+    while false decreases 0 - bits {}
+}
+MKT
+    run overshoot 0
+    echo 'fn main() { let mut i: usize = 0; while i < 2 decreases 0 - i { i += 1; } }' > "$tmp/input"
+    run negative-predecessor 101
+    echo 'fn main() { let mut i: usize = 0; while i < 1 decreases i - i { i += 1; } }' > "$tmp/input"
+    run stationary-exit 101
+    cat > "$tmp/input" <<'MKT'
+mod block;
+fn main() { block::run(); }
+#file block
+pub fn run() { assert cover(0, 13); }
+#spec block
+spec fn cover(i: int, n: int) -> bool decreases n - i {
+    if i >= 13 { true } else { cover(i + 8, n) }
+}
+pub fn run() ensures cover(0, 13);
+MKT
+    run recursive-overshoot 0
+    sed 's/cover(0, 13)/cover(0, 7)/' "$tmp/input" > "$tmp/bad"
+    mv "$tmp/bad" "$tmp/input"
+    run recursive-negative-predecessor 101
     reject tag 'fn f() -> u8 ensures unwrap_spec(result) == 0 { return 0; } fn main() {}'
     reject arity 'fn f() -> Result<u8, u8> ensures err_spec(result, result) == 0 { return Ok(0); } fn main() {}'
     reject executable 'fn f(r: Result<u8, u8>) -> u8 { return unwrap_spec(r); } fn main() {}'
     reject boolean 'fn main() { while false decreases true {} }'
     reject effect 'fn read() -> usize uses io { return 1; } fn main() uses io { while false decreases read() {} }'
 done
-echo 'Guarded result observers and mixed-width measures passed, including four traps and five refusals.'
+echo 'Guarded result observers and mixed-width measures passed, including seven traps and five refusals.'

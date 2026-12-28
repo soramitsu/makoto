@@ -1,3 +1,5 @@
+mod header;
+use header::translate;
 use std::json::field;
 use std::json::is_value;
 use std::bytes::append;
@@ -127,6 +129,13 @@ const TAG_READ: usize = 4;
 const TAG_WRITE: usize = 5;
 const START: usize = 6;
 const SEAL: usize = 7;
+const WORD: usize = 8;
+const HEADER: usize = 9;
+const SEAL_FRAME: usize = 10;
+const WRITE_FRAME: usize = 11;
+const PUT_SPAN: usize = 12;
+const TEXT_WRITE: usize = 13;
+const SPAN_WRAPPER: usize = 14;
 struct Scope {
     mode: usize,
     writer: usize,
@@ -185,7 +194,30 @@ fn integer(out: &mut Buffer, d: &[u8], pos: usize) -> Option<bool>
 fn local(out: &mut Buffer, m: usize, n: usize) -> Option<bool>
     uses alloc
 {
-    if m == SEAL {
+    if m >= WORD {
+        if n == 0 {
+            put(&mut out, b"out");
+        } else if n == 1 {
+            if m == WORD || m >= PUT_SPAN { put(&mut out, b"off"); }
+            else { put(&mut out, b"schema"); }
+        } else if n == 2 {
+            if m == WORD { put(&mut out, b"n"); }
+            else if m == PUT_SPAN { put(&mut out, b"compact"); }
+            else if m >= TEXT_WRITE { put(&mut out, b"layout"); }
+            else { put(&mut out, b"l"); }
+        } else if n == 3 && m != WORD {
+            if m == HEADER { put(&mut out, b"s"); }
+            else if m == TEXT_WRITE { put(&mut out, b"value"); }
+            else if m >= PUT_SPAN { put(&mut out, b"bytes"); }
+            else { put(&mut out, b"alignment"); }
+        } else if n == 4 && m == WRITE_FRAME {
+            put(&mut out, b"src");
+        } else if (n == 4 && (m == HEADER || m == SEAL_FRAME)) || (n == 5 && m == WRITE_FRAME) {
+            put(&mut out, b"n");
+        } else {
+            return None;
+        }
+    } else if m == SEAL {
         if n != 1 {
             return None;
         }
@@ -244,7 +276,18 @@ fn projection(out: &mut Buffer, d: &[u8], s: &Scope, args: usize) -> Option<bool
     let k = field(&d, base, b"kind");
     let i = index(&d, item(&d, args, 1))?;
     let mut record = s.writer;
-    if s.mode == START {
+    if s.mode >= WORD {
+        if s.mode != TEXT_WRITE || !is_value(&d, k, b"{\"Local\":3}") { return None; }
+        let id = index(&d, field(&d, field(&d, base, b"ty"), b"Struct"))?;
+        let ty = field(&d, item(&d, field(&d, 0, b"types"), id), b"Struct");
+        if !is_value(&d, field(&d, ty, b"name"), b"{\"module\":\"text\",\"name\":\"Text\"}") {
+            return None;
+        }
+        let name = field(&d, item(&d, field(&d, ty, b"fields"), i), b"name");
+        if !is_value(&d, name, b"\"used\"") && !is_value(&d, name, b"\"bytes\"") { return None; }
+        put(&mut out, b"value.f_");
+        return identifier(&mut out, &d, name);
+    } else if s.mode == START {
         if !is_value(&d, k, b"\"Result\"") || !same(&d, s.result_ty, field(&d, base, b"ty")) {
             return None;
         }
@@ -322,6 +365,7 @@ fn function_name(out: &mut Buffer, d: &[u8], m: usize, id: usize) -> Option<bool
         let module_name = field(&d, name, b"module");
         if m == SEAL
             || !(is_value(&d, module_name, b"\"payload\"")
+                || (m >= WORD && is_value(&d, module_name, b"\"frame\""))
                 || (m < TAG_READ && is_value(&d, module_name, b"\"simdutf8\""))) {
             return None;
         }
@@ -348,7 +392,7 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
         put(&mut out, b" \xE2\x88\xA7 ");
     } else if is_value(&d, at, b"\"Or\"") {
         put(&mut out, b" \xE2\x88\xA8 ");
-    } else if (m == SEAL || tag) && is_value(&d, at, b"\"Ne\"") {
+    } else if (m >= SEAL || tag) && is_value(&d, at, b"\"Ne\"") {
         put(&mut out, b" \xE2\x89\xA0 ");
     } else if m == SEAL && is_value(&d, at, b"\"Implies\"") {
         put(&mut out, b" \xE2\x86\x92 ");
@@ -356,18 +400,37 @@ fn infix(out: &mut Buffer, d: &[u8], m: usize, at: usize, decide: bool) -> Optio
         put(&mut out, b" \xE2\x89\xA5 ");
     } else if m != START && is_value(&d, at, b"\"Le\"") {
         put(&mut out, b" \xE2\x89\xA4 ");
-    } else if m < START && is_value(&d, at, b"\"Lt\"") {
+    } else if (m < START || m >= WORD) && is_value(&d, at, b"\"Lt\"") {
         put(&mut out, b" < ");
-    } else if m < START && is_value(&d, at, b"\"Gt\"") {
+    } else if (m < START || m >= WORD) && is_value(&d, at, b"\"Gt\"") {
         put(&mut out, b" > ");
-    } else if m < START && is_value(&d, at, b"\"Add\"") {
+    } else if (m < START || m >= WORD) && is_value(&d, at, b"\"Add\"") {
         put(&mut out, b" + ");
-    } else if m < START && is_value(&d, at, b"\"Sub\"") {
+    } else if m >= WORD && is_value(&d, at, b"\"Mul\"") {
+        put(&mut out, b" * ");
+    } else if (m < START || m >= WORD) && is_value(&d, at, b"\"Sub\"") {
         put(&mut out, b" - ");
     } else {
         return None;
     }
     Some(true)
+}
+
+// Keep both representations tied to the same signed enum. A reader
+// projects the discriminant. A writer refers to the constructor in Lean.
+fn layout_variant(d: &[u8], indexes: usize) -> Option<[usize;2]> {
+    if length(&d, indexes)? != 2 {
+        return None;
+    }
+    let ix = index(&d, item(&d, indexes, 0))?;
+    let v = index(&d, item(&d, indexes, 1))?;
+    let e = field(&d, item(&d, field(&d, 0, b"types"), ix), b"Enum");
+    if !is_value(&d, field(&d, e, b"name"), b"{\"module\":\"payload\",\"name\":\"Layout\"}")
+        || !is_value(&d, field(&d, e, b"variants"), b"[\"Fixed\",\"Compact\",\"Dense\"]") {
+        return None;
+    }
+    if v > 2 { return None; }
+    Some([v, item(&d, field(&d, e, b"variants"), v)])
 }
 
 fn layout(
@@ -380,19 +443,11 @@ fn layout(
 ) -> Option<bool>
     uses alloc
 {
-    if length(&d, indexes)? != 2 {
-        return None;
-    }
-    let ix = index(&d, item(&d, indexes, 0))?;
-    let v = num(&d, item(&d, indexes, 1))?;
-    let e = field(&d, item(&d, field(&d, 0, b"types"), ix), b"Enum");
-    if !is_value(&d, field(&d, e, b"name"), b"{\"module\":\"payload\",\"name\":\"Layout\"}")
-        || !is_value(&d, field(&d, e, b"variants"), b"[\"Fixed\",\"Compact\",\"Dense\"]") {
-        return None;
-    }
+    let variant = layout_variant(&d, indexes)?;
+    let v = variant[0] as u64;
     let ne = is_value(&d, op, b"\"Ne\"");
     if m == LAYOUT_READ && (ne || is_value(&d, op, b"\"Eq\"")) {
-        if !equal(&left, b"layout") || v > 2 {
+        if !equal(&left, b"layout") {
             return None;
         }
         put(&mut out, b"(decide (layout.val ");
@@ -510,6 +565,11 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
     if is_value(&d, op, b"\"Field\"") {
         return projection(&mut out, &d, &s, sole(&d, k, b"Field"));
     }
+    if m >= WORD && is_value(&d, op, b"\"Variant\"") {
+        let variant = layout_variant(&d, sole(&d, k, b"Variant"))?;
+        put(&mut out, b"MakotoPkg.m_payload.T_Layout.v_");
+        return identifier(&mut out, &d, variant[1]);
+    }
     if is_value(&d, op, b"\"Lift\"") {
         return term(&mut out, &d, &s, sole(&d, k, b"Lift"), next);
     }
@@ -522,7 +582,15 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
     } else if m != START && is_value(&d, op, b"\"SeqLen\"") {
         put(&mut out, b"(Makoto.Seq.len ");
         term(&mut out, &d, &s, sole(&d, k, b"SeqLen"), next)?;
-    } else if (m == TAG_READ || m == TAG_WRITE) && is_value(&d, op, b"\"SeqIndex\"") {
+    } else if m >= WORD && is_value(&d, op, b"\"SeqSubrange\"") {
+        let args = sole(&d, k, b"SeqSubrange");
+        if length(&d, args)? != 3 { return None; }
+        put(&mut out, b"(Makoto.Seq.subrange");
+        for i in 0usize..3 {
+            put(&mut out, b" ");
+            term(&mut out, &d, &s, item(&d, args, i), next)?;
+        }
+    } else if (m == TAG_READ || m == TAG_WRITE || m >= WORD) && is_value(&d, op, b"\"SeqIndex\"") {
         let pair = sole(&d, k, b"SeqIndex");
         if length(&d, pair)? != 2 {
             return None;
@@ -556,7 +624,7 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         let b = item(&d, pair, 2);
         let rhs = field(&d, b, b"kind");
         let variant = sole(&d, rhs, b"Variant");
-        if variant < d.len() {
+        if variant < d.len() && m < WORD {
             let mut lhs = buffer();
             term(&mut lhs, &d, &s, a, next)?;
             if !lhs.ok {
@@ -567,10 +635,13 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         let decide = m == START
             && is_value(&d, field(&d, a, b"ty"), b"\"Bool\"")
             && sole(&d, rhs, b"Binary") < d.len();
+        let boolean_ne = m >= WORD && is_value(&d, action, b"\"Ne\"");
+        if boolean_ne { put(&mut out, b"(decide "); }
         put(&mut out, b"(");
         term(&mut out, &d, &s, a, next)?;
         infix(&mut out, &d, m, action, decide)?;
         term(&mut out, &d, &s, b, next)?;
+        if boolean_ne { put(&mut out, b")"); }
     } else if m != START && is_value(&d, op, b"\"Let\"") {
         let args = sole(&d, k, b"Let");
         if length(&d, args)? != 3 {
@@ -607,7 +678,49 @@ fn term(out: &mut Buffer, d: &[u8], s: &Scope, node: usize, fuel: usize) -> Opti
         term(&mut out, &d, &s, item(&d, range, 1), next)?;
         put(&mut out, b") \xE2\x88\xA7 ");
         term(&mut out, &d, &s, item(&d, args, 1), next)?;
-    } else if (m == TAG_READ || m == TAG_WRITE) && is_value(&d, op, b"\"If\"") {
+    } else if m >= WORD && is_value(&d, op, b"\"Forall\"") {
+        let args = sole(&d, k, b"Forall");
+        let vars = item(&d, args, 0);
+        let binder = item(&d, vars, 0);
+        let range = field(&d, binder, b"range");
+        if length(&d, args)? != 2 || length(&d, vars)? != 1 ||
+            length(&d, range)? != 2 || !is_value(&d, field(&d, binder, b"ty"), b"\"MathInt\"") {
+            return None;
+        }
+        let id = num(&d, field(&d, binder, b"id"))?;
+        put(&mut out, b"(∀ b");
+        number(&mut out, id);
+        put(&mut out, b" : Int, ");
+        term(&mut out, &d, &s, item(&d, range, 0), next)?;
+        put(&mut out, b" ≤ b");
+        number(&mut out, id);
+        put(&mut out, b" ∧ b");
+        number(&mut out, id);
+        put(&mut out, b" < ");
+        term(&mut out, &d, &s, item(&d, range, 1), next)?;
+        put(&mut out, b" → ");
+        term(&mut out, &d, &s, item(&d, args, 1), next)?;
+    } else if m >= WORD && is_value(&d, op, b"\"Machine\"") {
+        let args = sole(&d, k, b"Machine");
+        let operation = item(&d, args, 0);
+        let ty = item(&d, args, 1);
+        let values = item(&d, args, 2);
+        if length(&d, args)? != 3 { return None; }
+        let n = length(&d, values)?;
+        let a = item(&d, values, 0);
+        if n == 1 && is_value(&d, operation, b"\"Cast\"") &&
+                (is_value(&d, ty, b"\"U64\"") || is_value(&d, ty, b"\"U32\"")) {
+            return term(&mut out, &d, &s, a, next);
+        }
+        put(&mut out, b"(");
+        term(&mut out, &d, &s, a, next)?;
+        if n == 1 && is_value(&d, operation, b"\"CastWrap\"") && is_value(&d, ty, b"\"U8\"") {
+            put(&mut out, b" % (256 : Int)");
+        } else if n == 2 && is_value(&d, operation, b"\"Shr\"") && is_value(&d, ty, b"\"U64\"") {
+            put(&mut out, b" / Makoto.pow2 ");
+            term(&mut out, &d, &s, item(&d, values, 1), next)?;
+        } else { return None; }
+    } else if (m == TAG_READ || m == TAG_WRITE || m >= WORD) && is_value(&d, op, b"\"If\"") {
         let args = sole(&d, k, b"If");
         if length(&d, args)? != 3 {
             return None;
@@ -745,6 +858,88 @@ fn encoder(out: &mut Buffer, d: &[u8], m: usize, f: usize) -> Option<bool>
     Some(true)
 }
 
+// Signed frame clauses retain the Some binders from Core. In the
+// independent failure projection only the first None clause is nontrivial.
+fn frame_clauses(out: &mut Buffer, d: &[u8], name: &[u8], m: usize, success: bool)
+    -> Option<bool> uses alloc
+{
+    let f = lookup(&d, b"\"frame\"", &name, usize::MAX)?;
+    let posts = field(&d, f, b"ensures");
+    let n = length(&d, posts)?;
+    if n == 0 { return None; }
+    let scope = Scope { mode: m, writer: d.len(), result_ty: d.len() };
+    if m == HEADER {
+        put(&mut out, b"def privatePost (before out schema : List Int) (l : MakotoPkg.m_payload.T_Layout) (s n : Int) : Prop :=");
+    } else if m == WORD {
+        put(&mut out, b"def wordPost (before out : List Int) (off n : Int) : Prop :=");
+    } else {
+        if m == WRITE_FRAME || !success { put(&mut out, b"\n"); }
+        if m == WRITE_FRAME { put(&mut out, b"\ndef copy"); }
+        else { put(&mut out, b"\ndef seal"); }
+        if success {
+            put(&mut out, b"Some (before out schema ");
+            if m == WRITE_FRAME { put(&mut out, b"src "); }
+            put(&mut out, b": List Int) (l : MakotoPkg.m_payload.T_Layout) (alignment n returned : Int) : Prop :=");
+        } else {
+            put(&mut out, b"None (before out schema : List Int) ");
+            if m == WRITE_FRAME { put(&mut out, b"(src : List Int) "); }
+            put(&mut out, b"(l : MakotoPkg.m_payload.T_Layout) (alignment n : Int) : Prop :=");
+        }
+    }
+    for i in 0usize..n {
+        let prop = field(&d, item(&d, posts, i), b"prop");
+        if i == 0 { put(&mut out, b"\n  "); }
+        else if success || m == HEADER || m == WORD { put(&mut out, b" ∧\n  "); }
+        if m == WORD || m == HEADER {
+            term(&mut out, &d, &scope, prop, 128)?;
+        } else {
+            let arms = option_arms(&d, prop, true)?;
+            if success {
+                put(&mut out, b"(let b");
+                number(&mut out, arms[2] as u64);
+                put(&mut out, b" : Int := returned; ");
+                term(&mut out, &d, &scope, arms[0], 128)?;
+                put(&mut out, b")");
+            } else if i == 0 {
+                term(&mut out, &d, &scope, arms[1], 128)?;
+            } else if !is_value(&d, field(&d, arms[1], b"kind"), b"{\"Bool\":true}") {
+                return None;
+            }
+        }
+    }
+    Some(true)
+}
+
+fn span_clause(out: &mut Buffer, d: &[u8], name: &[u8], m: usize) -> Option<bool> uses alloc {
+    let f = if m == TEXT_WRITE { lookup(&d, b"\"text\"", &name, usize::MAX)? }
+            else { lookup(&d, b"\"payload\"", &name, usize::MAX)? };
+    let posts = field(&d, f, b"ensures");
+    if length(&d, posts)? != 1 { return None; }
+    let prop = field(&d, item(&d, posts, 0), b"prop");
+    let arms = option_arms(&d, prop, true)?;
+    let scope = Scope { mode: m, writer: d.len(), result_ty: d.len() };
+    if m == SPAN_WRAPPER {
+        put(&mut out, b"def ");
+        identifier(&mut out, &d, field(&d, field(&d, f, b"name"), b"name"))?;
+    } else {
+        put(&mut out, b"def signedPost");
+    }
+    if m == TEXT_WRITE { put(&mut out, b" (before out : List Int) (off b"); }
+    else { put(&mut out, b" (before out bytes : List Int) (off b"); }
+    number(&mut out, arms[2] as u64);
+    if m == PUT_SPAN { put(&mut out, b" : Int) (compact ok : Bool)"); }
+    else {
+        put(&mut out, b" : Int) (layout : MakotoPkg.m_payload.T_Layout) ");
+        if m == TEXT_WRITE { put(&mut out, b"(value : MakotoPkg.m_text.T_Text) "); }
+        put(&mut out, b"(ok : Bool)");
+    }
+    put(&mut out, b" : Prop :=\n  if ok then ");
+    term(&mut out, &d, &scope, arms[0], 128)?;
+    put(&mut out, b" else ");
+    term(&mut out, &d, &scope, arms[1], 128)?;
+    Some(true)
+}
+
 fn generate(out: &mut Buffer, d: &[u8], mode: &[u8]) -> Option<bool>
     uses alloc, env
 {
@@ -766,6 +961,36 @@ fn generate(out: &mut Buffer, d: &[u8], mode: &[u8]) -> Option<bool>
     }
     if count != -2 {
         return None;
+    }
+    if equal(&mode, b"header-body") || equal(&mode, b"word-body") {
+        let word = lookup(&d, b"\"frame\"", b"\"write_word\"", usize::MAX)?;
+        let f = if equal(&mode, b"header-body") {
+            lookup(&d, b"\"frame\"", b"\"write_header\"", usize::MAX)?
+        } else { word };
+        let body = translate(&d, f, word)?;
+        put(&mut out, &body);
+        return Some(true);
+    }
+    if equal(&mode, b"header") || equal(&mode, b"public") {
+        let success = equal(&mode, b"public");
+        if !success { frame_clauses(&mut out, &d, b"\"write_header\"", HEADER, false)?; }
+        frame_clauses(&mut out, &d, b"\"seal_frame\"", SEAL_FRAME, success)?;
+        return frame_clauses(&mut out, &d, b"\"write_frame\"", WRITE_FRAME, success);
+    }
+    if equal(&mode, b"word") {
+        return frame_clauses(&mut out, &d, b"\"write_word\"", WORD, false);
+    }
+    if equal(&mode, b"span-write") {
+        return span_clause(&mut out, &d, b"\"put_span\"", PUT_SPAN);
+    }
+    if equal(&mode, b"text-write") {
+        return span_clause(&mut out, &d, b"\"write\"", TEXT_WRITE);
+    }
+    if equal(&mode, b"write_field") {
+        return span_clause(&mut out, &d, b"\"write_field\"", SPAN_WRAPPER);
+    }
+    if equal(&mode, b"write_bytes") {
+        return span_clause(&mut out, &d, b"\"write_bytes\"", SPAN_WRAPPER);
     }
     put(&mut out, b"import Utf8Pack\nnamespace Norito.Release.");
     if equal(&mode, b"strings") {

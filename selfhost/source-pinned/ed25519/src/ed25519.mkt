@@ -1,0 +1,74 @@
+pub fn from_components(r: &[u8; 32], s: &[u8; 32]) -> Signature {
+    Signature { r: r, s: s }
+}
+
+fn split(bytes: &[u8]) -> Signature
+    requires bytes.len() == 64
+    ensures forall |i in 0..32| result.r[i] == bytes[i] && result.s[i] == bytes[32 + i]
+{
+    let mut r = [0u8; 32];
+    let mut s = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant forall |j in 0..i| r[j] == bytes[j] && s[j] == bytes[32 + j]
+        decreases 32 - i
+    {
+        r[i] = bytes[i];
+        s[i] = bytes[32 + i];
+        i += 1;
+    }
+    from_components(&r, &s)
+}
+
+pub fn from_bytes(bytes: &[u8; 64]) -> Signature {
+    split(&bytes)
+}
+
+pub fn from_slice(bytes: &[u8]) -> Option<Signature> {
+    if bytes.len() != 64 {
+        return None;
+    }
+    Some(split(&bytes))
+}
+
+pub fn to_bytes(signature: &Signature) -> [u8; 64] {
+    let mut bytes = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        invariant forall |j in 0..i| bytes[j] == signature.r[j] && bytes[32 + j] == signature.s[j]
+        decreases 32 - i
+    {
+        bytes[i] = signature.r[i];
+        bytes[32 + i] = signature.s[i];
+        i += 1;
+    }
+    bytes
+}
+
+#[test]
+fn preserves_component_order_and_bits() {
+    let mut bytes = [255u8; 64];
+    bytes[0] = 1;
+    bytes[31] = 128;
+    bytes[32] = 3;
+    let parsed = from_bytes(&bytes);
+    assert parsed.r[0] == 1 && parsed.r[31] == 128;
+    assert parsed.s[0] == 3 && parsed.s[31] == 255;
+    let assembled = from_components(&parsed.r, &parsed.s);
+    let encoded = to_bytes(&assembled);
+    let dynamic = from_slice(&bytes);
+    assert encoded == bytes && dynamic == Some(parsed);
+}
+
+#[test]
+fn exact_wire_length() {
+    let empty = [0u8; 0];
+    let short = [0u8; 63];
+    let long = [0u8; 65];
+    let a = from_slice(&empty);
+    let b = from_slice(&short);
+    let c = from_slice(&long);
+    assert a == None && b == None && c == None;
+}

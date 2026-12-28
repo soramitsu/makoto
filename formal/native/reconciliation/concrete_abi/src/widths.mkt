@@ -1,0 +1,200 @@
+// Fixed-width inputs to generated helper calls. The C type alone cannot
+// distinguish a one-bit input from a full register. Consult Sail instead.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::source_text::replace_all;
+
+fn type_width(d: &[u8], types: &Index, typ: &[u8]) -> Option<u64> {
+    match get(&types,&typ) {
+        Some(pos) => unsigned(&d,pos),
+        None => {
+            if typ.len() < 7 || !starts_with(&typ,b"bits(") || !ends_with(&typ,b")") { return None; }
+            parse_u64(&typ[5..typ.len()-1])
+        },
+    }
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+fn word(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || (c >= 48 && c <= 57)
+}
+
+fn skip(text: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < text.len() && space(text[i])
+        decreases text.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn digits(text: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < text.len() && text[i] >= 48 && text[i] <= 57
+        decreases text.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+fn qc_span(body: &[u8], bits: u64) -> Option<u64> {
+    let mut offset = 0usize;
+    let mut width = 0u64;
+    while offset < body.len()
+        decreases body.len()-offset
+    {
+        let at = find(&body,b"QC",offset);
+        if at >= body.len() { break; }
+        if at < offset || body.len()-at < 2 { return None; }
+        offset = at+2;
+        if at > 0 && word(body[at-1]) { continue; }
+        let colon = skip(&body,offset);
+        if colon >= body.len() || body[colon] != 58 { continue; }
+        let a = skip(&body,colon+1);
+        let b = digits(&body,a);
+        if b <= a || b > body.len() || body.len()-b < 2 || !equal(&body[b..b+2],b"..") { continue; }
+        let c = digits(&body,b+2);
+        if c <= b+2 || c > body.len() || (c < body.len() && word(body[c])) { continue; }
+        let hi = parse_u64(&body[a..b])?;
+        let lo = parse_u64(&body[b+2..c])?;
+        if width != 0 || hi < lo || hi >= bits { return None; }
+        width = hi-lo+1;
+    }
+    if width == 0 { return None; }
+    Some(width)
+}
+
+// Generated field setters have no "val" signature. Require one bitfield
+// declaration and one QC interval in it, wholly within the declared size.
+fn qc_width(src: &[u8], bits: u64) -> Option<u64> {
+    let prefix = b"bitfield FPSCR_Type : bits(";
+    let mut i = 0usize;
+    let mut width = 0u64;
+    while i < src.len()
+        decreases src.len()-i
+    {
+        let at = find(&src,&prefix,i);
+        if at >= src.len() { break; }
+        if at < i || prefix.len() == 0 || prefix.len() > src.len()-at { return None; }
+        i = at+prefix.len();
+        if at > 0 && src[at-1] != 10 { continue; }
+        let last = digits(&src,i);
+        if last <= i || last > src.len() || src.len()-last < 3 ||
+           !equal(&src[last..last+3],b") =") { continue; }
+        let start = skip(&src,last+3);
+        if start >= src.len() || src[start] != 123 { continue; }
+        let stop = find(&src,b"}",start+1);
+        if stop <= start+1 || stop >= src.len() || find(&src,b"{",start+1) < stop { continue; }
+        if width != 0 || parse_u64(&src[i..last])? != bits { return None; }
+        width = qc_span(&src[start+1..stop],bits)?;
+    }
+    if width == 0 { return None; }
+    Some(width)
+}
+
+fn domain_width(d: &[u8], types: &Index, sig: &[u8], slot: usize) -> Option<u64> {
+    let arrow = find(&sig,b"->",0);
+    if arrow == 0 || arrow >= sig.len() || sig.len()-arrow < 3 ||
+       find(&sig,b"->",arrow+2) < sig.len() || skip(&sig,arrow+2) >= sig.len() { return None; }
+    let mut end = arrow;
+    while end > 0 && space(sig[end-1])
+        invariant end <= arrow
+        decreases end
+    {
+        end -= 1;
+    }
+    let mut start = skip(&sig,0);
+    if start >= end || end > sig.len() { return None; }
+    if starts_with(&sig[start..end],b"forall ") {
+        // Constraints in the quantifier can contain commas.
+        let dot = find(&sig,b". ",start);
+        if dot >= end || end-dot < 3 || find(&sig,b". ",dot+2) < end { return None; }
+        start = dot+2;
+    }
+    if start >= end || end > sig.len() { return None; }
+    if sig[start] != 40 {
+        if slot != 0 { return None; }
+        return type_width(&d,&types,&sig[start..end]);
+    }
+    if end-start < 3 || sig[end-1] != 41 { return None; }
+    let part = column(&sig[start+1..end-1],slot,44)?;
+    let skip_space = if slot == 0 { 0usize } else { 1usize };
+    if part.start >= part.end || part.end > end-start-2 || part.end-part.start <= skip_space {
+        return None;
+    }
+    let a = start+1+part.start;
+    let b = start+1+part.end;
+    if a >= b || b > sig.len() || (slot > 0 && sig[a] != 32) || skip_space >= b-a { return None; }
+    type_width(&d,&types,&sig[a+skip_space..b])
+}
+
+fn width(d: &[u8], types: &Index, vals: &Index, src: &[u8], helper: &[u8], j: usize)
+    -> Option<u64> uses alloc
+{
+    let n = if starts_with(&helper,b"Mk_") {
+        if j != 0 || helper.len() < 4 { return None; }
+        type_width(&d,&types,&helper[3..helper.len()])?
+    } else if equal(&helper,b"_update_FPSCR_Type_QC") {
+        if j != 1 { return None; }
+        let bits = type_width(&d,&types,b"FPSCR_Type")?;
+        qc_width(&src,bits)?
+    } else {
+        let sig = string(&d,get(&vals,&helper)?)?;
+        domain_width(&d,&types,&sig,j)?
+    };
+    if n == 0 || n > 64 { return None; }
+    Some(n)
+}
+
+pub fn input_widths(d: &[u8], src: &[u8]) -> Option<Vec<u8>> {
+    let calls = array_offsets(&d,item(&d,0,0))?;
+    let vals = index(&d,item(&d,0,1))?;
+    let types = index(&d,item(&d,0,2))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let key = string(&d,item(&d,calls[i],0))?;
+        if key.len() < 2 || key[0] != 122 { return None; }
+        let helper = replace_all(&key[1..key.len()],b"zz",b"z")?;
+        let args = array_offsets(&d,item(&d,calls[i],1))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..args.len() {
+            if j >= args.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            let ty = string(&d,args[j])?;
+            if equal(&ty,b"uint64_t") || equal(&ty,b"fbits") {
+                let n = width(&d,&types,&vals,&src,&helper,j)?;
+                number(&mut out,n);
+            } else {
+                put(&mut out,b"null");
+            }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

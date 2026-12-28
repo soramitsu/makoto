@@ -74,7 +74,7 @@ call layouts.
 
 ## Reproduction
 
-Use Lean and `leanchecker` 4.30.0 on `PATH` and Python 3.12. From the
+Use Lean and `leanchecker` 4.30.0 on `PATH`, Python 3.12 and Kamotsu from this checkout. From the
 repository root, set `packet` to the extracted
 `qualification-sail-20261221` directory and `artifacts` to the
 dispatch qualification's `s1` subdirectory. Run the pinned offline
@@ -85,7 +85,7 @@ s1=formal/lean/audit/S1
 work=$(mktemp -d)
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 32768; fi
 run_frame_audit() {
-  python3.12 -OB "$s1/loan_frame.py" --bundle "$packet/s1" \
+  python3.12 -OB "$s1/loan_trace.py" --stage frame --bundle "$packet/s1" \
     --combined "$artifacts/combined" --nested "$artifacts/nested" \
     --rebase "$artifacts/rebase/observed.json.gz" --weights "$artifacts/weights/observed.json.gz" "$@"
 }

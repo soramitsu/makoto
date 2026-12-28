@@ -89,6 +89,78 @@ guards. All three accept `--previous /path/to/84bde429/kamotsu`.
 The [benchmark](../../docs/learn-adaptive.md#staggered-probes-for-hidden-pairs)
 also covers the Rust driver's `--tight-stress` and `--tight-held` suites.
 
+Use `adaptive.py --three --controls` for two hidden pairs and one
+shared guard from the [next comparison](../../docs/learn-adaptive.md#shared-guards-and-flat-sweeps).
+Add `--previous /path/to/1ceebfc9/kamotsu` to replay those failures.
+The same comparison works with `--wide --bit` and `--opaque --bit`
+for measuring query cost. The Rust driver replays the two complete
+sets of 1,408 teachers with `--extra` and `--blind`.
+
+Use `adaptive.py --new-three --controls` to replay the next three
+misses. Add `--previous /path/to/0a28d13c/kamotsu` for the earlier
+parity search. The Rust `counterexamples` example accepts `--new-three`
+for the same teachers and `--follow` and `--holdout` for their original
+sets of 1,408 teachers each. Use `--extended` for the development cases
+and `--unseen` for the separate holdout, each with 1,408 teachers.
+The [benchmark](../../docs/learn-adaptive.md#staggered-retries-and-shorter-sweeps)
+compares query counts with fixed feedback and budgets.
+
+Use `adaptive.py --holdout-three --controls` for the three misses from
+`--unseen`. Add `--previous /path/to/02decfe1/kamotsu` to compare the
+previous search. The Rust example accepts `--holdout-three` for the
+same cases, `--validation` for an additional development set and
+`--reserve` for a separate holdout of 1,408 teachers. See the
+[query counts and coverage](../../docs/learn-adaptive.md#shorter-sweeps-and-alternating-cuts).
+
+Use `adaptive.py --shared-case --controls` for the 64-bit teacher at
+seed 38125. Add `--previous /path/to/42800e84/kamotsu` to compare
+with the previous search. The Rust example accepts `--shared-case`
+for the same teacher, `--reserve` for its original set,
+`--guard-holdout` for the development cases and `--guard-test` for
+1,408 independent teachers. See the
+[shared guard results](../../docs/learn-adaptive.md#finding-the-hidden-pair-at-seed-38125).
+
+Use `adaptive.py --guard-three --controls` for the three 32-bit
+teachers at seeds 40055, 41008 and 44085. Add
+`--previous /path/to/e834f261/kamotsu` for the earlier parity search.
+The Rust example accepts `--guard-three` for the same comparison
+cases and `--trio-holdout` for 1,408 new teachers. See the
+[parity benchmarks](../../docs/learn-adaptive.md#three-kinds-of-parity-cancellation).
+
+Run `adaptive.py --trio-six --controls` to replay the six misses
+from `--trio-holdout`. Add `--previous /path/to/574f1db6/kamotsu`
+for the previous parity search. The Rust example accepts
+`--trio-six` for the same teachers and `--six-holdout` for 1,408
+new teachers. See the [six replays and query costs](../../docs/learn-adaptive.md#six-missed-pairs-on-the-wide-holdout).
+
+Run `adaptive.py --six-three --controls` for seeds 48075, 49028 and
+50018. Add `--previous /path/to/db2ac048/kamotsu` to compare with
+the previous parity search. The Rust example also accepts
+`--six-three`, plus `--next-holdout` and `--next-validation` for
+two separate sets of 1,408 teachers. See
+[flat sweeps and a shared guard](../../docs/learn-adaptive.md#flat-sweeps-and-a-shared-guard).
+
+Run `adaptive.py --next-seven --controls` to replay the seven misses
+from those two sets. Add `--previous /path/to/f899bc6d/kamotsu` to
+compare parity versions. The Rust example accepts `--next-seven`
+for the replays and `--seven-holdout` and `--seven-validation` for
+two new sets of 1,408 teachers. See the
+[results and limitations](../../docs/learn-adaptive.md#seven-hidden-pairs).
+
+Run `adaptive.py --seven-eight --controls` for the eight misses from
+those sets. Add `--previous /path/to/76e4b7ee/kamotsu` to compare
+parity versions. The Rust example accepts `--seven-eight` for the
+same replays and `--eight-holdout` and `--eight-validation` for two
+more sets of 1,408 teachers. See the
+[eight parity replays](../../docs/learn-adaptive.md#eight-parity-replays).
+
+Run `adaptive.py --eight-one --controls` for the 32-bit shared guard
+at seed 65042. Add `--previous /path/to/b66fd234/kamotsu` to compare
+parity versions. The Rust example accepts `--eight-one` for the same
+replay and `--nine-holdout` and `--nine-validation` for two new sets
+of 1,408 teachers. See the
+[shared-guard results](../../docs/learn-adaptive.md#shared-guard-at-seed-65042).
+
 ## Fit the same calibration two ways
 
 Run these commands from the repository root. The first uses only

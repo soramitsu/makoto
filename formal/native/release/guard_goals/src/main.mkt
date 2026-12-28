@@ -1,0 +1,919 @@
+// The host reads the recorded artifacts and invokes Lean independently.
+// Bind the artifact digests and saved-check order before emitting a proof.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::sha256::hex;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn uint(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    put(&mut out, &d[p..q]);
+    Some(true)
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let q = end(&d, a);
+    a < q && q <= d.len() && a < d.len() && d[a] == 34 && is_value(&d, b, &d[a..q])
+}
+
+// Model stems and theorem labels enter Lean source literally. Restrict
+// them to the identifiers produced by the normal-branch observer.
+fn identifier(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() || q-p <= 2 || p >= d.len() || d[p] != 34 { return None; }
+    for i in p+1..q-1 {
+        if i >= d.len() { return None; }
+        let c = d[i];
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95
+            || (i > p+1 && c >= 48 && c <= 57)) { return None; }
+    }
+    let mut name = writer();
+    put(&mut name, &d[p+1..q-1]);
+    finish(name)
+}
+
+fn position(d: &[u8], rows: usize, name: usize) -> Option<usize> {
+    let n = count(&d, rows)?;
+    let mut index = n;
+    for i in 0usize..n {
+        let row = item(&d, rows, i);
+        if same(&d, name, field(&d, row, b"name")) {
+            if index != n { return None; }
+            index = i;
+        }
+    }
+    if index >= n { return None; }
+    Some(index)
+}
+
+fn fetch(out: &mut Writer, i: u64, pc: u64) -> Option<bool>
+    uses alloc
+{
+    if pc > 18446744073709551591 { return None; }
+    put(&mut out, b"theorem fetch");
+    number(&mut out, i);
+    put(&mut out, b" : readWords imageCode ");
+    number(&mut out, pc);
+    put(&mut out, b" 6 = some gate");
+    number(&mut out, i);
+    put(&mut out, b".words := by decide +kernel\ntheorem matched");
+    number(&mut out, i);
+    put(&mut out, b" {slide : W} {s : State} (h : AfterBody gate");
+    number(&mut out, i);
+    put(&mut out, b" slide s) :\n    Matches model.slot gate");
+    number(&mut out, i);
+    put(&mut out, b" slide s := by\n  obtain ⟨ops, ds, dst, _⟩ := h\n");
+    put(&mut out, b"  obtain ⟨ops2, ds2, effect, _⟩ := guard");
+    number(&mut out, i);
+    put(&mut out, b"Effect slide s\n  change decodeAll ");
+    number(&mut out, pc);
+    put(&mut out, b" guard");
+    number(&mut out, i);
+    put(&mut out, b" = some ops at ds\n  rw [ds] at ds2\n  cases ds2\n  split at effect\n");
+    put(&mut out, b"  next equal => exact equal.symm\n  next => change (execute slide ops ");
+    number(&mut out, pc);
+    put(&mut out, b" s).1 = ");
+    number(&mut out, pc+24);
+    put(&mut out, b" at dst; omega\n");
+    Some(true)
+}
+
+fn linked(out: &mut Writer, d: &[u8], flow: usize, rows: usize, sites: usize) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, sites)?;
+    let mut code = writer();
+    put(&mut code, b"import GuardFetch\nimport Lean\n");
+    put(&mut code, b"open Norito.Release.FailureImage Norito.Native.Flow Norito.Release.Guards Norito.Release.FailureFlow Norito.Release.LinkedGuards\n");
+    put(&mut code, b"namespace Norito.Release.LinkedImage\nset_option maxRecDepth 65536\nset_option maxHeartbeats 12000000\n");
+    for i in 0usize..n {
+        let name = field(&d, item(&d, sites, i), b"name");
+        let ix = position(&d, rows, name)?;
+        if position(&d, sites, name)? != i { return None; }
+        let pc = uint(&d, field(&d, item(&d, rows, ix), b"check"))?;
+        fetch(&mut code, i as u64, pc)?;
+    }
+    put(&mut code, b"theorem locations : Located model imageCode := by\n  intro pc g gate\n");
+    put(&mut code, b"  change gates.find? (fun k => k.pc == pc) = some g at gate\n");
+    put(&mut code, b"  have test : (g.pc == pc) = true := List.find?_some (p := fun k : Gate => k.pc == pc) gate\n");
+    put(&mut code, b"  have site : g.pc = pc := beq_iff_eq.mp test\n  have mem := List.mem_of_find?_eq_some gate\n  subst pc\n");
+    put(&mut code, b"  simp only [gates,List.mem_cons,List.not_mem_nil,or_false] at mem\n  rcases mem with ");
+    for i in 0usize..n {
+        if i != 0 { put(&mut code, b" | "); }
+        put(&mut code, b"rfl");
+    }
+    put(&mut code, b"\n");
+    for i in 0usize..n {
+        put(&mut code, b"  · exact ⟨rfl,fetch");
+        number(&mut code, i as u64);
+        put(&mut code, b",fun _ _ h => matched");
+        number(&mut code, i as u64);
+        put(&mut code, b" h⟩\n");
+    }
+    put(&mut code, b"theorem protectedNoFailure (entry : Nat) (initial : entry ∈ starts) (fatal : pc ∈ fatalSites) :\n");
+    put(&mut code, b"    ¬ RealRun model imageCode [entry] (pc::rest) := fun run =>\n");
+    put(&mut code, b"  neverAtFailure entry initial fatal (runInModel locations run)\nopen Lean in\nrun_cmd do\n");
+    put(&mut code, b"  for ax in ← collectAxioms ``protectedNoFailure do\n");
+    put(&mut code, b"    unless #[`propext,`Classical.choice,`Quot.sound].contains ax do throwError \"unexpected axiom {ax}\"\n");
+    put(&mut code, b"end Norito.Release.LinkedImage\n");
+    let source = finish(code)?;
+    let digest = hex(&source);
+    let quoted = encode(&source)?;
+    put(&mut out, b"{\"source\":");
+    put(&mut out, &quoted);
+    put(&mut out, b",\"report\":{\"image_sha256\":");
+    token(&mut out, &d, field(&d, flow, b"image_sha256"))?;
+    put(&mut out, b",\"proof_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"flow_sha256\":");
+    token(&mut out, &d, field(&d, flow, b"proof_sha256"))?;
+    put(&mut out, b",\"entries\":");
+    token(&mut out, &d, field(&d, flow, b"entries"))?;
+    put(&mut out, b",\"guarded_entries\":");
+    number(&mut out, n as u64);
+    put(&mut out, b",\"guard_words\":");
+    if n > 512 { return None; }
+    number(&mut out, 6*(n as u64));
+    put(&mut out, b",\"guard_contracts_sha256\":");
+    token(&mut out, &d, field(&d, flow, b"guard_contracts_sha256"))?;
+    put(&mut out, b",\"domain\":\"normal AArch64 control and Darwin ABI calls; protected bodies meet their linked return and memory observations\"}}");
+    Some(true)
+}
+
+// Abstract over the actual body's typed caller, write trace and Darwin
+// hypotheses. The Lean kernel must accept the corresponding matched gate.
+fn admission(d: &[u8], model: &[u8], labels: usize, index: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = count(&d, labels)?;
+    if n == 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"import ProtectedNoFailure\nimport ");
+    put(&mut out, &model);
+    put(&mut out, b"\nimport Lean\nopen Norito.Release.LinkedImage\nopen Lean Meta Elab Command in\nrun_cmd liftTermElabM do\n");
+    let mut names = writer();
+    for i in 0usize..n {
+        let label = identifier(&d, item(&d, labels, i))?;
+        put(&mut out, b"  forallTelescope (← getConstInfo `");
+        put(&mut out, &label);
+        put(&mut out, b").type fun xs _ => do\n    let conclusion ← mkAppM `Norito.Release.LinkedImage.matched");
+        number(&mut out, index as u64);
+        put(&mut out, b" #[mkAppN (mkConst `");
+        put(&mut out, &label);
+        put(&mut out, b") xs]\n    let value ← mkLambdaFVars xs conclusion\n    addDecl (.thmDecl {name := `admitted_");
+        put(&mut out, &label);
+        put(&mut out, b", levelParams := [], type := ← inferType value, value})\n");
+        if i != 0 { put(&mut names, b","); }
+        put(&mut names, b"`admitted_");
+        put(&mut names, &label);
+    }
+    let declarations = finish(names)?;
+    put(&mut out, b"open Lean in\nrun_cmd do\n  for th in [");
+    put(&mut out, &declarations);
+    put(&mut out, b"] do\n    for ax in ← collectAxioms th do\n");
+    put(&mut out, b"      unless #[`propext,`Classical.choice,`Quot.sound].contains ax do throwError \"unexpected proof dependency {ax}\"\n");
+    finish(out)
+}
+
+fn binding(jobs: &mut Writer, entries: &mut Writer, d: &[u8], row: usize, idx: usize,
+           group: usize, comma: bool) -> Option<usize>
+    uses alloc
+{
+    let m = field(&d, row, b"model");
+    let model = identifier(&d, m)?;
+    let model_hash = field(&d, field(&d, 0, b"sources"), &model);
+    if !same(&d, model_hash, field(&d, row, b"sha256")) { return None; }
+    let labels = field(&d, row, b"theorems");
+    let source = admission(&d, &model, labels, idx)?;
+    let digest = hex(&source);
+    let quoted = encode(&source)?;
+    let name = field(&d, row, b"name");
+    if comma {
+        put(&mut jobs, b",");
+        put(&mut entries, b",");
+    }
+    put(&mut jobs, b"[");
+    number(&mut jobs, group as u64);
+    put(&mut jobs, b",");
+    token(&mut jobs, &d, name)?;
+    put(&mut jobs, b",");
+    token(&mut jobs, &d, m)?;
+    put(&mut jobs, b",");
+    put(&mut jobs, &quoted);
+    put(&mut jobs, b"]");
+    token(&mut entries, &d, name)?;
+    put(&mut entries, b":{\"check\":");
+    token(&mut entries, &d, field(&d, row, b"check"))?;
+    put(&mut entries, b",\"admitted_variants\":");
+    let n = count(&d, labels)?;
+    number(&mut entries, n as u64);
+    put(&mut entries, b",\"proof_sha256\":\"");
+    put(&mut entries, &digest);
+    put(&mut entries, b"\"}");
+    Some(n)
+}
+
+fn typed(out: &mut Writer, d: &[u8], flow: usize, rows: usize, sites: usize) -> Option<bool>
+    uses alloc
+{
+    let link = field(&d, 0, b"linked");
+    let image = field(&d, flow, b"image_sha256");
+    let code = field(&d, flow, b"proof_sha256");
+    let digest = field(&d, link, b"proof_sha256");
+    if !same(&d, image, field(&d, link, b"image_sha256")) ||
+        !same(&d, code, field(&d, link, b"flow_sha256")) ||
+        !same(&d, digest, field(&d, 0, b"linked_sha256")) { return None; }
+    let groups = field(&d, 0, b"groups");
+    let total = count(&d, rows)?;
+    let mut entries = writer();
+    let mut seen = [false;512];
+    let mut variants = 0usize;
+    let mut proved = 0usize;
+    put(&mut out, b"{\"jobs\":[");
+    let n = count(&d, groups)?;
+    for g in 0usize..n {
+        let group = item(&d, groups, g);
+        if !same(&d, image, field(&d, group, b"image_sha256")) { return None; }
+        let updates = field(&d, group, b"updates");
+        let list = if updates < d.len() { updates } else { field(&d, group, b"entries") };
+        let k = count(&d, list)?;
+        for j in 0usize..k {
+            let next = item(&d, list, j);
+            let routine = field(&d, next, b"routine");
+            let name = if routine < d.len() { routine } else { field(&d, next, b"name") };
+            let i = position(&d, rows, name)?;
+            if i >= 512 || seen[i] || proved >= total { return None; }
+            let ix = position(&d, sites, name)?;
+            let row = item(&d, rows, i);
+            let added = binding(&mut out, &mut entries, &d, row, ix, g, proved > 0)?;
+            if variants > 67108864 || added > 67108864 { return None; }
+            variants += added;
+            seen[i] = true;
+            proved += 1;
+        }
+    }
+    if proved != total { return None; }
+    let body = finish(entries)?;
+    put(&mut out, b"],\"report\":{\"image_sha256\":");
+    token(&mut out, &d, image)?;
+    put(&mut out, b",\"whole_image_proof_sha256\":");
+    token(&mut out, &d, code)?;
+    put(&mut out, b",\"linked_guard_proof_sha256\":");
+    token(&mut out, &d, digest)?;
+    put(&mut out, b",\"entries\":{");
+    put(&mut out, &body);
+    put(&mut out, b"},\"typed_variants\":");
+    number(&mut out, variants as u64);
+    put(&mut out, b",\"domain\":");
+    let normal = field(&d, 0, b"normal");
+    token(&mut out, &d, field(&d, normal, b"assumptions"))?;
+    put(&mut out, b",\"property\":\"every typed body and stable guard establishes the memory condition for its whole-image comparison step\"}}");
+    Some(true)
+}
+
+fn generate(mode: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let flow = field(&d, 0, b"flow");
+    let reload = field(&d, 0, b"reload");
+    let normal = field(&d, 0, b"normal");
+    let image = field(&d, flow, b"image_sha256");
+    if !same(&d, field(&d, 0, b"proof_sha256"), field(&d, flow, b"proof_sha256"))
+        || !same(&d, field(&d, 0, b"normal_sha256"), field(&d, flow, b"guard_contracts_sha256"))
+        || !same(&d, image, field(&d, reload, b"image_sha256"))
+        || !same(&d, image, field(&d, normal, b"image_sha256")) { return None; }
+    let rows = field(&d, normal, b"entries");
+    let sites = field(&d, reload, b"entries");
+    let n = count(&d, sites)?;
+    if n == 0 || n > 512 || n != count(&d, rows)? { return None; }
+    let mut out = writer();
+    if equal(&mode, b"linked") {
+        linked(&mut out, &d, flow, rows, sites)?;
+    } else if equal(&mode, b"typed") {
+        typed(&mut out, &d, flow, rows, sites)?;
+    } else { return None; }
+    finish(out)
+}
+
+// A signed FP-relative displacement is represented by its positive
+// distance below FP, and by its bit pattern in the instruction model.
+struct Guard {
+    fid: u64,
+    index: u64,
+    cookie: u64,
+    start: u64,
+    depth: u64,
+    frame: u64,
+    distance: u64,
+    slot: u64,
+    imm: u64,
+    saved: u64,
+    check: u64,
+    reload: u64,
+    next: u64,
+    fail: u64,
+}
+
+fn attr(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    uint(&d, field(&d, row, &key))
+}
+
+fn below(d: &[u8], p: usize) -> Option<u64> {
+    if p >= d.len() || d[p] != 45 { return None; }
+    let q = end(&d, p);
+    if q <= p+1 || q > d.len() { return None; }
+    parse_u64(&d[p+1..q])
+}
+
+fn observation(d: &[u8], row: usize, ix: usize, cookie: u64) -> Option<Guard> {
+    let site = field(&d, row, b"site");
+    let distance = below(&d, field(&d, site, b"fp_offset"))?;
+    let depth = attr(&d, row, b"depth")?;
+    let frame = attr(&d, site, b"frameDepth")?;
+    let start = attr(&d, site, b"start")?;
+    let save = attr(&d, site, b"save")?;
+    let check = attr(&d, site, b"checkAt")?;
+    let branch = attr(&d, site, b"branch")?;
+    let fail = attr(&d, site, b"failure")?;
+    if distance == 0 || distance > 256 || distance%8 != 0 || frame > 4294967295
+        || distance+frame > depth || save > 4294967295 || check > 4294967295
+        || start > save || save+16 > check || check+20 != branch || branch >= fail { return None; }
+    let rev = field(&d, site, b"reversed_loads");
+    let mut reload = check;
+    if is_value(&d, rev, b"true") { reload += 12; }
+    else if !is_value(&d, rev, b"false") { return None; }
+    let fid = attr(&d, row, b"fid")?;
+    Some(Guard { fid: fid, index: ix as u64, cookie: cookie, start: start, depth: depth, frame: frame,
+        distance: distance, slot: frame+distance, imm: 18446744073709551615-(distance-1),
+        saved: save+12, check: check, reload: reload, next: check+24, fail: fail })
+}
+
+fn reload_theorem(out: &mut Writer, g: &Guard)
+    uses alloc
+{
+    put(&mut out, b"theorem guardAfterBody");
+    number(&mut out, g.index);
+    put(&mut out, b" (top : Int) (slide : W) (s t : State)\n    (stack : 0 ≤ top-");
+    number(&mut out, g.depth);
+    put(&mut out, b" ∧ top < 2^64)\n    (beforeFP : s.reg 29 = BitVec.ofInt 64 (top-");
+    number(&mut out, g.frame);
+    put(&mut out, b")) (afterFP : t.reg 29 = s.reg 29)\n    (stable : guardValue s.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b") = guardValue t.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b"))\n    (body : SameGuard (machineMemory (store64 s.mem (s.reg 29+");
+    number(&mut out, g.imm);
+    put(&mut out, b") (guardValue s.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b")))) (machineMemory t.mem) (top+(-");
+    number(&mut out, g.slot);
+    put(&mut out, b"))) :\n    observes slide ");
+    number(&mut out, g.check);
+    put(&mut out, b" (decodeAll ");
+    number(&mut out, g.check);
+    put(&mut out, b" guard");
+    number(&mut out, g.index);
+    put(&mut out, b") t\n      (fun pc last => pc = ");
+    number(&mut out, g.next);
+    put(&mut out, b" ∧ last.mem = t.mem) := by\n  have valid := frame_address (g := (-");
+    number(&mut out, g.slot);
+    put(&mut out, b")) (d := ");
+    number(&mut out, g.depth);
+    put(&mut out, b") (by decide +kernel) stack\n  have addr : (s.reg 29+");
+    number(&mut out, g.imm);
+    put(&mut out, b") = BitVec.ofInt 64 (top+(-");
+    number(&mut out, g.slot);
+    put(&mut out, b")) := by\n    rw [beforeFP, show (");
+    number(&mut out, g.imm);
+    put(&mut out, b" : W) = BitVec.ofInt 64 (-");
+    number(&mut out, g.distance);
+    put(&mut out, b") by decide, ← BitVec.ofInt_add]\n    congr 1; omega\n  apply guard");
+    number(&mut out, g.index);
+    put(&mut out, b"Normal slide s t stable\n  rw [afterFP]\n  simpa only [← addr] using savedWord_unchanged valid body\n");
+}
+
+fn reload_record(out: &mut Writer, g: &Guard)
+    uses alloc
+{
+    put(&mut out, b",\"start\":");
+    number(&mut out, g.start);
+    put(&mut out, b",\"save\":");
+    number(&mut out, g.saved);
+    put(&mut out, b",\"reload\":");
+    number(&mut out, g.reload);
+    put(&mut out, b",\"next_pc\":");
+    number(&mut out, g.next);
+    put(&mut out, b",\"fail\":");
+    number(&mut out, g.fail);
+    put(&mut out, b",\"theorem\":\"guardAfterBody");
+    number(&mut out, g.index);
+    put(&mut out, b"\"}");
+}
+
+fn reload_goals(d: &[u8], base: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let rows = field(&d, 0, b"rows");
+    let expected = field(&d, 0, b"expected");
+    let n = count(&d, rows)?;
+    if n == 0 || n > 512 || n != count(&d, expected)? { return None; }
+    let cookie = attr(&d, 0, b"cookie")?;
+    let mut out = writer();
+    let mut source = writer();
+    put(&mut source, b"import GuardSequences\nimport GuardShaModel\n");
+    put(&mut source, &base);
+    put(&mut source, b"\nopen Norito.Release.Guards Norito.Release.GuardSha\n");
+    put(&mut out, b"{\"report\":{\"image_sha256\":");
+    token(&mut out, &d, field(&d, 0, b"image_sha256"))?;
+    put(&mut out, b",\"entries\":[");
+    let mut covered = [false;512];
+    for i in 0usize..n {
+        let k = position(&d, rows, item(&d, expected, i))?;
+        if k >= 512 || covered[k] { return None; }
+        covered[k] = true;
+        let row = item(&d, rows, i);
+        let g = observation(&d, row, i, cookie)?;
+        reload_theorem(&mut source, &g);
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"name\":");
+        token(&mut out, &d, field(&d, row, b"name"))?;
+        reload_record(&mut out, &g);
+    }
+    let body = finish(source)?;
+    let digest = hex(&body);
+    let quoted = encode(&body)?;
+    put(&mut out, b"],\"source_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"assumptions\":[\"body preserves its eight saved bytes under the applicable entry contract\",");
+    put(&mut out, b"\"stable process guard, unchanged frame pointer and valid private stack\"]},\"source\":");
+    put(&mut out, &quoted);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// A normal return consumes the footprint proved for this exact entry.
+// Fixture footprints use Nat addresses. The decoder, finalizer and text
+// contracts quantify over an Int-valued stack and indirect result.
+struct Clause {
+    theorem: Vec<u8>,
+    windows: Vec<u8>,
+    natural: bool,
+    capacity: u64,
+    only_top: bool,
+}
+
+fn variants(d: &[u8], kind: &[u8], row: usize) -> Option<usize> {
+    if equal(&kind, b"final") || equal(&kind, b"digest") {
+        let n = count(&d, field(&d, row, b"cases"))?;
+        if n == 0 { return None; }
+        return Some(n);
+    }
+    Some(1)
+}
+
+fn clause(d: &[u8], kind: &[u8], row: usize, j: usize, g: &Guard) -> Option<Clause>
+    uses alloc
+{
+    let mut body = writer();
+    let mut window = writer();
+    let mut natural = false;
+    let mut cap = 0u64;
+    let mut only_top = false;
+    if equal(&kind, b"frame") || equal(&kind, b"units") || equal(&kind, b"sha_fixtures") {
+        natural = true;
+        if equal(&kind, b"frame") {
+            put(&mut body, b"preserved");
+            put(&mut window, b"Norito.Release.GuardWrites.Effects top ");
+            number(&mut window, g.depth);
+            put(&mut window, b" effects");
+        } else {
+            put(&mut body, b"preserves");
+            put(&mut window, b"Norito.Release.UnitGuards.Walk top ");
+            number(&mut window, g.depth);
+            if equal(&kind, b"units") { put(&mut window, b" allowed"); }
+            else { put(&mut window, b" windows"); }
+        }
+        number(&mut body, g.fid);
+        number(&mut window, g.fid);
+    } else if equal(&kind, b"text") {
+        if is_value(&d, field(&d, row, b"name"), b"\"text::empty\"") {
+            put(&mut body, b"protected_publicText");
+            put(&mut window, b"permitted_publicText");
+            cap = 65544;
+        } else {
+            put(&mut body, b"protected_fixture");
+            put(&mut window, b"permitted_fixture");
+            only_top = true;
+        }
+    } else if equal(&kind, b"update") {
+        put(&mut body, b"updateBody");
+        put(&mut window, b"updateWindows");
+        cap = attr(&d, row, b"context_bytes")?;
+    } else if equal(&kind, b"digest") {
+        let c = item(&d, field(&d, row, b"cases"), j);
+        let tag = attr(&d, c, b"tag")?;
+        let ok = field(&d, c, b"accepted_width");
+        let mut suffix = writer();
+        number(&mut suffix, g.fid);
+        put(&mut suffix, b"_");
+        number(&mut suffix, tag);
+        if is_value(&d, ok, b"true") { put(&mut suffix, b"_1"); }
+        else if is_value(&d, ok, b"false") { put(&mut suffix, b"_0"); }
+        else { return None; }
+        let key = finish(suffix)?;
+        put(&mut body, b"kept_d");
+        put(&mut body, &key);
+        put(&mut window, b"ws_d");
+        put(&mut window, &key);
+        cap = attr(&d, c, b"result_write_bytes")?;
+    } else {
+        let name = field(&d, row, b"name");
+        let q = end(&d, name);
+        if q <= name || q > d.len() || q-name < 4 { return None; }
+        let m = find(&d, b"::", name+1);
+        if m >= q || m <= name+1 { return None; }
+        if !(equal(&d[name+1..m], b"sha2") || equal(&d[name+1..m], b"sha512")) {
+            return None;
+        }
+        if equal(&kind, b"init") {
+            put(&mut body, b"preserved_");
+            put(&mut body, &d[name+1..m]);
+            put(&mut window, b"writes_");
+            put(&mut window, &d[name+1..m]);
+            cap = attr(&d, row, b"hidden_result_size")?;
+        } else if equal(&kind, b"final") {
+            let c = item(&d, field(&d, row, b"cases"), j);
+            let tag = attr(&d, c, b"tag")?;
+            put(&mut body, b"protected_");
+            put(&mut body, &d[name+1..m]);
+            put(&mut body, b"_");
+            number(&mut body, tag);
+            put(&mut window, b"windows_");
+            put(&mut window, &d[name+1..m]);
+            put(&mut window, b"_");
+            number(&mut window, tag);
+            cap = attr(&d, c, b"output_bytes")?;
+        } else { return None; }
+    }
+    let theorem = finish(body)?;
+    let windows = finish(window)?;
+    Some(Clause { theorem: theorem, windows: windows, capacity: cap, only_top: only_top, natural: natural })
+}
+
+fn normal_label(out: &mut Writer, fid: u64, j: usize)
+    uses alloc
+{
+    put(&mut out, b"checkedNormal");
+    number(&mut out, fid);
+    put(&mut out, b"_");
+    number(&mut out, j as u64);
+}
+
+fn normal_theorem(out: &mut Writer, g: &Guard, c: &Clause, j: usize)
+    uses alloc
+{
+    put(&mut out, b"theorem ");
+    normal_label(&mut out, g.fid, j);
+    if c.natural {
+        put(&mut out, b" (top : Nat) (slide : W) (s t : State)\n    (fits : ");
+        number(&mut out, g.depth);
+        put(&mut out, b" ≤ top ∧ top < 2^64)\n");
+    } else {
+        put(&mut out, b" (top result : Int) (slide : W) (s t : State)\n    (fits : 0 ≤ top-");
+        number(&mut out, g.depth);
+        put(&mut out, b" ∧ top < 2^64)\n");
+        if c.capacity > 0 {
+            put(&mut out, b"    (disjoint : result+");
+            number(&mut out, c.capacity);
+            put(&mut out, b" ≤ top-");
+            number(&mut out, g.depth);
+            put(&mut out, b" ∨ top ≤ result)\n");
+        }
+    }
+    put(&mut out, b"    (beforeFP : s.reg 29 = BitVec.ofInt 64 ((top : Int)-");
+    number(&mut out, g.frame);
+    put(&mut out, b"))\n    (afterFP : t.reg 29 = s.reg 29)\n    (stable : guardValue s.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b") = guardValue t.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b"))\n    (trace : ");
+    if c.natural {
+        put(&mut out, &c.windows);
+        put(&mut out, b" (natBytes ");
+    } else {
+        put(&mut out, b"Norito.Release.FinalGuard.Trace top ");
+        if c.capacity == 0 { put(&mut out, b"top "); }
+        else { put(&mut out, b"result "); }
+        number(&mut out, g.depth);
+        put(&mut out, b" ");
+        put(&mut out, &c.windows);
+        put(&mut out, b" (intBytes ");
+    }
+    put(&mut out, b"(store64 s.mem (s.reg 29+");
+    number(&mut out, g.imm);
+    put(&mut out, b") (guardValue s.mem (slide+");
+    number(&mut out, g.cookie);
+    put(&mut out, b"))))");
+    if c.natural { put(&mut out, b" (natBytes t.mem)) :\n"); }
+    else { put(&mut out, b" (intBytes t.mem)) :\n"); }
+    put(&mut out, b"    observes slide ");
+    number(&mut out, g.check);
+    put(&mut out, b" (decodeAll ");
+    number(&mut out, g.check);
+    put(&mut out, b" guard");
+    number(&mut out, g.index);
+    put(&mut out, b") t\n      (fun pc endState => pc = ");
+    number(&mut out, g.next);
+    put(&mut out, b" ∧ endState.mem = t.mem) := by\n  apply guardAfterBody");
+    number(&mut out, g.index);
+    put(&mut out, b" top slide s t ");
+    if c.natural {
+        put(&mut out, b"(by omega) beforeFP afterFP stable\n  have range : ");
+        number(&mut out, g.slot);
+        put(&mut out, b" ≤ top := by omega\n  simpa only [Int.sub_eq_add_neg] using nat_view range (");
+        put(&mut out, &c.theorem);
+        put(&mut out, b" top fits.1 _ _ trace)\n");
+    } else {
+        put(&mut out, b"fits beforeFP afterFP stable\n  exact int_view (");
+        put(&mut out, &c.theorem);
+        if c.only_top { put(&mut out, b" top _ _ "); }
+        else { put(&mut out, b" top result _ _ "); }
+        if c.capacity != 0 { put(&mut out, b"disjoint "); }
+        put(&mut out, b"trace)\n");
+    }
+}
+
+fn import_model(out: &mut Writer, kind: &[u8], start: u64) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"import GuardReload\nimport ");
+    if equal(&kind, b"frame") { put(&mut out, b"FrameGuardEffects"); }
+    else if equal(&kind, b"units") { put(&mut out, b"UnitGuardWrites"); }
+    else if equal(&kind, b"sha_fixtures") { put(&mut out, b"ShaFixtureGuards"); }
+    else if equal(&kind, b"init") { put(&mut out, b"InitialGuard"); }
+    else if equal(&kind, b"final") { put(&mut out, b"FinalGuard"); }
+    else if equal(&kind, b"digest") { put(&mut out, b"GuardDigest"); }
+    else if equal(&kind, b"text") { put(&mut out, b"TextGuard"); }
+    else if equal(&kind, b"update") {
+        put(&mut out, b"GuardShaAt");
+        number(&mut out, start);
+        put(&mut out, b"\nimport FinalGuard");
+    } else { return None; }
+    put(&mut out, b"\nset_option linter.unusedVariables false\nopen Norito.Release.Guards Norito.Release.GuardReload\n");
+    Some(true)
+}
+
+fn one_call(d: &[u8], report: usize, name: usize) -> Option<usize> {
+    let sites = field(&d, report, b"sites");
+    let n = count(&d, sites)?;
+    let mut found = d.len();
+    for i in 0usize..n {
+        let s = item(&d, sites, i);
+        if same(&d, field(&d, s, b"caller"), name) {
+            if found != d.len() { return None; }
+            found = s;
+        }
+    }
+    if found >= d.len() { return None; }
+    Some(found)
+}
+
+// The stream update calls one compressor. Its footprint covers both
+// private stack windows plus each decoded store through the context.
+fn update_model(out: &mut Writer, d: &[u8], row: usize, report: usize,
+                words: usize, g: &Guard) -> Option<bool>
+    uses alloc
+{
+    let c = one_call(&d, report, field(&d, row, b"routine"))?;
+    let block = below(&d, field(&d, row, b"block_from_entry_sp"))?;
+    if block != below(&d, field(&d, c, b"block_offset_from_entry_sp"))?
+        || g.depth != attr(&d, c, b"caller_stack_bytes")? { return None; }
+    let state = below(&d, field(&d, c, b"state_offset_from_entry_sp"))?;
+    let stores = field(&d, row, b"context_stores");
+    let n = count(&d, stores)?;
+    let mut windows = writer();
+    put(&mut windows, b"⟨.stack,-");
+    number(&mut windows, block);
+    put(&mut windows, b",");
+    let bytes = attr(&d, row, b"block_bytes")?;
+    number(&mut windows, bytes);
+    put(&mut windows, b"⟩,⟨.stack,-");
+    number(&mut windows, state);
+    put(&mut windows, b",");
+    let state_bytes = attr(&d, c, b"state_bytes")?;
+    number(&mut windows, state_bytes);
+    put(&mut windows, b"⟩");
+    put(&mut out, b"#check guarded");
+    let pc = attr(&d, c, b"pc")?;
+    number(&mut out, pc);
+    put(&mut out, b"\n#check indexedGuard\n#check indirectStoreInventory\n");
+    for i in 0usize..n {
+        let r = item(&d, stores, i);
+        let off = attr(&d, r, b"ctx_offset")?;
+        let size = attr(&d, r, b"size")?;
+        let address = attr(&d, r, b"pc")?;
+        put(&mut windows, b",⟨.result,");
+        number(&mut windows, off);
+        put(&mut windows, b",");
+        number(&mut windows, size);
+        put(&mut windows, b"⟩");
+        put(&mut out, b"#check contextGuard");
+        number(&mut out, address);
+        put(&mut out, b"\n");
+    }
+    if g.saved < g.start || g.saved > 4294967310 || g.check < g.saved+4 { return None; }
+    let first = (g.saved+4-g.start)/4;
+    let limit = (g.check-g.start)/4;
+    if limit > (count(&d, words)? as u64) { return None; }
+    put(&mut out, b"open Norito.Release.FinalGuard\ndef raw : List Nat := [");
+    for k in first as usize..limit as usize {
+        if k as u64 != first { put(&mut out, b", "); }
+        let word = uint(&d, item(&d, words, k))?;
+        if word > 4294967295 { return None; }
+        number(&mut out, word);
+    }
+    let spans = finish(windows)?;
+    let cap = attr(&d, row, b"context_bytes")?;
+    put(&mut out, b"]\ndef updateDirect (w : Nat) : Option (Option Window) := do\n  match stackAccess w with\n  | .unsupported => none\n  | .noDirectStore => return none\n  | .store off n => let base : Int := if (w >>> 5)%32 == 29 then -");
+    number(&mut out, g.frame);
+    put(&mut out, b" else -");
+    number(&mut out, g.depth);
+    put(&mut out, b"\n                    return some ⟨.stack,base+off,n⟩\ndef direct : List Window := ((raw.mapM updateDirect).getD []).filterMap id\ntheorem allDirectDecoded : (raw.mapM updateDirect).isSome = true := by decide +kernel\ndef updateWindows : List Window := direct ++ [");
+    put(&mut out, &spans);
+    put(&mut out, b"]\ntheorem updateBody (top result : Int) (old new : Norito.Release.FinalGuard.Memory)\n    (separate : result+");
+    number(&mut out, cap);
+    put(&mut out, b" ≤ top-");
+    number(&mut out, g.depth);
+    put(&mut out, b" ∨ top ≤ result)\n    (trace : Trace top result ");
+    number(&mut out, g.depth);
+    put(&mut out, b" updateWindows old new) :\n    ∀ j : Int, 0 ≤ j → j<8 → new (top+(-");
+    number(&mut out, g.slot);
+    put(&mut out, b")+j)=old (top+(-");
+    number(&mut out, g.slot);
+    put(&mut out, b")+j) :=\n  Norito.Release.FinalGuard.intact (by decide +kernel) separate (by decide +kernel) trace\n");
+    Some(true)
+}
+
+fn normal_row(out: &mut Writer, jobs: &mut Writer, d: &[u8], kind: &[u8],
+              record: usize, report: usize, item_data: usize, g: &Guard) -> Option<bool>
+    uses alloc
+{
+    let mut body = writer();
+    import_model(&mut body, &kind, g.start)?;
+    if equal(&kind, b"update") {
+        update_model(&mut body, &d, record, report, field(&d, item_data, b"words"), &g)?;
+    }
+    put(&mut out, b"{\"name\":");
+    token(&mut out, &d, field(&d, item_data, b"name"))?;
+    put(&mut out, b",\"guard\":-");
+    number(&mut out, g.slot);
+    put(&mut out, b",\"check\":");
+    number(&mut out, g.check);
+    put(&mut out, b",\"next_pc\":");
+    number(&mut out, g.next);
+    put(&mut out, b",\"model\":\"GuardNormal");
+    number(&mut out, g.fid);
+    put(&mut out, b"\",\"theorems\":[");
+    let n = variants(&d, &kind, record)?;
+    for j in 0usize..n {
+        let c = clause(&d, &kind, record, j, &g)?;
+        normal_theorem(&mut body, &g, &c, j);
+        if j > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        normal_label(&mut out, g.fid, j);
+        put(&mut out, b"\"");
+    }
+    let source = finish(body)?;
+    let quoted = encode(&source)?;
+    let digest = hex(&source);
+    put(&mut out, b"],\"sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\"}");
+    put(&mut jobs, b"[\"");
+    put(&mut jobs, &kind);
+    put(&mut jobs, b"\",");
+    put(&mut jobs, &quoted);
+    put(&mut jobs, b"]");
+    Some(true)
+}
+
+fn normal_goals(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let rows = field(&d, 0, b"rows");
+    let groups = field(&d, 0, b"groups");
+    let image = field(&d, 0, b"image_sha256");
+    let reload = field(&d, 0, b"reload");
+    let sites = field(&d, reload, b"entries");
+    let cookie = attr(&d, 0, b"cookie")?;
+    if !same(&d, image, field(&d, reload, b"image_sha256")) { return None; }
+    let n = count(&d, rows)?;
+    if n == 0 || n > 512 || count(&d, sites)? != n { return None; }
+    let mut out = writer();
+    let mut jobs = writer();
+    let mut covered = [false;512];
+    let mut total = 0usize;
+    put(&mut out, b"{\"report\":{\"image_sha256\":");
+    token(&mut out, &d, image)?;
+    put(&mut out, b",\"entries\":[");
+    let size = count(&d, groups)?;
+    for j in 0usize..size {
+        let group = item(&d, groups, j);
+        let kind = identifier(&d, item(&d, group, 0))?;
+        let report = item(&d, group, 1);
+        if !same(&d, image, field(&d, report, b"image_sha256")) { return None; }
+        let update = equal(&kind, b"update");
+        let records = if update { field(&d, report, b"updates") } else { field(&d, report, b"entries") };
+        let cases = count(&d, records)?;
+        for k in 0usize..cases {
+            let row = item(&d, records, k);
+            let name = if update { field(&d, row, b"routine") } else { field(&d, row, b"name") };
+            let ix = position(&d, sites, name)?;
+            if ix >= 512 || covered[ix] || total >= n { return None; }
+            let previous = item(&d, sites, ix);
+            let index = position(&d, rows, name)?;
+            let obs = item(&d, rows, index);
+            let g = observation(&d, obs, ix, cookie)?;
+            if g.start != attr(&d, previous, b"start")? || g.saved != attr(&d, previous, b"save")?
+                || g.next != attr(&d, previous, b"next_pc")? { return None; }
+            if total != 0 {
+                put(&mut out, b",");
+                put(&mut jobs, b",");
+            }
+            normal_row(&mut out, &mut jobs, &d, &kind, row, report, obs, &g)?;
+            covered[ix] = true;
+            total += 1;
+        }
+    }
+    if total != n { return None; }
+    let work = finish(jobs)?;
+    put(&mut out, b"],\"assumptions\":[\"declared ABI loans and private memory, certified called routine write effects, valid stack layout, stable process guard and preserved FP\"]},\"jobs\":[");
+    put(&mut out, &work);
+    put(&mut out, b"]}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    let reload = equal(&mode[0..n as usize], b"reload");
+    let mut extra = [0u8;1];
+    let more = os_arg(if reload { 4 } else { 3 }, &mut extra);
+    if more != -2 { return None; }
+    let raw = input(2)?;
+    let d = compact(&raw)?;
+    if reload {
+        let base = input(3)?;
+        return reload_goals(&d, &base);
+    }
+    if equal(&mode[0..n as usize], b"normal") { return normal_goals(&d); }
+    generate(&mode[0..n as usize], &d)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked guard observations\n"); 1 },
+    }
+}

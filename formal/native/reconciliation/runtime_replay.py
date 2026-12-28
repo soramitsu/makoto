@@ -19,10 +19,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-import closure_atomic
 import closure_execution
 import closure_state
-import closure_storage
 import closure_vector
 import concrete_replay
 import concrete_scalar
@@ -432,19 +430,19 @@ def execution(lab):
 
 def atomic(lab):
     folder = lab.a.closure/"atomic"
-    report = recorded(folder,closure_atomic.REPORT)
+    report = recorded(folder,closure_execution.ATOMIC_REPORT)
     _,_,direct,keys,_,_ = closure_state.generate(lab.a)
-    full,schedule,image = closure_atomic.corpus()
+    _,full,schedule,image = closure_execution.atomic_corpus()
     parent = recorded(lab.a.execution,closure_execution.REPORT)
-    return sequences(lab,closure_atomic.build(direct),keys,full,image,schedule,folder,report,
+    return sequences(lab,closure_execution.atomic_driver(direct),keys,full,image,schedule,folder,report,
                      kept(lab.a.execution,parent,"seeds.txt"))
 
 
 def storage(lab):
     folder = lab.a.closure/"storage"
-    report = recorded(folder,closure_storage.REPORT)
+    report = recorded(folder,json.loads((closure_execution.STORAGE/"proof.json").read_bytes())["report"])
     driver = (proof.HERE/"closure_storage.c").read_bytes()
-    raw,_ = closure_storage.samples()
+    raw,_ = closure_execution.storage_samples()
     check(digest(driver)==report["driver"] and digest(raw)==report["inputs"],"storage probe")
     result = whole(lab,"storage",driver,raw,kept(folder,report,"probe.bin"),True)
     return {"RAM and tag probe":result|dict(inputs=digest(raw),cases=len(raw)//24)}
@@ -467,16 +465,15 @@ def converted(lab):
 
 
 def traffic(lab,driver,requests,plain,targets):
-    """concrete_memory.capture with the runtime selected by the current variant."""
-    module = concrete_replay.memory
+    """RAM capture with the runtime selected by the current variant."""
     folder = lab.folder("traffic")
     source = lab.sources[lab.variant]
-    exe = lab.link(folder,driver,lab.second,lab.files|{"rts.c":module.instrument(lab.files["rts.c"]),
+    exe = lab.link(folder,driver,lab.second,lab.files|{"rts.c":concrete_replay.ram_instrument(lab.files["rts.c"]),
                                                        "sail.c":source},second=True)
     cp = subprocess.run([exe,"memory.log"],cwd=folder,input=requests,capture_output=True,timeout=900,check=True)
     check(not cp.stderr,"traffic diagnostics")
     same(plain,read(folder/"memory.log",64<<20),"observed bank")
-    return module.gather(requests,plain,cp.stdout,targets)
+    return concrete_replay.ram_gather(requests,plain,cp.stdout,targets)
 
 
 def direct(lab,driver,requests,plain):

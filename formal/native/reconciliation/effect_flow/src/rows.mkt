@@ -1,0 +1,231 @@
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_string::encode_ascii;
+use std::template::render;
+
+fn reserved(key: &[u8]) -> bool {
+    equal(&key,b"?") || equal(&key,b"return") || equal(&key,b"fault")
+}
+
+// The same pair can occur under many names. Count every occurrence,
+// retaining a separate alphabet ranked by unsigned byte order.
+fn operations(doc: &[u8], pairs: &[usize], targets: &[usize], header: &mut Writer)
+    -> Option<Pool> uses alloc
+{
+    let mut labels = pool();
+    let mut counts: Vec<u64> = vec_new();
+    for i in 0usize..targets.len() {
+        let id = unsigned(&doc,item(&doc,targets[i],1))? as usize;
+        if id >= pairs.len() { return None; }
+        let steps = array_offsets(&doc,item(&doc,pairs[id],0))?;
+        for j in 0usize..steps.len() {
+            if j >= steps.len() { return None; }
+            let name = string(&doc,item(&doc,steps[j],0))?;
+            let k = intern(&mut labels,&name)?;
+            if k == counts.len() {
+                let ok = vec_try_reserve(&mut counts,1);
+                if !ok { return None; }
+                vec_push(&mut counts,0);
+            }
+            if k >= counts.len() || counts[k] == u64::MAX { return None; }
+            counts[k] += 1;
+        }
+    }
+    let ids = ordered(&labels)?;
+    let mut actions = pool();
+    let mut frequencies = writer();
+    put(&mut header,b"[[");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = ids[i];
+        if id >= counts.len() { return None; }
+        let key = entry(&labels,id)?;
+        let quoted = encode_ascii(&key)?;
+        if i != 0 { put(&mut frequencies,b","); }
+        put(&mut frequencies,&quoted);
+        put(&mut frequencies,b":");
+        number(&mut frequencies,counts[id]);
+        if !reserved(&key) {
+            let rank = intern(&mut actions,&key)?;
+            if rank != 0 { put(&mut header,b","); }
+            put(&mut header,&quoted);
+        }
+    }
+    put(&mut header,b"],{");
+    let totals = finish(frequencies)?;
+    put(&mut header,&totals);
+    put(&mut header,b"}]\n");
+    Some(actions)
+}
+
+fn bit(out: &mut Writer, flag: bool) uses alloc {
+    if flag { put(&mut out,b" true"); }
+    else { put(&mut out,b" false"); }
+}
+
+fn operand(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b" ");
+    number(&mut out,n);
+}
+
+fn instruction(doc: &[u8], pos: usize, n: usize, c: bool, keys: &Pool, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let k = string(&doc,row[0])?;
+    let test = boolean(&doc,row[1])?;
+    if equal(&k,b"return") || equal(&k,b"fault") {
+        if row.len() != 2 || test { return None; }
+        let fault = equal(&k,b"fault");
+        if c { put(&mut out,b".ret"); bit(&mut out,fault); }
+        else if fault { put(&mut out,b".raise"); }
+        else { put(&mut out,b".done"); }
+        return Some(());
+    }
+    if row.len() < 3 { return None; }
+    let yes = unsigned(&doc,row[2])?;
+    if yes >= n as u64 { return None; }
+    if equal(&k,b"?") {
+        if row.len() != 4 || test { return None; }
+        let no = unsigned(&doc,row[3])?;
+        if no >= n as u64 { return None; }
+        if c {
+            put(&mut out,b".branch");
+            operand(&mut out,no);
+            operand(&mut out,yes);
+        } else {
+            put(&mut out,b".fork");
+            operand(&mut out,yes);
+            operand(&mut out,no);
+        }
+    } else {
+        if row.len() != 3 { return None; }
+        let id = locate(&keys,&k)?;
+        if c {
+            put(&mut out,b".invoke");
+            operand(&mut out,yes);
+            operand(&mut out,id as u64);
+            bit(&mut out,test);
+        } else {
+            put(&mut out,b".call");
+            operand(&mut out,id as u64);
+            bit(&mut out,test);
+            operand(&mut out,yes);
+        }
+    }
+    Some(())
+}
+
+fn declarations(doc: &[u8], pairs: &[usize], keys: &Pool, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    for i in 0usize..pairs.len() {
+        let pair = pairs[i];
+        if count(&doc,pair)? != 2 { return None; }
+        put(&mut out,b"def p");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Pair := ⟨");
+        for side in 0usize..2usize {
+            if side != 0 { put(&mut out,b",\n  "); }
+            let steps = array_offsets(&doc,item(&doc,pair,side))?;
+            if steps.len() == 0 { return None; }
+            put(&mut out,b"[");
+            for j in 0usize..steps.len() {
+                if j >= steps.len() { return None; }
+                if j != 0 { put(&mut out,b", "); }
+                instruction(&doc,steps[j],steps.len(),side == 1,&keys,&mut out)?;
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"⟩\n");
+    }
+    Some(())
+}
+
+fn batch(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"batch");
+    number(&mut out,i as u64);
+}
+
+fn arguments(doc: &[u8], targets: &[usize], out: &mut Writer)
+    -> Option<Vec<Vec<u8>>> uses alloc
+{
+    let mut groups = writer();
+    let mut proofs = writer();
+    for i in 0usize..targets.len() {
+        let first = i-i%48;
+        if i == first {
+            if i != 0 { put(&mut groups,b","); put(&mut proofs,b","); }
+            batch(&mut groups,i);
+            batch(&mut proofs,i);
+            put(&mut proofs,b"_ok");
+            put(&mut out,b"def ");
+            batch(&mut out,i);
+            put(&mut out,b" : List (String × Pair) := [");
+        } else { put(&mut out,b",\n  "); }
+        let row = targets[i];
+        if count(&doc,row)? != 2 { return None; }
+        let name = string(&doc,item(&doc,row,0))?;
+        let token = identifier(&name,0)?;
+        if token.start != 0 || token.end != name.len() { return None; }
+        let id = unsigned(&doc,item(&doc,row,1))?;
+        put(&mut out,b"(\"");
+        put(&mut out,&name);
+        put(&mut out,b"\",p");
+        number(&mut out,id);
+        put(&mut out,b")");
+        if i%48 == 47 || i+1 == targets.len() {
+            put(&mut out,b"]\ntheorem ");
+            batch(&mut out,first);
+            put(&mut out,b"_ok : ");
+            batch(&mut out,first);
+            put(&mut out,b".all validRow = true := by decide +kernel\n");
+        }
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let a = vec_try_reserve(&mut args,1);
+    if !a { return None; }
+    let data = take(&mut out)?;
+    vec_push(&mut args,data);
+    let b = vec_try_reserve(&mut args,1);
+    if !b { return None; }
+    vec_push(&mut args,finish(groups)?);
+    let c = vec_try_reserve(&mut args,1);
+    if !c { return None; }
+    vec_push(&mut args,finish(proofs)?);
+    Some(args)
+}
+
+pub fn generate(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || template.len() == 0 || count(&doc,0)? != 2 { return None; }
+    let pairs = array_offsets(&doc,item(&doc,0,0))?;
+    let targets = array_offsets(&doc,item(&doc,0,1))?;
+    let mut out = writer();
+    let keys = operations(&doc,&pairs,&targets,&mut out)?;
+    let mut rows = writer();
+    declarations(&doc,&pairs,&keys,&mut rows)?;
+    let args = arguments(&doc,&targets,&mut rows)?;
+    let code = render(&template,&args)?;
+    put(&mut out,&code);
+    finish(out)
+}

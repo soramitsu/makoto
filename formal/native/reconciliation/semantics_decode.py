@@ -10,7 +10,7 @@ import dispatch_c
 import dispatch_checks
 import dispatch_proof
 import dispatch_source
-import integrated_lookup
+from open_operands import dims
 import integrated_policy
 import operand_proofs as proof
 import terminal_calls
@@ -98,7 +98,7 @@ def inputs(packet, arm, integrated):
           read(folder/"TerminalProgram.lean",1<<20) == files["TerminalProgram"].encode(),
           "different terminal packet")
     old.update(report["results"])
-    record,inner = integrated_lookup.dims.pinned(integrated/"lookup",integrated_lookup.REPORT)
+    record,inner = dims.pinned(integrated/"lookup",proof.STAGES["policy"]["report"])
     shared = {k[:-5]:v.decode() for k,v in inner.items() if k.endswith(".lean")}
     check(len(shared)==92 and files.keys().isdisjoint(shared),"different inner modules")
     check(proof.validate(shared,record["logs"])==record["audited"],"inner logs")
@@ -119,7 +119,7 @@ def inputs(packet, arm, integrated):
         name = "SemanticsDecode"+suffix
         new[name] = (HERE/(name+".lean")).read_text()
     check(len(new)==19,"wrong composed proof count")
-    summary = dict(terminal=terminal_calls.PIN,integrated=integrated_lookup.REPORT,
+    summary = dict(terminal=terminal_calls.PIN,integrated=proof.STAGES["policy"]["report"],
         policy_model=integrated_policy.MODEL,policy_replies=rules,groups=stats["groups"],
         clauses=3939,terminals=30,inner=3909,it_preconditions=24,calls=11235,targets=2573,
         raw_dispatch_modules=len(fresh),parents={k:digest(v.encode()) for k,v in files.items()})

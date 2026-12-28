@@ -18,13 +18,11 @@ else:
     import nofold_helpers
 
 if __package__:
-    from . import decode_bodies, decode_export, decode_paths, decode_syntax, execute_bodies
+    from . import decode_bodies, decode_syntax, execute_bodies
     from . import hidden_dispatch, trajectory, vector_hidden
     from .path_evidence import check, digest, read_regular
 else:
     import decode_bodies
-    import decode_export
-    import decode_paths
     import decode_syntax
     import execute_bodies
     import hidden_dispatch
@@ -347,7 +345,7 @@ class Evidence:
         self.counts.update(trace.counts)
         self.counts["paths"] += 1
         self.aliases.update(trace.in_place)
-        self.digest.update(trajectory.kernel.canonical([trace.body.name, key, trace.trace]))
+        self.digest.update(trajectory.canonical([trace.body.name, key, trace.trace]))
 
     def report(self):
         return dict(functions=len(self.functions), distinct_cells=len(self.used),
@@ -355,13 +353,26 @@ class Evidence:
                     path_sha256=self.digest.hexdigest())
 
 
-def decode(body, fields, args):
-    reader = decode_paths.Run(body.text, True, fields, args)
-    check(reader.body == body.code, "different decoder syntax")
+def trace_input(body, fields, args, *, probe=False):
+    parsed = decode_syntax.parse(body.text, True)
+    check(parsed[2] == body.code, "different decoder syntax")
+    return ("probe" if probe else None), parsed, fields, args
+
+
+def trace_state(body, observation):
+    target, values, indices = observation
     path = PathState(body)
-    reader.body = path
-    target, values = reader.finish()
-    return path, target, values
+    for i in indices:
+        path[i]
+    # A mutation may fail during an access. Check that action before
+    # rejecting the partial trace, so controls exercise the intended error.
+    check(target is not None, "incomplete decoder trace")
+    return path, target, tuple(values)
+
+
+def decode(body, fields, args):
+    row = trace_input(body, fields, args, probe=True)
+    return trace_state(body, decode_bodies.paths([row])[0])
 
 
 def paths(body, routine, args):
@@ -384,23 +395,27 @@ def instructions(bodies, tables, requests):
     sites = Evidence()
     reached = set()
     examples = {}
+    inputs = []
     for pc, word, tag, args, result, values in requests:
         actual, _, _, fields = next(r for group in tables.values() for r in group if word & r[1] == r[2])
         check(actual == tag and args == [(word >> p) % (1 << n) for p, n in fields],
               "different decoder inputs")
-        trace, name, output = decode(bodies[tag], fields, args)
-        check(decode_export.TARGETS[name] == result and tuple(values) == output,
+        inputs.append(trace_input(bodies[tag], fields, args))
+        examples.setdefault(tag, (fields, args))
+    observations = decode_bodies.paths(inputs)
+    for (pc, word, tag, _, result, values), observed in zip(requests, observations, strict=True):
+        trace, name, output = trace_state(bodies[tag], observed)
+        check(decode_bodies.TARGETS[name] == result and tuple(values) == output,
               "different execution inputs")
         sites.record(trace, (pc, word), execute_bodies.symbol(name))
         reached.add((result, output))
-        examples.setdefault(tag, (fields, args))
     check(len(requests) == len({r[0] for r in requests}) == 971 and len(reached) == 808,
           "incomplete C decoder inventory")
     return sites, sorted(reached), examples
 
 
 def executions(routines, reached):
-    targets = {i: name for name, i in decode_export.TARGETS.items()}
+    targets = {i: name for name, i in decode_bodies.TARGETS.items()}
     calls = Evidence()
     observed = {}
     for index, args in reached:
@@ -550,7 +565,7 @@ def main():
     report = audit(args.snapshot, *inputs, controls=args.controls, execution=json.loads(evidence)["execution"])
     report["observations_sha256"] = digest(evidence)
     with args.out.open("xb") as f:
-        f.write(trajectory.kernel.canonical(report))
+        f.write(trajectory.canonical(report))
     print(f"Checked 97 C functions and {report['execute']['counts']['paths']} execution paths.")
     if args.controls:
         print(f"Rejected {len(report['controls'])} altered cell histories.")

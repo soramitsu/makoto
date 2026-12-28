@@ -1,0 +1,54 @@
+pub fn extract(data: &[u8], start: usize, width: usize) -> Option<u64> {
+    if width == 0 || width > 64 || start > usize::MAX - (width-1) { return None; }
+    let last = start + (width-1);
+    if last / 8 >= data.len() { return None; }
+    let mut value = 0u64;
+    for i in 0usize..width {
+        let pos = start + i;
+        let bit = (data[pos / 8] >> ((pos % 8) as u32)) & 1;
+        value = value | ((bit as u64) <<% (i as u32));
+    }
+    Some(value)
+}
+
+pub fn insert(data: &mut [u8], start: usize, width: usize, value: u64) -> bool {
+    if width == 0 || width > 64 || start > usize::MAX - (width-1) { return false; }
+    let last = start + (width-1);
+    if last / 8 >= data.len() { return false; }
+    for i in 0usize..width {
+        let pos = start + i;
+        let mask = 1u8 <<% ((pos % 8) as u32);
+        let old_byte = data[pos / 8];
+        data[pos / 8] = if (value >> (i as u32)) & 1 == 0 {
+            old_byte & (255 ^ mask)
+        } else {
+            old_byte | mask
+        };
+    }
+    true
+}
+
+pub fn relative(base: u64, bits: u64, width: u32, scale: u32) -> Option<u64> {
+    if width == 0 || width > 64 || scale >= 64 { return None; }
+    // Widen before decoding the sign, so a 64-bit field can use 2^64
+    // as its modulus. The largest scaled magnitude is 2^63 * 2^63.
+    let modulus = 1u128 <<% width;
+    let raw = bits as u128;
+    if raw >= modulus { return None; }
+    if raw >= modulus/2 {
+        let distance = (modulus - raw) <<% scale;
+        if distance > base as u128 { return None; }
+        return Some(base - (distance as u64));
+    }
+    let distance = raw <<% scale;
+    if distance > (u64::MAX - base) as u128 { return None; }
+    Some(base + (distance as u64))
+}
+
+pub fn sign_extend(bits: u64, width: u32) -> Option<i64> {
+    if width == 0 || width > 64 { return None; }
+    if width < 64 && bits >= (1u64 <<% width) { return None; }
+    let sign = 1u64 <<% (width - 1);
+    // Flip the sign bit and remove the resulting bias modulo 2^64.
+    Some(((bits ^ sign) -% sign) as% i64)
+}

@@ -1,0 +1,98 @@
+use std::bytes::equal;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::unique_names;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::source_text::replace_span;
+
+fn replace(doc: &[u8], pos: usize, after: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if pos >= doc.len() { return None; }
+    replace_span(&doc,pos,end(&doc,pos),&after)
+}
+
+fn target(doc: &[u8], fns: &[usize], call: usize, name: &[u8]) -> Option<()> uses alloc {
+    let pos = at_path(&doc,call,b"[\"callee\",\"Fn\"]",0)?;
+    let id = unsigned(&doc,pos)? as usize;
+    if id >= fns.len() || !is_value(&doc,field(&doc,fns[id],b"name"),&name) { return None; }
+    Some(())
+}
+
+fn report(doc: &[u8], offsets: &[usize], name: &[u8]) -> Option<usize> {
+    let mut found = doc.len();
+    for i in 0usize..offsets.len() {
+        if is_value(&doc,field(&doc,offsets[i],b"name"),&name) {
+            if found != doc.len() { return None; }
+            found = offsets[i];
+        }
+    }
+    if found >= doc.len() { return None; }
+    Some(found)
+}
+
+// Change only the selected token in the canonical transfer program.
+// Resolve the first two Calls through function IDs, never through fixed
+// instruction numbers or hard-coded indices into the function table.
+pub fn change(mode: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let at = report(&doc,&fns,b"{\"module\":\"main\",\"name\":\"report\"}")?;
+    let locals = field(&doc,at,b"locals");
+    let effects = field(&doc,at,b"effects");
+    if !is_value(&doc,field(&doc,item(&doc,locals,0),b"ty"),b"\"Bool\"")
+        || !is_value(&doc,field(&doc,item(&doc,locals,1),b"ty"),b"{\"Int\":\"U64\"}")
+        || !is_value(&doc,effects,b"[\"Io\"]") { return None; }
+    let body = array_offsets(&doc,field(&doc,at,b"body"))?;
+    let mut first = doc.len();
+    let mut second = doc.len();
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let call = field(&doc,field(&doc,body[i],b"kind"),b"Call");
+        if call < doc.len() && second == doc.len() {
+            if first == doc.len() { first = call; } else { second = call; }
+        }
+    }
+    target(&doc,&fns,first,b"{\"module\":\"@builtin\",\"name\":\"print_bool\"}")?;
+    target(&doc,&fns,second,b"{\"module\":\"@builtin\",\"name\":\"print_str\"}")?;
+    let a = field(&doc,first,b"args");
+    let b = field(&doc,second,b"args");
+    let original = b"[{\"Value\":{\"Copy\":0}}]";
+    if !is_value(&doc,a,&original)
+        || !is_value(&doc,b,b"[{\"Value\":{\"Const\":{\"Bytes\":[32]}}}]") { return None; }
+    if equal(&mode,b"no-io") { return replace(&doc,effects,b"[]"); }
+    if equal(&mode,b"not-literal") { return replace(&doc,b,&original); }
+    if equal(&mode,b"wrong-slot") { return replace(&doc,a,b"[{\"Value\":{\"Copy\":1}}]"); }
+    None
+}
+
+fn refused(before: &[u8], observed: &[u8]) -> Option<bool> uses alloc {
+    let base = compact(&before)?;
+    let doc = compact(&observed)?;
+    if !unique_names(&base) || !unique_names(&doc) || !boolean(&base,field(&base,0,b"accepted"))? {
+        return None;
+    }
+    let failures = index(&base,field(&base,0,b"refused"))?;
+    match get(&failures,b"main::report") {
+        Some(_) => { return None; },
+        None => {},
+    }
+    let bodies = array_offsets(&doc,field(&doc,0,b"bodies"))?;
+    let row = report(&doc,&bodies,b"\"main::report\"")?;
+    Some(!boolean(&doc,field(&doc,0,b"accepted"))?
+        && !boolean(&doc,field(&doc,row,b"static"))?
+        && is_value(&doc,field(&doc,row,b"goals"),b"null"))
+}
+
+pub fn rejected(before: &[u8], observed: &[u8]) -> bool {
+    if observed.len() == 0 { return false; }
+    match refused(&before,&observed) { Some(ok) => ok, None => false, }
+}

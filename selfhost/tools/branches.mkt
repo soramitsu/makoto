@@ -7,7 +7,8 @@ use witness::witness_unsigned;
 
 // Expand a supplied direct propositional graph into replay.mkt matrix lines.
 // This starts after formula lowering and column selection. No witness, source
-// identity or expected branches are inputs to expansion.
+// identity or expected branches are inputs to direct expansion. The pruned
+// profile only supplies split ordinals at which to check the current rows.
 //
 // LF-terminated records with comma-separated canonical unsigned decimals:
 //   columns,node_count,root_count
@@ -462,7 +463,7 @@ fn settle(nodes: &mut [u64; 3074], data: &mut [u64; 65535], state: &mut [u64; 32
 // first for conjunction, true first for disjunction and equivalence. Clone
 // the small case state at each split, keeping the coefficient table shared.
 fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], budget: &mut [u64; 3],
-    output: &mut [u64; 16512], depth: usize) -> bool {
+    output: &mut [u64; 16512], cuts: &mut [u64; 257], depth: usize) -> bool {
     if initial.len() != 3204 || nodes.len() != 3074 { return false; }
     let columns: usize = nodes[0] as usize;
     if columns == 0 || columns > 65 { return false; }
@@ -493,17 +494,25 @@ fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], bud
         let b: usize = nodes[slot + 2] as usize;
         if a >= gate || b >= gate { return false; }
         if state[4 + a] == 0 && state[4 + b] == 0 {
-            done = cycle(&data, 3 * columns, &state, &mut budget);
+            // Count only unresolved splits, in DFS order, before testing
+            // difference constraints. A cut still emits all prefix rows.
+            let visited = cuts[1];
+            if visited < cuts[0] {
+                if visited >= 255 { return false; }
+                cuts[1] = visited + 1;
+                done = cuts[2 + visited as usize] != 0;
+            }
+            if !done { done = cycle(&data, 3 * columns, &state, &mut budget); }
             if !done {
                 if depth == 0 { return false; }
                 let mut first: u64 = 2;
                 if nodes[slot] == 3 { first = 1; }
                 let assigned: bool = assign(&mut state, a, first);
                 if !assigned { return false; }
-                let explored: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, depth - 1);
+                let explored: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
                 if !explored { return false; }
                 state[4 + a] = 3u64 - first;
-                return expand(&mut nodes, &mut data, &state, &mut budget, &mut output, depth - 1);
+                return expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, depth - 1);
             }
         }
     }
@@ -526,6 +535,15 @@ fn expand(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64], bud
 
 pub fn derive(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     output: &mut [u64; 16512]) -> usize {
+    let mut cuts: [u64; 257] = [0; 257];
+    return derive_plan(&graph, &mut nodes, &mut data, &mut output, &mut cuts);
+}
+
+fn derive_plan(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
+    output: &mut [u64; 16512], cuts: &mut [u64; 257]) -> usize
+    ensures result <= 128
+    ensures result != 0 ==> 0 < graph.len() && graph.len() <= 1048576
+{
     if graph.len() == 0 || graph.len() > 1048576 { return 0; }
     let mut state: [u64; 3204] = [0; 3204];
     let status: usize = parse_graph(&graph, &mut nodes, &mut data, &mut state);
@@ -534,9 +552,10 @@ pub fn derive(graph: &[u8], nodes: &mut [u64; 3074], data: &mut [u64; 65535],
     budget[0] = 65536;
     budget[1] = 262144;
     if status == 1 {
-        let complete: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, 128);
+        let complete: bool = expand(&mut nodes, &mut data, &state, &mut budget, &mut output, &mut cuts, 128);
         if !complete { return 0; }
     }
+    if cuts[1] != cuts[0] { return 0; }
     if budget[2] == 0 {
         budget[2] = 1;
         output[0] = 1;
@@ -607,10 +626,43 @@ pub fn verify_graph_as(graph: &[u8], cert: &[u8], base: &[u8], goal: &[u8], id: 
         pos = witness_weights(&cert, &base, &goal, &id);
     }
     if pos >= cert.len() { return false; }
+    let mut cuts: [u64; 257] = [0; 257];
+    return verify_rows(&graph, &cert, pos, &mut cuts);
+}
+
+// The caller validates the canonical pruned envelope and its source binding.
+// cuts[0] is the last requested ordinal, cuts[1] counts reached ordinals up
+// to that limit. Reaching the last visits every earlier requested split.
+pub fn replay_prefixes(graph: &[u8], cert: &[u8], start: usize, weights: usize) -> bool {
+    if cert.len() > 1048576 || start >= cert.len() || weights >= cert.len()
+        || cert[start] != 91 || cert[weights] != 91 { return false; }
+    let mut cuts: [u64; 257] = [0; 257];
+    let mut word: [u64; 1] = [0; 1];
+    let mut pos = start;
+    while pos < weights
+        decreases weights - pos
+    {
+        let next = witness_unsigned(&cert, pos + 1, &mut word);
+        let cut = word[0];
+        if next <= pos || next >= weights || cut <= cuts[0] || cut > 255 { return false; }
+        cuts[0] = cut;
+        cuts[1 + cut as usize] = 1;
+        if cert[next] == 93 { return verify_rows(&graph, &cert, weights, &mut cuts); }
+        if cert[next] != 44 { return false; }
+        pos = next;
+    }
+    return false;
+}
+
+fn verify_rows(graph: &[u8], cert: &[u8], index: usize, cuts: &mut [u64; 257]) -> bool
+    ensures result ==> 0 < graph.len() && graph.len() <= 1048576
+{
+    let mut pos = index;
+    if pos >= cert.len() { return false; }
     let mut nodes: [u64; 3074] = [0; 3074];
     let mut data: [u64; 65535] = [0; 65535];
     let mut output: [u64; 16512] = [0; 16512];
-    let count: usize = derive(&graph, &mut nodes, &mut data, &mut output);
+    let count: usize = derive_plan(&graph, &mut nodes, &mut data, &mut output, &mut cuts);
     if count == 0 || count > 128 { return false; }
     let columns: usize = nodes[0] as usize;
     if columns == 0 || columns > 65 { return false; }

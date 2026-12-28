@@ -189,7 +189,7 @@ def main():
                            (memory, args.memory_objects or args.trusted_objects),
                            (branch, args.branch_objects or args.trusted_objects)])
         else:
-            entire = bodies.trajectory.kernel.replay(deps | files, path/"lean", lean, args.jobs,
+            entire = bodies.trajectory.replay(deps | files, path/"lean", lean, args.jobs,
                                                        stack=262144, progress=bodies.trajectory.progress)
             bodies.verify({k: entire[k] for k in full}, base)
             prior = {k: entire[k] for k in branch}

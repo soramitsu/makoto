@@ -10,16 +10,16 @@ sys.path.insert(0, str(HERE.parent))
 from core_closed import execute
 from core_expr import Terms, boolean
 from core_stack import StackPointer, stack_read
-from flow import linkage, literal, signed, words
+from flow import linkage, literal, words
 from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module, get_report
-from release.fixture_domains import FixtureDomains
+from release.composition import FixtureDomains
 
 
 class LiteralInputs(FixtureDomains):
     def invoke(self, dest, regs, get):
-        pc = dest - 4 * signed(self.instruction % 2**26, 26)
+        pc = self.site(dest)
         name = self.entries[dest][0] if dest != self.cache_entry else self.cache_symbol
         frame = len(regs[-3])
         row = dict(pc=pc, target=dest, callee=name, frame=frame, slices=[])

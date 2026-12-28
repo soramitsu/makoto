@@ -12,19 +12,16 @@ import tempfile
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from core_verify import SELECTED
-from coverage_audit import proof_inventory
 from release.call_graph import check as check_graph
 from release import normal_effects
-from release.normal_effects import generated_routines
-from release.progress import run as check_width_progress
-from release.scalars import check as check_encoder
-from release.crc_span import check as crc64_wrapper
+from release.normal_effects import check_encoder, generated_routines
+from release.control_bounds import width_progress as check_width_progress
+from release.crc64_progress import check_span as crc64_wrapper
 from crc64_machine import check as check_crc64
 from flow import run as check_flow
-from macho import Image, require
+from macho import Image, proof_inventory, require
 from norito import PACKAGE, ROOT, build, command, parse_source_verification, sha, snapshot_source, write_json
-from saniwa.verify import counterexamples, native_evidence
-from saniwa.span_controls import DOMAIN as SPAN_DOMAIN, check as span_controls
+from saniwa.verify import SPAN_DOMAIN, counterexamples, native_evidence, span_controls
 
 def build_release(work, compiler, ofuda, artifact, candidate, *, package=PACKAGE):
     # Both modes use the same signed Core and retained Core-to-native entry table.
@@ -42,18 +39,25 @@ def verification_sources():
 
     # Capture the inputs of this verifier. Standalone verification experiments
     # can run in the same directory without changing these proof obligations.
-    stems = {"normal_effects", "guards", "benchmark", "benchmark_core", "benchmark_equivalence", "encoder_contracts",
-             "prevalidated", "verify", "crc_span", "CrcSpan", "FieldRelease",
-             "fields", "encoder_span_rows", "encoder_text_rows", "control_bounds", "ControlBounds", "acyclic_progress", "fixtures", "frames", "literals", "progress", "scalars", "sha"}
+    stems = {"normal_effects", "guards", "benchmark", "benchmark_equivalence",
+             "prevalidated", "verify", "crc64_progress", "CrcSpan", "FieldRelease",
+             "fields", "encoder_span_result", "control_bounds", "ControlBounds", "acyclic_progress", "progress",
+             "array_read_progress", "span_writer_result", "string_results", "checksum_domains"}
     files = [path for path in (HERE / "release").iterdir()
              if path.suffix in {".py", ".inc", ".lean", ".sh"} and
              (path.name.split(".")[0] in stems or path.name.startswith(("container", "call_graph", "streaming_")))]
-    for package in ("bench", "encoder", "equivalence", "signed", "call_rank", "crc_schedule", "crc_rank"):
+    # The container pass calls the prefix and array lifts through their
+    # shared hosts. Include the active Makoto sources and Lean templates.
+    for package in ("array_plans", "prefix_paths", "prefix_writers", "reader_domains", "reader_calls", "span_paths",
+                    "bench", "encoder", "equivalence", "signed", "effect_groups", "progress_goals",
+                    "writer_trace", "writer_source", "call_rank", "crc_schedule", "crc_rank", "crc_bindings"):
         files.extend(checker_sources(HERE / "release" / package))
     files.extend(HERE / "release" / path for path in
-                 ("crc_rank/Legacy.lean.inc", "crc_rank/RankBase.lean.inc",
+                 ("prefix_paths/bounds.lean.inc", "span_paths/container.lean.inc",
+                  "writer_trace/controls.json", "crc_bindings/span.lean.inc", "crc_rank/Legacy.lean.inc", "crc_rank/RankBase.lean.inc",
                   "crc_schedule/blocks.json", "crc_schedule/contracts.json",
-                  "encoder/drive.sh", "encoder/engines.py", "equivalence/observations.py"))
+                  "benchmark_core.sh", "encoder_contracts.sh", "encoder/drive.sh", "encoder/engines.py",
+                  "equivalence/observations.py"))
     benchmark = ROOT / "examples/norito/benchmark"
     files.extend(checker_sources(benchmark / "reference"))
     files.extend((benchmark / "rust_reference.sh", benchmark / "rust_reference.py"))

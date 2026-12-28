@@ -1,0 +1,1134 @@
+use std::byte_fields::Span;
+use std::byte_fields::identifier;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::integer_literal::unsigned;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::end;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+use std::json_pool::Table;
+use std::json_pool::table;
+use std::json_pool::array;
+use std::json_pool::text;
+use std::json_pool::load;
+use std::json_pool::integer;
+use std::json_pool::get;
+use std::json_pool::has_tag;
+use std::json_pool::tagged;
+use std::json_pool::length;
+use std::json_pool::encoded;
+use std::json_string::decode;
+use std::signed_decimal::parse_integer;
+use std::big_bits::bit_length;
+use std::source_text::replace_span;
+use std::template::render;
+use std::unicode::words;
+
+fn push(xs: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let space = vec_try_reserve(&mut xs,1);
+    if !space { return None; }
+    vec_push(&mut xs,value);
+    Some(())
+}
+
+fn argument(xs: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let space = vec_try_reserve(&mut xs,1);
+    if !space { return None; }
+    vec_push(&mut xs,value);
+    Some(())
+}
+
+fn quote(out: &mut Writer, s: &[u8]) -> Option<()> uses alloc {
+    let bytes = encode_ascii(&s)?;
+    put(&mut out,&bytes);
+    Some(())
+}
+
+fn among(k: &[u8], list: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < list.len() decreases list.len()-i {
+        let name = match word(&list,i) { Some(x) => x, None => { return false; }, };
+        if equal(&k,&list[name.start..name.end]) { return true; }
+        i = name.next;
+    }
+    false
+}
+
+fn ascii(s: &[u8]) -> bool {
+    for i in 0usize..s.len() { if s[i] >= 128 { return false; } }
+    true
+}
+
+fn exact(s: &[u8], i: usize, expected: &[u8]) -> Option<usize>
+    ensures match result { Some(k) => i <= k && k <= s.len(), None => true, }
+{
+    if i > s.len() || expected.len() > s.len()-i || !starts_with(&s[i..s.len()],&expected) {
+        return None;
+    }
+    Some(i+expected.len())
+}
+
+fn id(s: &[u8], i: usize) -> Option<Span>
+    ensures match result { Some(x) => x.start == i && x.start < x.end && x.end <= s.len(), None => true, }
+{
+    let span = identifier(&s,i)?;
+    if span.start != i { return None; }
+    Some(span)
+}
+
+fn whitespace(c: u8) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32)
+}
+
+fn spaces(s: &[u8], start: usize, all: bool) -> usize
+    requires start <= s.len()
+    ensures start <= result && result <= s.len()
+{
+    let mut i = start;
+    while i < s.len() && (s[i] == 32 || (all && whitespace(s[i])))
+        invariant start <= i && i <= s.len()
+        decreases s.len()-i
+    {
+        i += 1;
+    }
+    i
+}
+
+// Multiple distinct declarations with one spelling are ambiguous. They
+// cannot justify a conversion, even if one of the widths would fit.
+struct Widths {
+    keys: Pool,
+    values: Vec<usize>,
+}
+
+fn empty() -> Widths uses alloc {
+    Widths { keys: pool(), values: vec_new() }
+}
+
+fn add(widths: &mut Widths, key: &[u8], n: usize) -> Option<()> uses alloc {
+    if n == usize::MAX { return None; }
+    let i = intern(&mut widths.keys,&key)?;
+    if i == widths.values.len() { return push(&mut widths.values,n); }
+    if i > widths.values.len() { return None; }
+    if widths.values[i] != n { widths.values[i] = usize::MAX; }
+    Some(())
+}
+
+fn width_of(widths: &Widths, k: &[u8]) -> Option<usize> {
+    let i = locate(&widths.keys,&k)?;
+    if i >= widths.values.len() || widths.values[i] == usize::MAX { return None; }
+    Some(widths.values[i])
+}
+
+fn group(widths: &mut Widths, list: &[u8], n: usize) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < list.len() decreases list.len()-i {
+        let x = word(&list,i)?;
+        add(&mut widths,&list[x.start..x.end],n)?;
+        i = x.end;
+    }
+    Some(())
+}
+
+fn mapping(widths: &Widths, out: &mut Writer) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..widths.values.len() {
+        let k = entry(&widths.keys,i)?;
+        if i != 0 { put(&mut out,b","); }
+        quote(&mut out,&k)?;
+        put(&mut out,b":");
+        number(&mut out,widths.values[i] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn spelling(k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if k.len() == 0 || (k[0] >= 48 && k[0] <= 57) { return None; }
+    let mut out = writer();
+    put(&mut out,b"z");
+    for i in 0usize..k.len() {
+        if k[i] == 122 { put(&mut out,b"z"); }
+        put(&mut out,&k[i..i+1]);
+    }
+    finish(out)
+}
+
+fn bits(s: &[u8], start: usize) -> Option<[usize;2]> {
+    let i = exact(&s,start,b"bits(")?;
+    let n = id(&s,i)?;
+    let value = parse_u64(&s[n.start..n.end])?;
+    let limit = exact(&s,n.end,b")")?;
+    Some([value as usize,limit])
+}
+
+fn annotation(s: &[u8], start: usize) -> Option<[usize;2]> {
+    if start > s.len() { return None; }
+    let dot = exact(&s,spaces(&s,start,true),b":")?;
+    bits(&s,spaces(&s,dot,true))
+}
+
+fn declarations(s: &[u8], doc: &[u8], sig: usize) -> Option<Widths> uses alloc {
+    // The audited Sail declarations and generated identifiers are ASCII.
+    // This also makes source byte offsets equal their character offsets.
+    if !ascii(&s) { return None; }
+    let mut table = empty();
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        let span = match identifier(&s,i) { Some(x) => x, None => { break; }, };
+        match annotation(&s,span.end) {
+            Some(pair) => {
+                let k = spelling(&s[span.start..span.end])?;
+                add(&mut table,&k,pair[0])?;
+            },
+            None => (),
+        }
+        i = span.end;
+    }
+    let params = array_offsets(&doc,field(&doc,sig,b"parameters"))?;
+    for j in 0usize..params.len() {
+        if j >= params.len() { return None; }
+        let row = params[j];
+        let ty = string(&doc,item(&doc,row,2))?;
+        match bits(&ty,0) {
+            Some(pair) => {
+                if pair[1] == ty.len() {
+                    let k = string(&doc,item(&doc,row,1))?;
+                    add(&mut table,&k,pair[0])?;
+                }
+            },
+            None => (),
+        }
+    }
+    Some(table)
+}
+
+// Local contracts for fixed-result primitives and architectural fields.
+// The same tables supply both the reader and the exported inventory.
+fn results() -> Option<Widths> uses alloc {
+    let mut table = empty();
+    group(&mut table,b"zIsZeroBit zPredicateElement",1)?;
+    group(&mut table,b"z_get_DCZID_EL0_Type_BS z_get_GMID_EL1_Type_BS",4)?;
+    group(&mut table,b"zSbox",8)?;
+    group(&mut table,b"zBFAdd zBFAdd_ZA zBFMax zBFMaxNum zBFMin zBFMinNum zBFMul zBFMulAdd zBFMulAdd_ZA zBFSub zBFSub_ZA zFPConvertBF__1",16)?;
+    group(&mut table,b"zBFDotAdd zBFMulAddH zBFMulAddH_ZA zBFMulH zFPAdd_BF16 zFPDotAdd zFPDotAdd_ZA zFPMulAddH zFPMulAddH_ZA zLR_read zPCStoreValue zPC_read__1 zPoly32Mod2 zR_read zRmode_read zS_read zUnsignedRSqrtEstimate zUnsignedRecipEstimate",32)?;
+    group(&mut table,b"zAArch64_AddressWithAllocationTag zAArch64_ChkFeat zAddPACDA zAddPACDB zAddPACGA zAddPACIA zAddPACIB zAuthDA zAuthDB zAuthIA zAuthIB zD_read zDin_read zGetCurrentGCSPointer zPC_read zSP_read zStrip",64)?;
+    Some(table)
+}
+
+fn fields() -> Option<Widths> uses alloc {
+    let mut table = empty();
+    group(&mut table,b"zPSTATE.zGE",4)?;
+    group(&mut table,b"zPSTATE.zIT",8)?;
+    group(&mut table,b"zSCR.zbits zSPSR_mon.zbits",32)?;
+    group(&mut table,b"zFPSR.zbits zRGSR_EL1.zbits zSPSR_abt.zbits zSPSR_fiq.zbits zSPSR_irq.zbits zSPSR_und.zbits",64)?;
+    Some(table)
+}
+
+struct Conversion {
+    key: Vec<u8>,
+    kind: Vec<u8>,
+    width: u64,
+    first: usize,
+    stop: usize,
+    finish: usize,
+}
+
+fn conversion(c: &[u8], pos: usize) -> Option<Conversion> uses alloc {
+    let ty = id(&c,exact(&c,pos,b"CONVERT_OF(")?)?;
+    if !among(&c[ty.start..ty.end],b"lbits sbits") { return None; }
+    let mut i = exact(&c,ty.end,b", fbits)(")?;
+    if i < c.len() && c[i] == 38 {
+        let dest = id(&c,i+1)?;
+        i = exact(&c,dest.end,b", ")?;
+    }
+    let operand = id(&c,i)?;
+    let start = exact(&c,operand.end,b", UINT64_C(")?;
+    let literal = id(&c,start)?;
+    let n = parse_u64(&c[literal.start..literal.end])?;
+    let close = exact(&c,literal.end,b")")?;
+    let limit = exact(&c,spaces(&c,close,false),b", true)")?;
+    let key = copy(&c[operand.start..operand.end])?;
+    let kind = copy(&c[ty.start..ty.end])?;
+    Some(Conversion { key: key, kind: kind, width: n, first: literal.start, stop: literal.end,
+                      finish: limit })
+}
+
+fn accepts(types: &Widths, cast: &Conversion) -> bool {
+    if cast.width > 64 { return false; }
+    match width_of(&types,&cast.key) {
+        Some(n) => cast.width == n as u64,
+        None => true,
+    }
+}
+
+fn mutation(c: &[u8], pos: usize, types: &Widths, cast: &Conversion) -> Option<()> uses alloc {
+    let n = if cast.width == 64 { 8u64 } else { 64u64 };
+    if pos > cast.first || cast.first > cast.stop || cast.stop > cast.finish
+        || cast.finish > c.len() { return None; }
+    let digits_old = digits(cast.width)?;
+    if !equal(&digits_old,&c[cast.first..cast.stop]) { return None; }
+    let replacement = digits(n)?;
+    let changed = replace_span(&c[pos..cast.finish],cast.first-pos,cast.stop-pos,&replacement)?;
+    let other = conversion(&changed,0)?;
+    if other.width != n || accepts(&types,&other) { return None; }
+    Some(())
+}
+
+struct Metrics {
+    named: usize,
+    typed: usize,
+    memory: usize,
+}
+
+fn increment(n: usize) -> Option<usize> {
+    if n == usize::MAX { return None; }
+    Some(n+1)
+}
+
+fn conversions(out: &mut Writer, types: &Widths, c: &[u8], metrics: &mut Metrics, memory: bool)
+    -> Option<()> uses alloc
+{
+    if !ascii(&c) { return None; }
+    let mut i = 0usize;
+    let mut first = true;
+    put(&mut out,b"[");
+    while i < c.len() decreases c.len()-i {
+        let pos = find(&c,b"CONVERT_OF(",i);
+        if pos >= c.len() { break; }
+        if pos < i { return None; }
+        match conversion(&c,pos) {
+            Some(cast) => {
+                if cast.finish <= pos || cast.finish > c.len() || !accepts(&types,&cast) { return None; }
+                if !first { put(&mut out,b","); }
+                first = false;
+                put(&mut out,b"[");
+                number(&mut out,pos as u64);
+                put(&mut out,b",");
+                quote(&mut out,&cast.key)?;
+                put(&mut out,b",");
+                quote(&mut out,&cast.kind)?;
+                put(&mut out,b",");
+                number(&mut out,cast.width);
+                metrics.named = increment(metrics.named)?;
+                match width_of(&types,&cast.key) {
+                    Some(_) => {
+                        mutation(&c,pos,&types,&cast)?;
+                        metrics.typed = increment(metrics.typed)?;
+                        if memory { metrics.memory = increment(metrics.memory)?; }
+                        put(&mut out,b",true]");
+                    },
+                    None => { put(&mut out,b",false]"); },
+                }
+                i = cast.finish;
+            },
+            None => { i = pos+1; },
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn cutoff(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let actions = array_offsets(&doc,pos)?;
+    let mut found = usize::MAX;
+    for i in 0usize..actions.len() {
+        if i >= actions.len() { return None; }
+        if is_value(&doc,actions[i],b"[\"cutoff\"]") {
+            if found != usize::MAX { return None; }
+            found = i;
+        }
+    }
+    if found == usize::MAX { return None; }
+    Some(found)
+}
+
+fn mask_op(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let op = string(&doc,item(&doc,pos,0))?;
+    if equal(&op,b"+") { return copy(b"add"); }
+    if equal(&op,b"-") { return copy(b"sub"); }
+    if equal(&op,b"not_vec") { return copy(b"inv"); }
+    None
+}
+
+fn masks(out: &mut Writer, doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut lean = writer();
+    let mut first = true;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,item(&doc,rows[i],0))?;
+        let ops = array_offsets(&doc,item(&doc,rows[i],1))?;
+        for j in 0usize..ops.len() {
+            if j >= ops.len() { return None; }
+            let op = array_offsets(&doc,ops[j])?;
+            if op.len() != 2 { return None; }
+            if is_value(&doc,op[0],b"\"complement\"") { continue; }
+            let label = mask_op(&doc,op[0])?;
+            let p = op[1];
+            let stop = end(&doc,p);
+            if stop <= p || stop > doc.len() { return None; }
+            let bits = parse_u64(&doc[p..stop])?;
+            let n = bit_length(bits as BigUint) as u64;
+            if !first { put(&mut out,b","); put(&mut lean,b",\n  "); }
+            first = false;
+            put(&mut out,b"[");
+            quote(&mut out,&key)?;
+            put(&mut out,b",");
+            number(&mut out,j as u64);
+            put(&mut out,b",");
+            quote(&mut out,&label)?;
+            put(&mut out,b",");
+            number(&mut out,n);
+            put(&mut out,b",");
+            number(&mut out,bits);
+            put(&mut out,b"]");
+            put(&mut lean,b"(.");
+            put(&mut lean,&label);
+            put(&mut lean,b",");
+            number(&mut lean,n);
+            put(&mut lean,b",");
+            number(&mut lean,bits);
+            put(&mut lean,b")");
+        }
+    }
+    put(&mut out,b"]");
+    finish(lean)
+}
+
+fn runtime(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 3 { return None; }
+    let limit = cutoff(&doc,fields[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,limit as u64);
+    put(&mut out,b",");
+    let inventory = masks(&mut out,&doc,fields[0])?;
+    let mut metrics = Metrics { named: 0, typed: 0, memory: 0 };
+    let rows = array_offsets(&doc,fields[2])?;
+    put(&mut out,b",{");
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[j])?;
+        if row.len() != 4 { return None; }
+        let k = string(&doc,row[0])?;
+        let sail = string(&doc,row[2])?;
+        let c = string(&doc,row[3])?;
+        let types = declarations(&sail,&doc,row[1])?;
+        if j != 0 { put(&mut out,b","); }
+        quote(&mut out,&k)?;
+        put(&mut out,b":");
+        let memory = find(&k,b"_memory_mcpymset_",0) < k.len();
+        conversions(&mut out,&types,&c,&mut metrics,memory)?;
+    }
+    put(&mut out,b"},{\"named\":");
+    number(&mut out,metrics.named as u64);
+    put(&mut out,b",\"typed\":");
+    number(&mut out,metrics.typed as u64);
+    put(&mut out,b",\"memory\":");
+    number(&mut out,metrics.memory as u64);
+    put(&mut out,b"}]\n");
+    let mut values: Vec<Vec<u8>> = vec_new();
+    let digits_limit = digits(limit as u64)?;
+    argument(&mut values,digits_limit)?;
+    argument(&mut values,inventory)?;
+    let lean = render(&template,&values)?;
+    put(&mut out,&lean);
+    finish(out)
+}
+
+// Size choices are unknown in the Sail stubs. Check the compiler's
+// particular zero-valued implementation and both uses of its temporaries.
+// Whitespace may vary, but aliases and extra operations may not.
+fn declaration_tail(s: &[u8], start: usize, pointers: bool) -> Option<usize>
+    ensures match result { Some(i) => start < i && i <= s.len(), None => true, }
+{
+    if start >= s.len() { return None; }
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len()-i
+    {
+        let c = s[i];
+        if c == 32 || c == 44 || c == 95 || (pointers && c == 42)
+            || (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122) {
+            i += 1;
+        } else { break; }
+    }
+    if i == start { return None; }
+    Some(i)
+}
+
+fn stub(s: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let prefix = concat(b"function ",&name)?;
+    let signature = concat(&prefix,b" (")?;
+    let pos = find(&s,&signature,0);
+    let start = exact(&s,pos,&signature)?;
+    let stop = declaration_tail(&s,start,false)?;
+    let open = exact(&s,stop,b") = {")?;
+    let finish_at = exact(&s,spaces(&s,open,true),b"return(__UNKNOWN_integer())")?;
+    exact(&s,spaces(&s,finish_at,true),b"}")?;
+    Some(())
+}
+
+fn epilogue(s: &[u8], start: usize) -> Option<()> {
+    if start >= s.len() { return None; }
+    let mut i = start;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len()-i
+    {
+        if equal(&s[i..s.len()],b"}") || equal(&s[i..s.len()],b"return; }") {
+            if i == start { return None; }
+            return Some(());
+        }
+        let mut next = i;
+        if starts_with(&s[i..s.len()],b"goto ") {
+            let k = id(&s,exact(&s,i,b"goto ")?)?;
+            next = exact(&s,k.end,b"; ")?;
+        } else if starts_with(&s[i..s.len()],b"/*") {
+            next = exact(&s,i,b"/* unreachable after return */ ")?;
+        } else {
+            let k = id(&s,i)?;
+            next = exact(&s,k.end,b": ; ")?;
+        }
+        if next <= i || next > s.len() { return None; }
+        i = next;
+    }
+    None
+}
+
+fn zero(s: &[u8], k: &[u8]) -> Option<()> {
+    let name = exact(&s,0,b"void ")?;
+    let end_name = exact(&s,name,&k)?;
+    let dest = id(&s,exact(&s,end_name,b"(sail_int *")?)?;
+    let rest = exact(&s,dest.end,b", ")?;
+    let params = declaration_tail(&s,rest,true)?;
+    let labels = exact(&s,params,b") { __label__ ")?;
+    let stop = declaration_tail(&s,labels,false)?;
+    let tmp = id(&s,exact(&s,stop,b"; RECREATE(sail_int)(&")?)?;
+    let rhs = exact(&s,tmp.end,b"); CONVERT_OF(sail_int, mach_int)(&")?;
+    let value = exact(&s,rhs,&s[tmp.start..tmp.end])?;
+    let lhs = exact(&s,value,b", INT64_C(0)); COPY(sail_int)((*(&")?;
+    let target = exact(&s,lhs,&s[dest.start..dest.end])?;
+    let source = exact(&s,target,b")), ")?;
+    let result_end = exact(&s,source,&s[tmp.start..tmp.end])?;
+    let tail = exact(&s,result_end,b"); ")?;
+    epilogue(&s,tail)
+}
+
+fn choice(doc: &[u8], stubs: &[u8], bodies: usize, name: &[u8]) -> Option<()> uses alloc {
+    stub(&stubs,&name)?;
+    let k = spelling(&name)?;
+    let raw = string(&doc,field(&doc,bodies,&k))?;
+    let s = words(&raw)?;
+    zero(&s,&k)?;
+    let pos = find(&s,b"INT64_C(0)",0);
+    let stop = exact(&s,pos,b"INT64_C(0)")?;
+    let changed = replace_span(&s,pos,stop,b"INT64_C(1)")?;
+    match zero(&changed,&k) { Some(_) => None, None => Some(()), }
+}
+
+fn choices(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 2 { return None; }
+    let stubs = string(&doc,fields[0])?;
+    choice(&doc,&stubs,fields[1],b"CPYSizeChoice")?;
+    choice(&doc,&stubs,fields[1],b"SETSizeChoice")?;
+    copy(b"true")
+}
+
+// Reconstruct producers from the C syntax independently of the symbolic
+// value projection. Only the two guarded lane estimates use that projection.
+struct Reader {
+    t: Table,
+    types: Widths,
+    locals: Pool,
+    values: Vec<usize>,
+    casts: Vec<[usize;4]>,
+}
+
+struct Contracts {
+    results: Widths,
+    fields: Widths,
+}
+
+fn node(t: &mut Table, doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    load(&mut t,&doc[pos..stop])
+}
+
+fn name(t: &Table, x: usize) -> Option<Vec<u8>> uses alloc {
+    let s = encoded(&t,x)?;
+    decode(&s)
+}
+
+fn part(t: &Table, x: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    name(&t,get(&t,x,i)?)
+}
+
+fn same(t: &Table, x: usize, pattern: &[u8]) -> bool uses alloc {
+    match encoded(&t,x) { Some(bytes) => equal(&bytes,&pattern), None => false, }
+}
+
+fn integer_value(t: &Table, x: usize) -> Option<BigInt> uses alloc {
+    let s = encoded(&t,x)?;
+    parse_integer(&s)
+}
+
+fn unary(t: &mut Table, tag: &[u8], x: usize) -> Option<usize> uses alloc {
+    let args = [x];
+    tagged(&mut t,&tag,&args)
+}
+
+fn binary(t: &mut Table, tag: &[u8], x: usize, y: usize) -> Option<usize> uses alloc {
+    let args = [x,y];
+    tagged(&mut t,&tag,&args)
+}
+
+fn bind(m: &mut Reader, k: &[u8], x: usize) -> Option<()> uses alloc {
+    let i = intern(&mut m.locals,&k)?;
+    if i == m.values.len() { return push(&mut m.values,x); }
+    if i >= m.values.len() { return None; }
+    m.values[i] = x;
+    Some(())
+}
+
+fn lookup(m: &Reader, k: &[u8]) -> Option<usize> {
+    let i = locate(&m.locals,&k)?;
+    if i >= m.values.len() { return None; }
+    Some(m.values[i])
+}
+
+fn initialize(types: Widths, doc: &[u8], sig: usize) -> Option<Reader> uses alloc {
+    let mut m = Reader { t: table(), types: types, locals: pool(), values: vec_new(), casts: vec_new() };
+    let params = array_offsets(&doc,field(&doc,sig,b"parameters"))?;
+    let finite = field(&doc,sig,b"finite");
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        let row = params[i];
+        let source = string(&doc,item(&doc,row,0))?;
+        let target = string(&doc,item(&doc,row,1))?;
+        let domain = field(&doc,finite,&source);
+        if domain < doc.len() {
+            let choices = array_offsets(&doc,domain)?;
+            if choices.len() == 1 {
+                let x = node(&mut m.t,&doc,choices[0])?;
+                let digits = encoded(&m.t,x)?;
+                let token = text(&mut m.t,&digits)?;
+                let v = binary(&mut m.t,b"literal",x,token)?;
+                bind(&mut m,&target,v)?;
+            }
+        }
+    }
+    Some(m)
+}
+
+fn known(t: &mut Table, n: usize, prefix: &[u8], k: &[u8]) -> Option<usize> uses alloc {
+    let label = concat(&prefix,&k)?;
+    let key = text(&mut t,&label)?;
+    let width = integer(&mut t,n as BigInt)?;
+    binary(&mut t,b"known",width,key)
+}
+
+fn variable(m: &mut Reader, contracts: &Contracts, key: usize) -> Option<usize> uses alloc {
+    let k = name(&m.t,key)?;
+    match width_of(&m.types,&k) {
+        Some(n) => { return known(&mut m.t,n,b"sail ",&k); },
+        None => (),
+    }
+    match width_of(&contracts.fields,&k) {
+        Some(n) => { return known(&mut m.t,n,b"field ",&k); },
+        None => (),
+    }
+    if k.len() >= 6 && (ends_with(&k,b".ztup0") || ends_with(&k,b".zbits")) {
+        match lookup(&m,&k[0..k.len()-6]) {
+            Some(base) => {
+                if ends_with(&k,b".ztup0") { return unary(&mut m.t,b"first",base); }
+                return unary(&mut m.t,b"member",base);
+            },
+            None => (),
+        }
+    }
+    match lookup(&m,&k) {
+        Some(x) => Some(x),
+        None => unary(&mut m.t,b"variable",key),
+    }
+}
+
+// A generated assertion can bind a temporary whose expression includes
+// the quoted source location. The historical producer grammar treats a
+// token in this position as a sequence, headed by its first character.
+fn token(t: &mut Table, id: usize) -> Option<usize> uses alloc {
+    let bytes = name(&t,id)?;
+    if bytes.len() == 0 || !ascii(&bytes) { return None; }
+    let mut items: Vec<usize> = vec_new();
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() { return None; }
+        let ch = text(&mut t,&bytes[i..i+1])?;
+        if i == 0 { push(&mut items,ch)?; }
+        else {
+            let sole = [ch];
+            let operand = array(&mut t,&sole)?;
+            push(&mut items,operand)?;
+        }
+    }
+    array(&mut t,&items)
+}
+
+fn resolve(m: &mut Reader, contracts: &Contracts, expr: usize, destination: bool, fuel: usize)
+    -> Option<usize> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    match length(&m.t,expr) {
+        None => { return token(&mut m.t,expr); },
+        Some(_) => (),
+    }
+    let tag = part(&m.t,expr,0)?;
+    if equal(&tag,b"lit") {
+        let token = get(&m.t,expr,1)?;
+        let bytes = name(&m.t,token)?;
+        let value = unsigned(&bytes)?;
+        let x = integer(&mut m.t,value)?;
+        return binary(&mut m.t,b"literal",x,token);
+    }
+    if equal(&tag,b"var") {
+        let k = get(&m.t,expr,1)?;
+        return variable(&mut m,&contracts,k);
+    }
+    let mut raw = expr;
+    let mut start = 1usize;
+    let mut op = get(&m.t,expr,0)?;
+    if equal(&tag,b"call") {
+        op = get(&m.t,expr,1)?;
+        let k = name(&m.t,op)?;
+        raw = get(&m.t,expr,2)?;
+        if !destination { start = 0; }
+        match width_of(&contracts.results,&k) {
+            Some(n) => { return known(&mut m.t,n,b"result ",&k); },
+            None => (),
+        }
+        if starts_with(&k,b"COPY:") || starts_with(&k,b"CONVERT_OF:") || among(&k,b"INT64_C UINT64_C z__id") {
+            let arg = get(&m.t,raw,start)?;
+            return resolve(&mut m,&contracts,arg,false,fuel-1);
+        }
+    }
+    let mut terms: Vec<usize> = vec_new();
+    push(&mut terms,op)?;
+    let count = length(&m.t,raw)?;
+    if start > count { return None; }
+    for j in start..count {
+        let arg = get(&m.t,raw,j)?;
+        let v = resolve(&mut m,&contracts,arg,false,fuel-1)?;
+        push(&mut terms,v)?;
+    }
+    array(&mut m.t,&terms)
+}
+
+fn record(m: &mut Reader, contracts: &Contracts, expr: usize, args: usize, first: usize)
+    -> Option<()> uses alloc
+{
+    let count = length(&m.t,args)?;
+    if first > count || count-first != 3 { return None; }
+    let order = get(&m.t,args,first+2)?;
+    let size = get(&m.t,args,first+1)?;
+    if !same(&m.t,order,b"[\"var\",\"true\"]") || !has_tag(&m.t,size,b"call")
+        || !same(&m.t,get(&m.t,size,1)?,b"\"UINT64_C\"") { return None; }
+    let raw = get(&m.t,get(&m.t,size,2)?,0)?;
+    let token = part(&m.t,raw,1)?;
+    let n = unsigned(&token)?;
+    let op = get(&m.t,expr,1)?;
+    let v = get(&m.t,args,first)?;
+    let producer = resolve(&mut m,&contracts,v,false,512)?;
+    let width = integer(&mut m.t,n)?;
+    let room = vec_try_reserve(&mut m.casts,1);
+    if !room { return None; }
+    vec_push(&mut m.casts,[op,v,producer,width]);
+    Some(())
+}
+
+fn visit(m: &mut Reader, contracts: &Contracts, expr: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&m.t,expr) { Some(x) => x, None => { return Some(()); }, };
+    for i in 0usize..n {
+        let child = get(&m.t,expr,i)?;
+        visit(&mut m,&contracts,child,fuel-1)?;
+    }
+    if has_tag(&m.t,expr,b"assign") {
+        let dest = part(&m.t,expr,1)?;
+        let rhs = get(&m.t,expr,2)?;
+        let x = resolve(&mut m,&contracts,rhs,false,512)?;
+        return bind(&mut m,&dest,x);
+    }
+    if !has_tag(&m.t,expr,b"call") { return Some(()); }
+    let k = part(&m.t,expr,1)?;
+    let args = get(&m.t,expr,2)?;
+    let output = length(&m.t,args)? != 0 && has_tag(&m.t,get(&m.t,args,0)?,b"ref");
+    if among(&k,b"CONVERT_OF:lbits:fbits CONVERT_OF:sbits:fbits") {
+        let first = if output { 1usize } else { 0usize };
+        record(&mut m,&contracts,expr,args,first)?;
+    }
+    if output && !starts_with(&k,b"RECREATE:") && !starts_with(&k,b"CREATE:") && !starts_with(&k,b"KILL:") {
+        let dest = part(&m.t,get(&m.t,args,0)?,1)?;
+        let x = resolve(&mut m,&contracts,expr,true,512)?;
+        bind(&mut m,&dest,x)?;
+    }
+    Some(())
+}
+
+fn evaluate_number(t: &Table, x: usize, fuel: usize) -> Option<BigInt> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let op = part(&t,x,0)?;
+    if equal(&op,b"literal") { return integer_value(&t,get(&t,x,1)?); }
+    if !among(&op,b"+ - add_int sub_int mult_int *") || length(&t,x)? != 3 { return None; }
+    let a = evaluate_number(&t,get(&t,x,1)?,fuel-1)?;
+    let b = evaluate_number(&t,get(&t,x,2)?,fuel-1)?;
+    if among(&op,b"+ add_int") { return Some(a+b); }
+    if among(&op,b"- sub_int") { return Some(a-b); }
+    Some(a*b)
+}
+
+fn constant(t: &Table, x: usize) -> Option<BigInt> uses alloc {
+    evaluate_number(&t,x,512)
+}
+
+struct Derived {
+    known: bool,
+    bits: BigInt,
+}
+
+fn certain(n: BigInt) -> Option<Derived> {
+    Some(Derived { known: true, bits: n })
+}
+
+fn unknown() -> Option<Derived> {
+    Some(Derived { known: false, bits: 0 })
+}
+
+fn optional(n: Option<BigInt>) -> Option<Derived> {
+    match n { Some(bits) => certain(bits), None => unknown(), }
+}
+
+// Unknown producers are distinct from zero-width constants. The caller
+// admits only the two explicit lane-assertion derivations as exceptions.
+fn width(t: &Table, x: usize, fuel: usize) -> Option<Derived> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let op = part(&t,x,0)?;
+    if length(&t,x)? < 2 { return unknown(); }
+    let a = get(&t,x,1)?;
+    if equal(&op,b"known") { return certain(integer_value(&t,a)?); }
+    if equal(&op,b"member") {
+        let kind = part(&t,a,0)?;
+        if among(&kind,b"zSPSR_svc_read zSPSR_hyp_read zFPSCR_read__1") { return certain(32); }
+    }
+    if equal(&op,b"first") && has_tag(&t,a,b"zFPToFixedJS") { return certain(32); }
+    if among(&op,b"zFPRoundInt zFPMul zFPMulAdd zFPNeg zROL zROR add_bits_int sub_bits_int update_fbits zBitReverse") {
+        return width(&t,a,fuel-1);
+    }
+    if among(&op,b"zSPSR_read zFPToFixed zFixedToFP zFPConvert__1 zElem_read zX_read zero_extend sign_extend zSignedSat zUnsignedSat") {
+        let n = length(&t,x)?;
+        if n < 2 { return None; }
+        return optional(constant(&t,get(&t,x,n-1)?));
+    }
+    if equal(&op,b"literal") {
+        let k = part(&t,x,2)?;
+        if starts_with(&k,b"0b") { return certain(k.len() as BigInt-2); }
+        if starts_with(&k,b"0x") { return certain(4*(k.len() as BigInt-2)); }
+        if equal(&k,b"0") { return certain(0); }
+        return unknown();
+    }
+    if equal(&op,b"&") {
+        if has_tag(&t,a,b"safe_rshift") && same(&t,get(&t,a,1)?,b"[\"variable\",\"UINT64_MAX\"]") {
+            return certain(64-constant(&t,get(&t,a,2)?)?);
+        }
+        let b = get(&t,x,2)?;
+        if has_tag(&t,b,b"literal") {
+            let mask = integer_value(&t,get(&t,b,1)?)?;
+            if mask < 0 || (mask & (mask+1)) != 0 { return None; }
+            return certain(bit_length(mask as BigUint) as BigInt);
+        }
+    }
+    if equal(&op,b"|") && has_tag(&t,a,b"<<") {
+        let left = width(&t,get(&t,a,1)?,fuel-1)?;
+        if left.known { return certain(left.bits+constant(&t,get(&t,a,2)?)?); }
+    }
+    if among(&op,b"& | wireXor") {
+        let left = width(&t,a,fuel-1)?;
+        if left.known && left.bits != 0 { return Some(left); }
+        return width(&t,get(&t,x,2)?,fuel-1);
+    }
+    if among(&op,b"vector_subrange_lbits zinteger_subrange") {
+        let hi = get(&t,x,2)?;
+        let lo = get(&t,x,3)?;
+        if has_tag(&t,hi,b"+") && get(&t,hi,1)? == lo {
+            match constant(&t,get(&t,hi,2)?) {
+                Some(offset) => { return certain(offset+1); },
+                None => (),
+            }
+        }
+        match constant(&t,hi) {
+            Some(upper) => match constant(&t,lo) {
+                Some(lower) => { return certain(upper-lower+1); },
+                None => (),
+            },
+            None => (),
+        }
+    }
+    if equal(&op,b"zExtend") { return optional(constant(&t,get(&t,x,2)?)); }
+    if among(&op,b"zMem_read zMemU_unpriv_read zMemU_read zMemA_read zMemO_read zAArch64_MemSingle_read") {
+        match constant(&t,get(&t,x,2)?) {
+            Some(bytes) => { return certain(8*bytes); },
+            None => (),
+        }
+    }
+    unknown()
+}
+
+fn find_lane(t: &Table, id: usize, found: &mut Vec<usize>, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = match length(&t,id) { Some(k) => k, None => { return Some(()); }, };
+    if has_tag(&t,id,b"branch") && same(&t,get(&t,id,1)?,b"[\"arg\",3]") {
+        push(&mut found,get(&t,id,3)?)?;
+    }
+    for i in 0usize..n { find_lane(&t,get(&t,id,i)?,&mut found,fuel-1)?; }
+    Some(())
+}
+
+fn asserted(t: &Table, node: usize, program: usize) -> Option<BigInt> uses alloc {
+    let n = length(&t,node)?;
+    if n < 2 || !has_tag(&t,node,b"zElem_read") || !same(&t,get(&t,node,n-1)?,b"[\"variable\",\"zesizze\"]") {
+        return None;
+    }
+    let mut arms: Vec<usize> = vec_new();
+    find_lane(&t,program,&mut arms,512)?;
+    if arms.len() != 1 { return None; }
+    let arm = arms[0];
+    let guard = get(&t,arm,0)?;
+    let first = get(&t,arm,1)?;
+    let second = get(&t,arm,2)?;
+    let call = get(&t,arm,3)?;
+    if length(&t,guard)? != 4 || !same(&t,get(&t,guard,2)?,b"\"assert\"")
+        || !same(&t,get(&t,guard,3)?,b"[[\"==\",[\"arg\",2],32]]")
+        || !same(&t,get(&t,first,2)?,b"\"zD_read\"") || !same(&t,get(&t,second,2)?,b"\"zD_read\"") {
+        return None;
+    }
+    let op = part(&t,call,2)?;
+    if !among(&op,b"zUnsignedRecipEstimate zUnsignedRSqrtEstimate") { return None; }
+    let args = get(&t,call,3)?;
+    if length(&t,args)? != 1 { return None; }
+    let elem = get(&t,args,0)?;
+    let read = get(&t,elem,1)?;
+    if length(&t,elem)? != 4 || !has_tag(&t,elem,b"Elem_read") || length(&t,read)? != 2
+        || !has_tag(&t,read,b"reply") || get(&t,read,1)? != get(&t,second,1)?
+        || !same(&t,get(&t,elem,2)?,b"[\"index\",1]") || !same(&t,get(&t,elem,3)?,b"[\"arg\",2]") {
+        return None;
+    }
+    Some(32)
+}
+
+fn group_name(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"pairs");
+    number(&mut out,i as u64);
+}
+
+fn proof_rows(widths: &[usize], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut source = writer();
+    let mut groups = writer();
+    let mut lemmas = writer();
+    for i in 0usize..widths.len() {
+        if i % 64 == 0 {
+            if i > 0 { put(&mut groups,b","); put(&mut lemmas,b","); }
+            group_name(&mut groups,i);
+            group_name(&mut lemmas,i);
+            put(&mut lemmas,b"_ok");
+            put(&mut source,b"def ");
+            group_name(&mut source,i);
+            put(&mut source,b" : List (Nat × Nat) := [");
+        } else { put(&mut source,b","); }
+        put(&mut source,b"(");
+        number(&mut source,widths[i] as u64);
+        put(&mut source,b",");
+        number(&mut source,widths[i] as u64);
+        put(&mut source,b")");
+        if i % 64 == 63 || i+1 == widths.len() {
+            let start = i-(i%64);
+            put(&mut source,b"]\ntheorem ");
+            group_name(&mut source,start);
+            put(&mut source,b"_ok : ");
+            group_name(&mut source,start);
+            put(&mut source,b".all fits = true := by decide +kernel\n");
+        }
+    }
+    let keys = finish(groups)?;
+    let proofs = finish(lemmas)?;
+    put(&mut source,b"def batches := [");
+    put(&mut source,&keys);
+    put(&mut source,b"]\ntheorem widths : batches.all (·.all fits) = true := by\n");
+    put(&mut source,b"  simp only [batches,List.all_cons,List.all_nil,Bool.and_true,\n    ");
+    put(&mut source,&proofs);
+    put(&mut source,b"]\n");
+    let rows = finish(source)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args,rows)?;
+    render(&template,&args)
+}
+
+fn count(counts: &mut Widths, k: &[u8]) -> Option<()> uses alloc {
+    let i = intern(&mut counts.keys,&k)?;
+    if i == counts.values.len() { return push(&mut counts.values,1); }
+    if i >= counts.values.len() || counts.values[i] == usize::MAX { return None; }
+    counts.values[i] += 1;
+    Some(())
+}
+
+struct Output {
+    traces: Writer,
+    widths: Vec<usize>,
+    counts: Widths,
+}
+
+fn emit(t: &Table, record: [usize;4], bits: BigInt, output: &mut Output) -> Option<()> uses alloc {
+    let expected = integer_value(&t,record[3])?;
+    if bits != expected || bits < 0 || bits > 64 { return None; }
+    let k = part(&t,record[2],0)?;
+    count(&mut output.counts,&k)?;
+    put(&mut output.traces,b"[");
+    number(&mut output.traces,output.widths.len() as u64);
+    for j in 0usize..3usize {
+        let value = encoded(&t,record[j])?;
+        put(&mut output.traces,b",");
+        put(&mut output.traces,&value);
+    }
+    put(&mut output.traces,b",");
+    number(&mut output.traces,bits as u64);
+    put(&mut output.traces,b",");
+    number(&mut output.traces,expected as u64);
+    put(&mut output.traces,b"]");
+    push(&mut output.widths,bits as usize)
+}
+
+fn guarded_name(doc: &[u8], sig: usize, k: &[u8]) -> Option<()> uses alloc {
+    if !among(&k,b"zexecute_aarch32_instrs_VRECPE_Op_A_txt zexecute_aarch32_instrs_VRSQRTE_Op_A_txt") {
+        return None;
+    }
+    let param = item(&doc,field(&doc,sig,b"parameters"),2);
+    if !is_value(&doc,item(&doc,param,0),b"\"esize\"") || !is_value(&doc,item(&doc,param,1),b"\"zesizze\"") {
+        return None;
+    }
+    Some(())
+}
+
+fn check(doc: &[u8], row: usize, contracts: &Contracts, output: &mut Output)
+    -> Option<()> uses alloc
+{
+    let args = array_offsets(&doc,row)?;
+    if args.len() != 6 { return None; }
+    let k = string(&doc,args[0])?;
+    let sig = args[1];
+    let body = args[5];
+    let s = string(&doc,args[2])?;
+    let c = string(&doc,args[3])?;
+    let types = declarations(&s,&doc,args[1])?;
+    let mut m = initialize(types,&doc,args[1])?;
+    let block = node(&mut m.t,&doc,args[4])?;
+    length(&m.t,block)?;
+    visit(&mut m,&contracts,block,512)?;
+    let large = occurrences(&c,b"CONVERT_OF(lbits, fbits)");
+    let small = occurrences(&c,b"CONVERT_OF(sbits, fbits)");
+    if large > m.casts.len() || small != m.casts.len()-large { return None; }
+    if m.casts.len() == 0 { return Some(()); }
+    if output.widths.len() != 0 { put(&mut output.traces,b","); }
+    quote(&mut output.traces,&k)?;
+    put(&mut output.traces,b":[");
+    for i in 0usize..m.casts.len() {
+        if i >= m.casts.len() { return None; }
+        let record = m.casts[i];
+        let derivation = width(&m.t,record[2],512)?;
+        let mut bits = derivation.bits;
+        if !derivation.known {
+            guarded_name(&doc,sig,&k)?;
+            let program = node(&mut m.t,&doc,body)?;
+            bits = asserted(&m.t,record[2],program)?;
+            count(&mut output.counts,b"guarded")?;
+        }
+        if i > 0 { put(&mut output.traces,b","); }
+        emit(&m.t,record,bits,&mut output)?;
+    }
+    put(&mut output.traces,b"]");
+    Some(())
+}
+
+fn widths(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let contracts = Contracts { results: results()?, fields: fields()? };
+    let mut output = Output { traces: writer(), widths: vec_new(), counts: empty() };
+    put(&mut output.traces,b"[{");
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        check(&doc,rows[i],&contracts,&mut output)?;
+    }
+    put(&mut output.traces,b"},");
+    mapping(&contracts.results,&mut output.traces)?;
+    put(&mut output.traces,b",");
+    mapping(&contracts.fields,&mut output.traces)?;
+    put(&mut output.traces,b",");
+    mapping(&output.counts,&mut output.traces)?;
+    put(&mut output.traces,b",");
+    number(&mut output.traces,output.widths.len() as u64);
+    put(&mut output.traces,b"]\n");
+    let lean = proof_rows(&output.widths,&template)?;
+    put(&mut output.traces,&lean);
+    take(&mut output.traces)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let bytes = read_argument(2,256*1024*1024)?;
+    let doc = compact(&bytes)?;
+    if equal(&mode,b"choices") { return choices(&doc); }
+    let template = read_argument(3,65536)?;
+    if equal(&mode,b"runtime") { return runtime(&doc,&template); }
+    if equal(&mode,b"widths") { return widths(&doc,&template); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid conversion, width or mask inventory\n"); 1 },
+    }
+}

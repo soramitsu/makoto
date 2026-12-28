@@ -1,0 +1,302 @@
+// Source-only retail proof replay. The bundle pins belong to this audit,
+// never to its input. Authenticate bytes before decoding a single name.
+use std::byte_fields::line;
+use std::byte_fields::normalize_newlines;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::file_snapshot::read;
+use std::directory::names;
+use std::fs::write_new;
+use std::graph::batches;
+use std::json_text::compact;
+use std::json_order::sorted_ascii;
+use std::json_string::encode_ascii;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::path::join;
+use std::sha256::hex;
+
+fn authenticated(raw: &[u8], reports: bool) -> bool {
+    let hash = hex(&raw);
+    if reports {
+        return equal(&hash,b"c2cdb9f00d5ac161aa17d83eb710e9773bfcc0cb702ecc169042160ea8cb02e7");
+    }
+    equal(&hash,b"fd3f1dc1c66d1b9e78b9d2f092abcb8e0c69861298815e92f0203690be9f8fe2")
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut buf = [0u8;4096];
+    let n = os_arg(i,&mut buf);
+    if n <= 0 { return None; }
+    copy(&buf[0..n as usize])
+}
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&folder,&name) {
+        Ok(full) => Some(full),
+        Err(_) => None,
+    }
+}
+
+fn load(file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc, fs {
+    match read(&file,limit) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn save(dir: &[u8], file: &[u8], bytes: &[u8]) -> Option<()> uses alloc, fs {
+    let full = path(&dir,&file)?;
+    match write_new(&full,&bytes) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+// Each proof tree uses a flat namespace. Filenames and worker arguments
+// must contain only simple module identifiers.
+fn simple(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 95 && !(65 <= c && c <= 90) && !(97 <= c && c <= 122) &&
+            !(i != 0 && 48 <= c && c <= 57) { return false; }
+    }
+    true
+}
+
+fn quote(out: &mut Writer, bytes: &[u8]) -> Option<()> uses alloc {
+    let token = encode_ascii(&bytes)?;
+    put(&mut out,&token);
+    Some(())
+}
+
+fn inventory(out: &mut Writer, dir: &[u8], suffix: &[u8], expected: usize,
+             reports: bool) -> Option<()> uses alloc, fs {
+    let files = match names(&dir,65536) {
+        Ok(list) => list,
+        Err(_) => { return None; },
+    };
+    put(&mut out,b"{");
+    let mut count = 0usize;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if !ends_with(&files[i],&suffix) { continue; }
+        if files[i].len() <= suffix.len() || count >= expected { return None; }
+        let end = files[i].len()-suffix.len();
+        if !simple(&files[i][0..end]) { return None; }
+        if count > 0 { put(&mut out,b","); }
+        count += 1;
+        quote(&mut out,&files[i][0..end])?;
+        put(&mut out,b":");
+        let file = path(&dir,&files[i])?;
+        let data = load(&file,1048576)?;
+        if reports {
+            let log = normalize_newlines(&data)?;
+            quote(&mut out,&log)?;
+        } else {
+            quote(&mut out,&data)?;
+        }
+    }
+    if count != expected { return None; }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn collect(retail: &[u8], transient: &[u8], gmp: &[u8], suffix: &[u8],
+           reports: bool) -> Option<Vec<u8>> uses alloc, fs {
+    let mut out = writer();
+    put(&mut out,b"{\"retail\":");
+    inventory(&mut out,&retail,&suffix,123,reports)?;
+    put(&mut out,b",\"transient\":");
+    inventory(&mut out,&transient,&suffix,15,reports)?;
+    put(&mut out,b",\"gmp\":");
+    inventory(&mut out,&gmp,&suffix,2,reports)?;
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    let ordered = sorted_ascii(&doc)?;
+    concat(&ordered,b"\n")
+}
+
+// The JSON index is already sorted. Give each module its own vertex,
+// independently of the byte offset of its definition.
+fn vertices(table: &Index) -> Option<Vec<Key>> uses alloc {
+    let mut labels: Vec<Key> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() || !simple(&table.names[a..b]) { return None; }
+        let room = vec_try_reserve(&mut labels,1);
+        if !room { return None; }
+        vec_push(&mut labels,Key { start:a, end:b, value:i });
+    }
+    Some(labels)
+}
+
+fn imports(source: &[u8], labels: &[Key], text: &[u8], child: usize,
+           edges: &mut Vec<[usize;2]>) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    while p < source.len()
+        decreases source.len()-p
+    {
+        let span = line(&source,p)?;
+        p = span.next;
+        if !starts_with(&source[span.start..span.end],b"import ") { continue; }
+        if span.end-span.start < 7 { return None; }
+        let a = span.start+7;
+        if equal(&source[a..span.end],b"Std") ||
+            equal(&source[a..span.end],b"Lean.Elab.Tactic.Basic") { continue; }
+        // The two authenticated proof trees use one flat import per line.
+        if !simple(&source[a..span.end]) { continue; }
+        let parent = lookup(&text,&labels,&source[a..span.end])?;
+        let room = vec_try_reserve(&mut edges,1);
+        if !room { return None; }
+        vec_push(&mut edges,[parent,child]);
+    }
+    Some(())
+}
+
+fn prepare(doc: &[u8], pos: usize, dir: &[u8], count: usize) -> Option<Vec<u8>> uses alloc, fs {
+    let table = index(&doc,pos)?;
+    if table.keys.len() == 0 || (count != 0 && count != table.keys.len()) { return None; }
+    let labels = vertices(&table)?;
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() || i >= table.keys.len() { return None; }
+        let a = labels[i].start;
+        let b = labels[i].end;
+        if a > b || b > table.names.len() { return None; }
+        let src = string(&doc,table.keys[i].value)?;
+        imports(&src,&labels,&table.names,i,&mut edges)?;
+        let file = concat(&table.names[a..b],b".lean")?;
+        save(&dir,&file,&src)?;
+    }
+    let plan = batches(labels.len(),&edges)?;
+    let mut out = writer();
+    for j in 0usize..plan.len() {
+        if j >= plan.len() { return None; }
+        let i = plan[j][1];
+        if i >= labels.len() { return None; }
+        let a = labels[i].start;
+        let b = labels[i].end;
+        if a > b || b > table.names.len() { return None; }
+        number(&mut out,plan[j][0] as u64);
+        put(&mut out,b" ");
+        put(&mut out,&table.names[a..b]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn suite(doc: &[u8], root: &Index, dir: &[u8], name: &[u8], count: usize) -> Option<()> uses alloc, fs {
+    let pos = get(&root,&name)?;
+    let folder = path(&dir,&name)?;
+    let plan = prepare(&doc,pos,&folder,count)?;
+    save(&folder,b"plan",&plan)
+}
+
+fn stage(raw: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    if !authenticated(&raw,false) {
+        eprint_bytes(b"unrecognized kernel source bundle\n");
+        return None;
+    }
+    let doc = compact(&raw)?;
+    let root = index(&doc,0)?;
+    if root.keys.len() != 3 { return None; }
+    suite(&doc,&root,&dir,b"retail",123)?;
+    suite(&doc,&root,&dir,b"transient",15)?;
+    suite(&doc,&root,&dir,b"gmp",2)?;
+    copy(b"ok\n")
+}
+
+fn checked(file: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let raw = load(&file,12582912)?;
+    if !authenticated(&raw,false) {
+        eprint_bytes(b"unrecognized kernel source bundle\n");
+        return None;
+    }
+    Some(raw)
+}
+
+fn verify(dir: &[u8], publish: bool) -> Option<Vec<u8>> uses alloc, fs, env, io {
+    let retail = path(&dir,b"retail")?;
+    let transient = path(&dir,b"transient")?;
+    let gmp = path(&dir,b"gmp")?;
+    let reports = collect(&retail,&transient,&gmp,b".log",true)?;
+    if !authenticated(&reports,true) {
+        eprint_bytes(b"changed dependency reports\n");
+        return None;
+    }
+    let file = path(&dir,b"sources.json")?;
+    let raw = checked(&file)?;
+    if publish {
+        let dest = argument(3)?;
+        match write_new(&dest,&raw) {
+            Ok(_) => {},
+            Err(_) => { eprint_bytes(b"cannot publish kernel source bundle\n"); return None; },
+        }
+    }
+    let digest = hex(&raw);
+    let mut out = writer();
+    put(&mut out,b"All dependency reports matched. Kernel source SHA-256 ");
+    put(&mut out,&digest);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let input = argument(2)?;
+    if equal(&mode,b"base") { return checked(&input); }
+    // The trajectory caller has its own identity checks. This operation
+    // only prepares a flat proof tree. It never invokes a tool.
+    if equal(&mode,b"plan") {
+        let folder = argument(3)?;
+        let raw = load(&input,268435456)?;
+        let doc = compact(&raw)?;
+        return prepare(&doc,0,&folder,0);
+    }
+    if equal(&mode,b"verify") || equal(&mode,b"publish") {
+        return verify(&input,equal(&mode,b"publish"));
+    }
+    if equal(&mode,b"stage") {
+        let file = argument(3)?;
+        let raw = load(&file,12582912)?;
+        let result_bytes = stage(&raw,&input)?;
+        save(&input,b"sources.json",&raw)?;
+        return Some(result_bytes);
+    }
+    if equal(&mode,b"export") {
+        let retail = argument(3)?;
+        let transient = argument(4)?;
+        let gmp = argument(5)?;
+        let raw = collect(&retail,&transient,&gmp,b".lean",false)?;
+        let result_bytes = stage(&raw,&input)?;
+        save(&input,b"sources.json",&raw)?;
+        return Some(result_bytes);
+    }
+    None
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    let mode = match argument(1) {
+        Some(value) => value,
+        None => { return 2; },
+    };
+    match run(&mode) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid kernel bundle or proof tree\n"); 1 },
+    }
+}

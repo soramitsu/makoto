@@ -15,14 +15,13 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import capture_archive, room_tests, seed_archive, seed_image, seed_probe, seed_verify as audit
+    from . import lifetime_archive, room_tests, seed_image, seed_probe, projection_verify as audit
 else:
-    import capture_archive
+    import lifetime_archive
     import room_tests
-    import seed_archive
     import seed_image
     import seed_probe
-    import seed_verify as audit
+    import projection_verify as audit
 
 
 # One semantic change in each of the generator's regenerated Lean sources.
@@ -59,7 +58,7 @@ PROOF_EDITS = (
 
 def proof_controls(root, rebuilt, lean_bin):
     """Import only the trusted local rebuild, including the generated SeedImage."""
-    capture_archive.caller.compare_proofs(root / "proof", rebuilt)
+    lifetime_archive.caller.compare_proofs(root / "proof", rebuilt)
     env = dict(os.environ, LEAN_PATH=str(rebuilt.resolve()))
     lean = lean_bin.resolve() / "lean"
     rejected = []
@@ -72,7 +71,7 @@ def proof_controls(root, rebuilt, lean_bin):
             prefix = source[:source.index("\n\n", start)]
             audit.require(old in prefix, "missing edit for " + theorem)
             first, last = source.count("\n", 0, start) + 1, len(prefix.splitlines())
-            ns = "NiuePay." + audit.PRINTS[name][0]
+            ns = "NiuePay." + audit.PLAN["seed"]["modules"][name][0]
             edited.write_text(prefix.replace(old, new, 1) + f"\n#print axioms {theorem}\nend {ns}\n")
             result = subprocess.run(
                 [lean, "-j1", "-s65536", "-DautoImplicit=false", "-DwarningAsError=true", "--json", edited.name],
@@ -91,10 +90,15 @@ def proof_controls(root, rebuilt, lean_bin):
 
 def check(root):
     previous, out = root / "capture", root / "proof"
-    run = audit.run_path(previous)
-    modules, machine = audit.generate(previous)
+    run = audit.seed_path(previous)
+    modules, machine = audit.generate("seed", None, previous)
     audit.require(modules.keys() == SOURCE_EDITS.keys(), "generator source mutation coverage")
-    seed_archive.proof(previous, out)
+
+    def extension(folder):
+        return lifetime_archive.extension("seed", previous, folder,
+                                          lifetime_archive.ARCHIVES["capture"]["combined"])
+
+    extension(out)
     tested = []
 
     @contextmanager
@@ -111,53 +115,53 @@ def check(root):
         tree = shutil.copytree(out, Path(temp) / "proof")
 
         def report():
-            return audit.report(previous, tree, modules, machine)
+            return audit.report(previous, tree, modules, machine, stage="seed")
 
         record = tree / "seed-report.json"
         baseline = report()
-        capture_archive.compare(record, baseline)
+        lifetime_archive.compare(record, baseline)
         for name, (label, old, new) in SOURCE_EDITS.items():
             path = tree / (name + ".lean")
             changed = modules[name].replace(old.encode(), new.encode(), 1)
-            with room_tests.edited(path, changed), reject(label, "changed generator source " + name):
+            with room_tests.edited(path, changed), reject(label, "seed report: invalid proof extension"):
                 report()
 
         log = tree / "SeedArithmetic.log"
         lines = log.read_bytes().splitlines(keepends=True)
         for label, edited, reason in (
-            ("unapproved axiom", log.read_bytes().replace(b"propext", b"sorryAx", 1), "unexpected dependencies"),
-            ("reordered dependencies", b"".join(reversed(lines)), "unexpected dependencies"),
-            ("missing dependency", b"".join(lines[:-1]), "SeedArithmetic output count"),
+            ("unapproved axiom", log.read_bytes().replace(b"propext", b"sorryAx", 1), "seed report: invalid proof extension"),
+            ("reordered dependencies", b"".join(reversed(lines)), "seed report: invalid proof extension"),
+            ("missing dependency", b"".join(lines[:-1]), "seed report: invalid proof extension"),
         ):
             with room_tests.edited(log, edited), reject(label, reason):
                 report()
 
-        with room_tests.edited(tree / "CaptureRetail.olean", b""), reject("parent object", "changed capture rebuild"):
+        with room_tests.edited(tree / "CaptureRetail.olean", b""), reject("parent object", "seed report: invalid proof extension"):
             report()
         obj = tree / "SeedImage.olean"
         changed = bytearray(obj.read_bytes())
         changed[-1] ^= 1
         with room_tests.edited(obj, changed), reject("object byte", "changed data in seed-report.json"):
-            capture_archive.compare(record, report())
+            lifetime_archive.compare(record, report())
         with room_tests.edited(record, record.read_bytes() + b" "), reject("report bytes", "changed data"):
-            capture_archive.compare(record, baseline)
+            lifetime_archive.compare(record, baseline)
 
         # The module set itself is checked before missing files are opened.
         (tree / "extra.log").touch()
         with reject("extra file", "proof inventory"):
-            seed_archive.proof(previous, tree)
+            extension(tree)
         (tree / "extra.log").unlink()
         obj.unlink()
         with reject("missing object", "proof inventory"):
-            seed_archive.proof(previous, tree)
+            extension(tree)
         obj.symlink_to((out / obj.name).resolve())
         with reject("indirect object", "archive contains a symlink"):
-            seed_archive.proof(previous, tree)
+            extension(tree)
 
     path = root / "probe.json"
     raw = path.read_bytes()
     probe = json.loads(raw)
-    capture_archive.compare(path, probe)
+    lifetime_archive.compare(path, probe)
     return {"reader_changes": tested, "image_changes": seed_image.controls(run),
             "probe_changes": seed_probe.controls(run, probe)}
 
@@ -165,7 +169,7 @@ def check(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True, help="extracted delta-seeded qualification")
-    parser.add_argument("--rebuilt", type=Path, help="trusted local build from seed_verify.py")
+    parser.add_argument("--rebuilt", type=Path, help="trusted local build from projection_verify.py --stage seed")
     parser.add_argument("--lean-bin", type=Path, help="also check the source edits through local Lean")
     args = parser.parse_args()
     if bool(args.rebuilt) != bool(args.lean_bin):

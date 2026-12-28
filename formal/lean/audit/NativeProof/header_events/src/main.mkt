@@ -1,0 +1,434 @@
+// Reconstruct the 96-byte inline table from an empty image. Every
+// planned store must be observed, including failed and no-op writes.
+mod edits;
+use edits::target;
+use edits::altered;
+use edits::repaired;
+use edits::redirected;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+struct Table {
+    base: u64, words: [u64;12], live: [u64;81], counts: [usize;4],
+}
+
+struct Stores { n: usize, values: [u64;18] }
+
+fn num(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn fail(err: &mut Writer, message: &[u8], n: usize) uses alloc {
+    put(&mut err,&message);
+    put(&mut err,b" at call ");
+    number(&mut err,n as u64);
+}
+
+fn comma(out: &mut Writer, first: bool) uses alloc {
+    if !first { put(&mut out,b","); }
+}
+
+fn inputs(o: &[u8], call: usize) -> Option<u64> {
+    let mut tick = 0u64;
+    if unsigned(&o,field(&o,call,b"key"))? != 0 { tick += 1; }
+    let v = field(&o,call,b"value");
+    if !is_value(&o,v,b"null") && unsigned(&o,v)? != 0 { tick += 1; }
+    Some(tick)
+}
+
+fn hash(rows: &[u8], row: usize) -> Option<usize> {
+    let key = field(&rows,row,b"key");
+    let n = count(&rows,key)?;
+    let mut slot = 0u64;
+    for i in 0usize..n {
+        let byte = num(&rows,key,i)?;
+        if slot >= 4 || byte > 255 { return None; }
+        slot = (slot*3+byte)%4;
+    }
+    Some(slot as usize)
+}
+
+fn store(writes: &mut Stores, site: u64, tick: u64, copied: u64, at: u64, value: u64, ok: u64)
+    -> Option<()>
+{
+    if writes.n >= 3 { return None; }
+    let start = writes.n*6;
+    if start > 12 { return None; }
+    writes.values[start] = site;
+    writes.values[start+1] = tick;
+    writes.values[start+2] = copied;
+    writes.values[start+3] = at;
+    writes.values[start+4] = value;
+    writes.values[start+5] = ok;
+    writes.n += 1;
+    Some(())
+}
+
+fn plan(rows: &[u8], row: usize, o: &[u8], call: usize, d: &[u8], events: usize, addr: u64,
+        ptr: u64, n: u64, capacity: u64, hit: bool, err: &mut Writer) -> Option<Stores> uses alloc
+{
+    if addr > u64::MAX-16 || capacity > 8 || n > capacity { return None; }
+    let mut writes = Stores { n: 0, values: [0u64;18] };
+    let op = field(&rows,row,b"op");
+    let mut tick = inputs(&o,call)?;
+    if tick > 2 { return None; }
+    if is_value(&rows,op,b"\"insert\"") && !hit {
+        let mut copied = 0u64;
+        let mut target = ptr;
+        let grant = unsigned(&o,field(&o,call,b"grant"))?;
+        if grant > 0 {
+            let event = item(&d,events,tick as usize);
+            let cap = if capacity == 0 { 1u64 } else { 2*capacity };
+            if !is_value(&d,item(&d,event,0),b"\"A\"") || num(&d,event,1)? != grant ||
+               num(&d,event,3)? != 48*cap {
+                put(&mut err,b"wrong header grant"); return None;
+            }
+            target = num(&d,event,2)?;
+            if n != 0 { copied = 1; }
+            tick += 1+copied;
+            store(&mut writes,0,tick,copied,addr+16,cap,0)?;
+        }
+        let ok = if is_value(&o,field(&o,call,b"error"),b"false") { 1u64 } else { 0u64 };
+        store(&mut writes,1,tick,copied,addr,target,ok)?;
+        if ok == 1 { store(&mut writes,2,tick,copied+1,addr+8,n+1,0)?; }
+    } else if is_value(&rows,op,b"\"remove\"") && hit {
+        if n == 0 { return None; }
+        store(&mut writes,3,tick,2,addr+8,n-1,0)?;
+    }
+    Some(writes)
+}
+
+// The local descriptor report needs only the site, allocation clock
+// and completed-transfer ordinal, independent of process addresses.
+fn projections(rows: &[u8], o: &[u8], arena: &[u8], selected: &[u8], err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let cases = array_offsets(&rows,0)?;
+    let calls = array_offsets(&o,field(&o,0,b"calls"))?;
+    let events = array_offsets(&arena,field(&arena,0,b"calls"))?;
+    let decisions = array_offsets(&selected,0)?;
+    if cases.len() != 35 || calls.len() != 35 || events.len() != 35 || decisions.len() != 35 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..35 {
+        if i >= cases.len() || i >= calls.len() || i >= events.len() || i >= decisions.len() { return None; }
+        let p = decisions[i];
+        let hit = !is_value(&selected,item(&selected,p,0),b"null");
+        let length = num(&selected,p,2)?;
+        let cap = num(&selected,p,3)?;
+        let writes = plan(&rows,cases[i],&o,calls[i],&arena,events[i],0,0,length,cap,hit,&mut err)?;
+        comma(&mut out,i == 0);
+        put(&mut out,b"[");
+        for j in 0usize..writes.n {
+            comma(&mut out,j == 0);
+            put(&mut out,b"[");
+            for k in 0usize..3 {
+                if j >= 3 { return None; }
+                comma(&mut out,k == 0);
+                number(&mut out,writes.values[j*6+k]);
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn apart(address: u64, width: u64, base: u64) -> bool {
+    if width == 0 { return true; }
+    if address <= base { return width <= base-address; }
+    address-base >= 96
+}
+
+fn image(t: &Table, d: &[u8], p: usize) -> bool {
+    if count(&d,p) != Some(4) { return false; }
+    for i in 0usize..4 {
+        let group = item(&d,p,i);
+        if count(&d,group) != Some(3) { return false; }
+        for j in 0usize..3 {
+            if i >= 4 || num(&d,group,j) != Some(t.words[i*3+j]) { return false; }
+        }
+    }
+    true
+}
+
+fn same_stores(expected: &Stores, d: &[u8], p: usize) -> bool {
+    if count(&d,p) != Some(expected.n) { return false; }
+    for i in 0usize..expected.n {
+        let write = item(&d,p,i);
+        if count(&d,write) != Some(6) { return false; }
+        for j in 0usize..6 {
+            if i >= 3 || num(&d,write,j) != Some(expected.values[i*6+j]) { return false; }
+        }
+    }
+    true
+}
+
+fn update(t: &mut Table, writes: &Stores) -> Option<()> {
+    for i in 0usize..writes.n {
+        if i >= 3 { return None; }
+        let site = writes.values[i*6] as usize;
+        let addr = writes.values[i*6+3];
+        if site >= 4 || addr < t.base || addr-t.base >= 96 || (addr-t.base)%8 != 0 { return None; }
+        let index = ((addr-t.base)/8) as usize;
+        if index >= 12 || t.counts[site] >= 35 { return None; }
+        t.words[index] = writes.values[i*6+4];
+        t.counts[site] += 1;
+    }
+    Some(())
+}
+
+fn targets(t: &Table, rows: &[u8], row: usize, o: &[u8], call: usize) -> bool {
+    let storage = field(&o,call,b"storage");
+    let buckets = field(&rows,row,b"buckets");
+    let capacity = field(&rows,row,b"capacity");
+    for i in 0usize..4 {
+        let id = match num(&o,storage,i) { Some(n) => n as usize, None => { return false; }, };
+        if id > 80 || (id != 0 && t.live[id] == 0) || t.words[i*3] != t.live[id] ||
+           count(&rows,item(&rows,buckets,i)) != Some(t.words[i*3+1] as usize) ||
+           num(&rows,capacity,i) != Some(t.words[i*3+2]) { return false; }
+    }
+    true
+}
+
+fn reached(t: &mut Table, d: &[u8], group: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let events = array_offsets(&d,group)?;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let event = events[i];
+        let id = num(&d,event,1)? as usize;
+        if id == 0 || id > 80 { return None; }
+        if is_value(&d,item(&d,event,0),b"\"A\"") {
+            let addr = num(&d,event,2)?;
+            if !apart(addr,num(&d,event,3)?,t.base) {
+                put(&mut err,b"header intersects a grant"); return None;
+            }
+            t.live[id] = addr;
+        } else {
+            if !is_value(&d,item(&d,event,0),b"\"F\"") || t.live[id] == 0 { return None; }
+            t.live[id] = 0;
+        }
+    }
+    Some(())
+}
+
+fn call(t: &mut Table, n: usize, rows: &[u8], row: usize, o: &[u8], owner: usize, d: &[u8],
+        base: u64, events: usize, moves: usize, query: usize, hit: bool, frame: usize,
+        err: &mut Writer) -> Option<()> uses alloc
+{
+    if count(&d,frame)? != 6 || num(&d,frame,0)? != t.base || base != t.base {
+        fail(&mut err,b"wrong table address",n); return None;
+    }
+    let operations = array_offsets(&d,moves)?;
+    for i in 0usize..operations.len() {
+        if i >= operations.len() { return None; }
+        let op = operations[i];
+        let width = num(&d,op,4)?;
+        if !apart(num(&d,op,2)?,width,t.base) || !apart(num(&d,op,3)?,width,t.base) {
+            fail(&mut err,b"transfer intersects table",n); return None;
+        }
+    }
+    let total = count(&d,events)?;
+    let drops = count(&o,field(&o,owner,b"caller"))?;
+    if num(&d,frame,1)? != inputs(&o,owner)? || total < drops || num(&d,frame,4)? != (total-drops) as u64 {
+        fail(&mut err,b"wrong header phase",n); return None;
+    }
+    if !image(&t,&d,item(&d,frame,2)) { fail(&mut err,b"wrong incoming table",n); return None; }
+    let slot = hash(&rows,row)?;
+    if slot >= 4 || base > u64::MAX-95 { return None; }
+    let addr = base+(slot as u64)*24;
+    let ptr = t.words[slot*3];
+    let size = t.words[slot*3+1];
+    let cap = t.words[slot*3+2];
+    if count(&d,query)? != 4 || num(&d,query,0)? != addr || num(&d,query,1)? != ptr ||
+       num(&d,query,2)? != size || num(&d,query,3)? != cap {
+        put(&mut err,b"wrong header selection"); return None;
+    }
+    let writes = plan(&rows,row,&o,owner,&d,events,addr,ptr,size,cap,hit,&mut err)?;
+    if !same_stores(&writes,&d,item(&d,frame,3)) {
+        fail(&mut err,b"wrong header stores",n); return None;
+    }
+    update(&mut t,&writes)?;
+    reached(&mut t,&d,events,&mut err)?;
+    if !image(&t,&d,item(&d,frame,5)) { fail(&mut err,b"wrong outgoing table",n); return None; }
+    if !targets(&t,&rows,row,&o,owner) {
+        put(&mut err,b"header replay disagrees with logical history"); return None;
+    }
+    Some(())
+}
+
+fn replay(rows: &[u8], o: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    if count(&d,0)? != 6 { return None; }
+    let cases = array_offsets(&rows,0)?;
+    let calls = array_offsets(&o,field(&o,0,b"calls"))?;
+    let tables = array_offsets(&d,item(&d,0,0))?;
+    let events = array_offsets(&d,item(&d,0,1))?;
+    let moves = array_offsets(&d,item(&d,0,2))?;
+    let searches = array_offsets(&d,item(&d,0,3))?;
+    let hits = array_offsets(&d,item(&d,0,4))?;
+    let frames = array_offsets(&d,item(&d,0,5))?;
+    if cases.len() != 35 || calls.len() != 35 || tables.len() != 35 || events.len() != 35 ||
+       moves.len() != 35 || searches.len() != 35 || hits.len() != 35 || frames.len() != 35 { return None; }
+    let mut t = Table { base: unsigned(&d,tables[0])?, words: [0u64;12], live: [0u64;81], counts: [0usize;4] };
+    for i in 0usize..35 {
+        if i >= cases.len() || i >= calls.len() || i >= tables.len() || i >= events.len() ||
+           i >= moves.len() || i >= searches.len() || i >= hits.len() || i >= frames.len() { return None; }
+        let hit = !is_value(&d,hits[i],b"null");
+        call(&mut t,i+1,&rows,cases[i],&o,calls[i],&d,unsigned(&d,tables[i])?,events[i],moves[i],searches[i],
+             hit,frames[i],&mut err)?;
+    }
+    if t.counts[0] != 7 || t.counts[1] != 15 || t.counts[2] != 10 || t.counts[3] != 10 {
+        put(&mut err,b"wrong header coverage"); return None;
+    }
+    Some(())
+}
+
+
+fn reject(rows: &[u8], o: &[u8], d: &[u8], edit: usize, n: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let mut log = writer();
+    let checked = replay(&rows,&o,&d,&mut log);
+    match checked {
+        Some(_) => { put(&mut err,b"accepted changed header"); return None; },
+        None => {
+            let diagnostic = finish(log)?;
+            let mut expected = writer();
+            if edit == 12 { fail(&mut expected,b"wrong incoming table",n); }
+            else if edit == 13 { fail(&mut expected,b"wrong outgoing table",n); }
+            else if edit >= 19 { fail(&mut expected,b"transfer intersects table",n); }
+            else { fail(&mut expected,b"wrong header stores",n); }
+            let reason = finish(expected)?;
+            if !equal(&reason,&diagnostic) { put(&mut err,&diagnostic); return None; }
+        },
+    }
+    Some(())
+}
+
+fn pair(w: &mut Writer, n: usize, good: &[u8], bad: &[u8]) -> Option<()> uses alloc {
+    if n < 1 || n > 35 { return None; }
+    put(&mut w,b"[");
+    number(&mut w,n as u64);
+    put(&mut w,b",");
+    put_json(&mut w,&good,item(&good,item(&good,0,5),n-1))?;
+    put(&mut w,b",");
+    put_json(&mut w,&bad,item(&bad,item(&bad,0,5),n-1))?;
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn controls(rows: &[u8], o: &[u8], d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    replay(&rows,&o,&d,&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..14 {
+        let n = target(i);
+        let bad = altered(&d,i)?;
+        reject(&rows,&o,&bad,i,n,&mut err)?;
+        comma(&mut w,i == 0);
+        pair(&mut w,n,&d,&bad)?;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn repair(rows: &[u8], o: &[u8], d: &[u8], case_id: u64, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if case_id < 1 || case_id > 5 { return None; }
+    let edit = (13+case_id) as usize;
+    let n = target(edit);
+    reject(&rows,&o,&d,edit,n,&mut err)?;
+    let good = repaired(&d,edit)?;
+    replay(&rows,&o,&good,&mut err)?;
+    let mut w = writer();
+    pair(&mut w,n,&good,&d)?;
+    finish(w)
+}
+
+fn overlaps(sites: &[u8], base: u64) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..4 {
+        let changed = redirected(&sites,base,i)?;
+        comma(&mut w,i == 0);
+        put(&mut w,&changed);
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// Overlap edits still satisfy the separate bucket and local checks.
+// Return exactly the affected transfer row to the Lean evidence renderer.
+fn separated(rows: &[u8], o: &[u8], d: &[u8], original: &[u8], edit: u64, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    if edit > 3 { return None; }
+    let n = if edit < 2 { 5usize } else { 16usize };
+    reject(&rows,&o,&d,19,n,&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    put_json(&mut w,&d,item(&d,item(&d,0,0),0))?;
+    put(&mut w,b",");
+    put_json(&mut w,&original,item(&original,0,n-1))?;
+    put(&mut w,b",");
+    put_json(&mut w,&d,item(&d,item(&d,0,2),n-1))?;
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let rows = read_argument(2,33554432)?;
+    let o = read_argument(3,33554432)?;
+    if arg(b"overlaps") { return overlaps(&rows,unsigned(&o,0)?); }
+    let d = read_argument(4,33554432)?;
+    if arg(b"controls") { return controls(&rows,&o,&d,&mut err); }
+    if arg(b"repair") {
+        let which = read_argument(5,16)?;
+        return repair(&rows,&o,&d,unsigned(&which,0)?,&mut err);
+    }
+    if arg(b"separated") {
+        let moves = read_argument(5,33554432)?;
+        let which = read_argument(6,16)?;
+        return separated(&rows,&o,&d,&moves,unsigned(&which,0)?,&mut err);
+    }
+    if arg(b"plans") {
+        let selected = read_argument(5,33554432)?;
+        return projections(&rows,&o,&d,&selected,&mut err);
+    }
+    if arg(b"decode") {
+        replay(&rows,&o,&d,&mut err)?;
+        return finish(writer());
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

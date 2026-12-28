@@ -1,0 +1,92 @@
+/// Replace @0@, @1@, ... with the corresponding byte sequences in one
+/// pass. Use @@ for a literal @. Inserted values are never rescanned.
+/// Indices are canonical unsigned decimal. Every supplied value must
+/// occur, possibly more than once. Return None for missing or unused
+/// values, malformed markers or failed allocation.
+pub fn render(source: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => values.len() <= source.len(), None => true, };
+
+example render(b"", []) admits Some([]);
+example render(b"hi", []) admits Some([104,105]);
+example render(b"@@", []) admits Some([64]);
+example render(b"@0@", [[88]]) admits Some([88]);
+example render(b"@1@:@0@@1@", [[65],[66]]) admits Some([66,58,65,66]);
+example render(b"@@@0@", [[]]) admits Some([64]);
+example render(b"@0@", [[64,49,64]]) admits Some([64,49,64]);
+example render(b"@00@", [[88]]) admits None;
+example render(b"@1@", [[88]]) admits None;
+example render(b"@0", [[88]]) admits None;
+example render(b"unused", [[88]]) admits None;
+example render(b"@0@@0@", [[1],[2]]) admits None;
+example render(b"@18446744073709551616@", [[88]]) admits None;
+example render(b"", [[88]]) forbids Some([]);
+
+/// Render with a single borrowed byte slice. As in render, the marker
+/// must occur and marker bytes in the inserted value stay literal.
+pub fn render_one(source: &[u8], a: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 1, None => true, };
+
+example render_one(b"@0@:@0@", b"@") admits Some([64,58,64]);
+example render_one(b"@0@", b"@1@") admits Some([64,49,64]);
+example render_one(b"@@", b"") admits None;
+example render_one(b"@1@", b"x") admits None;
+example render_one(b"", b"x") forbids Some([]);
+
+/// Bind @0@ and @1@ to two borrowed byte slices.
+pub fn render_two(source: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 2, None => true, };
+
+example render_two(b"@1@@0@@1@", b"x", b"y") admits Some([121,120,121]);
+example render_two(b"@0@@1@", b"", b"") admits Some([]);
+example render_two(b"@0@@0@", b"x", b"y") admits None;
+example render_two(b"@1@ @00@", b"", b"") admits None;
+example render_two(b"@", b"x", b"y") forbids Some([]);
+
+/// Bind @0@, @1@ and @2@ to three borrowed byte slices.
+pub fn render_three(source: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => source.len() >= 3, None => true, };
+
+example render_three(b"@2@@0@@1@", b"b", b"c", b"a") admits Some([97,98,99]);
+example render_three(b"@0@@1@@2@@@", [0], [255], []) admits Some([0,255,64]);
+example render_three(b"@1@@2@", b"x", b"y", b"z") admits None;
+example render_three(b"@0@@1@@2@@3@", b"", b"", b"") admits None;
+example render_three(b"@@", b"x", b"y", b"z") forbids Some([64]);
+
+/// Match the whole source against a template. Capture nonempty byte
+/// strings with @0@, @1@, ... in that order, once each. Escape a literal
+/// @ with @@. Consecutive captures need a literal separator. A capture
+/// ends at the first occurrence of the next literal or at the end of
+/// the source for a trailing marker. There is no backtracking. Return
+/// None on a mismatch, malformed marker or allocation failure.
+pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>>
+    uses alloc
+    ensures match result { Some(rows) => rows.len() <= source.len(), None => true, };
+
+example captures(b"", b"") admits Some([]);
+example captures(b"literal", b"literal") admits Some([]);
+example captures(b"@@", b"@@@@") admits Some([]);
+example captures(b"x", b"@0@") admits Some([[120]]);
+example captures(b"X@yz", b"@0@@@@1@") admits Some([[88],[121,122]]);
+example captures(b"a(1, b)", b"a(@0@, @1@)") admits Some([[49],[98]]);
+example captures(b"A::B::C", b"@0@::@1@") admits Some([[65],[66,58,58,67]]);
+example captures(b"@ab@", b"@@@0@@@") admits Some([[97,98]]);
+example captures([255,0,65], b"@0@A") admits Some([[255,0]]);
+example captures(b"bad", b"") admits None;
+example captures(b"bad", b"bad@") admits None;
+example captures(b"", b"@0@") admits None;
+example captures(b"AA", b"@0@@1@") admits None;
+example captures(b"X", b"@1@") admits None;
+example captures(b"X", b"@00@") admits None;
+example captures(b"X", b"@x@") admits None;
+example captures(b"A:B", b"@0@:@0@") admits None;
+example captures(b":B", b"@0@:@1@") admits None;
+example captures(b"A:", b"@0@:@1@") admits None;
+example captures(b"A:B:", b"@0@:") admits None;
+example captures(b"ab", b"@0@c") admits None;
+example captures(b"ab", b"a@0@b") admits None;
+example captures(b"x", b"@18446744073709551616@") admits None;
+example captures(b"", b"") forbids Some([[1]]);

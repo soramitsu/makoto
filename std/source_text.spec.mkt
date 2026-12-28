@@ -31,6 +31,40 @@ pub fn replace_unique(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8
         None => true,
     };
 
+/// Replace only the leftmost occurrence of before. Return None for an
+/// empty or missing fragment or on allocation failure.
+pub fn replace_first(text: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => before.len() > 0 && out.len() + before.len() == text.len() + after.len(),
+        None => true,
+    };
+
+example replace_first(b"abab", b"ab", b"c") admits Some([99, 97, 98]);
+example replace_first(b"aaa", b"aa", b"") admits Some([97]);
+example replace_first(b"xy", b"y", b"zz") admits Some([120, 122, 122]);
+example replace_first(b"x", b"y", b"z") admits None;
+example replace_first(b"xy", b"", b"z") forbids Some([122, 120, 121]);
+
+/// Replace the half-open byte range [start, stop). Empty ranges insert.
+/// Return None on invalid offsets or allocation failure.
+pub fn replace_span(text: &[u8], start: usize, stop: usize, after: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(out) => start <= stop && stop <= text.len()
+            && out.len() + stop == text.len() + start + after.len(),
+        None => true,
+    };
+
+example replace_span(b"aba", 2, 3, b"xy") admits Some([97, 98, 120, 121]);
+example replace_span(b"abc", 1, 2, b"") admits Some([97, 99]);
+example replace_span(b"a", 1, 1, b"b") admits Some([97, 98]);
+example replace_span(b"", 0, 0, b"") admits Some([]);
+example replace_span(b"a", 1, 0, b"x") admits None;
+example replace_span(b"abc", 0, usize::MAX, b"x") admits None;
+example replace_span(b"aba", 2, 3, b"x") admits Some([97, 98, 120]);
+example replace_span(b"ab", 2, 1, b"x") forbids Some([97, 98, 120, 98]);
+
 example compact(b" x // comment\r\n y\t/ z") admits Some([120, 121, 47, 122]);
 example compact(b"// no newline") admits Some([]);
 example compact(b"  x") forbids Some([32, 32, 120, 32]);
@@ -75,3 +109,102 @@ example section(b"]x[ab]cd]", b"[", b"]") admits Some([91, 97, 98]);
 example section(b"---", b"-", b"-") admits Some([45]);
 example section(b"abc", b"b", b"a") admits None;
 example section(b"ab", b"", b"b") forbids Some([97]);
+
+/// Replace all nonoverlapping matches only when their count is exactly
+/// expected. Refuse an empty pattern, a count mismatch or allocation failure.
+pub fn replace_exact(text: &[u8], before: &[u8], after: &[u8], expected: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(_) => before.len() > 0 && expected <= text.len(),
+        None => true,
+    };
+
+example replace_exact(b"ababa", b"ab", b"a", 2) admits Some([97, 97, 97]);
+example replace_exact(b"aaa", b"aa", b"!", 1) admits Some([33, 97]);
+example replace_exact(b"a", b"b", b"a", 0) admits Some([97]);
+example replace_exact(b"", b"x", b"x", 0) admits Some([]);
+example replace_exact(b"aa", b"a", b"b", 1) admits None;
+example replace_exact(b"ab", b"ab", b"", 2) admits None;
+example replace_exact(b"", b"", b"x", 0) forbids Some([]);
+
+/// Last starting offset of a nonempty part, including overlapping matches.
+/// Like bytes::find, return the text length for no match or an empty part.
+pub fn find_last(text: &[u8], part: &[u8]) -> usize
+    ensures result <= text.len()
+    ensures result < text.len() ==> part.len() > 0 && result + part.len() <= text.len();
+
+example find_last(b"abaaba", b"aba") == 3;
+example find_last(b"aaa", b"aa") == 1;
+example find_last(b"abc", b"abc") == 0;
+example find_last(b"", b"a") == 0;
+example find_last(b"xy", b"z") == 2;
+example find_last(b"xy", b"") != 0;
+
+/// Replace each non-nested block or // comment with a single space.
+/// Preserve LF after a line comment, quotes and backslash escapes inside
+/// quoted text. Expects logical lines (no preprocessing or line splicing).
+/// An unfinished block comment or quoted token fails.
+pub fn strip_c_comments(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(out) => out.len() <= text.len(), None => true, };
+
+example strip_c_comments(b"x/**/y") admits Some([120,32,121]);
+example strip_c_comments(b"x//y\nz") admits Some([120,32,10,122]);
+example strip_c_comments(b"//") admits Some([32]);
+example strip_c_comments(b"\"//\"") admits Some([34,47,47,34]);
+example strip_c_comments(b"'/'/*a\nb*/") admits Some([39,47,39,32]);
+example strip_c_comments(b"\"\\\"/*\"") admits Some([34,92,34,47,42,34]);
+example strip_c_comments(b"/*") admits None;
+example strip_c_comments(b"'") admits None;
+example strip_c_comments(b"") forbids Some([32]);
+
+/// Combine adjacent source terms as (operator left right) and repeat,
+/// carrying an odd final term unchanged into the next round. A single
+/// term is returned verbatim. Reject an empty list, operator or term.
+/// This is a textual operation. The caller supplies valid expressions.
+pub fn balanced_apply(terms: &[Vec<u8>], operator: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => terms.len() > 0 && operator.len() > 0, None => true, };
+
+example balanced_apply([[65,66]], b"f") admits Some([65,66]);
+example balanced_apply([[65],[66]], b"fn") admits Some([40,102,110,32,65,32,66,41]);
+// (f (f A B) C)
+example balanced_apply([[65],[66],[67]], b"f") admits Some([40,102,32,40,102,32,65,32,66,41,32,67,41]);
+// (f (f (f A B) (f C D)) E)
+example balanced_apply([[65],[66],[67],[68],[69]], b"f") admits
+    Some([40,102,32,40,102,32,40,102,32,65,32,66,41,32,40,102,32,67,32,68,41,41,32,69,41]);
+example balanced_apply([], b"f") admits None;
+example balanced_apply([[65]], b"") admits None;
+example balanced_apply([[65],[]], b"f") admits None;
+example balanced_apply([], b"f") forbids Some([]);
+
+/// Convert an ASCII PascalCase or lowerCamelCase identifier to snake_case.
+/// Each uppercase letter starts a word, so ABI becomes a_b_i. Require a
+/// leading ASCII letter and only ASCII letters and digits after it.
+pub fn snake_case(name: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => name.len() > 0, None => true, };
+
+example snake_case(b"StepAB") admits Some([115,116,101,112,95,97,95,98]);
+example snake_case(b"abi") admits Some([97,98,105]);
+example snake_case(b"x1Y") admits Some([120,49,95,121]);
+example snake_case(b"3D") admits None;
+example snake_case(b"a_b") admits None;
+example snake_case(b"Ω") admits None;
+example snake_case(b"") forbids Some([]);
+
+/// Convert lowercase ASCII snake_case words to lowerCamelCase. Digits are
+/// allowed after the first letter. Reject empty words.
+pub fn lower_camel_case(name: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => name.len() > 0, None => true, };
+
+example lower_camel_case(b"step_a_b") admits Some([115,116,101,112,65,66]);
+example lower_camel_case(b"i16") admits Some([105,49,54]);
+example lower_camel_case(b"v_2_a") admits Some([118,50,65]);
+example lower_camel_case(b"a__b") admits None;
+example lower_camel_case(b"_b") admits None;
+example lower_camel_case(b"a_") admits None;
+example lower_camel_case(b"Bad") admits None;
+example lower_camel_case(b"2a") admits None;
+example lower_camel_case(b"") forbids Some([]);

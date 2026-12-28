@@ -90,9 +90,9 @@ arithmetic kernel, individual library modules and the complete
 host provide the native target. Use `sh selfhost/kit.sh` to package
 and retest a standalone bootstrap.
 
-The [compiler and verification results](docs/native-proof-tasks.md#request-buffers-and-server-counters-on-2026-12-27)
+The [compiler and verification results](docs/native-proof-tasks.md#binary-source-verification-and-standard-modules-on-2026-12-27)
 separate source statements established by Makoto from stored witnesses
-it can replay. The [library build report](docs/native-proof-tasks.md#actix-server-and-message-library-checks-on-2026-12-27)
+it can replay. The [library build report](docs/native-proof-tasks.md#library-checks-with-the-expanded-standard-library-on-2026-12-27)
 lists the remaining failures in package locking and compilation.
 
 With the [pinned catalog](docs/native-proof-tasks.md#library-packages-on-2026-12-26)

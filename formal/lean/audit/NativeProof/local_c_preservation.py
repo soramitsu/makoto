@@ -5,15 +5,110 @@ from collections import Counter
 import copy
 import itertools
 import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 
 import arena_capture
 from local_c_eval import Execution
-from local_c_memory import Memory, PRIVATE, Streams, pack
-import local_c_streams
-import local_c_trees
-from retry_c import require
-import table_cases_c
+from local_c_memory import Memory, OBJECT_CONSTANTS, OBJECT_TYPES, PRIVATE, Streams, pack
+import local_guard_capture
+import local_memory_sites as sites
+import local_stream
+from linked_goals import native_tool, require
+
+
+NAMES = {"stderr": 65, "plain.search": 80, "stdout": 82, "transfer.log": 84, "lookup.log": 76}
+
+
+def modeled(calls, outputs, expected, rows, owners):
+    """Pass interpreter writes to the replay tools without inventing a readback."""
+    raw = b"".join(local_stream.HEADER.pack(ord(op), 0, NAMES[name], len(data)) + data
+                   for op, name, data in calls)
+    lines, order = json.loads(local_stream.native("simulated_streams", "writes", raw))
+    try:
+        local_stream.recipe("check", raw, *outputs)
+    except ValueError as exc:
+        if str(exc) != "wrong stdio primitive or call boundary":
+            raise
+        raise ValueError("modeled write boundaries differ") from exc
+    journal = lines.encode()
+    local_stream.journal("check", journal, expected, *outputs)
+    local_stream.trace("destinations", order.encode(), local_stream.byte_order(journal, rows, owners))
+
+
+def check_streams(history, files, operations=None):
+    """Collect the two process images separately, retaining each process's own addresses."""
+    require(files.keys() == NAMES.keys() and all(type(v) in (bytes, bytearray) for v in files.values()),
+            "expected exactly five simulated byte streams")
+    rows, owners = arena_capture.inputs(history)
+    outputs = tuple(bytes(files[k]) for k in NAMES)
+    arena, search, replies, shared, lookup = outputs
+    local_stream.replies(replies, rows)
+    reuse = arena.startswith(b"B ")
+    base, calls, fields = local_stream.arena(arena, local_stream.owner_lines(owners, len(rows)), reuse, True)
+    cleanup = calls.pop()
+    arena_capture.replay(rows, owners, calls, {len(rows): cleanup}, base, fields)
+    raw = dict(calls=calls, cleanup=[cleanup], fields=fields)
+    searches = local_stream.search(search)
+    full, phases, timeline = local_stream.project(shared, lookup)
+    lines, limits, order = local_stream.split_limits(full)
+    record, _, _, marks, guards = local_guard_capture.decode_shared(rows, owners, raw, searches, lines)
+    record["guards"] = local_guard_capture.decode(rows, owners, record, marks, guards)
+    local_stream.check_limits(record, limits)
+    observations, predicates = local_stream.predicates(lookup)
+    record["lookup"] = local_stream.decode_lookup(rows, record, local_stream.lookup_sites(observations))
+    grouped = local_stream.check_predicates(record, predicates)
+    record.update(limits=limits, limit_order=order, timeline=timeline, phases=phases,
+                  predicate=grouped, predicate_positions=predicates)
+
+    # Reuse native executables, regenerating the independent plans for each run.
+    env = os.environ.copy()
+    for name in ("local_origins", "lookup_index", "evaluation_index", "assignment_cases",
+                 "payload_trace", "observer_stream", "descriptor_paths", "descriptor_samples",
+                 "local_probes", "guard_trace"):
+        if not env.get(name.upper()):
+            env[name.upper()] = str(native_tool(name))
+    driver = Path(__file__).with_name("local_reports.sh")
+    plan = subprocess.check_output(
+        ["bash", driver, "--evaluation", "--history", history, "--expected"], env=env)
+    keys = ("lookup", "limits", "limit_order", "timeline", "predicate", "predicate_positions",
+            "phases", "markers", "calls", "cleanup", "fields", "guards", "transfers", "locals")
+    data = {key: record[key] for key in keys}
+    data.update(raw_searches=searches, lookup_lines=local_stream.lines(lookup), shared=full)
+    summary = local_stream.native("simulated_streams", "summary", plan.strip(), local_stream.compact(data))
+    if operations is not None:
+        tags = local_stream.journal("schedule", local_stream.journal_inputs(rows, record, reuse))
+        modeled(operations, outputs, tags, rows, owners)
+    return json.loads(summary)
+
+
+def live_streams(history, commands, plain, observed, sanitize):
+    rows, owners = arena_capture.inputs(history)
+    inputs = commands.splitlines()[1:]
+
+    def run(directory, readback):
+        arena_capture.build(directory, sanitize, False, fields=True)
+        raw, _ = arena_capture.observe(directory, rows, owners, inputs, len(rows),
+                                       False, fields=True, readback=readback)
+        return raw
+
+    replies = run(plain, False)["reply_bytes"]
+    capture = run(observed, True)
+    standard = {"stdout": capture["reply_bytes"], "stderr": capture["arena_bytes"]}
+    files = {k: standard[k] if k in standard else (observed/k).read_bytes() for k in NAMES}
+    require(files["stdout"] == replies, "live reply bytes changed")
+    raw = (observed/"submissions.bin").read_bytes()
+    journal = (observed/"output.lines").read_bytes()
+    local_stream.trace("check", raw, *files.values(), journal)
+    local_stream.trace("order", raw, local_stream.byte_order(journal, rows, owners))
+    local_stream.recipe("check", raw, *files.values())
+    by_tag = {tag: name for name, tag in NAMES.items()}
+    operations = [(bytes([op]), by_tag[tag], data) for op, _, tag, data in local_stream.entries(raw)
+                  if op != ord("o")]
+    summary = check_streams(history, files, operations)
+    return replies, [(op, name) for op, name, _ in operations], summary
 
 
 def compare(before, after):
@@ -38,7 +133,7 @@ def pair(history, trees, commands, live, reverse, reuse):
     require(original == {k: files[k] for k in ("stdout", "stderr")}, "changed original output")
     require(original["stdout"] == replies, "replies differ from live executions")
     compare(operations, [(op, dest) for op, dest, _ in right.streams.calls])
-    require(local_c_streams.check(history, files, right.streams.calls) == counts,
+    require(check_streams(history, files, right.streams.calls) == counts,
             "interpreted streams disagree with live coverage")
     events = Counter(e[0] for e in left.events)
     require(events["update-read"] == events["update-write"] > 0, "lost update")
@@ -118,6 +213,11 @@ def controls(plain, observed, commands):
     # can preserve every output file. Neither can preserve evaluation.
     prefix = "1\n"+commands.splitlines()[1]+"\n"
 
+    def ast_nodes(node):
+        yield node
+        for nested in node.get("inner", ()):
+            yield from ast_nodes(nested)
+
     def prefix_run(modify=None):
         machine = Execution(observed, plain, prefix)
         if modify is not None:
@@ -128,7 +228,7 @@ def controls(plain, observed, commands):
         return machine.run(), machine.events
 
     def duplicate(body):
-        count = next(n for n in local_c_trees.walk(body)
+        count = next(n for n in ast_nodes(body)
                      if n.get("castKind") == "LValueToRValue"
                      and n["inner"][0].get("referencedDecl", {}).get("name") == "count")
         body["inner"].insert(-1, count)
@@ -151,7 +251,7 @@ def controls(plain, observed, commands):
         machine = Execution(observed, plain, prefix)
         params, body = machine.functions["lookup_read"]
         decl = body["inner"][0]
-        read = next(n for n in local_c_trees.walk(decl) if n.get("opcode") == "*")
+        read = next(n for n in ast_nodes(decl) if n.get("opcode") == "*")
         store = dict(kind="BinaryOperator", type=read["type"], opcode="=",
                      inner=[read, dict(kind="IntegerLiteral", type=read["type"], value="7")])
         machine.functions["lookup_read"] = params, dict(body, inner=[decl, store])
@@ -162,16 +262,35 @@ def controls(plain, observed, commands):
     return total
 
 
+def source_tree(directory, observed):
+    """Compile the native layout checks and retain Clang's original declaration objects."""
+    files = [directory / "table_cases.c"]
+    observer = directory / "local_output_observe.c"
+    if observer.is_file():
+        files.append(observer)
+    checks, source = json.loads(local_stream.native("object_layout", "assertions", OBJECT_TYPES, *files))
+    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DCAPTURE_PAYLOADS",
+                    "-DCAPTURE_ARENA", "-DCAPTURE_ARENA_FIELDS", "-x", "c", "-fsyntax-only", "-"],
+                   input=source, text=True, cwd=directory, check=True)
+    unit = sites.clang_unit(directory)
+    parsed = sites.parse_unit(unit, observed=observed)
+    declarations = unit["inner"]
+    selected = local_stream.native("object_layout", "select", OBJECT_TYPES, local_stream.compact(declarations),
+                                   local_stream.compact(parsed.reached), OBJECT_CONSTANTS)
+    indices, counts = json.loads(selected)
+    return [declarations[i] for i in indices], parsed, dict(counts, layout_assertions=checks)
+
+
 def check(history, sanitize=False, *, reverse=False, reuse=False):
     rows, _ = arena_capture.inputs(history)
-    commands = table_cases_c.inputs(rows)
-    actual = []
-
-    def execute(p, q):
-        actual.append(local_c_streams.live(history, commands, p, q, sanitize))
-
-    plain, observed, stats = local_c_trees.build(history, execute)
-    live, = actual
+    commands = local_stream.commands(rows)
+    with tempfile.TemporaryDirectory(prefix="table-c-trees-") as temp:
+        p, q = sites.prepare_sources(Path(temp), history, readback=True)
+        plain, left, original = source_tree(p, False)
+        observed, right, measured = source_tree(q, True)
+        _, _, reads = sites.check(left, right, reuse=False, readback=True)
+        stats = dict(plain=original, observed=measured, projection=dict(reads))
+        live = live_streams(history, commands, p, q, sanitize)
     result = dict(trees=stats, live=live[2], operations=len(live[1]), sanitized=sanitize,
                   controls=controls(plain, observed, commands))
     result["paired"] = pair(history, (plain, observed), commands, live, reverse, reuse)

@@ -1,0 +1,261 @@
+fn width(algorithm: Algorithm) -> usize
+    ensures result == width_of(algorithm)
+{
+    match algorithm {
+        Algorithm::Sha3_224 => 28,
+        Algorithm::Sha3_256 => 32,
+        Algorithm::Sha3_384 => 48,
+        Algorithm::Sha3_512 => 64,
+        Algorithm::Keccak256 => 32,
+        Algorithm::Shake128 => 0,
+        Algorithm::Shake256 => 0,
+    }
+}
+
+fn rate(algorithm: Algorithm) -> usize
+    ensures result == rate_of(algorithm)
+{
+    match algorithm {
+        Algorithm::Sha3_224 => 144,
+        Algorithm::Sha3_256 => 136,
+        Algorithm::Sha3_384 => 104,
+        Algorithm::Sha3_512 => 72,
+        Algorithm::Keccak256 => 136,
+        Algorithm::Shake128 => 168,
+        Algorithm::Shake256 => 136,
+    }
+}
+
+fn suffix(algorithm: Algorithm) -> u8
+    ensures result == suffix_of(algorithm)
+{
+    match algorithm {
+        Algorithm::Keccak256 => 0x01,
+        Algorithm::Shake128 => 0x1f,
+        Algorithm::Shake256 => 0x1f,
+        _ => 0x06,
+    }
+}
+
+fn xor_byte(lanes: &mut [u64; 25], pos: usize, byte: u8)
+    requires pos < 200
+    ensures lanes == xored(old(lanes), pos as int, byte)
+{
+    lanes[pos / 8] ^= (byte as u64) <<% ((pos % 8) as u32 * 8);
+}
+
+// XOR one byte at pos and permute when the block becomes full. Returns the
+// next position.
+fn absorb_byte(lanes: &mut [u64; 25], pos: usize, byte: u8, block: usize) -> usize
+    requires pos < block && block <= 168
+    ensures result < block
+{
+    xor_byte(&mut lanes, pos, byte);
+    if pos + 1 == block {
+        keccak::f1600(&mut lanes);
+        return 0;
+    }
+    pos + 1
+}
+
+pub fn new(algorithm: Algorithm) -> Hasher {
+    Hasher { algorithm: algorithm, lanes: [0u64; 25], offset: 0 }
+}
+
+pub fn update(ctx: &mut Hasher, data: &[u8]) {
+    let added = update_range(&mut ctx, &data, 0, data.len());
+    if !added {
+        return;
+    }
+}
+
+pub fn update_range(ctx: &mut Hasher, data: &[u8], start: usize, end: usize) -> bool {
+    let block = rate(ctx.algorithm);
+    if ctx.offset >= block {
+        return false;
+    }
+    if start > end || end > data.len() {
+        return false;
+    }
+    let mut lanes = ctx.lanes;
+    let mut pos = ctx.offset;
+    let mut i = start;
+    if end - start < block - ctx.offset {
+        // The run ends inside the current block: no permutation.
+        while i < end
+            invariant start <= i && i <= end && end <= data.len()
+            invariant pos == ctx.offset + (i - start) && ctx.offset + (end - start) < block
+            invariant block == rate_of(ctx.algorithm) && block <= 168
+            invariant lanes == absorbed_run(ctx.lanes, ctx.offset as int, data, start as int, (i - start) as int)
+            decreases end - i
+        {
+            xor_byte(&mut lanes, pos, data[i]);
+            pos += 1;
+            i += 1;
+        }
+    } else {
+        while i < end
+            invariant start <= i && i <= end && end <= data.len()
+            invariant pos < block && block == rate_of(ctx.algorithm) && block <= 168
+            decreases end - i
+        {
+            pos = absorb_byte(&mut lanes, pos, data[i], block);
+            i += 1;
+        }
+    }
+    ctx.lanes = lanes;
+    ctx.offset = pos;
+    true
+}
+
+fn finish(ctx: &Hasher) -> Reader
+    requires valid(ctx)
+    ensures result.rate == rate_of(ctx.algorithm) && result.offset == 0
+    ensures result.lanes == keccak::permuted(
+        xored(xored(ctx.lanes, ctx.offset as int, suffix_of(ctx.algorithm)), rate_of(ctx.algorithm) - 1, 0x80),
+        0,
+        24,
+    )
+{
+    let block = rate(ctx.algorithm);
+    let mut lanes = ctx.lanes;
+    xor_byte(&mut lanes, ctx.offset, suffix(ctx.algorithm));
+    xor_byte(&mut lanes, block - 1, 0x80);
+    keccak::f1600(&mut lanes);
+    Reader { lanes: lanes, rate: block, offset: 0 }
+}
+
+pub fn reader(ctx: &Hasher) -> Option<Reader> {
+    if width(ctx.algorithm) == 0 && ctx.offset < rate(ctx.algorithm) {
+        Some(finish(&ctx))
+    } else {
+        None
+    }
+}
+
+pub fn read(stream: &mut Reader, out: &mut [u8]) {
+    if stream.rate == 0 || stream.rate > 168 || stream.offset > stream.rate {
+        return;
+    }
+    let first_lanes = stream.lanes;
+    let first = stream.offset;
+    let rate = stream.rate;
+    let mut lanes = first_lanes;
+    let mut pos = first;
+    let mut i: usize = 0;
+    if out.len() <= rate - first {
+        // The read ends inside the current block: no permutation.
+        while i < out.len()
+            invariant i <= out.len() && first + out.len() <= rate && rate <= 168
+            invariant forall |j in 0..i| out[j] == lane_byte(first_lanes, first + j)
+            decreases out.len() - i
+        {
+            out[i] = (first_lanes[(first + i) / 8] >> (((first + i) % 8) as u32 * 8)) as% u8;
+            i += 1;
+        }
+        pos = first + out.len();
+    } else {
+        while i < out.len()
+            invariant i <= out.len() && pos <= rate && 0 < rate && rate <= 168
+            decreases out.len() - i
+        {
+            if pos == rate {
+                keccak::f1600(&mut lanes);
+                pos = 0;
+            }
+            out[i] = (lanes[pos / 8] >> ((pos % 8) as u32 * 8)) as% u8;
+            pos += 1;
+            i += 1;
+        }
+    }
+    stream.lanes = lanes;
+    stream.offset = pos;
+}
+
+pub fn finalize(ctx: &Hasher, out: &mut [u8]) -> bool {
+    if ctx.offset >= rate(ctx.algorithm) {
+        return false;
+    }
+    let size = width(ctx.algorithm);
+    if size != 0 && size != out.len() {
+        return false;
+    }
+    let mut stream = finish(&ctx);
+    if size == 0 {
+        read(&mut stream, &mut out);
+        return true;
+    }
+    let lanes = stream.lanes;
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len() && out.len() <= 64
+        invariant forall |j in 0..i| out[j] == lane_byte(lanes, j as int)
+        decreases out.len() - i
+    {
+        out[i] = (lanes[i / 8] >> ((i % 8) as u32 * 8)) as% u8;
+        i += 1;
+    }
+    true
+}
+
+pub fn digest(algorithm: Algorithm, data: &[u8], out: &mut [u8]) -> bool {
+    let mut ctx = new(algorithm);
+    update(&mut ctx, &data);
+    finalize(&ctx, &mut out)
+}
+
+#[test]
+fn wrong_width_does_not_write() {
+    let ctx = new(Algorithm::Sha3_256);
+    let mut out = [0xa5u8; 31];
+    let before = out;
+    let ok = finalize(&ctx, &mut out);
+    let stream = reader(&ctx);
+    assert !ok && out == before && stream == None;
+}
+
+#[test]
+fn ranges_absorb_across_rate_boundaries_and_refuse_bad_extents() {
+    let mut bytes = [0u8; 277];
+    let mut i: usize = 0;
+    while i < bytes.len()
+        decreases bytes.len() - i
+    {
+        bytes[i] = (i * 23) as% u8;
+        i += 1;
+    }
+    let mut expected = [0u8; 32];
+    let known = digest(Algorithm::Sha3_256, &bytes, &mut expected);
+    let mut state = new(Algorithm::Sha3_256);
+    let a = update_range(&mut state, &bytes, 0, 135);
+    let b = update_range(&mut state, &bytes, 135, 135);
+    let wrong = update_range(&mut state, &bytes, 135, 134);
+    let outside = update_range(&mut state, &bytes, 0, 278);
+    let c = update_range(&mut state, &bytes, 135, 273);
+    let d = update_range(&mut state, &bytes, 273, 277);
+    let mut actual = [0u8; 32];
+    let got = finalize(&state, &mut actual);
+    assert known && a && b && !wrong && !outside && c && d && got;
+}
+
+#[test]
+fn shake_reader_squeezes_across_blocks() {
+    let mut ctx = new(Algorithm::Shake256);
+    let a = [0x61u8; 135];
+    let b = [0x61u8; 137];
+    update(&mut ctx, &a);
+    update(&mut ctx, &b);
+    let fixed = new(Algorithm::Sha3_256);
+    let none = reader(&fixed);
+    assert none == None;
+    match reader(&ctx) {
+        Some(r) => {
+            let mut stream = r;
+            let mut first = [0u8; 136];
+            let mut second = [0u8; 16];
+            read(&mut stream, &mut first);
+            read(&mut stream, &mut second);
+        }
+        None => {}
+    }
+}

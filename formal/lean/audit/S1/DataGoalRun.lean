@@ -89,7 +89,7 @@ def Spans (p : Program) (f : Func) (args : List Value) (t : Store) : Prop :=
 
 /-- The store `u` of a caller after a call came back to the store `s`. The
     callee left the store `r` and the value `v`. -/
-def Delivered (back : Calls.Loans) (s r : Store) (dst : Option Nat) (v : Value) (u : Store) : Prop :=
+def Delivered (back : Calls.Targets) (s r : Store) (dst : Option Nat) (v : Value) (u : Store) : Prop :=
   ∃ views w, Calls.restore views (back.map fun x => (x.2,slot r x.1)) s = some w ∧
     match dst with
     | none => u.locals = w.locals
@@ -121,9 +121,18 @@ structure Logic (p : Program) (f : Func) (Q : Store → Value → Prop) where
     (∀ d, effect p f s c.live.stack = .ok d → d.result = none → typed p f d.data = true → ∃ k', Moves p c d.advice k' ∧
       ∀ n' c', Next tot n' n → c'.live.stack = k' → G n' c' d.data) →
     (∀ d v, effect p f s c.live.stack = .ok d → d.result = some v → Kept f d.data → Q d.data v) → G n c s
+  print : ∀ {n c s w next k dst i site span args ghosts out}, c.live.stack = .block w::k →
+    machine.fetch w = some (⟨.Call dst (.Fn i) args ghosts,site,span⟩,next) →
+    Calls.printSite p dst i args ghosts = some out →
+    (∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' s) → G n c s
+  input : ∀ {n c s w next k l i site span}, c.live.stack = .block w::k →
+    machine.fetch w = some (⟨.Call (some l) (.Fn i) [] [],site,span⟩,next) →
+    Calls.readSite p (some l) i [] [] = true →
+    (∀ (b : Option UInt8) t, Static.Has p false Calls.byteType (Calls.byteValue b) → s.replace l (Calls.byteValue b) = some t → typed p f t = true →
+      ∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' t) → G n c s
   call : ∀ {n c s w next k dst i site span g} {args : List Arg}, c.live.stack = .block w::k →
     machine.fetch w = some (⟨.Call dst (.Fn i) args [],site,span⟩,next) → p.fns[i]? = some g → g.body.isSome = true → may i →
-    (∀ vs looks back t, Calls.lend (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Requires p g vs ∧
+    (∀ vs looks back t, Calls.lend p (Calls.elems p g) s 0 g.params args = some (vs,looks,back,t) → Requires p g vs ∧
       (tot = true → g.mayDiverge = false ∧ (g = f → low vs)) ∧ ∀ v r u, Static.Has p false g.ret v → Complete p g r → Spans p g vs r → Promises p g vs r v →
         Delivered back t r dst v u → typed p f u = true → ∀ n' c', Next tot n' n → c'.live.stack = .block next::k → G n' c' u) → G n c s
 
@@ -161,6 +170,8 @@ def partly (ty : Static.Closed p f) (plain : ∀ q ∈ f.params, q.mode ≠ .Ref
   may _ := True
   low _ := True
   G n c s := Static.Inv p f c s → Clean Q (drive machine engine p f b n c s)
+  print := fun top found _ _ inv => (noCall ty inv top found).elim
+  input := fun top found _ _ inv => (noCall ty inv top found).elim
   call := fun top found _ _ _ _ inv => (noCall ty inv top found).elim
   move := by
     intro n c s _ sane next done inv
@@ -206,6 +217,8 @@ def wholly (ty : Static.Closed p f) (plain : ∀ q ∈ f.params, q.mode ≠ .Ref
   may _ := True
   low _ := True
   G _ c s := Static.Inv p f c s → Halts p f Q c s
+  print := fun top found _ _ inv => (noCall ty inv top found).elim
+  input := fun top found _ _ inv => (noCall ty inv top found).elim
   call := fun top found _ _ _ _ inv => (noCall ty inv top found).elim
   move := by
     intro n c s _ sane next done inv

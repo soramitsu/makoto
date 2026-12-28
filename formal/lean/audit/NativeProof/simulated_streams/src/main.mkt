@@ -1,0 +1,188 @@
+// Simulated streams use the submission wire format, with descriptor
+// zero and no synthesized readbacks. The submission recipe checks write
+// boundaries separately from the completed-line and byte schedules.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::little_endian::load16;
+
+fn fragment(pending: &mut Writer, journal: &mut Writer, dest: u8, bytes: &[u8]) -> Option<()> uses alloc {
+    put(&mut pending,&bytes);
+    if bytes.len() == 0 || bytes[bytes.len()-1] != 10 { return Some(()); }
+    let line = take(&mut pending)?;
+    let prefix = [dest];
+    put(&mut journal,&prefix);
+    put(&mut journal,&line);
+    Some(())
+}
+
+fn writes(raw: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut arena = writer();
+    let mut search = writer();
+    let mut reply = writer();
+    let mut transfer = writer();
+    let mut lookup = writer();
+    let mut journal = writer();
+    let mut order = writer();
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        if raw.len()-p < 5 || raw[p+1] != 0 { return None; }
+        let op = raw[p];
+        let dest = raw[p+2];
+        let length = load16(&raw,p+3) as usize;
+        let start = p+5;
+        if length > raw.len()-start { return None; }
+        p = start+length;
+        if op == 97 || op == 119 || op == 99 { continue; }
+        let tag = [dest];
+        for i in 0usize..length { put(&mut order,&tag); }
+        if dest == 65 { fragment(&mut arena,&mut journal,dest,&raw[start..p])?; }
+        else if dest == 80 { fragment(&mut search,&mut journal,dest,&raw[start..p])?; }
+        else if dest == 82 { fragment(&mut reply,&mut journal,dest,&raw[start..p])?; }
+        else if dest == 84 { fragment(&mut transfer,&mut journal,dest,&raw[start..p])?; }
+        else if dest == 76 { fragment(&mut lookup,&mut journal,dest,&raw[start..p])?; }
+        else { return None; }
+    }
+    let a = finish(arena)?;
+    let b = finish(search)?;
+    let c = finish(reply)?;
+    let d = finish(transfer)?;
+    let e = finish(lookup)?;
+    if a.len() != 0 || b.len() != 0 || c.len() != 0 || d.len() != 0 || e.len() != 0 {
+        put(&mut err,b"pending output after final flush");
+        return None;
+    }
+    let data = finish(journal)?;
+    let tags = finish(order)?;
+    let lines = encode(&data)?;
+    let destinations = encode(&tags)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&lines);
+    put(&mut out,b",");
+    put(&mut out,&destinations);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Match the entire oracle projection in order. Do not compare process
+// addresses between separate executions.
+fn compare(err: &mut Writer, plan: &[u8], expected: &Index, data: &[u8], actual: &Index, key: &[u8])
+    -> Option<()> uses alloc
+{
+    let a = get(&expected,&key)?;
+    let b = get(&actual,&key)?;
+    if !same_encoded(&plan,a,&data,b) {
+        put(&mut err,b"wrong simulated ");
+        put(&mut err,&key);
+        return None;
+    }
+    Some(())
+}
+
+fn entries(d: &[u8], fields: &Index, name: &[u8]) -> Option<usize> {
+    let p = get(&fields,&name)?;
+    if p >= d.len() || d[p] != 91 { return None; }
+    count(&d,p)
+}
+
+fn grouped(d: &[u8], fields: &Index, name: &[u8]) -> Option<usize> uses alloc {
+    let groups = array_offsets(&d,get(&fields,&name)?)?;
+    let mut n = 0usize;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let p = groups[i];
+        if p >= d.len() || d[p] != 91 { return None; }
+        let size = count(&d,p)?;
+        if n > d.len() || size > d.len()-n { return None; }
+        n += size;
+    }
+    Some(n)
+}
+
+fn total(w: &mut Writer, name: &[u8], n: usize) uses alloc {
+    put(&mut w,&name);
+    number(&mut w,n as u64);
+}
+
+fn summary(err: &mut Writer, plan: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let expected = index(&plan,0)?;
+    let actual = index(&data,0)?;
+    if expected.keys.len() != 8 || end(&plan,0) != plan.len() || end(&data,0) != data.len() { return None; }
+    compare(&mut err,&plan,&expected,&data,&actual,b"lookup")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"limits")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"limit_order")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"timeline")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"predicate")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"predicate_positions")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"phases")?;
+    compare(&mut err,&plan,&expected,&data,&actual,b"markers")?;
+
+    let arena = grouped(&data,&actual,b"calls")?;
+    let cleanup = grouped(&data,&actual,b"cleanup")?;
+    let shared = entries(&data,&actual,b"shared")?;
+    let phases = grouped(&data,&actual,b"phases")?;
+    if cleanup > usize::MAX-arena || phases > usize::MAX-shared { return None; }
+    let mut w = writer();
+    total(&mut w,b"{\"calls\":",entries(&data,&actual,b"calls")?);
+    total(&mut w,b",\"arena_events\":",arena+cleanup);
+    total(&mut w,b",\"descriptors\":",grouped(&data,&actual,b"fields")?);
+    total(&mut w,b",\"searches\":",entries(&data,&actual,b"raw_searches")?);
+    total(&mut w,b",\"lookups\":",entries(&data,&actual,b"lookup_lines")?);
+    total(&mut w,b",\"predicates\":",entries(&data,&actual,b"predicate_positions")?);
+    total(&mut w,b",\"guards\":",grouped(&data,&actual,b"guards")?);
+    total(&mut w,b",\"limits\":",grouped(&data,&actual,b"limits")?);
+    total(&mut w,b",\"transfers\":",grouped(&data,&actual,b"transfers")?);
+    total(&mut w,b",\"locals\":",grouped(&data,&actual,b"locals")?);
+    total(&mut w,b",\"shared\":",shared+phases);
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn run(mode: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc,fs,env {
+    let data = read_argument(2,4194304)?;
+    if equal(&mode,b"writes") {
+        let value = writes(&data,&mut err);
+        return value;
+    }
+    if equal(&mode,b"summary") {
+        let observed = read_argument(3,4194304)?;
+        let counts = summary(&mut err,&data,&observed);
+        return counts;
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 || n > 32 { return 2; }
+    let mut err = writer();
+    let answer = run(&mode[0..n as usize],&mut err);
+    match answer {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

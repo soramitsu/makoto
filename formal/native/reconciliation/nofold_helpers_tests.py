@@ -4,7 +4,7 @@ import os
 from tempfile import TemporaryDirectory
 import unittest
 
-import decode_paths as dp
+import decode_bodies as dp
 import execute_bodies as eb
 import nofold_helpers as nf
 import regenerate_sail as gen
@@ -15,16 +15,34 @@ MODEL=os.environ.get("MAKOTO_NOFOLD_C")
 PACKET=os.environ.get("MAKOTO_PRIOR")
 
 
+def zeros(width):
+    pair=dp.compare_paths(
+        "function decode_probe (x) = { execute_probe(SignExtend(0b000000000000, 64)) }",
+        """unit zdecode_probe(uint64_t x) {
+          RECREATE(lbits)(&zghz1);
+          zZeros(&zghz1, """+width+""");
+          RECREATE(lbits)(&zghz2);
+          sign_extend(&zghz2, zghz1, INT64_C(64));
+          return zexecute_probe(zghz2);
+        }""", [(0,4)], [12])
+    return pair[1][2][0]
+
+
+def fp16(arg):
+    pair=dp.compare_paths(
+        "function decode_probe (other) = { execute_probe(1) }",
+        "unit zdecode_probe(uint64_t other) { return zexecute_probe(zHaveFP16Ext("+arg+")); }",
+        [(0,1)], [1])
+    return pair[1][2][0]
+
+
 class ReaderScope(unittest.TestCase):
     def test_unchanged_default(self):
         self.assertFalse(nf.enabled())
-        decoder=object.__new__(dp.Run)
-        decoder.c=True
-        decoder.env={"UNIT":dp.nat(0),"other":dp.nat(1)}
         with self.assertRaises(ValueError):
-            decoder.write_call("zZeros",[dp.nat(12)])
+            zeros("12")
         with self.assertRaises(ValueError):
-            decoder.call("zHaveFP16Ext",(("var","UNIT"),))
+            fp16("UNIT")
 
     def test_model_before_interpretation(self):
         with self.assertRaises(ValueError):
@@ -66,16 +84,13 @@ class Control(unittest.TestCase):
 
     def test_primitive_arguments(self):
         with nf.control(Path(PACKET),self.code):
-            decoder=object.__new__(dp.Run)
-            decoder.c=True
-            decoder.env={"UNIT":dp.nat(0),"other":dp.nat(1)}
-            self.assertEqual(decoder.write_call("zZeros",[dp.nat(12)]),dp.nat(0,12))
-            self.assertEqual(decoder.call("zHaveFP16Ext",(("var","UNIT"),)),dp.nat(1))
-            for x in (dp.nat(13),dp.Value(12,("var","x"),0)):
+            self.assertEqual(zeros("12"),["b64",["lit",0],["lit",12]])
+            self.assertEqual(fp16("UNIT"),["lit",1])
+            for width in ("13","x"):
                 with self.assertRaises(ValueError):
-                    decoder.write_call("zZeros",[x])
+                    zeros(width)
             with self.assertRaises(ValueError):
-                decoder.call("zHaveFP16Ext",(("var","other"),))
+                fp16("other")
             execution=object.__new__(eb.Execution)
             execution.c=True
             env={}

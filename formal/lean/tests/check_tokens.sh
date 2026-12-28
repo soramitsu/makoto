@@ -50,9 +50,9 @@ reject "$host" "$p" 1
 sample '# "--k_extern"' 'lean = """' '"--k_extern"' '"""' 'f"--k_extern"'
 reject "$host" "$p" 3
 sample 'lean = """' 'k_opaque hidden : Nat := 0' '"""'
-reject "$audit/countdown_projection.py" "$p" 1
+reject "$audit/runner/src/listing.mkt" "$p" 1
 sample 'lean = "k_opaque" + " hidden : Nat := 0"'
-reject "$audit/countdown_projection.py" "$p" 1
+reject "$audit/runner/src/listing.mkt" "$p" 1
 while IFS='|' read -r path reviewed; do
     sample "    $reviewed"
     check "$path" "$p"
@@ -65,7 +65,7 @@ audit/S1/raw_data.rs|f.k_partial().public();
 audit/S1/raw_observe.rs|f.k_partial();
 audit/NativeProof/interpreter_driver.sh|set -- "$@" --k_extern "$lib=$file"
 audit/NativeProof/probe.sh|rustc --edition=2021 -Dwarnings "$work/observe.rs" --k_extern "ukehi=$ukehi" \
-audit/NativeProof/countdown_projection.py|RUST_NODE = "k_opaque"
+audit/NativeProof/runner/src/listing.mkt|let constructor = b"k_opaque";
 audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
 END
 

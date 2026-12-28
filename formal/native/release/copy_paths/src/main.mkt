@@ -1,0 +1,133 @@
+mod text;
+mod proofs;
+use proofs::Proof;
+use proofs::paths;
+use proofs::assignment;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+
+fn digest(out: &mut Writer, doc: &[u8], key: &[u8]) -> Option<()>
+    uses alloc
+{
+    let text = string(&doc, field(&doc, 0, &key))?;
+    if text.len() != 64 {
+        return None;
+    }
+    let bytes = decode(&text)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    put(&mut out, b"\"");
+    put(&mut out, &text);
+    put(&mut out, b"\"");
+    Some(())
+}
+
+fn append(out: &mut Writer, report: &mut Writer, p: &Proof, label: &[u8]) -> Option<()>
+    uses alloc
+{
+    let quoted = encode(&p.source)?;
+    put(&mut out, &quoted);
+    put(&mut out, b",");
+    put(&mut report, &label);
+    put(&mut report, &p.report);
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let mut extra = [0u8; 1];
+    let len = os_arg(1, &mut mode);
+    if len <= 0 {
+        return None;
+    }
+    if equal(&mode[0..len as usize], b"assign") {
+        let end = os_arg(6, &mut extra);
+        if end != -2 {
+            return None;
+        }
+        let request = read_argument(2, 65536)?;
+        let doc = compact(&request)?;
+        let code = read_argument(3, 4096)?;
+        let model = read_argument(4, 131072)?;
+        let audit = read_argument(5, 4096)?;
+        return text::progress(&doc, &code, &model, &audit);
+    }
+    let slots = equal(&mode[0..len as usize], b"slots");
+    if !slots && !equal(&mode[0..len as usize], b"progress") {
+        return None;
+    }
+    let end = if slots { 7usize } else { 8usize };
+    let next = os_arg(end, &mut extra);
+    if next != -2 {
+        return None;
+    }
+    let request = read_argument(2, 4194304)?;
+    let d = compact(&request)?;
+    let template = read_argument(end - 1, 131072)?;
+    let mut out = writer();
+    let mut report = writer();
+    put(&mut out, b"[");
+    put(&mut report, b"{\"image_sha256\":");
+    digest(&mut report, &d, b"image_sha256")?;
+    if slots {
+        put(&mut report, b",\"core_sha256\":");
+        digest(&mut report, &d, b"core_sha256")?;
+    } else {
+        put(
+            &mut report,
+            b",\"domain\":\"source slice bounds, disjoint loans, valid ABI stack and returning Darwin memcpy\",",
+        );
+        put(
+            &mut report,
+            b"\"unit\":\"linked ARM64 instructions from entry through RET, including BL to memcpy\"",
+        );
+    }
+    put(&mut report, b",\"entries\":{");
+    for j in 0usize..2 {
+        let body = read_argument(3 + j, 4096)?;
+        let pos = if j == 0 { field(&d, 0, b"payload") } else { field(&d, 0, b"text") };
+        let source: Vec<u8> = if slots { vec_new() } else { read_argument(5 + j, 1048576)? };
+        let p = paths(&d, pos, &body, &source, &template, slots)?;
+        if j == 0 {
+            append(&mut out, &mut report, &p, b"\"payload::copy_bytes\":")?;
+        } else {
+            append(&mut out, &mut report, &p, b",\"text::copy\":")?;
+        }
+    }
+    if slots {
+        let body = read_argument(5, 4096)?;
+        let p = assignment(&d, field(&d, 0, b"assign"), &body, &template)?;
+        append(&mut out, &mut report, &p, b",\"text::assign\":")?;
+    }
+    put(&mut report, b"}}]");
+    let tail = finish(report)?;
+    put(&mut out, &tail);
+    finish(out)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(output) => {
+            print_bytes(&output);
+            0
+        },
+        None => {
+            eprint_bytes(b"invalid copy observations, store reachability or handoff\n");
+            1
+        },
+    }
+}

@@ -1,0 +1,118 @@
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+
+pub fn render(source: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if values.len() > source.len()/3 { return None; }
+    let mut used: Vec<bool> = vec_new();
+    for i in 0usize..values.len() {
+        let room = vec_try_reserve(&mut used,1);
+        if !room { return None; }
+        vec_push(&mut used,false);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let start = find(&source,b"@",pos);
+        if start < pos || start > source.len() { return None; }
+        let ok = append(&mut out,&source[pos..start]);
+        if !ok { return None; }
+        if start == source.len() { break; }
+        let stop = find(&source,b"@",start+1);
+        if stop <= start || stop >= source.len() { return None; }
+        if stop == start+1 {
+            let put = append(&mut out,b"@");
+            if !put { return None; }
+        } else {
+            let index = canonical_u64(&source[start+1..stop])? as usize;
+            if index >= values.len() || index >= used.len() { return None; }
+            let put = append(&mut out,&values[index]);
+            if !put { return None; }
+            used[index] = true;
+        }
+        pos = stop+1;
+    }
+    for i in 0usize..used.len() {
+        if i >= used.len() || !used[i] { return None; }
+    }
+    Some(out)
+}
+
+pub fn render_one(source: &[u8], a: &[u8]) -> Option<Vec<u8>> {
+    let values = [copy(&a)?];
+    render(&source,&values)
+}
+
+pub fn render_two(source: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let values = [copy(&a)?,copy(&b)?];
+    render(&source,&values)
+}
+
+pub fn render_three(source: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> {
+    let values = [copy(&a)?,copy(&b)?,copy(&c)?];
+    render(&source,&values)
+}
+
+// Match the next literal. If a capture precedes it, save the bytes
+// between the cursor and the first occurrence of the literal.
+fn consume(source: &[u8], pos: usize, literal: &[u8], pending: bool, final_part: bool,
+           fields: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+    if pos > source.len() { return None; }
+    let mut start = pos;
+    if pending {
+        if literal.len() == 0 {
+            if !final_part { return None; }
+            start = source.len();
+        } else {
+            start = find(&source,&literal,pos);
+        }
+        if start <= pos || start > source.len() { return None; }
+        let field = copy(&source[pos..start])?;
+        let room = vec_try_reserve(&mut fields,1);
+        if !room { return None; }
+        vec_push(&mut fields,field);
+    }
+    if start > source.len() || literal.len() > source.len()-start { return None; }
+    for i in 0usize..literal.len() {
+        if i >= literal.len() || start > source.len() || i >= source.len()-start { return None; }
+        if source[start+i] != literal[i] { return None; }
+    }
+    if start > source.len() || literal.len() > source.len()-start { return None; }
+    Some(start+literal.len())
+}
+
+pub fn captures(source: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut literal: Vec<u8> = vec_new();
+    let mut offset = 0usize;
+    let mut pos = 0usize;
+    let mut pending = false;
+    while pos < pattern.len()
+        decreases pattern.len()-pos
+    {
+        let start = find(&pattern,b"@",pos);
+        if start < pos || start > pattern.len() { return None; }
+        let ok = append(&mut literal,&pattern[pos..start]);
+        if !ok { return None; }
+        if start == pattern.len() { break; }
+        let stop = find(&pattern,b"@",start+1);
+        if stop <= start || stop >= pattern.len() { return None; }
+        if stop == start+1 {
+            let put = append(&mut literal,b"@");
+            if !put { return None; }
+        } else {
+            let index = canonical_u64(&pattern[start+1..stop])?;
+            offset = consume(&source,offset,&literal,pending,false,&mut fields)?;
+            if index != fields.len() as u64 { return None; }
+            literal = vec_new();
+            pending = true;
+        }
+        pos = stop+1;
+    }
+    let end = consume(&source,offset,&literal,pending,true,&mut fields)?;
+    if end != source.len() || fields.len() > source.len() { return None; }
+    Some(fields)
+}

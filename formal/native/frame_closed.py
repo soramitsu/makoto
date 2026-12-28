@@ -16,7 +16,7 @@ from core_expr import Terms, boolean, num
 from crc16 import logic_mask
 from crc64_edges import POLY
 from flow import signed
-from frame_kernel import FORMAL
+from core_binding import FORMAL
 from macho import Image, require
 from prepared_frame import FramePath, MASK, Stack, Word, lit
 

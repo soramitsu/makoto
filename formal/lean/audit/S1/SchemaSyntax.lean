@@ -77,7 +77,7 @@ inductive HostOp where
   | UnixMs | SleepUntil | Listen | LocalPort | Accept | Recv | Send | Shutdown | NetClose
   | TlsClient | TlsAlpn | TlsServer
   | HardenProcess | FileStat | TlsServerNoClientAuth | TcpNodelay | UnixConnect | PathStat
-  | SignalWait
+  | SignalWait | SteadyNs
   deriving DecidableEq
 
 inductive Intrinsic where

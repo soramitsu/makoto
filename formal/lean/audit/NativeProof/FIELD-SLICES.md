@@ -25,9 +25,9 @@ cd ../..
 audit=formal/lean/audit/NativeProof
 bash "$audit/lowering.sh" field_slice --mutations
 python3.12 -B "$audit/field_slice_receipt.py" --output "$CARGO_TARGET_DIR/field-audit"
-python3.12 -B "$audit/evidence_read.py" \
+bash "$audit/evidence_read.sh" \
   --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
-python3.12 -B "$audit/evidence_wire.py" --controls \
+bash "$audit/evidence_wire.sh" --controls \
   --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
 ```
 

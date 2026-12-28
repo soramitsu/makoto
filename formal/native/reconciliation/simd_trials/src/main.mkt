@@ -1,0 +1,250 @@
+// Independent integer and floating-point oracles supply the 15 result
+// fields. Generate the setup instructions and all intervening machine
+// states in the observer's 111-word little-endian layout.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::little_endian::store32;
+use std::little_endian::append_words64;
+use std::source_text::replace_unique;
+
+struct Program {
+    words: Vec<u8>,
+    state: [u64;111],
+    snapshots: Vec<u8>,
+}
+
+fn seeds() -> Option<Vec<u8>> uses alloc {
+    let a = [0u64;15];
+    let b: [u64;15] = [0x1234,0x1020,0x3040,0x5060,
+        0x3e003e003e003e00,0x4000400040004000,0x4000400040004000,0x4400440044004400,
+        0xc000c000c000c000,0x3800380038003800,0x3c003c003c003c00,0xc000c000c000c000,13,0,0];
+    let c: [u64;15] = [0x6789,0xffeeddccbb998877,0x7fff8000ffff0102,0x3f8000003e009001,
+        0x9572664c7a4f1b30,0x213409157a13f801,0x0182d34405f62718,0xa79cfcb554875cb2,
+        0x0807462514830201,0xe47201f10d0c0ba9,0xdeed2000a201f1b1,0xe0111b93ffd08b12,9,0,0];
+    let d: [u64;15] = [0xfff1,0xff80fffe00007ff1,0x1122334455667788,0x0123456789abcdef,
+        0x7fff8000ffff0000,0x807fff0000ff7f80,0x80007fff7e000001,0xffc000007f800000,
+        0x7c00fc007bfffffe,0xfefdfcffff8100ff,0x4010000000000000,0x0001000178000101,6,0,0x8000000];
+    let mut data: Vec<u8> = vec_new();
+    let first = append_words64(&mut data,&a);
+    let second = append_words64(&mut data,&b);
+    let third = append_words64(&mut data,&c);
+    let fourth = append_words64(&mut data,&d);
+    if !first || !second || !third || !fourth { return None; }
+    Some(data)
+}
+
+fn initial() -> Option<Program> uses alloc {
+    // PC, instruction, tag, NZCV, EL, SP, exception state, FP registers,
+    // system state, X0..X30 and V0..V31. Each V register has two limbs.
+    let mut s = [0u64;111];
+    s[4] = 3;
+    s[5] = 1;
+    s[14] = 1;
+    s[15] = 1;
+    let mut trace: Vec<u8> = vec_new();
+    let ok = append_words64(&mut trace,&s);
+    if !ok { return None; }
+    Some(Program { words: vec_new(), state: s, snapshots: trace })
+}
+
+fn emit(p: &mut Program, word: u32, tag: u64) -> Option<()> uses alloc {
+    if p.words.len() >= 2048 { return None; }
+    let mut bytes = [0u8;4];
+    let stored = store32(&mut bytes,0,word);
+    let written = append(&mut p.words,&bytes);
+    if !stored || !written { return None; }
+    p.state[0] = p.words.len() as u64;
+    if p.state[7] != 0 { p.state[0] = 0x200; }
+    p.state[1] = word as u64;
+    p.state[2] = tag;
+    let ok = append_words64(&mut p.snapshots,&p.state);
+    if !ok { return None; }
+    Some(())
+}
+
+// MOVZ installs the low halfword. Each nonzero upper halfword adds a
+// MOVK instruction and its own observable intermediate register value.
+fn immediate(p: &mut Program, reg: usize, value: u64) -> Option<()> uses alloc {
+    if reg >= 31 { return None; }
+    let mut bits = value;
+    let mut x = 0u64;
+    for part in 0usize..4 {
+        let low = bits & 65535;
+        if part == 0 || low != 0 {
+            let base = if part == 0 { 0xd2800000u32 } else { 0xf2800000u32 };
+            let word = base | (reg as u32) | ((part as u32) << 21) | ((low as u32) << 5);
+            x = x | (low <<% ((16*part) as u32));
+            p.state[16+reg] = x;
+            emit(&mut p,word,if part == 0 { 698 } else { 696 })?;
+        }
+        bits = bits >> 16;
+    }
+    Some(())
+}
+
+fn setup(p: &mut Program, frame: &[u64;15]) -> Option<()> uses alloc {
+    for n in 1usize..4 {
+        immediate(&mut p,n,frame[n])?;
+        let lo = frame[4+2*n];
+        let hi = frame[5+2*n];
+        immediate(&mut p,27,lo)?;
+        p.state[47+2*n] = lo;
+        emit(&mut p,0x9e670000 | (27 << 5) | (n as u32),295)?;
+        if hi != 0 {
+            immediate(&mut p,27,hi)?;
+            p.state[48+2*n] = hi;
+            emit(&mut p,0x9eaf0000 | (27 << 5) | (n as u32),295)?;
+        }
+    }
+    if frame[12] > 0xfffffffff { return None; }
+    immediate(&mut p,4,frame[4])?;
+    immediate(&mut p,5,frame[5])?;
+    immediate(&mut p,6,frame[12] << 28)?;
+    immediate(&mut p,7,frame[14])?;
+    immediate(&mut p,8,frame[13])?;
+    p.state[11] = p.state[24];
+    emit(&mut p,0xd51b4408,702)
+}
+
+fn reset(p: &mut Program, value: u64) -> Option<()> uses alloc {
+    immediate(&mut p,0,value)?;
+    p.state[47] = p.state[20];
+    p.state[48] = 0;
+    emit(&mut p,0x9e670080,295)?;
+    p.state[48] = p.state[21];
+    emit(&mut p,0x9eaf00a0,295)?;
+    p.state[3] = (p.state[22] >> 28) & 15;
+    emit(&mut p,0xd51b4206,702)?;
+    p.state[12] = p.state[23];
+    emit(&mut p,0xd51b4427,702)
+}
+
+fn frame(data: &[u8]) -> Option<[u64;15]> {
+    if data.len() != 120 { return None; }
+    let mut fields = [0u64;15];
+    for i in 0usize..15 {
+        fields[i] = load64(&data,8*i);
+    }
+    Some(fields)
+}
+
+fn apply(p: &mut Program, request: &[u8]) -> Option<()> uses alloc {
+    if request.len() != 136 { return None; }
+    let word = load64(&request,0);
+    let tag = load64(&request,8);
+    if word > 0xffffffff { return None; }
+    let fields = frame(&request[16..136])?;
+    for i in 0usize..4 { p.state[16+i] = fields[i]; }
+    for i in 0usize..8 { p.state[47+i] = fields[4+i]; }
+    p.state[3] = fields[12];
+    p.state[11] = fields[13];
+    p.state[12] = fields[14];
+    emit(&mut p,word as u32,tag)
+}
+
+fn trial(data: &[u8]) -> Option<Program> uses alloc {
+    if data.len() < 120 || (data.len()-120) % 136 != 0 { return None; }
+    let start = frame(&data[0..120])?;
+    let mut p = initial()?;
+    setup(&mut p,&start)?;
+    let mut i = 120usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data.len()-i < 136 { return None; }
+        reset(&mut p,start[0])?;
+        apply(&mut p,&data[i..i+136])?;
+        i += 136;
+    }
+    Some(p)
+}
+
+fn trap(data: &[u8], disabled: bool) -> Option<Program> uses alloc {
+    if data.len() != 16 { return None; }
+    let word = load64(&data,0);
+    let tag = load64(&data,8);
+    if word > 0xffffffff { return None; }
+    let mut p = initial()?;
+    if disabled {
+        immediate(&mut p,1,1024)?;
+        p.state[13] = p.state[17];
+        emit(&mut p,0xd51e1141,702)?;
+    }
+    p.state[7] = if disabled { 0x1fe00000 } else { 0x02000000 };
+    p.state[9] = p.state[0];
+    p.state[10] = 0x3cd;
+    emit(&mut p,word as u32,tag)?;
+    Some(p)
+}
+
+fn packet(p: &Program) -> Option<Vec<u8>> uses alloc {
+    if p.words.len() > 2048 || p.words.len() % 4 != 0 { return None; }
+    let n = p.words.len()/4;
+    if p.snapshots.len() != (n+1)*888 { return None; }
+    let mut prefix = [0u8;4];
+    let ok = store32(&mut prefix,0,n as u32);
+    if !ok { return None; }
+    let raw = concat(&prefix,&p.words)?;
+    concat(&raw,&p.snapshots)
+}
+
+// Materialize only the already selected FP and AdvSIMD words from the
+// checked live dispatch intersection. No archived assembly is executed.
+fn observer(data: &[u8], assembly: &[u8], host: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() % 4 != 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..data.len()/4 {
+        let word = load32(&data,4*i);
+        let key = word & 0xff3fffff;
+        if ((word >> 25) & 7) != 7 ||
+            ((word & 31) != 0 && key != 0x1e22e430 && key != 0x1e222030) { return None; }
+        put(&mut out,b"    .long 0x");
+        hexadecimal(&mut out,word as u64,8);
+        put(&mut out,b"\n    b L_done\n");
+    }
+    let words = finish(out)?;
+    let mut size = writer();
+    number(&mut size,(data.len()/4) as u64);
+    let digits = finish(size)?;
+    let instructions = replace_unique(&assembly,b"@WORDS@",&words)?;
+    let source = replace_unique(&host,b"@COUNT@",&digits)?;
+    let first = concat(&instructions,b"\0")?;
+    concat(&first,&source)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"seeds") { return seeds(); }
+    let data = read_argument(2,usize::MAX)?;
+    if equal(&mode,b"observer") {
+        let assembly = read_argument(3,usize::MAX)?;
+        let host = read_argument(4,usize::MAX)?;
+        return observer(&data,&assembly,&host);
+    }
+    if equal(&mode,b"program") {
+        let p = trial(&data)?;
+        return packet(&p);
+    }
+    let disabled = equal(&mode,b"disabled");
+    if !disabled && !equal(&mode,b"invalid") { return None; }
+    let p = trap(&data,disabled)?;
+    packet(&p)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid AdvSIMD observer, frame or program length\n"); 1 },
+    }
+}

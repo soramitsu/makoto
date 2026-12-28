@@ -1,13 +1,67 @@
 """Bind Lean theorem types to the original rules-2 statements of linked sources."""
+import atexit
 from collections import Counter
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 
 from receipt_identity import PRELUDE, canonical, tagged
+
+
+# Projects that inspect generated symbols and layouts independently pin
+# this complete reviewed store translation before calling any operation.
+PROCESS = "0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+@lru_cache(maxsize=None)
+def native_tool(name):
+    """Build each Makoto observer once, outside the retained evidence."""
+    source = Path(__file__).resolve().parent / name
+    tmp = tempfile.TemporaryDirectory(prefix=name + "-")
+    atexit.register(tmp.cleanup)
+    work = Path(tmp.name)
+    shutil.copyfile(source / "Kamotsu.toml", work / "Kamotsu.toml")
+    shutil.copytree(source / "src", work / "src")
+    subprocess.run([os.environ.get("KAMOTSU", "kamotsu"), "--package", work, "build"],
+                   check=True, stdout=subprocess.DEVNULL)
+    return work / "target/debug" / name
+
+
+def reserve_check(mode, *args):
+    script = Path(__file__).resolve().parent / "reserve_audit/check.sh"
+    env = dict(os.environ, RESERVE_AUDIT=str(native_tool("reserve_audit")))
+    subprocess.run(["bash", script, mode, *args], env=env, check=True)
+
+
+def project_table(work, *arguments):
+    script = Path(__file__).resolve().parent / "table_projection/check.sh"
+    env = os.environ.copy()
+    if not env.get("TABLE_PROJECTION"):
+        env["TABLE_PROJECTION"] = str(native_tool("table_projection"))
+    return subprocess.check_output(
+        ["bash", script, "--core", work / "core.json", *arguments], env=env, text=True)
+
+
+def project_demo(work, module=None):
+    script = Path(__file__).resolve().parent / "demo_projection/check.sh"
+    env = os.environ.copy()
+    if not env.get("DEMO_PROJECTION"):
+        env["DEMO_PROJECTION"] = str(native_tool("demo_projection"))
+    if module == "DemoTable" and not env.get("TABLE_REPLAY"):
+        env["TABLE_REPLAY"] = str(native_tool("table_replay"))
+    arguments = ["--module", module] if module else ["--traces"]
+    return subprocess.check_output(["bash", script, "--history", work, *arguments], env=env)
 
 
 def observer(work, source, release, *, execution=False, root=None, extra_crates=()):
@@ -153,3 +207,15 @@ def lean_environment(work):
     subprocess.run(["lean", "-DwarningAsError=true", "-o", axioms.with_suffix(".olean"), axioms],
                    cwd=work, env=env, check=True)
     return env
+
+
+def compare_coverage(work, path, package, *, kamotsu, controls=False):
+    script = Path(__file__).resolve().parent / "linked_coverage/check.sh"
+    command = ["bash", script, package, work, kamotsu.resolve(strict=True), path]
+    if controls:
+        command.append("--controls")
+    tools = os.environ.copy()
+    for name in ("linked_coverage", "evidence_schema"):
+        if not tools.get(name.upper()):
+            tools[name.upper()] = str(native_tool(name))
+    subprocess.run(command, env=tools, check=True)

@@ -66,20 +66,25 @@ has its own scheduler and shared-answer assumptions.
 
 ## Reproduction
 
-Run the [driver](data_prefix.py) from the repository root. A fresh
-replay needs Lean 4.30.0 and `leanchecker` on the tool path. Use an
-empty parent directory and leave its `proof` child absent.
+Run the [driver](data_prefix.sh) from the repository root with Kamotsu built
+from this checkout. The pinned report uses the Lean sources from `75826d8b`.
+The current versions of `SchemaSyntax`, `Schema` and `DataInstance` have
+different hashes. Use `--sources` to select the matching source tree while
+running the current [Makoto checks](data_cases/src/main.mkt). A fresh
+replay needs Lean 4.30.0 and `leanchecker` on the tool path.
 
 ```sh
 work=$(mktemp -d)
 x=formal/lean/audit/S1
-python3.12 -OBS "$x/data_prefix.py" --work "$work/proof" --jobs 2
-p=target/services-02/qualification-semantics-20261222
-python3.12 -OBS "$x/data_prefix.py" --archive "$p/prefix"
+git archive 75826d8b formal/lean/audit formal/native/windows/CoreBytes.lean | tar -x -C "$work"
+sh "$x/data_prefix.sh" --sources "$work/$x" --work "$work/proof" --jobs 2
+sh "$x/data_prefix.sh" --sources "$work/$x" --archive "$work/proof"
 ```
 
 The fresh run checks 25 modules and audits 105 theorem declarations
 in the five new modules. It requires proof failures for a double drop,
 a reversed retirement list and a rule accepting a failed response.
 The archive check validates the source hashes, audit program and
-recorded results without invoking Lean.
+recorded results without invoking Lean. Supply `--archive` with an existing
+report directory to check the same pin. Passing `--checked DIR` on a fresh
+run trusts the 20 existing parent objects after comparing their sources.

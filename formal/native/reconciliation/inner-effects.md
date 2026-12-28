@@ -53,14 +53,23 @@ of five lengths, four sizes and 32 patterns.
 
 ## How the bodies are checked
 
-The [body reader](inner_effects_reader.py) matches all tokens of the
-Sail bodies after whitespace normalization. The C reader projects
+The [Sail reader](vector_reader/src/counts.mkt) matches all tokens of
+each body after normalizing whitespace. The [C parser](helper_syntax/src/main.mkt)
+resolves labels and lowers the generated conditionals to branch edges.
+The [symbolic machine](vector_reader/src/machine.mkt) projects
 data flow and ordered effects from the flattened control flow. It checks
 the enable call and exception exit, follows both predicate decisions
 and checks the complete loop bound, direction and update using a
 symbolic index and accumulator. The loop step loses access to other
 loop-carried scratch values. The two independent projections must
 select the same operation and use the pinned formal parameters.
+
+Run `sh formal/native/reconciliation/helper_syntax/test.sh` and
+`sh formal/native/reconciliation/vector_reader/test.sh` with a Kamotsu
+built from this checkout. The count fixtures cover ten synthetic bodies
+and all five branch assignments per body. They check both classifications
+and the original instruction and visit counts. The pinned model and
+whole-helper observations below require the separate Arm packet.
 
 The [helper checks](inner_effects_helpers.py) read 20 helper bodies
 per language. They use syntax checks for supported Sail register
@@ -82,7 +91,7 @@ whole-model equivalence or general source soundness.
 
 ## Native evidence
 
-The [driver](inner_effects_trials.py) links the repaired object with
+The [driver](inner_effects.py) generates the [trial streams](count_trials/src/main.mkt) and links the repaired object with
 the pinned runtime. It initializes a non-streaming EL3 state, enables
 SVE and sets ZCR_EL3 for each length. Each target runs for every
 applicable length, size and pattern with eight samples varying
@@ -103,6 +112,17 @@ stack pointers, branch state and the measured EL3 exception registers.
 This checks one disabled configuration.
 
 ## Reproduce
+
+Use `kamotsu` and `makotoc` built from this checkout on PATH. From the
+repository root the following commands check generated data, the emitted
+C driver and both Lean tables. The packet commands below check the
+specific signed inputs and native execution.
+
+```sh
+r=formal/native/reconciliation
+sh "$r/count_trials/test.sh"
+sh "$r/count_chain/test.sh"
+```
 
 From the repository root set `object` to the rebuilt repaired `armv9.o`
 (SHA-256 `4d9c8abf10047b6a29c4700923148894e3dee86cac7553cfd4782e8a5d600e23`),

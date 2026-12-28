@@ -442,6 +442,7 @@ private def HostOp.wire : Wire HostOp where
     | .str "UnixConnect" => some .UnixConnect
     | .str "PathStat" => some .PathStat
     | .str "SignalWait" => some .SignalWait
+    | .str "SteadyNs" => some .SteadyNs
     | _ => none
   emit := fun
     | .Arg => .str "Arg"
@@ -495,6 +496,7 @@ private def HostOp.wire : Wire HostOp where
     | .UnixConnect => .str "UnixConnect"
     | .PathStat => .str "PathStat"
     | .SignalWait => .str "SignalWait"
+    | .SteadyNs => .str "SteadyNs"
 
 theorem host_roundtrip (op : HostOp) :
     HostOp.wire.read (HostOp.wire.emit op) = some op := by

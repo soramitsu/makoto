@@ -12,6 +12,9 @@ Neither theorem takes `Bridge.Valid` as a premise.
 Use Lean 4.30.0 with `leanchecker`, Python 3.10 or later, and the matching
 Rust workspace. Keep each source snapshot in its own Cargo target directory.
 The matching test executable is the one printed by the second Cargo command.
+The [host](corevc_native.py) builds the [Makoto renderer](render/README.md#direct-receipts)
+in a temporary directory. To reuse a checked build, set `S1_RENDER_DRIVER`
+to its absolute path. Export `KAMOTSU` for the independent Core reader.
 
 ```sh
 cargo build --release --locked --offline -p kamotsu
@@ -115,11 +118,11 @@ verify, locked build and second verify ran without Lean on the tool path.
 s=formal/lean/audit/S1
 work=$(mktemp -d)
 for program in distance loop rec; do
-  python3.12 -OB "$s/corevc_native_short.py" --program "$program" \
+  python3.12 -OB "$s/corevc_native.py" --program "$program" \
     --kamotsu "$KAMOTSU" --harness "$KAMOTSU_TEST" \
     --reuse-imports "$NEW_DIRECTORY" --output "$work/$program"
 done
-python3.12 -OB "$s/corevc_inventory.py" --checked "$work/distance" \
+python3.12 -OB "$s/corevc_native.py" --inventory --kamotsu "$KAMOTSU" --checked "$work/distance" \
   --distance --report "$work/distance.json"
 ```
 
@@ -146,7 +149,7 @@ A second replay matched all 184 sources and checked the assumptions
 of all 79 short-path theorems, including private helpers and standalone
 controls. The allowed set is `propext`, `Classical.choice` and `Quot.sound`.
 
-The [flow driver](corevc_native_flow.py) uses the same example proofs
+The [Makoto proof generator](render/src/direct.mkt) uses the same example proofs
 as the statement-based audits, changing the source of the checked-table
 premise. No theorem about a printed goal is imported to discharge it.
 The following conclusions hold in the modeled Core interpreters.
@@ -204,7 +207,7 @@ remaining list. To reproduce, use the already checked local output of
 the previous command.
 
 ```sh
-python3.12 -OB formal/lean/audit/S1/corevc_inventory.py \
+python3.12 -OB formal/lean/audit/S1/corevc_native.py --inventory --kamotsu "$KAMOTSU" \
   --checked "$NEW_DIRECTORY" --report /tmp/receipt-inventory.json
 ```
 

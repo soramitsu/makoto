@@ -1,6 +1,6 @@
 # Deferred SVE vector transfers
 
-The [qualification](effect_remaining.py) covers the 21 entries in
+The [qualification](vector_tables/src/main.mkt) covers the 21 entries in
 `effect_vector.OUTSIDE`. Together with the [vector proof](effect-vector.md)
 this accounts for all 302 targets selected by that single-loop filter.
 The [predicate proof](effect-predicate.md) covers a disjoint family.
@@ -18,7 +18,15 @@ The [predicate proof](effect-predicate.md) covers a disjoint family.
 
 ## Proof and remaining assumptions
 
-The [readers](effect_remaining_reader.py) compare each complete Sail
+Run `sh formal/native/reconciliation/vector_reader/test.sh` from the
+checkout with a current Kamotsu, `jq` and `shasum` to test the
+[closed Sail templates](vector_reader/Remaining.json) and 13 synthetic
+C transfers without the ARM packet. The fixtures cover 428 flattened
+statements and 46 symbolic paths. These include both move forms, the
+conditional stack pointer read, reversed division and the rotation
+assertion. The full archive results below require the original models.
+
+The [readers](vector_reader/src/main.mkt) compare each complete Sail
 body and pattern with a closed template. They independently trace the
 generated C across the exception exit and 84 normal symbolic paths
 from 3,288 flattened statements. Checks include the zero-denominator
@@ -50,7 +58,7 @@ trap or normal result in X, Z, P and NZCV. Cleanup preserves this
 projection and the checked pending flag. As in the vector proof, the
 result uses a permitted Sail choice retaining the old upper bits.
 
-The [range checker](effect_remaining_ranges.py) generates proofs over
+The [range checker](ordinary_ranges/src/main.mkt) generates proofs over
 the actual operand programs. The 120 calls reference 100 distinct
 programs. The domain premise has three levels of support.
 
@@ -85,8 +93,15 @@ separate proofs.
 
 ## Tests
 
-The [native harness](effect_remaining_trials.py) compares 4,800 enabled
-executions with a separate Python calculation. It checks the full
+To compare the range proof generator with the original module digest,
+run `sh formal/native/reconciliation/ordinary_ranges/test.sh` from the
+repository root with jq, shasum and matching Kamotsu and makotoc binaries.
+The fixture exercises both extension widths, four move proofs and all
+five vector lengths. The generator handles the 75 ordinary and 20
+extension positions. The 25 selector positions use a separate proof.
+
+The [native harness](predicate_trials/README.md) compares 4,800 enabled
+executions with a separate Makoto calculation. It checks the full
 2,048-bit destination, remaining vector and predicate registers,
 general registers, PC, SP_EL0, PSTATE, vector length, return and
 pending flag. The samples include stack pointer selection, source and
@@ -108,7 +123,7 @@ Use the paths and stack setting from the [vector replay](effect-vector.md#replay
 and its proof directory. Choose a new output directory.
 
 ```sh
-python3.12 -OBS "$d/effect_remaining.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/effect_vector.py" --run-remaining --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --vector "$proofdir" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --jobs 2 --out "$remainingdir"
 ```

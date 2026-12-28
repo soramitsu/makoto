@@ -108,6 +108,12 @@ The general theorem also excludes the two concrete recognition proofs.
 
 ## Reproduction
 
+Run `sh formal/lean/audit/S1/loan_cases/check.sh` from the repository
+root to check the three assumption audits and the dependency walks against
+their original digests. This fixture uses simulated reports for the
+archive and refusal checks. It requires `jq`, `shasum` and Kamotsu built
+from this checkout.
+
 Use Python 3.12 from the repository root, with `prior` set to the
 extracted Sail qualification, `s` to the dispatch qualification's
 `s1` directory and `work` to an existing scratch directory. First compare

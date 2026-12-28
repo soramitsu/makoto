@@ -1,0 +1,562 @@
+// Replay direct table search records against the logical owner trace.
+// An address is always looked up by owner. Numerical equality between
+// owners in successive lifetimes never establishes their identity.
+mod source;
+use source::install;
+use source::change;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::source_text::replace_span;
+
+struct Live { active: [bool;81], base: [u64;81], size: [u64;81] }
+struct Record { table: Writer, query: Writer, search: Writer, result_index: Writer,
+    probes: Writer, reads: Writer, order: Writer, ticks: Writer }
+struct Cursor {
+    next: usize, row: usize, grants: u64, probes: usize, reads: usize,
+    first_probe: bool, first_read: bool, first_op: bool, first_tick: bool,
+}
+
+fn comma(w: &mut Writer, first: bool) uses alloc {
+    if !first { put(&mut w,b","); }
+}
+
+fn open(w: &mut Writer, first: bool) uses alloc {
+    comma(&mut w,first);
+    put(&mut w,b"[");
+}
+
+fn nums(w: &mut Writer, values: &[u64]) uses alloc {
+    for i in 0usize..values.len() {
+        if i >= values.len() { return; }
+        comma(&mut w,i == 0);
+        number(&mut w,values[i]);
+    }
+}
+
+fn row_begin(r: &mut Record, first: bool) uses alloc {
+    comma(&mut r.table,first);
+    comma(&mut r.query,first);
+    comma(&mut r.search,first);
+    comma(&mut r.result_index,first);
+    open(&mut r.probes,first);
+    open(&mut r.reads,first);
+    open(&mut r.order,first);
+    open(&mut r.ticks,first);
+}
+
+fn row_end(r: &mut Record) uses alloc {
+    put(&mut r.probes,b"]");
+    put(&mut r.reads,b"]");
+    put(&mut r.order,b"]");
+    put(&mut r.ticks,b"]");
+}
+
+fn column(w: &mut Writer, key: &[u8], values: &mut Writer) -> Option<()> uses alloc {
+    let v = take(&mut values)?;
+    put(&mut w,&key);
+    put(&mut w,&v);
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn output(r: &mut Record) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    column(&mut w,b"{\"queries\":[",&mut r.query)?;
+    column(&mut w,b",\"tables\":[",&mut r.table)?;
+    column(&mut w,b",\"searches\":[",&mut r.search)?;
+    column(&mut w,b",\"probes\":[",&mut r.probes)?;
+    column(&mut w,b",\"reads\":[",&mut r.reads)?;
+    column(&mut w,b",\"order\":[",&mut r.order)?;
+    column(&mut w,b",\"ticks\":[",&mut r.ticks)?;
+    column(&mut w,b",\"results\":[",&mut r.result_index)?;
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn fail(err: &mut Writer, reason: &[u8], n: usize) uses alloc {
+    put(&mut err,&reason);
+    put(&mut err,b" at call ");
+    number(&mut err,n as u64);
+}
+
+fn num(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn owner(d: &[u8], p: usize) -> Option<usize> {
+    if is_value(&d,p,b"null") { return Some(0); }
+    let id = unsigned(&d,p)?;
+    if id > 80 { return None; }
+    Some(id as usize)
+}
+
+fn event(live: &mut Live, d: &[u8], p: usize, input: bool, err: &mut Writer) -> Option<()> uses alloc {
+    let allocating = is_value(&d,item(&d,p,0),b"\"A\"");
+    let id = owner(&d,item(&d,p,1))?;
+    if id > 80 { return None; }
+    if input && (!allocating || live.active[id]) {
+        put(&mut err,b"wrong input grants"); return None;
+    }
+    if id == 0 || allocating == live.active[id] { return None; }
+    if !allocating && !is_value(&d,item(&d,p,0),b"\"F\"") { return None; }
+    live.active[id] = allocating;
+    live.base[id] = num(&d,p,2)?;
+    live.size[id] = num(&d,p,3)?;
+    Some(())
+}
+
+// Use distances, allowing a half-open range to end at 2^64.
+fn apart(a: u64, n: u64, b: u64, m: u64) -> bool {
+    (a <= b && n <= b-a) || (b <= a && m <= a-b)
+}
+
+fn stack(live: &Live, table: u64, cell: u64, err: &mut Writer) -> Option<()> uses alloc {
+    if table == 0 || cell == 0 || table%8 != 0 || cell%8 != 0 ||
+       table > u64::MAX-95 || cell > u64::MAX-23 || !apart(table,96,cell,24) {
+        put(&mut err,b"bad table or query location"); return None;
+    }
+    for i in 0usize..81 {
+        if live.active[i] && (!apart(live.base[i],live.size[i],table,96) ||
+                               !apart(live.base[i],live.size[i],cell,24)) {
+            put(&mut err,b"stack intersects live allocation"); return None;
+        }
+    }
+    Some(())
+}
+
+fn consume(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize], tag: u8, err: &mut Writer)
+    -> Option<usize> uses alloc
+{
+    if c.next >= sites.len() {
+        fail(&mut err,b"wrong search order",c.row); return None;
+    }
+    let p = sites[c.next];
+    c.next += 1;
+    let kind = [34u8,tag,34u8];
+    if !is_value(&d,item(&d,p,0),&kind) || num(&d,p,1)? != c.row as u64 {
+        fail(&mut err,b"wrong search order",c.row); return None;
+    }
+    if num(&d,p,2)? != c.grants {
+        fail(&mut err,b"wrong allocation phase",c.row); return None;
+    }
+    if tag == 81 || tag == 80 || tag == 82 {
+        comma(&mut r.ticks,c.first_tick);
+        number(&mut r.ticks,c.grants);
+        c.first_tick = false;
+    }
+    if tag == 80 || tag == 82 {
+        comma(&mut r.order,c.first_op);
+        if tag == 82 { put(&mut r.order,b"1"); } else { put(&mut r.order,b"0"); }
+        c.first_op = false;
+    }
+    Some(p)
+}
+
+fn matches(d: &[u8], p: usize, start: usize, expected: &[u64]) -> bool {
+    if start > 16 || expected.len() > 16 { return false; }
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || num(&d,p,start+i) != Some(expected[i]) { return false; }
+    }
+    true
+}
+
+fn read(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize], desc: &[u64], j: usize, value: u64,
+        err: &mut Writer) -> Option<()> uses alloc
+{
+    let p = consume(&mut c,&mut r,&d,&sites,82,&mut err)?;
+    let indices = [j as u64,j as u64,value];
+    if count(&d,p)? != 10 || !matches(&d,p,3,&desc) || !matches(&d,p,7,&indices) {
+        fail(&mut err,b"wrong key read",c.row); return None;
+    }
+    open(&mut r.reads,c.first_read);
+    nums(&mut r.reads,&desc);
+    put(&mut r.reads,b",");
+    nums(&mut r.reads,&indices[1..3]);
+    put(&mut r.reads,b"]");
+    if c.reads >= sites.len() { return None; }
+    c.reads += 1;
+    c.first_read = false;
+    Some(())
+}
+
+fn compare(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize],
+           rows: &[u8], key: usize, stored: usize, desc: &[u64], query: &[u64], err: &mut Writer)
+    -> Option<bool> uses alloc
+{
+    let width = count(&rows,stored)?;
+    if count(&rows,key)? != width { return Some(false); }
+    for j in 0usize..width {
+        let left = num(&rows,stored,j)?;
+        let right = num(&rows,key,j)?;
+        read(&mut c,&mut r,&d,&sites,&desc,j,left,&mut err)?;
+        read(&mut c,&mut r,&d,&sites,&query,j,right,&mut err)?;
+        if left != right { return Some(false); }
+    }
+    Some(true)
+}
+
+fn probe(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize], live: &Live,
+         rows: &[u8], key: usize, chain: usize, owners: &[u8], identities: usize,
+         search: &[u64], query: &[u64], index: usize, err: &mut Writer) -> Option<bool> uses alloc
+{
+    let p = consume(&mut c,&mut r,&d,&sites,80,&mut err)?;
+    if count(&d,p)? != 8 || !matches(&d,p,3,&search) || num(&d,p,7)? != index as u64 {
+        fail(&mut err,b"wrong probe index",c.row); return None;
+    }
+    let stored = item(&rows,item(&rows,chain,index),0);
+    let id = owner(&owners,item(&owners,item(&owners,identities,index),0))?;
+    if id > 80 || !live.active[id] || search.len() != 4 || index > 65536 { return None; }
+    let width = count(&rows,stored)? as u64;
+    let shift = (index as u64)*48;
+    if search[1] > u64::MAX-shift { return None; }
+    let descriptor = [search[1]+shift,live.base[id],width,width];
+    let pair = consume(&mut c,&mut r,&d,&sites,67,&mut err)?;
+    if count(&d,pair)? != 11 || !matches(&d,pair,3,&descriptor) || !matches(&d,pair,7,&query) {
+        fail(&mut err,b"wrong comparison operands",c.row); return None;
+    }
+    open(&mut r.probes,c.first_probe);
+    let bucket = [search[1],search[2],search[3],index as u64];
+    nums(&mut r.probes,&bucket);
+    put(&mut r.probes,b",");
+    nums(&mut r.probes,&descriptor);
+    put(&mut r.probes,b"]");
+    if c.probes >= sites.len() { return None; }
+    c.probes += 1;
+    c.first_probe = false;
+    let matched = compare(&mut c,&mut r,&d,&sites,&rows,key,stored,&descriptor,&query,&mut err);
+    matched
+}
+
+fn select(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize], live: &Live, rows: &[u8],
+          previous: usize, key: usize, owners: &[u8], last: usize, slot: usize, table: u64, query: &[u64],
+          err: &mut Writer) -> Option<()> uses alloc
+{
+    let mut chain = rows.len();
+    let mut identities = owners.len();
+    let mut storage = 0usize;
+    let mut capacity = 0u64;
+    let mut n = 0usize;
+    if c.row > 1 {
+        chain = item(&rows,field(&rows,previous,b"buckets"),slot);
+        identities = item(&owners,field(&owners,last,b"buckets"),slot);
+        storage = owner(&owners,item(&owners,field(&owners,last,b"storage"),slot))?;
+        capacity = num(&rows,field(&rows,previous,b"capacity"),slot)?;
+        n = count(&rows,chain)?;
+        if n != count(&owners,identities)? { return None; }
+    }
+    if storage > 80 || !live.active[storage] || slot >= 4 || table > u64::MAX-95 || query.len() != 4 {
+        return None;
+    }
+    let p = consume(&mut c,&mut r,&d,&sites,83,&mut err)?;
+    let search = [table+(slot as u64)*24,live.base[storage],n as u64,capacity];
+    if count(&d,p)? != 8 || !matches(&d,p,3,&search) || num(&d,p,7)? != query[0] ||
+       capacity > u64::MAX/48 || live.size[storage] != capacity*48 {
+        fail(&mut err,b"wrong selected bucket",c.row); return None;
+    }
+    put(&mut r.search,b"[");
+    nums(&mut r.search,&search);
+    put(&mut r.search,b"]");
+    let mut hit = 0u64;
+    let mut chosen = 0u64;
+    for i in 0usize..n {
+        let matched = probe(&mut c,&mut r,&d,&sites,&live,&rows,key,chain,&owners,identities,
+                            &search,&query,i,&mut err)?;
+        if matched { hit = 1; chosen = i as u64; break; }
+    }
+    let finish = consume(&mut c,&mut r,&d,&sites,69,&mut err)?;
+    let selection = [hit,chosen];
+    if count(&d,finish)? != 5 || !matches(&d,finish,3,&selection) {
+        fail(&mut err,b"wrong selection",c.row); return None;
+    }
+    if hit == 1 { number(&mut r.result_index,chosen); }
+    else { put(&mut r.result_index,b"null"); }
+    Some(())
+}
+
+fn row(c: &mut Cursor, r: &mut Record, d: &[u8], sites: &[usize], live: &mut Live,
+       rows: &[u8], current: usize, previous: usize, owners: &[u8], call: usize, last: usize,
+       events: usize, err: &mut Writer) -> Option<()> uses alloc
+{
+    let id = owner(&owners,field(&owners,call,b"key"))?;
+    let value = owner(&owners,field(&owners,call,b"value"))?;
+    let mut grants = 0usize;
+    if id != 0 { grants += 1; }
+    if value != 0 { grants += 1; }
+    let n = count(&d,events)?;
+    if n < grants { put(&mut err,b"wrong input grants"); return None; }
+    for i in 0usize..grants {
+        event(&mut live,&d,item(&d,events,i),true,&mut err)?;
+    }
+    c.grants = grants as u64;
+    c.first_read = true;
+    c.first_probe = true;
+    c.first_tick = true;
+    c.first_op = true;
+    row_begin(&mut r,c.row == 1);
+    let t = consume(&mut c,&mut r,&d,&sites,84,&mut err)?;
+    if count(&d,t)? != 5 || id > 80 || !live.active[id] { return None; }
+    let table = num(&d,t,3)?;
+    let cell = num(&d,t,4)?;
+    stack(&live,table,cell,&mut err)?;
+    let key = field(&rows,current,b"key");
+    let width = count(&rows,key)?;
+    let query = [cell,live.base[id],width as u64,width as u64];
+    let q = consume(&mut c,&mut r,&d,&sites,81,&mut err)?;
+    if count(&d,q)? != 7 || !matches(&d,q,3,&query) {
+        fail(&mut err,b"wrong hash query",c.row); return None;
+    }
+    number(&mut r.table,table);
+    put(&mut r.query,b"[");
+    nums(&mut r.query,&query);
+    put(&mut r.query,b"]");
+    let mut slot = 0u64;
+    for j in 0usize..width {
+        let byte = num(&rows,key,j)?;
+        if byte > 255 || slot >= 4 { return None; }
+        read(&mut c,&mut r,&d,&sites,&query,j,byte,&mut err)?;
+        slot = (slot*3 + byte)%4;
+    }
+    select(&mut c,&mut r,&d,&sites,&live,&rows,previous,key,&owners,last,slot as usize,table,&query,&mut err)?;
+    row_end(&mut r);
+    for i in grants..n {
+        event(&mut live,&d,item(&d,events,i),false,&mut err)?;
+    }
+    Some(())
+}
+
+fn decode(rows: &[u8], owners: &[u8], d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&rows,0)?;
+    let owners_by_row = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let events = array_offsets(&d,item(&d,0,0))?;
+    let sites = array_offsets(&d,item(&d,0,1))?;
+    if cases.len() != 35 || owners_by_row.len() != 35 || events.len() != 35 || count(&d,0)? != 2 {
+        return None;
+    }
+    let mut live = Live { active: [false;81], base: [0u64;81], size: [0u64;81] };
+    live.active[0] = true;
+    let mut c = Cursor { next: 0, row: 0, grants: 0, probes: 0, reads: 0,
+                         first_probe: true, first_read: true, first_op: true, first_tick: true };
+    let mut r = Record { table: writer(), query: writer(), search: writer(), result_index: writer(),
+                         probes: writer(), reads: writer(), order: writer(), ticks: writer() };
+    let mut previous = rows.len();
+    let mut last = owners.len();
+    for i in 0usize..35 {
+        if i >= cases.len() || i >= owners_by_row.len() || i >= events.len() { return None; }
+        c.row = i+1;
+        row(&mut c,&mut r,&d,&sites,&mut live,&rows,cases[i],previous,&owners,owners_by_row[i],last,events[i],&mut err)?;
+        previous = cases[i];
+        last = owners_by_row[i];
+    }
+    if c.next != sites.len() { put(&mut err,b"extra search observations"); return None; }
+    if c.probes != 56 || c.reads != 136 { put(&mut err,b"wrong plain search coverage"); return None; }
+    output(&mut r)
+}
+
+fn fresh(calls: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let rows = array_offsets(&calls,0)?;
+    if rows.len() != 35 { return None; }
+    let base = num(&calls,item(&calls,rows[0],0),2)?;
+    if base < 384 || base > u64::MAX - 30719 {
+        put(&mut err,b"wrong fresh arena base"); return None;
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let events = array_offsets(&calls,rows[i])?;
+        for j in 0usize..events.len() {
+            if j >= events.len() { return None; }
+            let owner_id = num(&calls,events[j],1)?;
+            let addr = num(&calls,events[j],2)?;
+            let size = num(&calls,events[j],3)?;
+            if owner_id < 1 || owner_id > 80 || base > u64::MAX - 30719 ||
+               addr != base+(owner_id-1)*384 || size > 384 {
+                put(&mut err,b"wrong fresh slot"); return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn suffix(d: &[u8], a: usize, b: usize, start: usize, n: usize) -> bool {
+    if start > n || count(&d,a) != Some(n) || count(&d,b) != Some(n) { return false; }
+    for i in start..n {
+        if !same(&d,item(&d,a,i),item(&d,b,i)) { return false; }
+    }
+    true
+}
+
+fn collision(reads: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let a = item(&reads,item(&reads,0,6),0);
+    let b = item(&reads,item(&reads,0,7),0);
+    if !suffix(&reads,a,b,1,6) { put(&mut err,b"missing reused address collision"); return None; }
+    Some(())
+}
+
+fn site(d: &[u8], sites: &[usize], row_id: u64, tag: u8) -> Option<usize> {
+    let kind = [34u8,tag,34u8];
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let p = sites[i];
+        if num(&d,p,1)? == row_id && is_value(&d,item(&d,p,0),&kind) { return Some(p); }
+    }
+    None
+}
+
+fn change_record(d: &[u8], sites: &[usize], before: usize, after: usize, edit: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut p = after;
+    let mut col = 4usize;
+    let mut w = writer();
+    if edit == 0 { put_json(&mut w,&d,item(&d,before,4))?; }
+    if edit == 1 { col = 2; put(&mut w,b"3"); }
+    if edit == 2 { col = 5; put(&mut w,b"4294967297"); }
+    if edit == 3 { col = 8; put(&mut w,b"1"); }
+    if edit == 4 { col = 9; put(&mut w,b"0"); }
+    if edit == 5 { p = site(&d,&sites,11,80)?; col = 0; put(&mut w,b"\"R\""); }
+    if edit == 6 { p = site(&d,&sites,11,80)?; col = 7; put(&mut w,b"1"); }
+    if edit == 7 { p = site(&d,&sites,11,83)?; col = 6; put(&mut w,b"1"); }
+    if edit == 8 { p = site(&d,&sites,16,69)?; col = 4; put(&mut w,b"1"); }
+    let value = finish(w)?;
+    let target = item(&d,p,col);
+    if target >= d.len() || is_value(&d,target,&value) { return None; }
+    replace_span(&d,target,end(&d,target),&value)
+}
+
+// Cases 0 through 8 change the serialized observation only. Cases 9
+// through 13 execute a separate binary with one changed C operand.
+fn reason(i: usize, msg: &[u8]) -> bool {
+    if i == 1 { return equal(&msg,b"wrong allocation phase at call 8"); }
+    if i <= 4 { return equal(&msg,b"wrong key read at call 8"); }
+    if i == 5 { return equal(&msg,b"wrong search order at call 11"); }
+    if i == 6 { return equal(&msg,b"wrong probe index at call 11"); }
+    if i == 7 { return equal(&msg,b"wrong selected bucket at call 11"); }
+    if i == 8 { return equal(&msg,b"wrong selection at call 16"); }
+    if i == 9 { return equal(&msg,b"wrong hash query at call 2"); }
+    if i == 10 { return equal(&msg,b"wrong selected bucket at call 1"); }
+    if i == 11 { return equal(&msg,b"wrong comparison operands at call 11"); }
+    if i == 12 { return equal(&msg,b"wrong key read at call 16"); }
+    i == 13 && equal(&msg,b"wrong key read at call 18")
+}
+
+fn reject(rows: &[u8], owners: &[u8], d: &[u8], i: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let mut diagnostic = writer();
+    let replayed = decode(&rows,&owners,&d,&mut diagnostic);
+    match replayed {
+        Some(_) => {
+            if i >= 9 {
+                put(&mut err,b"accepted untagged C control ");
+                number(&mut err,(i-8) as u64);
+            } else { put(&mut err,b"accepted changed plain trace"); }
+            return None;
+        },
+        None => {
+            let msg = finish(diagnostic)?;
+            if !reason(i,&msg) { put(&mut err,&msg); return None; }
+        },
+    }
+    Some(())
+}
+
+fn recordings(rows: &[u8], owners: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let sites = array_offsets(&d,item(&d,0,1))?;
+    let before = site(&d,&sites,7,82)?;
+    let after = site(&d,&sites,8,82)?;
+    let calls = field(&owners,0,b"calls");
+    if unsigned(&owners,field(&owners,item(&owners,calls,6),b"key"))? != 9 ||
+       unsigned(&owners,field(&owners,item(&owners,calls,7),b"key"))? != 11 ||
+       num(&d,before,4)? == num(&d,after,4)? || !suffix(&d,before,after,5,10) {
+        put(&mut err,b"missing fresh address control"); return None;
+    }
+    for i in 0usize..9 {
+        let changed = change_record(&d,&sites,before,after,i)?;
+        reject(&rows,&owners,&changed,i,&mut err)?;
+    }
+    Some(())
+}
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let rows = read_argument(2,33554432)?;
+    if arg(b"insert") {
+        let rules = read_argument(3,65536)?;
+        match install(&rows,&rules) {
+            Ok(text) => { return Some(text); },
+            Err(code) => {
+                if code == 1 { put(&mut err,b"unexpected observer marker"); }
+                else if code == 2 { put(&mut err,b"missing or ambiguous plain search site"); }
+                else { put(&mut err,b"plain probes changed generated C"); }
+                return None;
+            },
+        }
+    }
+    if arg(b"fresh") || arg(b"controls") || arg(b"dispatch") {
+        let mut which = 0u8;
+        if arg(b"controls") { which = 1; }
+        if arg(b"dispatch") { which = 2; }
+        match change(&rows,which) {
+            Some(code) => { return Some(code); },
+            None => {
+                if which == 0 { put(&mut err,b"review fresh slot allocation"); }
+                if which == 1 { put(&mut err,b"review plain control site"); }
+                if which == 2 { put(&mut err,b"review plain test dispatch"); }
+                return None;
+            },
+        }
+    }
+    if arg(b"fresh-check") || arg(b"reuse-check") {
+        if arg(b"fresh-check") { fresh(&rows,&mut err)?; }
+        else { collision(&rows,&mut err)?; }
+        return finish(writer());
+    }
+    if !arg(b"decode") && !arg(b"recordings") && !arg(b"refuse") { return None; }
+    let owners = read_argument(3,33554432)?;
+    let input = read_argument(4,33554432)?;
+    if arg(b"recordings") {
+        recordings(&rows,&owners,&input,&mut err)?;
+        let mut w = writer();
+        put(&mut w,b"9");
+        return finish(w);
+    }
+    if arg(b"refuse") {
+        let selected = read_argument(5,32)?;
+        let i = unsigned(&selected,0)?;
+        if i < 1 || i > 5 { return None; }
+        reject(&rows,&owners,&input,(i+8) as usize,&mut err)?;
+        return finish(writer());
+    }
+    decode(&rows,&owners,&input,&mut err)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

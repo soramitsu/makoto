@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 
-from macho import Image, require
+from macho import Image, proof_inventory, require
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -190,7 +190,6 @@ def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
 
 def summarize(core, image, results, source, flow, blocks, benchmark):
     entries = image.core_entries(core)
-    from coverage_audit import proof_inventory
 
     evidence, calls = proof_inventory(image, core, results)
     require(flow["image_sha256"] == sha(image.data), "control-flow report is for a different image")

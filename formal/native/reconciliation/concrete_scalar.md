@@ -57,7 +57,7 @@ changed post-state fields.
   the input ordinal, argument types, body digests and dynamic event
   counts. `programs.json` contains the normalized commands. The reader
   checks scope and compares each Sail and C result with the prior
-  [execution values](effect_values.py). The 127 bodies contain 831
+  [execution values](effect_scope/src/main.mkt). The 127 bodies contain 831
   helper calls and assertions plus 68 conditionals. The generated Lean
   table preserves order, updates, nested loops and branch choices.
 * [Width agreement](ConcreteScalarWords.lean) compares 13 sized bit

@@ -1,0 +1,1009 @@
+// Direct C stdio audit. Read the original and redirected Clang trees
+// independently. No function is discarded on the basis of reachability.
+mod format;
+mod edits;
+use edits::original;
+use edits::mutate;
+use format::valid;
+use std::byte_fields::line;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_index::lookup;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+
+fn top(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"FunctionDecl\"") ||
+    is_value(&d,k,b"\"StaticAssertDecl\"") ||
+    is_value(&d,k,b"\"RecordDecl\"") ||
+    is_value(&d,k,b"\"TypedefDecl\"") ||
+    is_value(&d,k,b"\"VarDecl\"") ||
+    is_value(&d,k,b"\"EnumDecl\"")
+}
+
+fn external(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"exit\"") ||
+    is_value(&d,k,b"\"free\"") ||
+    is_value(&d,k,b"\"malloc\"") ||
+    is_value(&d,k,b"\"calloc\"") ||
+    is_value(&d,k,b"\"memcmp\"") ||
+    is_value(&d,k,b"\"memcpy\"") ||
+    is_value(&d,k,b"\"memmove\"") ||
+    is_value(&d,k,b"\"memset\"") ||
+    is_value(&d,k,b"\"__builtin___memcpy_chk\"") ||
+    is_value(&d,k,b"\"__builtin___memmove_chk\"") ||
+    is_value(&d,k,b"\"__builtin___memset_chk\"") ||
+    is_value(&d,k,b"\"__builtin_object_size\"") ||
+    is_value(&d,k,b"\"__asan_poison_memory_region\"") ||
+    is_value(&d,k,b"\"__asan_unpoison_memory_region\"")
+}
+
+fn auxiliary(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"strcmp\"") ||
+    is_value(&d,k,b"\"strlen\"") ||
+    is_value(&d,k,b"\"__builtin_va_start\"") ||
+    is_value(&d,k,b"\"__builtin_va_end\"") ||
+    is_value(&d,k,b"\"__builtin_va_copy\"") ||
+    is_value(&d,k,b"\"__builtin___vsnprintf_chk\"") ||
+    is_value(&d,k,b"\"vsnprintf\"")
+}
+
+fn supported(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"ArraySubscriptExpr\"") ||
+    is_value(&d,k,b"\"BinaryOperator\"") ||
+    is_value(&d,k,b"\"BreakStmt\"") ||
+    is_value(&d,k,b"\"C11NoReturnAttr\"") ||
+    is_value(&d,k,b"\"CStyleCastExpr\"") ||
+    is_value(&d,k,b"\"CallExpr\"") ||
+    is_value(&d,k,b"\"CharacterLiteral\"") ||
+    is_value(&d,k,b"\"CompoundAssignOperator\"") ||
+    is_value(&d,k,b"\"CompoundLiteralExpr\"") ||
+    is_value(&d,k,b"\"CompoundStmt\"") ||
+    is_value(&d,k,b"\"ConditionalOperator\"") ||
+    is_value(&d,k,b"\"ContinueStmt\"") ||
+    is_value(&d,k,b"\"DeclRefExpr\"") ||
+    is_value(&d,k,b"\"DeclStmt\"") ||
+    is_value(&d,k,b"\"DoStmt\"") ||
+    is_value(&d,k,b"\"ForStmt\"") ||
+    is_value(&d,k,b"\"IfStmt\"") ||
+    is_value(&d,k,b"\"ImplicitCastExpr\"") ||
+    is_value(&d,k,b"\"ImplicitValueInitExpr\"") ||
+    is_value(&d,k,b"\"InitListExpr\"") ||
+    is_value(&d,k,b"\"IntegerLiteral\"") ||
+    is_value(&d,k,b"\"MemberExpr\"") ||
+    is_value(&d,k,b"\"ParenExpr\"") ||
+    is_value(&d,k,b"\"ParmVarDecl\"") ||
+    is_value(&d,k,b"\"ReturnStmt\"") ||
+    is_value(&d,k,b"\"StringLiteral\"") ||
+    is_value(&d,k,b"\"UnaryExprOrTypeTraitExpr\"") ||
+    is_value(&d,k,b"\"UnaryOperator\"") ||
+    is_value(&d,k,b"\"UnusedAttr\"") ||
+    is_value(&d,k,b"\"VarDecl\"") ||
+    is_value(&d,k,b"\"WhileStmt\"")
+}
+
+fn forwarded(d: &[u8], k: usize) -> bool {
+    is_value(&d,k,b"\"fopen\"") ||
+    is_value(&d,k,b"\"fclose\"") ||
+    is_value(&d,k,b"\"vfprintf\"") ||
+    is_value(&d,k,b"\"fputs\"") ||
+    is_value(&d,k,b"\"fputc\"") ||
+    is_value(&d,k,b"\"fwrite\"")
+}
+
+fn kind(d: &[u8], p: usize, k: &[u8]) -> bool {
+    is_value(&d,field(&d,p,b"kind"),&k)
+}
+
+fn child(d: &[u8], p: usize, index: usize) -> usize {
+    item(&d,field(&d,p,b"inner"),index)
+}
+
+fn children(d: &[u8], p: usize) -> Option<Vec<usize>> uses alloc {
+    let inner = field(&d,p,b"inner");
+    if inner >= d.len() {
+        let empty: Vec<usize> = vec_new();
+        return Some(empty);
+    }
+    array_offsets(&d,inner)
+}
+
+fn peel(d: &[u8], node: usize) -> usize {
+    let mut p = node;
+    while p < d.len()
+        decreases d.len()-p
+    {
+        let k = field(&d,p,b"kind");
+        if !is_value(&d,k,b"\"ImplicitCastExpr\"") && !is_value(&d,k,b"\"ParenExpr\"") { return p; }
+        let next = child(&d,p,0);
+        if next <= p || next >= d.len() { return d.len(); }
+        p = next;
+    }
+    d.len()
+}
+
+fn reference(d: &[u8], p: usize) -> usize {
+    field(&d,peel(&d,p),b"referencedDecl")
+}
+
+fn target(d: &[u8], p: usize, err: &mut Writer) -> Option<usize> uses alloc {
+    let decl = reference(&d,child(&d,p,0));
+    if !kind(&d,decl,b"\"FunctionDecl\"") {
+        put(&mut err,b"indirect call in observed fixture");
+        return None;
+    }
+    Some(field(&d,decl,b"name"))
+}
+
+fn literal(d: &[u8], p: usize, err: &mut Writer) -> Option<usize> uses alloc {
+    let expr = peel(&d,p);
+    if !kind(&d,expr,b"\"StringLiteral\"") {
+        put(&mut err,b"expected a literal stdio argument");
+        return None;
+    }
+    Some(field(&d,expr,b"value"))
+}
+
+struct Tables {
+    redirected: bool, readback: bool, edges: [usize;20], observers: [usize;20],
+    names: Vec<Key>, bodies: [usize;256], origin: [usize;256], globals: Vec<usize>,
+}
+
+fn helper_slot(t: &Tables, rules: &[u8], d: &[u8], name: usize) -> usize {
+    for i in 0usize..20 {
+        if same_encoded(&rules,item(&rules,t.edges[i],0),&d,name) { return i; }
+    }
+    20
+}
+
+fn basename(d: &[u8], file: usize) -> Option<Vec<u8>> uses alloc {
+    let value = string(&d,file)?;
+    let mut p = 0usize;
+    while p < value.len()
+        decreases value.len()-p
+    {
+        if value.len()-p < 2 || value[p] != 46 || value[p+1] != 47 { break; }
+        p += 2;
+    }
+    if p > value.len() { return None; }
+    encode(&value[p..value.len()])
+}
+
+fn catalog(rules: &[u8], redirected: bool, readback: bool) -> Option<Tables> uses alloc {
+    let mut t = Tables { redirected: redirected, readback: readback, edges: [0usize;20],
+        observers: [0usize;20], names: vec_new(), bodies: [0usize;256], origin: [0usize;256], globals: vec_new() };
+    let mut p = 0usize;
+    for i in 0usize..20 {
+        let row = line(&rules,p)?;
+        if count(&rules,p)? != 4 || end(&rules,p) != row.end { return None; }
+        t.edges[i] = p;
+        p = row.next;
+    }
+    if p != rules.len() { return None; }
+    Some(t)
+}
+
+fn record(t: &mut Tables, rules: &[u8], d: &[u8], name: usize, file: usize, body: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let source = basename(&d,file)?;
+    let observer = equal(&source,b"\"local_output_observe.c\"");
+    let reader = equal(&source,b"\"local_submission_observe.c\"");
+    let slot = helper_slot(&t,&rules,&d,name);
+    if observer || reader {
+        if observer && (slot >= 9 || !t.redirected) {
+            put(&mut err,b"wrong observer definitions"); return None;
+        }
+        if reader && (slot < 9 || slot >= 20 || !t.readback) {
+            put(&mut err,b"wrong readback definitions"); return None;
+        }
+        if slot >= 20 { return None; }
+        if t.observers[slot] != 0 {
+            put(&mut err,b"unexpected local definition"); return None;
+        }
+        t.observers[slot] = body;
+        return Some(());
+    }
+    let position = t.names.len();
+    if position >= 256 { return None; }
+    let stop = end(&d,name);
+    if stop <= name { return None; }
+    let ok = vec_try_reserve(&mut t.names,1);
+    if !ok { return None; }
+    vec_push(&mut t.names, Key { start: name, end: stop, value: position });
+    t.bodies[position] = body;
+    t.origin[position] = file;
+    Some(())
+}
+
+// A declaration may omit a file if it has the same source as the preceding
+// one. Macro expansion locations, not spelling locations, identify the file.
+fn definitions(t: &mut Tables, rules: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let entries = array_offsets(&d,0)?;
+    let mut file = d.len();
+    let mut sdk = false;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = entries[i];
+        let k = field(&d,p,b"kind");
+        if is_value(&d,k,b"\"VarDecl\"") {
+            let ready = vec_try_reserve(&mut t.globals,1);
+            if !ready { return None; }
+            vec_push(&mut t.globals,field(&d,p,b"id"));
+        }
+        let loc = field(&d,p,b"loc");
+        let expansion = field(&d,loc,b"expansionLoc");
+        let src = if expansion < d.len() { expansion } else { loc };
+        let f = field(&d,src,b"file");
+        if f < d.len() {
+            file = f;
+            let path = string(&d,f)?;
+            sdk = starts_with(&path,b"/");
+            if sdk && find(&path,b"/usr/include/",0) == path.len() && find(&path,b"/lib/clang/",0) == path.len() {
+                put(&mut err,b"unrecognized SDK header"); return None;
+            }
+            if !sdk {
+                let start = if starts_with(&path,b"./") { 2usize } else { 0usize };
+                if find(&path,b"/",start) < path.len() {
+                    put(&mut err,b"unexpected local declaration"); return None;
+                }
+            }
+        }
+        if file >= d.len() || sdk { continue; }
+        if !top(&d,k) { put(&mut err,b"unexpected local declaration"); return None; }
+        if !is_value(&d,k,b"\"FunctionDecl\"") { continue; }
+        let parts = children(&d,p)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            let part = parts[j];
+            if kind(&d,part,b"\"AsmLabelAttr\"") { put(&mut err,b"renamed local symbol"); return None; }
+            if kind(&d,part,b"\"CompoundStmt\"") {
+                record(&mut t,&rules,&d,field(&d,p,b"name"),file,part,&mut err)?;
+            }
+        }
+    }
+    let sorted = sort_unique(&d,&mut t.names);
+    if !sorted { put(&mut err,b"unexpected local definition"); return None; }
+    for i in 0usize..20 {
+        let wanted = if i < 9 { t.redirected } else { t.readback };
+        if (t.observers[i] != 0) != wanted {
+            if i < 9 { put(&mut err,b"wrong observer definitions"); }
+            else { put(&mut err,b"wrong readback definitions"); }
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn helper_error(err: &mut Writer, reason: &[u8], rules: &[u8], rule: usize) -> Option<()> uses alloc {
+    let name = string(&rules,item(&rules,rule,0))?;
+    put(&mut err,&reason);
+    put(&mut err,&name);
+    None
+}
+
+struct Calls { total: usize, changed: bool }
+
+fn helper_calls(c: &mut Calls, t: &Tables, rules: &[u8], index: usize,
+                d: &[u8], p: usize, fuel: usize, err: &mut Writer) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || index >= 20 { return None; }
+    let rule = t.edges[index];
+    let parts = children(&d,p)?;
+    if kind(&d,p,b"\"CallExpr\"") {
+        let name = target(&d,p,&mut err)?;
+        if is_value(&d,name,b"\"fprintf\"") {
+            if parts.len() < 3 { return None; }
+            let dst = field(&d,reference(&d,parts[1]),b"name");
+            if !is_value(&d,dst,b"\"__stderrp\"") {
+                put(&mut err,b"unexpected raw observer write"); return None;
+            }
+            let fmt = literal(&d,parts[2],&mut err)?;
+            let expected = if index >= 9 { is_value(&d,fmt,b"\"\\\"stdio readback line %d: %s\\\\n\\\"\"") }
+                else { is_value(&d,fmt,b"\"\\\"output observer line %d: %s\\\\n\\\"\"") };
+            if !expected { put(&mut err,b"unexpected raw observer write"); return None; }
+        } else if !external(&d,name) && !auxiliary(&d,name) {
+            let operands = item(&rules,rule,3);
+            if !is_value(&rules,operands,b"null") &&
+               (forwarded(&d,name) || (index < 9 && helper_slot(&t,&rules,&d,name) >= 9 &&
+                                       helper_slot(&t,&rules,&d,name) < 20)) {
+                let mut changed = parts.len() == 0 || count(&rules,operands)? != parts.len()-1;
+                for j in 0usize..parts.len() {
+                    if j == 0 { continue; }
+                    if j >= parts.len() { return None; }
+                    let arg = field(&d,reference(&d,parts[j]),b"name");
+                    if !same_encoded(&rules,item(&rules,operands,j-1),&d,arg) { changed = true; }
+                }
+                if changed {
+                    let failure = helper_error(&mut err,b"changed forwarding operands in ",&rules,rule);
+                    return failure;
+                }
+            }
+            let column = if t.readback { 2usize } else { 1usize };
+            let edges = item(&rules,rule,column);
+            if !same_encoded(&rules,item(&rules,edges,c.total),&d,name) { c.changed = true; }
+            if c.total >= d.len() { return None; }
+            c.total += 1;
+        }
+    }
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        helper_calls(&mut c,&t,&rules,index,&d,parts[i],fuel-1,&mut err)?;
+    }
+    Some(())
+}
+
+fn observers(t: &Tables, rules: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    if !t.redirected { return Some(()); }
+    for i in 0usize..20 {
+        if i >= 9 && !t.readback { break; }
+        let mut c = Calls { total: 0, changed: false };
+        helper_calls(&mut c,&t,&rules,i,&d,t.observers[i],256,&mut err)?;
+        let column = if t.readback { 2usize } else { 1usize };
+        if c.changed || c.total != count(&rules,item(&rules,t.edges[i],column))? {
+            let failure = helper_error(&mut err,b"changed observer calls in ",&rules,t.edges[i]);
+            return failure;
+        }
+    }
+    Some(())
+}
+
+// Route indices 0..2 are locally owned files. Indices 3..5 are the
+// three standard streams. The same index is used for open, close and clear.
+fn route(d: &[u8], name: usize) -> usize {
+    if is_value(&d,name,b"\"plain_log\"") { return 0; }
+    if is_value(&d,name,b"\"lookup_log\"") { return 1; }
+    if is_value(&d,name,b"\"transfer_log\"") { return 2; }
+    if is_value(&d,name,b"\"__stdoutp\"") { return 3; }
+    if is_value(&d,name,b"\"__stderrp\"") { return 4; }
+    if is_value(&d,name,b"\"__stdinp\"") { return 5; }
+    6
+}
+
+fn destination(w: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if id == 0 { put(&mut w,b"\"plain.search\""); return Some(()); }
+    if id == 1 { put(&mut w,b"\"lookup.log\""); return Some(()); }
+    if id == 2 { put(&mut w,b"\"transfer.log\""); return Some(()); }
+    if id == 3 { put(&mut w,b"\"stdout\""); return Some(()); }
+    if id == 4 { put(&mut w,b"\"stderr\""); return Some(()); }
+    if id == 5 { put(&mut w,b"\"stdin\""); return Some(()); }
+    None
+}
+
+fn stdio(d: &[u8], name: usize) -> usize {
+    if is_value(&d,name,b"\"fprintf\"") { return 0; }
+    if is_value(&d,name,b"\"fputs\"") { return 1; }
+    if is_value(&d,name,b"\"fputc\"") { return 2; }
+    if is_value(&d,name,b"\"fwrite\"") { return 3; }
+    if is_value(&d,name,b"\"fopen\"") { return 4; }
+    if is_value(&d,name,b"\"fclose\"") { return 5; }
+    if is_value(&d,name,b"\"fflush\"") { return 6; }
+    if is_value(&d,name,b"\"scanf\"") { return 7; }
+    if is_value(&d,name,b"\"ferror\"") { return 8; }
+    if is_value(&d,name,b"\"printf\"") { return 9; }
+    if is_value(&d,name,b"\"putchar\"") { return 10; }
+    11
+}
+
+fn wrapper(d: &[u8], name: usize) -> usize {
+    if is_value(&d,name,b"\"output_fprintf\"") { return 0; }
+    if is_value(&d,name,b"\"output_fputs\"") { return 1; }
+    if is_value(&d,name,b"\"output_fputc\"") { return 2; }
+    if is_value(&d,name,b"\"output_fwrite\"") { return 3; }
+    if is_value(&d,name,b"\"output_open\"") { return 4; }
+    if is_value(&d,name,b"\"output_close\"") { return 5; }
+    6
+}
+
+fn operation(w: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if id == 0 { put(&mut w,b"\"fprintf\""); return Some(()); }
+    if id == 1 { put(&mut w,b"\"fputs\""); return Some(()); }
+    if id == 2 { put(&mut w,b"\"fputc\""); return Some(()); }
+    if id == 3 { put(&mut w,b"\"fwrite\""); return Some(()); }
+    if id == 4 { put(&mut w,b"\"fopen\""); return Some(()); }
+    if id == 5 { put(&mut w,b"\"fclose\""); return Some(()); }
+    if id == 6 { put(&mut w,b"\"fflush\""); return Some(()); }
+    if id == 7 { put(&mut w,b"\"scanf\""); return Some(()); }
+    if id == 8 { put(&mut w,b"\"ferror\""); return Some(()); }
+    None
+}
+
+
+fn caller(t: &Tables, d: &[u8], name: usize) -> bool {
+    let stop = end(&d,name);
+    if name >= stop || stop > d.len() { return false; }
+    match lookup(&d,&t.names,&d[name..stop]) { Some(_) => true, None => false, }
+}
+
+fn check_callers(t: &Tables, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let mut required = 0usize;
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() { return None; }
+        let name = t.names[i].start;
+        if stdio(&d,name) < 11 || external(&d,name) {
+            put(&mut err,b"local function shadows library operation"); return None;
+        }
+        if is_value(&d,name,b"\"main\"") || is_value(&d,name,b"\"store_entry\"") ||
+           is_value(&d,name,b"\"lookup_begin\"") || is_value(&d,name,b"\"plain_begin\"") ||
+           is_value(&d,name,b"\"transfer_open\"") {
+            if required >= 5 { return None; }
+            required += 1;
+        }
+    }
+    if required != 5 { put(&mut err,b"incomplete table fixture"); return None; }
+    Some(())
+}
+
+fn stream(t: &Tables, d: &[u8], p: usize, err: &mut Writer) -> Option<usize> uses alloc {
+    let decl = reference(&d,p);
+    let index = route(&d,field(&d,decl,b"name"));
+    let id = field(&d,decl,b"id");
+    if index < 6 {
+        for i in 0usize..t.globals.len() {
+            if i >= t.globals.len() { return None; }
+            if same(&d,t.globals[i],id) { return Some(index); }
+        }
+    }
+    put(&mut err,b"noncanonical stdio destination");
+    None
+}
+
+fn opening(d: &[u8], path: usize, mode: usize, err: &mut Writer) -> Option<usize> uses alloc {
+    let name = literal(&d,path,&mut err)?;
+    if is_value(&d,name,b"\"\\\"transfer.log\\\"\"") {
+        let flag = literal(&d,mode,&mut err)?;
+        if !is_value(&d,flag,b"\"\\\"a\\\"\"") {
+            put(&mut err,b"wrong transfer mode"); return None;
+        }
+        return Some(2);
+    }
+    let plain = is_value(&d,name,b"\"\\\"plain.search\\\"\"");
+    if !plain && !is_value(&d,name,b"\"\\\"lookup.log\\\"\"") {
+        put(&mut err,b"unknown output destination"); return None;
+    }
+    let choice = peel(&d,mode);
+    if !kind(&d,choice,b"\"ConditionalOperator\"") {
+        put(&mut err,b"wrong log opening"); return None;
+    }
+    let cond = child(&d,choice,0);
+    if !is_value(&d,field(&d,cond,b"opcode"),b"\"==\"") {
+        put(&mut err,b"wrong output modes"); return None;
+    }
+    let initial = literal(&d,child(&d,choice,1),&mut err)?;
+    let append = literal(&d,child(&d,choice,2),&mut err)?;
+    if !is_value(&d,initial,b"\"\\\"w\\\"\"") || !is_value(&d,append,b"\"\\\"a\\\"\"") {
+        put(&mut err,b"wrong output modes"); return None;
+    }
+    let left = reference(&d,child(&d,cond,0));
+    let right = peel(&d,child(&d,cond,1));
+    if !is_value(&d,field(&d,left,b"name"),b"\"row\"") || !is_value(&d,field(&d,right,b"value"),b"\"1\"") {
+        put(&mut err,b"wrong initial log row"); return None;
+    }
+    if plain { return Some(0); }
+    Some(1)
+}
+
+struct Inventory {
+    opens: [usize;3], closes: [usize;3], clears: [usize;3],
+    routes: [usize;6], operations: [usize;9], order: [usize;9], first: [usize;6],
+    route_count: usize, operation_count: usize, diagnostics: usize, writes: usize,
+}
+
+fn inventory() -> Inventory {
+    Inventory { opens: [0usize;3], closes: [0usize;3], clears: [0usize;3],
+        routes: [0usize;6], operations: [0usize;9], order: [0usize;9], first: [0usize;6],
+        route_count: 0, operation_count: 0, diagnostics: 0, writes: 0 }
+}
+
+fn increment(values: &mut [usize], index: usize) -> Option<()> {
+    if index >= values.len() || values[index] >= 33554432 { return None; }
+    values[index] += 1;
+    Some(())
+}
+
+fn write_site(inv: &mut Inventory, dst: usize) -> Option<()> {
+    if dst >= 6 || inv.writes >= 33554432 { return None; }
+    if inv.routes[dst] == 0 {
+        if inv.route_count >= 6 { return None; }
+        inv.first[inv.route_count] = dst;
+        inv.route_count += 1;
+    }
+    increment(&mut inv.routes,dst)?;
+    inv.writes += 1;
+    Some(())
+}
+
+fn io_site(inv: &mut Inventory, op: usize) -> Option<()> {
+    if op >= 9 { return None; }
+    if inv.operations[op] == 0 {
+        if inv.operation_count >= 9 { return None; }
+        inv.order[inv.operation_count] = op;
+        inv.operation_count += 1;
+    }
+    increment(&mut inv.operations,op)?;
+    Some(())
+}
+
+struct Arguments { start: usize, stop: usize, rebase: usize }
+
+fn call(w: &mut Writer, t: &Tables, d: &[u8], p: usize, parent: usize, nodes: &[usize],
+        main_file: bool, inv: &mut Inventory, err: &mut Writer) -> Option<Arguments> uses alloc
+{
+    let name = target(&d,p,&mut err)?;
+    let mut args = Arguments { start: 1, stop: nodes.len(), rebase: 0 };
+    if caller(&t,&d,name) || external(&d,name) {
+        put_json(&mut w,&d,name)?;
+        return Some(args);
+    }
+    let raw = stdio(&d,name);
+    if raw >= 6 && raw <= 8 {
+        if nodes.len() < 2 { return None; }
+        if raw == 7 {
+            let fmt = literal(&d,nodes[1],&mut err)?;
+            if !is_value(&d,fmt,b"\"\\\"%zu\\\"\"") && !is_value(&d,fmt,b"\"\\\" %c\\\"\"") {
+                put(&mut err,b"unexpected input format"); return None;
+            }
+        } else {
+            let dst = stream(&t,&d,nodes[nodes.len()-1],&mut err)?;
+            if (raw == 6 && dst != 3) || (raw == 8 && dst != 5) {
+                put(&mut err,b"bad stream state"); return None;
+            }
+            args.stop = nodes.len()-1;
+        }
+        io_site(&mut inv,raw)?;
+        put_json(&mut w,&d,name)?;
+        return Some(args);
+    }
+    let mut op = raw;
+    if t.redirected { op = wrapper(&d,name); }
+    if (t.redirected && op >= 6) || (!t.redirected && raw >= 11) {
+        let text = string(&d,name)?;
+        if t.redirected { put(&mut err,b"unredirected or unknown call "); }
+        else { put(&mut err,b"unknown output call "); }
+        put(&mut err,&text);
+        return None;
+    }
+    if nodes.len() < 2 { return None; }
+    let mut dst = 3usize;
+    if op == 4 {
+        if nodes.len() != 3 { return None; }
+        dst = opening(&d,nodes[1],nodes[2],&mut err)?;
+        if !is_value(&d,field(&d,parent,b"opcode"),b"\"=\"") {
+            put(&mut err,b"log opened on wrong handle"); return None;
+        }
+        let owner = stream(&t,&d,child(&d,parent,0),&mut err)?;
+        if owner != dst { put(&mut err,b"log opened on wrong handle"); return None; }
+        increment(&mut inv.opens,dst)?;
+    } else if op == 5 {
+        dst = stream(&t,&d,nodes[nodes.len()-1],&mut err)?;
+        args.stop = nodes.len()-1;
+        if dst >= 3 { put(&mut err,b"incomplete log lifecycle"); return None; }
+        increment(&mut inv.closes,dst)?;
+    } else {
+        if op == 9 { op = 0; }
+        else if op == 10 { op = 2; }
+        else if op == 0 {
+            dst = stream(&t,&d,nodes[1],&mut err)?;
+            args.start = 2;
+        } else {
+            dst = stream(&t,&d,nodes[nodes.len()-1],&mut err)?;
+            args.stop = nodes.len()-1;
+        }
+        if op == 0 {
+            let start = args.start;
+            if start >= nodes.len() || start >= args.stop { return None; }
+            let fmt = literal(&d,nodes[start],&mut err)?;
+            let text = string(&d,fmt)?;
+            if !valid(&text,args.stop-start-1) {
+                put(&mut err,b"unsupported output format"); return None;
+            }
+            if equal(&text,b"\"table call %zu line %d: %s\\n\"") {
+                if inv.diagnostics >= d.len() { return None; }
+                inv.diagnostics += 1;
+                if t.redirected && main_file {
+                    if nodes.len()-start <= 2 || !kind(&d,nodes[start+2],b"\"IntegerLiteral\"") {
+                        put(&mut err,b"missing diagnostic line"); return None;
+                    }
+                    args.rebase = nodes[start+2];
+                }
+            }
+        }
+        write_site(&mut inv,dst)?;
+    }
+    io_site(&mut inv,op)?;
+    put(&mut w,b"[");
+    operation(&mut w,op)?;
+    put(&mut w,b",");
+    destination(&mut w,dst)?;
+    put(&mut w,b"]");
+    Some(args)
+}
+
+fn opt(w: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    put(&mut w,b",");
+    if pos >= d.len() {
+        put(&mut w,b"null");
+        return Some(());
+    }
+    put_json(&mut w,&d,pos)?;
+    Some(())
+}
+
+fn typename(d: &[u8], p: usize) -> usize {
+    let expanded = field(&d,p,b"desugaredQualType");
+    if expanded < d.len() { return expanded; }
+    field(&d,p,b"qualType")
+}
+
+// Outside calls a local handle can only be tested for null, initialized
+// by the matching open, or cleared. The standard handles are never assigned.
+fn handle(t: &Tables, d: &[u8], decl: usize, p: usize, parent: usize,
+          inv: &mut Inventory, err: &mut Writer) -> Option<()> uses alloc
+{
+    let name = field(&d,decl,b"name");
+    let index = route(&d,name);
+    if index < 6 {
+        if index >= 3 || !is_value(&d,field(&d,parent,b"opcode"),b"\"=\"") || child(&d,parent,0) != p {
+            put(&mut err,b"unaccounted stream use"); return None;
+        }
+        let rhs = child(&d,parent,1);
+        if is_value(&d,field(&d,rhs,b"castKind"),b"\"NullToPointer\"") {
+            let dst = stream(&t,&d,p,&mut err)?;
+            increment(&mut inv.clears,dst)?;
+        } else {
+            if !kind(&d,rhs,b"\"CallExpr\"") {
+                put(&mut err,b"unaccounted stream assignment"); return None;
+            }
+            let op = target(&d,rhs,&mut err)?;
+            if (t.redirected && wrapper(&d,op) != 4) || (!t.redirected && stdio(&d,op) != 4) {
+                put(&mut err,b"unaccounted stream assignment"); return None;
+            }
+        }
+    }
+    if kind(&d,decl,b"\"FunctionDecl\"") && !caller(&t,&d,name) {
+        put(&mut err,b"function address in observed fixture");
+        return None;
+    }
+    Some(())
+}
+
+fn attributes(w: &mut Writer, d: &[u8], p: usize, k: usize, decl: usize, rebase: bool)
+    -> Option<()> uses alloc
+{
+    put_json(&mut w,&d,k)?;
+    opt(&mut w,&d,typename(&d,field(&d,p,b"type")))?;
+    opt(&mut w,&d,field(&d,decl,b"name"))?;
+    opt(&mut w,&d,typename(&d,field(&d,p,b"argType")))?;
+    opt(&mut w,&d,field(&d,field(&d,p,b"field"),b"name"))?;
+    opt(&mut w,&d,field(&d,p,b"name"))?;
+    let value = field(&d,p,b"value");
+    if rebase {
+        // Only CHECK invocations in table_cases.c moved by the added include.
+        let raw = string(&d,value)?;
+        let line_no = parse_u64(&raw)?;
+        if line_no == 0 { return None; }
+        put(&mut w,b",\"");
+        number(&mut w,line_no-1);
+        put(&mut w,b"\"");
+    } else { opt(&mut w,&d,value)?; }
+    opt(&mut w,&d,field(&d,p,b"opcode"))?;
+    opt(&mut w,&d,field(&d,p,b"castKind"))?;
+    opt(&mut w,&d,field(&d,p,b"isPostfix"))?;
+    opt(&mut w,&d,field(&d,p,b"isArrow"))?;
+    opt(&mut w,&d,field(&d,p,b"storageClass"))?;
+    opt(&mut w,&d,field(&d,p,b"hasElse"))?;
+    Some(())
+}
+
+fn view(w: &mut Writer, t: &Tables, d: &[u8], p: usize, parent: usize, rebase: bool,
+        main_file: bool, finish_site: usize, fuel: usize, inv: &mut Inventory, err: &mut Writer)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    if is_value(&d,p,b"{}") { put(&mut w,b"[]"); return Some(()); }
+    let k = field(&d,p,b"kind");
+    if !supported(&d,k) || field(&d,p,b"array_filler") < d.len() {
+        let text = string(&d,k)?;
+        put(&mut err,b"unsupported caller syntax ");
+        put(&mut err,&text);
+        return None;
+    }
+    if is_value(&d,k,b"\"ParenExpr\"") {
+        view(&mut w,&t,&d,child(&d,p,0),p,false,main_file,finish_site,fuel-1,&mut inv,&mut err)?;
+        return Some(());
+    }
+    if is_value(&d,k,b"\"ImplicitCastExpr\"") {
+        let op = field(&d,parent,b"opcode");
+        if (is_value(&d,op,b"\"!\"") || is_value(&d,op,b"\"&&\"")) &&
+           route(&d,field(&d,reference(&d,p),b"name")) < 3 {
+            let dst = stream(&t,&d,p,&mut err)?;
+            put(&mut w,b"[\"test\",");
+            destination(&mut w,dst)?;
+            put(&mut w,b"]");
+            return Some(());
+        }
+    }
+    let parts = children(&d,p)?;
+    let mut args = Arguments { start: 0, stop: parts.len(), rebase: 0 };
+    put(&mut w,b"[");
+    if is_value(&d,k,b"\"CallExpr\"") {
+        args = call(&mut w,&t,&d,p,parent,&parts,main_file,&mut inv,&mut err)?;
+        opt(&mut w,&d,typename(&d,field(&d,p,b"type")))?;
+    } else {
+        let decl = field(&d,p,b"referencedDecl");
+        if decl < d.len() { handle(&t,&d,decl,p,parent,&mut inv,&mut err)?; }
+        attributes(&mut w,&d,p,k,decl,rebase)?;
+    }
+    put(&mut w,b",[");
+    if args.start > args.stop { return None; }
+    let mut printed = false;
+    for i in args.start..args.stop {
+        if i >= parts.len() { return None; }
+        let q = parts[i];
+        if q == finish_site { continue; }
+        if printed { put(&mut w,b","); }
+        view(&mut w,&t,&d,q,p,q == args.rebase,main_file,finish_site,fuel-1,&mut inv,&mut err)?;
+        printed = true;
+    }
+    put(&mut w,b"]]");
+    Some(())
+}
+
+fn finish_offset(d: &[u8], body: usize, err: &mut Writer) -> Option<usize> uses alloc {
+    let nodes = children(&d,body)?;
+    let n = nodes.len();
+    if n >= 2 && kind(&d,nodes[n-2],b"\"CallExpr\"") {
+        let name = target(&d,nodes[n-2],&mut err)?;
+        if is_value(&d,name,b"\"output_finish\"") && kind(&d,nodes[n-1],b"\"ReturnStmt\"") {
+            return Some(nodes[n-2]);
+        }
+    }
+    put(&mut err,b"misplaced output_finish");
+    None
+}
+
+fn summary(w: &mut Writer, t: &Tables, inv: &Inventory, err: &mut Writer) -> Option<()> uses alloc {
+    for i in 0usize..3 {
+        if inv.opens[i] != 1 || inv.closes[i] != 1 || inv.clears[i] != 1 {
+            put(&mut err,b"incomplete log lifecycle"); return None;
+        }
+    }
+    if inv.route_count != 5 || inv.routes[5] > 0 { put(&mut err,b"missing output channel"); return None; }
+    put(&mut w,b"{\"functions\":");
+    number(&mut w,t.names.len() as u64);
+    put(&mut w,b",\"observer_functions\":");
+    if t.redirected { put(&mut w,b"9"); } else { put(&mut w,b"0"); }
+    put(&mut w,b",\"writes\":");
+    number(&mut w,inv.writes as u64);
+    put(&mut w,b",\"check_diagnostics\":");
+    number(&mut w,inv.diagnostics as u64);
+    put(&mut w,b",\"readback_functions\":");
+    if t.readback { put(&mut w,b"11"); } else { put(&mut w,b"0"); }
+    put(&mut w,b",\"destinations\":{");
+    for i in 0usize..inv.route_count {
+        if i >= 6 { return None; }
+        if i != 0 { put(&mut w,b","); }
+        let key = inv.first[i];
+        if key >= 6 { return None; }
+        destination(&mut w,key)?;
+        put(&mut w,b":");
+        number(&mut w,inv.routes[key] as u64);
+    }
+    put(&mut w,b"},\"stdio\":{");
+    for i in 0usize..inv.operation_count {
+        if i >= 9 { return None; }
+        if i != 0 { put(&mut w,b","); }
+        let key = inv.order[i];
+        if key >= 9 { return None; }
+        operation(&mut w,key)?;
+        put(&mut w,b":");
+        number(&mut w,inv.operations[key] as u64);
+    }
+    put(&mut w,b"}}");
+    Some(())
+}
+
+fn project(t: &Tables, d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut inv = inventory();
+    let mut w = writer();
+    put(&mut w,b"[[");
+    for i in 0usize..t.names.len() {
+        if i >= t.names.len() { return None; }
+        let pos = t.names[i].value;
+        if pos >= 256 { return None; }
+        let name = t.names[i].start;
+        let file = basename(&d,t.origin[pos])?;
+        let body = t.bodies[pos];
+        let mut skip = 0usize;
+        if t.redirected && is_value(&d,name,b"\"main\"") {
+            skip = finish_offset(&d,body,&mut err)?;
+        }
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put_json(&mut w,&d,name)?;
+        put(&mut w,b",");
+        put(&mut w,&file);
+        put(&mut w,b",");
+        let main_file = equal(&file,b"\"table_cases.c\"");
+        view(&mut w,&t,&d,body,d.len(),false,main_file,skip,256,&mut inv,&mut err)?;
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"],");
+    summary(&mut w,&t,&inv,&mut err)?;
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn number_at(d: &[u8], p: usize, name: &[u8], n: u64) -> bool {
+    match unsigned(&d,field(&d,p,&name)) { Some(raw) => raw == n, None => false, }
+}
+
+fn reviewed(d: &[u8], stats: usize, reuse: bool, fresh: bool) -> bool {
+    let functions = if reuse { 114u64 } else { 110u64 };
+    let writes = if fresh { 178u64 } else if reuse { 179u64 } else { 173u64 };
+    let diagnostics = if reuse { 96u64 } else { 91u64 };
+    let routes = field(&d,stats,b"destinations");
+    let stdio = field(&d,stats,b"stdio");
+    if count(&d,routes) != Some(5) || count(&d,stdio) != Some(9) { return false; }
+    number_at(&d,stats,b"functions",functions) && number_at(&d,stats,b"writes",writes) &&
+    number_at(&d,stats,b"check_diagnostics",diagnostics) &&
+    number_at(&d,routes,b"stderr",writes-56) && number_at(&d,routes,b"stdout",24) &&
+    number_at(&d,routes,b"plain.search",8) && number_at(&d,routes,b"lookup.log",12) &&
+    number_at(&d,routes,b"transfer.log",12) && number_at(&d,stdio,b"fprintf",writes-38) &&
+    number_at(&d,stdio,b"fputs",13) && number_at(&d,stdio,b"fputc",19) &&
+    number_at(&d,stdio,b"fwrite",6) && number_at(&d,stdio,b"fopen",3) &&
+    number_at(&d,stdio,b"fclose",3) && number_at(&d,stdio,b"fflush",3) &&
+    number_at(&d,stdio,b"scanf",2) && number_at(&d,stdio,b"ferror",1)
+}
+
+// Compare the complete sorted name list before comparing bodies so a
+// definition change and a changed operand have distinct rejection paths.
+fn compare(before: &[u8], after: &[u8], reuse: bool, fresh: bool, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    let expected = array_offsets(&before,item(&before,0,0))?;
+    let actual = array_offsets(&after,item(&after,0,0))?;
+    if expected.len() != actual.len() { put(&mut err,b"changed caller definitions"); return None; }
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || i >= actual.len() { return None; }
+        if !same_encoded(&before,item(&before,expected[i],0),&after,item(&after,actual[i],0)) {
+            put(&mut err,b"changed caller definitions");
+            return None;
+        }
+    }
+    for i in 0usize..expected.len() {
+        if i >= expected.len() || i >= actual.len() { return None; }
+        if !same_encoded(&before,expected[i],&after,actual[i]) {
+            let name = string(&before,item(&before,expected[i],0))?;
+            put(&mut err,b"changed caller AST in ");
+            put(&mut err,&name);
+            return None;
+        }
+    }
+    let stats = item(&after,0,1);
+    if !reviewed(&after,stats,reuse,fresh) ||
+       !number_at(&after,stats,b"functions",actual.len() as u64) {
+        put(&mut err,b"review direct stdio inventory");
+        return None;
+    }
+    let mut w = writer();
+    put_json(&mut w,&after,stats)?;
+    finish(w)
+}
+
+fn control(w: &mut Writer, index: usize, file: &[u8], text: &[u8], reason: &[u8], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let changed = match mutate(index,&text) {
+        Some(data) => data,
+        None => {
+            put(&mut err,b"review ");
+            put(&mut err,&file);
+            put(&mut err,b" control");
+            return None;
+        },
+    };
+    let quoted = encode(&changed)?;
+    if index > 0 { put(&mut w,b","); }
+    put(&mut w,b"[\"");
+    put(&mut w,&file);
+    put(&mut w,b"\",");
+    put(&mut w,&quoted);
+    put(&mut w,b",\"");
+    put(&mut w,&reason);
+    put(&mut w,b"\"]");
+    Some(())
+}
+
+fn controls(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let observer = read_argument(2,1048576)?;
+    let arena = read_argument(3,1048576)?;
+    let plain = read_argument(4,1048576)?;
+    let driver = read_argument(5,1048576)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    control(&mut w,0,b"local_output_observe.c",&observer,b"changed observer calls in output_fputc",&mut err)?;
+    control(&mut w,1,b"arena_observe.c",&arena,b"changed caller AST in print_events",&mut err)?;
+    control(&mut w,2,b"plain_observe.c",&plain,b"log opened on wrong handle",&mut err)?;
+    control(&mut w,3,b"plain_observe.c",&plain,b"unredirected or unknown call fprintf",&mut err)?;
+    control(&mut w,4,b"table_cases.c",&driver,b"unredirected or unknown call puts",&mut err)?;
+    control(&mut w,5,b"table_cases.c",&driver,b"unaccounted stream use",&mut err)?;
+    control(&mut w,6,b"table_cases.c",&driver,b"indirect call in observed fixture",&mut err)?;
+    control(&mut w,7,b"table_cases.c",&driver,b"unsupported output format",&mut err)?;
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    if arg(b"controls") {
+        let answer = controls(&mut err);
+        return answer;
+    }
+    if arg(b"strip") {
+        let installed = read_argument(2,1048576)?;
+        return original(&installed);
+    }
+    if arg(b"System") || arg(b"Reuse") || arg(b"Fresh") {
+        let before = read_argument(2,16777216)?;
+        let after = read_argument(3,16777216)?;
+        let arena = read_argument(4,1048576)?;
+        let fresh = arg(b"Fresh");
+        if (find(&arena,b"size_t i = owner - 1;",0) < arena.len()) != fresh {
+            put(&mut err,b"wrong arena variant"); return None;
+        }
+        let matched = compare(&before,&after,!arg(b"System"),fresh,&mut err);
+        return matched;
+    }
+    if !arg(b"source") && !arg(b"journal") && !arg(b"readback") { return None; }
+    let rules = read_argument(2,65536)?;
+    let d = read_argument(3,33554432)?;
+    let mut t = catalog(&rules,!arg(b"source"),arg(b"readback"))?;
+    definitions(&mut t,&rules,&d,&mut err)?;
+    observers(&t,&rules,&d,&mut err)?;
+    check_callers(&t,&d,&mut err)?;
+    let answer = project(&t,&d,&mut err);
+    answer
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

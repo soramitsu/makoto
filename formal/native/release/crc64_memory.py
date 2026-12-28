@@ -10,8 +10,20 @@ from flow import words
 from macho import Image, require
 from norito import sha, write_json
 from release.acyclic_progress import compile_module
-from release.crc64_memory_decode import physical_lanes
+from core_binding import run_checker, encoded
 from release.link_slot_memory_crc import SYMBOL, get_blocks
+
+
+def physical_lanes(raw, blocks):
+    mini, _ = residual_groups(raw, blocks)
+    facts = dict(
+        blocks=[[b.copy, b.first, len(b.init), len(b.words), len(b.merge), b.residual_skip] for b in blocks],
+        mini=[[m.copy, m.absorb, m.first, m.count] for m in mini],
+        finals=[[i, r.first] for i, r in enumerate(reductions(raw)) if r.kind == 'barrett'],
+    )
+    return run_checker('release/crc_bindings', ['lanes'], [
+        raw, encoded(facts), (HERE/'crc_bindings/lanes.lean.inc').read_bytes()
+    ]).decode()
 
 
 def vector_binding(code, first, stop):

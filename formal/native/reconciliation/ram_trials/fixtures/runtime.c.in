@@ -1,0 +1,72 @@
+// Reduced source for the recorder's structural checks.
+void write_mem(uint64_t address, uint64_t byte)
+{
+  cells[address] = byte;
+}
+
+uint64_t read_mem(uint64_t address)
+{
+  return cells[address];
+}
+
+bool write_ram(int unused)
+{
+  uint64_t addr = mpz_get_ui(*addr_bv.bits);
+  uint64_t data_size = mpz_get_ui(data_size_mpz);
+  mpz_t buf;
+  mpz_init_set(buf, *data.bits);
+  uint64_t byte;
+  for(uint64_t i = 0; i < data_size; ++i) {
+    byte = mpz_get_ui(buf) & 0xFF;
+    write_mem(addr + i, byte);
+    mpz_fdiv_q_2exp(buf, buf, 8);
+  }
+  mpz_clear(buf);
+  return true;
+}
+
+sbits fast_read_ram(int unused)
+{
+  uint64_t r = 0;
+  uint64_t byte;
+  for(uint64_t i = (uint64_t) data_size; i > 0; --i) {
+    byte = read_mem(addr + (i - 1));
+    r = r << 8;
+    r = r + byte;
+  }
+  sbits res = {.len = (uint64_t)data_size * 8, .bits = r };
+  return res;
+}
+
+void read_ram(int unused)
+{
+  uint64_t addr = mpz_get_ui(*addr_bv.bits);
+  uint64_t data_size = mpz_get_ui(data_size_mpz);
+  mpz_set_ui(*data->bits, 0);
+  data->len = data_size * 8;
+  mpz_t byte;
+  mpz_init(byte);
+  for(uint64_t i = data_size; i > 0; --i) {
+    mpz_set_ui(byte, read_mem(addr + (i - 1)));
+    mpz_mul_2exp(*data->bits, *data->bits, 8);
+    mpz_add(*data->bits, *data->bits, byte);
+  }
+  mpz_clear(byte);
+}
+
+void platform_read_mem(int unused)
+{
+  sbits sdata;
+  uint64_t len = mpz_get_ui(n);
+  if (len <= 8) {
+    sdata = fast_read_ram(len, addr.bits);
+    RECREATE_OF(lbits, sbits)(data, sdata, true);
+  } else {
+    read_ram(data, mpz_addr_size, n, addr);
+  }
+}
+
+void platform_write_mem(int unused)
+{
+  write_ram(mpz_addr_size, n, addr, data);
+}

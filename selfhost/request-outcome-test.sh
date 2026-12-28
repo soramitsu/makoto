@@ -221,6 +221,31 @@ fn make() -> Option<Vec<u8>> uses alloc {
 }
 fn main() {}
 MKT
+# A direct call can now supply a fresh vector to the initializer.
+# Exercise the original program and an early exit before any use.
+sed '/^fn main() {}/d' "$tmp/definitions" > "$tmp/fresh"
+cat >> "$tmp/fresh" <<'MKT'
+fn consume() uses alloc { let v:Vec<u8> = match make() {Some(x)=>x,None=>{return;}}; }
+fn absent() -> Option<Vec<u8>> uses alloc { None }
+fn skip() uses alloc {
+    let v:Vec<u8> = match absent() {Some(x)=>x,None=>{return;}};
+    assert false;
+}
+fn clear(a: &mut Vec<u8>) -> usize {
+    let old_data: Vec<u8> = mem_replace(&mut a, vec_new());
+    old_data.len()
+}
+fn main() uses alloc {
+    consume();
+    skip();
+    let mut v: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut v, 3);
+    assert ok;
+    vec_extend_from_slice(&mut v, b"abc");
+    let n = clear(&mut v);
+    assert n == 3 && v.len() == 0;
+}
+MKT
 cat > "$tmp/refusals" <<'MKT'
 fn bad(r:Result<B,E>){}
 fn bad()->Result<B,E>{ Err(E{n:0}) }
@@ -260,14 +285,14 @@ fn bad(a:&mut Vec<u8>,b:&[u8]) { if b.len()>vec_capacity(&a){return;} vec_extend
 fn bad(a:&mut Vec<u8>) uses alloc { let b:Vec<u8> = vec_new(); let x:Vec<u8> = mem_replace(&mut a,b); let n=b.len(); }
 fn bad(a:&mut Vec<u8>) uses alloc { let b:Vec<u64> = vec_new(); let x:Vec<u8> = mem_replace(&mut a,b); }
 fn bad(a:&mut Vec<u8>) uses alloc { let x:Vec<u8> = mem_replace(&mut a,a); }
-fn bad(a:&mut Vec<u8>) uses alloc { let x:Vec<u8> = mem_replace(&mut a,vec_new()); }
+fn bad(a:&mut Vec<u8>) uses alloc { let x:Vec<u8> = mem_replace(&mut a,vec_new(1)); }
 fn bad(a:&mut Vec<u8>) uses alloc { let b:Vec<u8> = vec_new(); let x:Vec<u8> = mem_replace(&a,b); }
 fn bad(a:&mut Vec<u8>) uses alloc { let b:Vec<u8> = vec_new(); let x:Vec<u8> = mem_replace(&mut a[0],b); }
 fn bad(a:&mut Vec<u8>) uses alloc { let b:Vec<u8> = vec_new(); while false decreases 0 {let x:Vec<u8> = mem_replace(&mut a,b);} }
 fn bad() uses alloc { let o=make(); let v:Vec<u8> = match o {Some(b)=>b,None=>{return;}}; match o {Some(_)=>{},None=>{}} }
 fn bad() uses alloc { let o=make(); let v:Vec<u8> = match o {Some(b)=>b,None=>vec_new()}; }
 fn bad() uses alloc { let o=make(); let b:Vec<u8> = vec_new(); let v:Vec<u8> = match o {Some(x)=>b,None=>{return;}}; }
-fn bad() uses alloc { let v:Vec<u8> = match make() {Some(x)=>x,None=>{return;}}; }
+fn bad() uses alloc { let v:Vec<u8> = match make() {Some(x)=>x,None=>{return;}}; let use_after = x.len(); }
 fn bad() uses alloc { let o=make(); while false decreases 0 { let v:Vec<u8> = match o {Some(b)=>b,None=>{return;}}; } }
 fn bad() uses alloc { let o=make(); let v:Vec<u8> = match o {Some(b)=>b,None=>{}}; }
 MKT
@@ -283,6 +308,8 @@ for compiler in "$regular" "$checked"; do
     build "$tmp/demo"
     "$tmp/program"
     build "$tmp/definitions"
+    "$tmp/program"
+    build "$tmp/fresh"
     "$tmp/program"
     while IFS= read -r line; do
         { cat "$tmp/definitions"; printf '%s\n' "$line"; } > "$tmp/bad"

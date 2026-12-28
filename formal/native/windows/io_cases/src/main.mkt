@@ -1,0 +1,387 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_all;
+use std::source_text::replace_span;
+
+fn flag(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<bool> uses alloc {
+    let escaped = encode(&text)?;
+    put(&mut out, &escaped);
+    Some(true)
+}
+
+// Lean checks each generated theorem against the independent model.
+// Its output must mention exactly the expected dependencies in this order.
+fn dependencies(src: &mut Writer, log: &mut Writer, name: &[u8], deps: &[u8], first: bool, scheduler: bool) uses alloc {
+    if !first { put(&mut log, b","); }
+    if scheduler { put(&mut src, b"\n"); }
+    put(&mut src, b"#print axioms ");
+    put(&mut src, &name);
+    put(&mut src, b"\n");
+    put(&mut log, b"\"'");
+    put(&mut log, &name);
+    put(&mut log, b"' depends on axioms: [");
+    put(&mut log, &deps);
+    put(&mut log, b"]\"");
+}
+
+fn expected(src: &mut Writer, d: &[u8], pos: usize) -> Option<bool> uses alloc {
+    if pos == d.len() {
+        put(&mut src, b"none");
+        return Some(true);
+    }
+    let elements = array_offsets(&d, pos)?;
+    put(&mut src, b"some [");
+    for j in 0usize..elements.len() {
+        if j >= elements.len() { return None; }
+        let x = unsigned(&d, elements[j])?;
+        if x > 255 { return None; }
+        if j != 0 { put(&mut src, b", "); }
+        number(&mut src, x);
+    }
+    put(&mut src, b"]");
+    Some(true)
+}
+
+fn action(src: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut src, b".write 2"); }
+    else if i == 1 { put(&mut src, b".write 4"); }
+    else if i == 2 { put(&mut src, b".syncFile"); }
+    else if i == 3 { put(&mut src, b".close"); }
+    else if i == 4 { put(&mut src, b".link"); }
+    else if i == 6 { put(&mut src, b".unlink"); }
+    else { put(&mut src, b".syncDirectory"); }
+}
+
+fn example_source(src: &mut Writer, d: &[u8], step: usize, stage: usize, live: usize) -> Option<bool> uses alloc {
+    if step >= 10 { return None; }
+    put(&mut src, b"\nexample :\n    let s := run [109, 97, 107, 111, 116, 111] [");
+    let n = if step == 8 { 2usize } else if step == 9 { 5usize } else { step+1 };
+    for i in 0usize..n {
+        if i != 0 { put(&mut src, b", "); }
+        action(&mut src, i);
+    }
+    if step >= 8 { put(&mut src, b", .failure"); }
+    put(&mut src, b"]\n    (if s.removed then none else some s.written) = ");
+    expected(&mut src, &d, stage)?;
+    put(&mut src, b" ∧ visible s = ");
+    expected(&mut src, &d, live)?;
+    put(&mut src, b" ∧\n    s.committed = ");
+    flag(&mut src, step >= 5 && step <= 7);
+    put(&mut src, b" ∧ s.cleaned = ");
+    flag(&mut src, step == 7);
+    put(&mut src, b" ∧\n    s.stopped = ");
+    flag(&mut src, step >= 8);
+    put(&mut src, b" := by decide +kernel\n");
+    Some(true)
+}
+
+fn optional(out: &mut Writer, d: &[u8], at: usize) -> Option<bool> uses alloc {
+    if at == d.len() {
+        put(&mut out, b"null");
+    } else {
+        let stop = end(&d, at);
+        if at >= stop || stop > d.len() || d[at] != 91 { return None; }
+        put(&mut out, &d[at..stop]);
+    }
+    Some(true)
+}
+
+// Simulated process cuts for altered contents, early visibility, a copy
+// in place of the hard link and an ordinary exit, respectively.
+fn defects(out: &mut Writer, d: &[u8], files: &[usize]) -> Option<bool> uses alloc {
+    put(&mut out, b"[");
+    for defect in 0usize..4 {
+        if defect != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        for step in 0usize..10 {
+            if step >= files.len() || step >= 10 { return None; }
+            let stage = field(&d, files[step], b"tmp");
+            let live = field(&d, files[step], b"live");
+            if step != 0 { put(&mut out, b","); }
+            put(&mut out, b"[");
+            number(&mut out, if defect == 3 { 0 } else { 20000+(step as u64) });
+            put(&mut out, b",");
+            optional(&mut out, &d, stage)?;
+            put(&mut out, b",");
+            let linked = live != d.len() && stage != d.len() && defect != 0 && defect != 2;
+            if defect == 1 && step == 0 { put(&mut out, b"[109,97]"); }
+            else if defect == 0 && live != d.len() { put(&mut out, b"[109,97,107,111,116,97]"); }
+            else if linked { optional(&mut out, &d, stage)?; }
+            else { optional(&mut out, &d, live)?; }
+            put(&mut out, b",");
+            flag(&mut out, linked);
+            put(&mut out, b"]");
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn publication(out: &mut Writer, d: &[u8]) -> Option<bool> uses alloc {
+    let files = array_offsets(&d, field(&d, 0, b"files"))?;
+    if files.len() != 10 { return None; }
+    let mut src = writer();
+    let mut log = writer();
+    put(&mut src, b"\nopen Windows.FileIO\n");
+    for step in 0usize..files.len() {
+        if step >= files.len() { return None; }
+        let p = files[step];
+        if p >= d.len() || d[p] != 123 { return None; }
+        example_source(&mut src, &d, step, field(&d, p, b"tmp"), field(&d, p, b"live"))?;
+    }
+    dependencies(&mut src, &mut log, b"Windows.FileIO.offset_roundtrip", b"propext, Quot.sound", true, false);
+    dependencies(&mut src, &mut log, b"Windows.FileIO.stationary", b"propext, Classical.choice, Quot.sound", false, false);
+    dependencies(&mut src, &mut log, b"Windows.FileIO.sequential", b"propext, Classical.choice, Quot.sound", false, false);
+    dependencies(&mut src, &mut log, b"Windows.FileIO.invariant_all", b"propext", false, false);
+    dependencies(&mut src, &mut log, b"Windows.FileIO.publication", b"propext", false, false);
+    dependencies(&mut src, &mut log, b"Windows.FileIO.stops", b"propext", false, false);
+    let body = finish(src)?;
+    let expected_log = finish(log)?;
+    put(&mut out, b"\"FileIO\":");
+    quoted(&mut out, &body)?;
+    put(&mut out, b",\"FileIOLog\":[");
+    put(&mut out, &expected_log);
+    put(&mut out, b"],\"defects\":");
+    defects(&mut out, &d, &files)
+}
+
+// Trace annotations are deliberately separate from the scheduler's own
+// acceptance check. Lean reconstructs the wire bytes from these Steps.
+fn record(src: &mut Writer, c: u8, submitted: bool, asked: bool, drained: bool) -> Option<bool> uses alloc {
+    put(&mut src, b"(Record.");
+    if c == 108 { put(&mut src, b"leave .leave "); }
+    else if c == 101 { put(&mut src, b"enter .enter "); }
+    else if c == 76 { put(&mut src, b"own .leave "); }
+    else if c == 69 { put(&mut src, b"own .enter "); }
+    else if c == 82 { put(&mut src, b"own .register "); }
+    else if c == 83 { put(&mut src, b"own .submit "); }
+    else if c == 81 { put(&mut src, b"own .queued "); }
+    else if c == 67 || c == 99 { put(&mut src, b"own .cancel "); }
+    else if c == 65 && submitted { put(&mut src, b"own .requestCancel "); }
+    else if c == 65 { put(&mut src, b"own .cancelIO "); }
+    else if c == 68 && asked { put(&mut src, b"own .drained "); }
+    else if c == 68 { put(&mut src, b"own .transferred "); }
+    else if c == 70 && drained { put(&mut src, b"own .result "); }
+    else if c == 70 { put(&mut src, b"own .resolved "); }
+    else if c == 88 { put(&mut src, b"own .close "); }
+    else { return None; }
+    Some(true)
+}
+
+fn trace(src: &mut Writer, index: usize, row: &[u8], stopped: bool) -> Option<bool> uses alloc {
+    put(&mut src, b"theorem trace_");
+    number(&mut src, index as u64);
+    put(&mut src, b" : Accepted [");
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i != 0 { put(&mut src, b", "); }
+        put(&mut src, b"'");
+        put(&mut src, &row[i..i+1]);
+        put(&mut src, b"'");
+    }
+    put(&mut src, b"] ");
+    flag(&mut src, stopped);
+    put(&mut src, b" := ");
+    let submitted = find(&row, b"S", 0) < row.len();
+    let asked = find(&row, b"A", 0) < row.len();
+    let drained = find(&row, b"D", 0) < row.len();
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        record(&mut src, row[i], submitted, asked, drained)?;
+    }
+    put(&mut src, b"Record.done");
+    for i in 0usize..row.len() { put(&mut src, b")"); }
+    put(&mut src, b"\n");
+    Some(true)
+}
+
+fn trace_log(src: &mut Writer, log: &mut Writer, n: usize) uses alloc {
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.conserves", b"propext, Quot.sound", true, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.worker_bound", b"propext, Quot.sound", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.sticky", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.disarmed", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.waits_for_completion", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.after_missed_cancel", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.must_drain", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.History.must_close", b"propext", false, true);
+    dependencies(&mut src, &mut log, b"Windows.Scheduler.Record.history", b"propext", false, true);
+    for i in 0usize..n {
+        put(&mut src, b"#print axioms trace_");
+        number(&mut src, i as u64);
+        put(&mut src, b"\n");
+        put(&mut log, b",\"'trace_");
+        number(&mut log, i as u64);
+        put(&mut log, b"' does not depend on any axioms\"");
+    }
+}
+
+struct Rows {
+    distinct: Pool,
+    text: Vec<u8>,
+    keys: Vec<Key>,
+}
+
+fn remember(rows: &mut Rows, row: &[u8], stopped: bool) -> Option<bool> uses alloc {
+    // The suffix sorts before every trace letter. It distinguishes identical
+    // wire bytes ending in a different cancellation state.
+    let mut key = writer();
+    put(&mut key, &row);
+    if stopped { put(&mut key, b"1"); } else { put(&mut key, b"0"); }
+    let raw = finish(key)?;
+    let n = size(&rows.distinct);
+    let id = intern(&mut rows.distinct, &raw)?;
+    if id < n { return Some(false); }
+    let start = rows.text.len();
+    let added = append(&mut rows.text, &raw);
+    if !added { return None; }
+    let item = Key { start: start, end: rows.text.len(), value: id };
+    let ok = vec_try_reserve(&mut rows.keys, 1);
+    if !ok || rows.keys.len() >= vec_capacity(&rows.keys) { return None; }
+    vec_push(&mut rows.keys, item);
+    Some(true)
+}
+
+fn scheduler(out: &mut Writer, rows: &mut Rows) -> Option<bool> uses alloc {
+    let unique = sort_unique(&rows.text, &mut rows.keys);
+    if !unique || rows.keys.len() != 38 { return None; }
+    let mut src = writer();
+    let mut log = writer();
+    put(&mut src, b"\nopen Windows.Scheduler\n");
+    for i in 0usize..rows.keys.len() {
+        if i >= rows.keys.len() { return None; }
+        let start = rows.keys[i].start;
+        let stop = rows.keys[i].end;
+        if start >= stop || stop > rows.text.len() { return None; }
+        trace(&mut src, i, &rows.text[start..stop-1], rows.text[stop-1] == 49)?;
+    }
+    trace_log(&mut src, &mut log, rows.keys.len());
+    let body = finish(src)?;
+    let expected_log = finish(log)?;
+    put(&mut out, b",\"Scheduler\":");
+    quoted(&mut out, &body)?;
+    put(&mut out, b",\"SchedulerLog\":[");
+    put(&mut out, &expected_log);
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn changed(out: &mut Writer, raw: &[u8], from: &[u8], to: &[u8]) -> Option<bool> uses alloc {
+    let bad = replace_all(&raw, &from, &to)?;
+    put(&mut out, b",");
+    quoted(&mut out, &bad)
+}
+
+fn malformed(out: &mut Writer, raw: &[u8]) -> Option<bool> uses alloc {
+    if raw.len() == 0 { return None; }
+    put(&mut out, b",");
+    quoted(&mut out, &raw[0..raw.len()-1])?;
+    let extra = replace_span(&raw, raw.len(), raw.len(), b"\n")?;
+    put(&mut out, b",");
+    quoted(&mut out, &extra)?;
+    changed(&mut out, &raw, b"FX", b"XF")?;
+    changed(&mut out, &raw, b"DF", b"FD")?;
+    changed(&mut out, &raw, b"c", b"C")?;
+    changed(&mut out, &raw, b"ReC", b"Rec")?;
+    changed(&mut out, &raw, b"lE", b"El")?;
+    changed(&mut out, &raw, b"RQ", b"QR")?;
+    changed(&mut out, &raw, b"AD", b"DA")
+}
+
+fn histories(out: &mut Writer, d: &[u8]) -> Option<bool> uses alloc {
+    let cases = array_offsets(&d, field(&d, 0, b"histories"))?;
+    if cases.len() != 12 { return None; }
+    let mut raw: Vec<u8> = vec_new();
+    let mut starts = [0usize; 12];
+    let mut stops = [0usize; 12];
+    for i in 0usize..12 {
+        if i >= cases.len() || i >= 12 { return None; }
+        let choices = item(&d, cases[i], 1);
+        let first = string(&d, item(&d, choices, 0))?;
+        starts[i] = raw.len();
+        let bytes = append(&mut raw, &first);
+        stops[i] = raw.len();
+        let newline = append(&mut raw, b"\n");
+        if !bytes || !newline { return None; }
+    }
+    let mut rows = Rows { distinct: pool(), text: vec_new(), keys: vec_new() };
+    let mut invalid = writer();
+    let mut any = false;
+    put(&mut out, b",\"valid\":[");
+    quoted(&mut out, &raw)?;
+    for i in 0usize..12 {
+        if i >= cases.len() || i >= 12 { return None; }
+        let choices = array_offsets(&d, item(&d, cases[i], 1))?;
+        let stopped = boolean(&d, item(&d, cases[i], 2))?;
+        for j in 0usize..choices.len() {
+            if j >= choices.len() { return None; }
+            let row = string(&d, choices[j])?;
+            if row.len() == 0 { return None; }
+            remember(&mut rows, &row, stopped)?;
+            let valid = replace_span(&raw, starts[i], stops[i], &row)?;
+            put(&mut out, b",");
+            quoted(&mut out, &valid)?;
+            for pos in 0usize..row.len() {
+                if pos >= row.len() { return None; }
+                let short = replace_span(&row, pos, pos+1, b"")?;
+                let bad = replace_span(&raw, starts[i], stops[i], &short)?;
+                if any { put(&mut invalid, b","); }
+                quoted(&mut invalid, &bad)?;
+                any = true;
+            }
+        }
+    }
+    if !any { return None; }
+    malformed(&mut invalid, &raw)?;
+    let edits = finish(invalid)?;
+    put(&mut out, b"],\"invalid\":[");
+    put(&mut out, &edits);
+    put(&mut out, b"]");
+    scheduler(&mut out, &mut rows)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let count = os_arg(2, &mut extra);
+    if count != -2 { return None; }
+    let input = read_argument(1, 65536)?;
+    let doc = compact(&input)?;
+    let mut out = writer();
+    put(&mut out, b"{");
+    publication(&mut out, &doc)?;
+    histories(&mut out, &doc)?;
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid Windows file or scheduler cases\n"); 1 },
+    }
+}

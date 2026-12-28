@@ -61,6 +61,43 @@ fn main() uses io, thread, alloc {
     }
 }
 MKT
+# Use the identical child and task entry, with the message supplied
+# by a named option inside the loop. Test deferred and immediate exit.
+sed '/^fn run(/,$d' "$tmp/worker" > "$tmp/captured"
+cat >> "$tmp/captured" <<'MKT'
+fn prepare(me: u64) -> Option<Target> uses alloc {
+    let mut k: Vec<u8> = vec_new();
+    let valid: bool = vec_try_reserve(&mut k, 2);
+    if !valid { return None; }
+    vec_push(&mut k, 1);
+    vec_push(&mut k, 2);
+    let tc: Target = Target { key: k, parent: me };
+    Some(tc)
+}
+fn run(cell: &Shared<Mutex<Board>>) -> u64 uses alloc, thread {
+    let me: u64 = task_current();
+    let mut count: u64 = 0;
+    while count < 1
+        decreases 1 - count
+    {
+        count += 1;
+        let copied: Option<Target> = prepare(me);
+        match copied {
+            None => {}
+            Some(tc) => {
+                let mine: Shared<Mutex<Board>> = shared_clone(&cell);
+                let ok: bool = spawn_worker(mine, tc);
+                if ok {
+                    let parked: i64 = task_park(u64::MAX);
+                    assert parked == 0;
+                }
+            }
+        }
+    }
+    read(&cell)
+}
+MKT
+sed -n '/^fn main(/,$p' "$tmp/worker" >> "$tmp/captured"
 cat > "$tmp/listener" <<'MKT'
 use std::task;
 fn receive(listener: i64, parent: u64, until: u64) -> i64 uses thread, net {
@@ -119,64 +156,8 @@ fn main() uses net, thread, time, alloc, io {
     assert stale == -9;
 }
 MKT
-cat > "$tmp/monitor.c" <<'C'
-#define _DARWIN_C_SOURCE
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdlib.h>
-#include <sched.h>
-#include <unistd.h>
-static _Atomic int live,finished;
-static unsigned launches,detaches,allocations;
-static void *watch(void *p) { if(p) ++live; return p; }
-static void *allocate(size_t n) {
-    if(++allocations==FAIL_AT)return NULL;
-    return watch(malloc(n));
-}
-static void *resize(void *p,size_t n) {
-    if(!p)return watch(realloc(NULL,n));
-    if(!n)abort();
-    return realloc(p,n);
-}
-static void drop(void *p) { if(p) --live; free(p); }
-static void *(*worker)(void *);
-static void *entered(void *arg) {
-    void *value=worker(arg);
-    finished=1;
-    return value;
-}
-static int launch(pthread_t *t,const pthread_attr_t *attr,void *(*f)(void *),void *arg) {
-    if(launches++) abort();
-    if(FAIL_AT==3)return 1;
-    worker=f;
-    int rc=pthread_create(t,attr,entered,arg);
-    if(!rc && FAST)while(!finished)sched_yield();
-    return rc;
-}
-static int detach(pthread_t t) {
-    if(detaches++)abort();
-    return pthread_detach(t);
-}
-#define malloc(n) allocate(n)
-#define calloc(n,w) watch(calloc(n,w))
-#define realloc(p,n) resize(p,n)
-#define free(p) drop(p)
-#define pthread_create launch
-#define pthread_detach detach
-#define main client_main
-#include "generated.c"
-#undef main
-int main(int argc,char **argv) {
-    alarm(10);
-    int rc=client_main(argc,argv);
-    if(!FAIL_AT)while(!finished)sched_yield();
-    zfinish();
-    if(live || detaches!=(!FAIL_AT) || launches!=(FAIL_AT==0 || FAIL_AT==3))return 42;
-    return rc;
-}
-C
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+sh "$here/detached-monitor.sh" > "$tmp/monitor.c"
 build() {
     if [ "${SANITIZE:-0}" = 1 ]; then
         set -- "$@" -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -200,6 +181,15 @@ for tool in "$regular" "$checked"; do
     # The child returns before the launcher can detach it.
     build -DFAIL_AT=0 -DFAST=1 "$tmp/monitor.c"
     expect 2
+    "$tool" < "$tmp/captured" > "$tmp/generated.c"
+    for mode in 0 1 2 3; do
+        build -DFAIL_AT="$mode" -DFAST=1 "$tmp/monitor.c"
+        case $mode in
+            0) expect 2 ;;
+            1) expect 4 ;;
+            *) expect 0 ;;
+        esac
+    done
     "$tool" < "$tmp/listener" > "$tmp/socket.c"
     build "$tmp/socket.c"
     expect 11
@@ -215,6 +205,13 @@ reject() {
     done
     refused=$((refused+1))
 }
+reject captured 's/let ok: bool = spawn_worker(mine, tc);/let ok: bool = spawn_worker(mine, tc); let n: usize = tc.key.len();/'
+reject captured 's/let ok: bool = spawn_worker(mine, tc);/let ok: bool = spawn_worker(mine, tc); let x = read(\&mine);/'
+reject captured 's/let ok: bool = spawn_worker(mine, tc);/let ok: bool = spawn_worker(mine, tc); match copied { None => {} Some(c) => {} }/'
+reject captured 's/let ok: bool = spawn_worker(mine, tc);/while true decreases 1 { let ok: bool = spawn_worker(mine, tc); } let ok: bool = false;/'
+reject captured 's/let mine: Shared/let n: usize = tc.key.len(); let mine: Shared/'
+reject captured 's/match copied {/let n: usize = 0; match copied {/'
+reject captured 's/spawn_worker(mine, tc)/spawn_worker(mine, copied)/'
 reject worker 's/task_detach(h);/task_detach(h); task_detach(h);/'
 reject worker 's/task_detach(h);/task_join(h);/'
 reject worker 's/task_detach(h);/task_detach(mine);/'
@@ -244,4 +241,3 @@ reject listener 's/uses thread, net {/uses thread, net, io {/'
 reject listener 's/uses thread, net {/uses thread, net, fs {/'
 reject listener 's/uses thread, net {/uses thread, net, rand {/'
 echo "Detached launches passed, including early completion, three allocation or launch failures, socket contention and $refused refusals."
-

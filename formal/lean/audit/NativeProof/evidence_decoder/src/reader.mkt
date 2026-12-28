@@ -1,0 +1,158 @@
+use bindings::controls;
+use verdicts::materialize;
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::fs::write_new;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_edit::overlay;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::path::join;
+use std::source_text::replace_unique;
+use std::source_text::find_last;
+use std::template::render;
+
+pub fn observer(items: &Items, template: &[u8]) -> Option<Vec<u8>> {
+    if template.len() == 0 { return None; }
+    let fields = [copy(&items.step)?,copy(&items.limit)?,copy(&items.selectors)?,
+                  copy(&items.cert)?,copy(&items.encode)?];
+    render(&template,&fields)
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 || find(&name,b"/",0) < name.len() || find(&name,b"\\",0) < name.len() { return None; }
+    match join(&dir,&name) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+fn entry(out: &mut Writer, file: &[u8]) -> Option<()> uses alloc {
+    let name = encode(&file)?;
+    put(&mut out,&name);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn add(out: &mut Writer, dir: &[u8], name: &[u8], raw: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    match write_new(&file,&raw) { Ok(_) => {}, Err(_) => { return None; }, }
+    entry(&mut out,&file)
+}
+
+fn edit(out: &mut Writer, dir: &[u8], cases: &[u8], pos: usize, base: &[u8]) -> Option<()> uses alloc,fs {
+    let name = string(&cases,item(&cases,pos,0))?;
+    let a = item(&cases,pos,1);
+    let b = end(&cases,a);
+    if a >= b || b > cases.len() { return None; }
+    let changed = overlay(&base,&cases[a..b])?;
+    let data = sorted_utf8(&changed)?;
+    add(&mut out,&dir,&name,&data)
+}
+
+pub fn samples(dir: &[u8], direct: &[u8], services: &[u8], cases: &[u8], registry: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || direct.len() == 0 { return None; }
+    let names = materialize(&dir,&direct,&services)?;
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let s = word(&names,p)?;
+        let file = path(&dir,&names[s.start..s.end])?;
+        entry(&mut out,&file)?;
+        p = s.next;
+    }
+    let source = path(&dir,b"direct")?;
+    let base = match read(&source,1048576) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+    let edits = array_offsets(&cases,field(&cases,0,b"edits"))?;
+    if edits.len() != 6 { return None; }
+    edit(&mut out,&dir,&cases,edits[0],&base)?;
+    let isolated = replace_unique(&base,b"λ",b"\\ud800")?;
+    add(&mut out,&dir,b"isolated-surrogate",&isolated)?;
+    let exponent = replace_unique(&base,b"[17]",b"[1e1000000000]")?;
+    add(&mut out,&dir,b"huge-exponent",&exponent)?;
+    let fraction = replace_unique(&base,b"[17]",b"[17.0]")?;
+    add(&mut out,&dir,b"zero-fraction",&fraction)?;
+    for i in 1usize..edits.len() {
+        if i >= edits.len() { return None; }
+        edit(&mut out,&dir,&cases,edits[i],&base)?;
+    }
+    let close = concat(&base,b"}")?;
+    add(&mut out,&dir,b"extra-close",&close)?;
+    let second = concat(&base,&base)?;
+    add(&mut out,&dir,b"second-certificate",&second)?;
+    let truncated = concat(&base,b"\xf0\x9f")?;
+    add(&mut out,&dir,b"truncated-utf8-suffix",&truncated)?;
+    controls(&dir,&cases,&registry)?;
+    finish(out)
+}
+
+// The fixture directory is private and each file was created exclusively.
+// Require every named expectation to occur in the complete output.
+fn pinned(cases: &[u8], key: &[u8], names: &[u8], expected: usize) -> Option<()> uses alloc {
+    let labels = array_offsets(&cases,field(&cases,0,&key))?;
+    if labels.len() != expected { return None; }
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = string(&cases,labels[i])?;
+        let quoted = encode(&name)?;
+        if find(&names,&quoted,0) == names.len() { return None; }
+    }
+    Some(())
+}
+
+pub fn compare(fixtures: &[u8], index: &[u8], rust: &[u8], lean: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if fixtures.len() == 0 || index.len() == 0 { return None; }
+    let controls = array_offsets(&fixtures,0)?;
+    let paths = array_offsets(&index,0)?;
+    if paths.len() < controls.len() || controls.len() == 0 { return None; }
+    let released = paths.len()-controls.len();
+    let mut good = writer();
+    let mut bad = writer();
+    let mut r = 0usize;
+    let mut l = 0usize;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let a = line(&rust,r)?;
+        let b = line(&lean,l)?;
+        if !equal(&rust[r..a.end],&lean[l..b.end]) { return None; }
+        let accepted = equal(&rust[r..a.end],b"true");
+        if !accepted && !equal(&rust[r..a.end],b"false") { return None; }
+        if i < controls.len() {
+            if !same_encoded(&fixtures,controls[i],&index,paths[i]) { return None; }
+            let file = string(&fixtures,controls[i])?;
+            let slash = find_last(&file,b"/");
+            if slash >= file.len() { return None; }
+            let name = encode(&file[slash+1..file.len()])?;
+            if accepted { put(&mut good,&name); put(&mut good,b"\n"); }
+            else { put(&mut bad,&name); put(&mut bad,b"\n"); }
+        } else if !accepted { return None; }
+        r = a.next;
+        l = b.next;
+    }
+    if r != rust.len() || l != lean.len() { return None; }
+    let positive = finish(good)?;
+    let negative = finish(bad)?;
+    pinned(&cases,b"accepted",&positive,100)?;
+    pinned(&cases,b"rejected",&negative,19)?;
+    let mut out = writer();
+    put(&mut out,b"Both typed readers agreed on ");
+    number(&mut out,controls.len() as u64);
+    put(&mut out,b" controls and accepted ");
+    number(&mut out,released as u64);
+    put(&mut out,b" released certificates.\n");
+    finish(out)
+}

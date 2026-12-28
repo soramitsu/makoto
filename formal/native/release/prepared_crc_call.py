@@ -15,9 +15,9 @@ from norito import sha, write_json
 from release.acyclic_progress import compile_module
 from release.checksum_domains import Sites, cases
 from release.frame_seal_progress import bindings
-from release.frame_success import actions
+from release.header_writer import actions
 from release.frame_success_imports import validated_imports
-from release.module_identity import assert_objects, closure
+from core_binding import assert_objects, closure
 from release.prepared_assign import checked_generation
 from release.string_results import archived
 

@@ -1,7 +1,7 @@
 """Lift the selector dispatch of the native checker into Lean.
 
 `crates/kamotsu/src/native_proof/mod.rs` routes each certificate selector in `check` (pinned
-by `evidence_decoder.py`), then regenerates branches in `matrices` and composite subgoals in
+by `evidence_decoder.sh`), then regenerates branches in `matrices` and composite subgoals in
 `component_goals`. This extractor consumes the complete token streams of both functions: the
 exact signatures, the scope check `single_scope(goal)?;` as the first statement, a rest that is
 only the match on the selector parameter (and, for `component_goals`, the fixed nonempty-result
@@ -150,7 +150,7 @@ def parse_arms(toks):
 # Both functions check their own `goal` before an arm reads it. `single_scope` returns
 # `Result<(), String>` and both callers return `Result<_, String>`, so `?` can only leave the
 # function early, with the error. That `Goal::repeats_identity` finds every goal in which one
-# identity names two variables is assumed. `evidence_decoder.py` also pins this function and both
+# identity names two variables is assumed. `evidence_decoder.sh` also pins this function and both
 # calls.
 SCOPE = "fn single_scope(goal: &ukehi::Goal) -> Result<(), String>"
 SCOPE_BODY = "{ if goal.repeats_identity() { return Err($STR.into()); } Ok(()) }"

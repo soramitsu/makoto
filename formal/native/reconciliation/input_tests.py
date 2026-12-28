@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 if __package__:
-    from . import archive_tests, carry_run, compare_batches, room_run, room_tests, source, verify
+    from . import archive_tests, carry_run, carry_verify, room_run, room_tests, source, verify
 else:
     import archive_tests
     import carry_run
-    import compare_batches
+    import carry_verify
     import room_run
     import room_tests
     import source
@@ -106,7 +106,7 @@ def check(base, carry, payment, archive, tools):
             ("measure", image.replace(body, bytes([body[0] ^ 1]) + body[1:]), "baseline body changed"),
         ]:
             with reindexed(variant, variant / name, data):
-                reject("carry " + name, reason, compare_batches.join, original, variant, work)
+                reject("carry " + name, reason, carry_verify.join, original, variant, work)
 
         for run, fixture in [(original, mixes.rebuilt_fixture), (variant, mixes.carry_fixture)]:
             path = run / "measure"

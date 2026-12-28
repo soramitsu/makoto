@@ -144,7 +144,7 @@ theorem fromActualDriver : G1 := by
   by_cases lower : 0 ≤ x
   · exact lower
   · apply False.elim
-    apply matrixArithmetic actualInput [x,y] (by rfl) 4096 accepted
+    apply matrixArithmetic actualInput [x,y] (by rfl) """ + str(core_witness.MATRIX_PATH_FUEL) + """ accepted
     intro r member
     change r ∈ [_,_,_] at member
     simp only [List.mem_cons, List.not_mem_nil, or_false] at member

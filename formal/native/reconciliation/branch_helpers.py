@@ -189,7 +189,7 @@ def qualify(base, full, memory, extra, lean, args, path):
                 reports[name] += proc.stdout
     else:
         objects = None
-        reports = bodies.trajectory.kernel.replay(modules, folder, lean, args.jobs,
+        reports = bodies.trajectory.replay(modules, folder, lean, args.jobs,
                                                   stack=262144, progress=bodies.trajectory.progress)
         bodies.verify({key: reports[key] for key in full}, base)
     ext = {key: reports[key] for key in extra}

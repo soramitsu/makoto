@@ -1,0 +1,50 @@
+use std::byte_index::Key;
+
+/// An index into a validated compact JSON document. Names are decoded
+/// UTF-8 bytes. The keys are sorted by name, and each value is the byte
+/// offset of its token in the original document.
+pub struct Index {
+    pub names: Vec<u8>,
+    pub keys: Vec<Key>,
+}
+
+/// Index the object at pos. Reject duplicate names even if their escape
+/// sequences differ. Keep the document unchanged while using this index.
+pub fn index(doc: &[u8], pos: usize) -> Option<Index>
+    uses alloc
+    ensures match result {
+        Some(table) => pos < doc.len() && table.keys.len() < doc.len(),
+        None => true,
+    };
+
+/// Look up a decoded name in an index returned by index.
+pub fn get(table: &Index, name: &[u8]) -> Option<usize>
+    ensures match result { Some(_) => table.keys.len() > 0, None => true, };
+
+/// Check all object member names in a validated compact JSON document.
+/// Pass the output of json_text::compact. This checks name uniqueness
+/// within each object, not JSON syntax. Escaped names count by their
+/// decoded UTF-8 bytes. An indexing or allocation failure returns false.
+pub fn unique_names(doc: &[u8]) -> bool
+    uses alloc
+    ensures result ==> doc.len() > 0;
+
+example index(b"{}", 0) admits Some(Index { names: [], keys: [] });
+example index(b"[{\"z\":2,\"a\":1}]", 1) admits Some(Index {
+    names: [122,97],
+    keys: [Key { start: 1, end: 2, value: 12 }, Key { start: 0, end: 1, value: 6 }],
+});
+example index(b"{\"a\":0,\"\\u0061\":1}", 0) admits None;
+example index(b"{\"\":0,\"\":1}", 0) admits None;
+example index(b"[]", 0) admits None;
+example index(b"{}", 2) forbids Some(Index { names: [], keys: [] });
+example get(Index { names: [97], keys: [Key { start: 0, end: 1, value: 5 }] }, b"a") admits Some(5);
+example get(Index { names: [97], keys: [Key { start: 0, end: 1, value: 5 }] }, b"b") admits None;
+example get(Index { names: [], keys: [] }, b"") forbids Some(0);
+example unique_names(b"") forbids true;
+example unique_names(b"null") admits true;
+example unique_names(b"[{},[],{\"a\":1},{\"a\":{\"a\":2}}]") admits true;
+example unique_names(b"{\"{\":\"\\\"{\",\"b\":\"}\"}") admits true;
+example unique_names(b"{\"\":0,\"\":1}") admits false;
+example unique_names(b"[{\"a\":[{},[{\"x\":0,\"\\u0078\":1}]]}]") admits false;
+example unique_names(b"{\"n\":1,\"x\":{},\"n\":3}") admits false;

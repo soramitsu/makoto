@@ -26,7 +26,6 @@ import mixes
 
 HERE = Path(__file__).resolve().parent
 room_run = room_verify.room_run
-compare_batches = room_verify.compare_batches
 verify = room_verify.verify
 expect, require = room_verify.source.expect, verify.require
 PARTS = (("AdapterGuard", "guardWords", 0, 34),
@@ -132,7 +131,7 @@ def generate(base, previous, current, out, objdump=None):
         expect("shared adapter", check_adapter(older / "measure", out), adapter)
     report = {"manifest_sha256": mixes.digest(current / "manifest.json"), "core": core,
               "entry": entry, "iteration": iteration, "adapter": adapter}
-    compare_batches.check_driver(current, report, out)
+    verify.check_driver(current, report, out)
     return report
 
 
@@ -158,7 +157,7 @@ def main():
         for run in (carry, payment):
             expect("shared adapter", check_adapter(run / "measure", out), report["grouped"]["adapter"])
         report["source"] = verify.inventory(out)
-    report["modules"] = compare_batches.build(names + MODULES, out, args.lean_bin.absolute(), prove=prove)
+    report["modules"] = verify.prove_modules(names + MODULES, out, args.lean_bin.absolute(), prove=prove)
     for name, digest in report["source"].items():
         expect("generated file " + name, mixes.digest(out / name), digest)
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

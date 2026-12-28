@@ -1,0 +1,185 @@
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::decimal::parse_u128;
+use std::json_string::encode;
+
+struct Index {
+    n: usize, guards: [bool;2048], ordinals: [usize;2048],
+    row: [usize;2048], start: [usize;2048], stop: [usize;2048],
+    counts: [usize;36], current: usize,
+}
+
+fn value(d: &[u8], n: usize) -> Option<u64> {
+    let part = column(&d,n,32)?;
+    if part.start >= part.end || part.end > d.len() { return None; }
+    canonical_u64(&d[part.start..part.end])
+}
+
+fn guard(d: &[u8], current: usize) -> Option<()> {
+    if current == 0 || current > 35 || value(&d,1)? != current as u64 { return None; }
+    let tick = column(&d,2,32)?;
+    if tick.start >= tick.end || tick.end > d.len() || tick.end-tick.start > 20 ||
+       (d[tick.start] == 48 && tick.end-tick.start != 1) { return None; }
+    let parsed = parse_u128(&d[tick.start..tick.end])?;
+    let site = value(&d,3)?;
+    let state = value(&d,4)?;
+    if site == 0 || site > 11 || state > 1 { return None; }
+    if column(&d,4,32)?.end != d.len() { return None; }
+    Some(())
+}
+
+// Count every preceding non-guard marker. A zero-byte transfer and
+// the caller's drops still occupy positions at the same allocator tick.
+fn index(log: &mut Index, d: &[u8], reason: &mut [u8;1]) -> Option<()> {
+    let i = log.n;
+    if i >= 2048 { return None; }
+    if starts_with(&d,b"G ") || equal(&d,b"G") {
+        reason[0] = 1;
+        guard(&d,log.current)?;
+        if log.current == 0 || log.current > 35 { return None; }
+        log.ordinals[i] = log.counts[log.current];
+        log.guards[i] = true;
+    } else {
+        reason[0] = 2;
+        let n = value(&d,1)? as usize;
+        let rest = column(&d,2,32)?;
+        if n == 0 || n > 36 { return None; }
+        if n <= 35 {
+            if log.counts[n] >= 2048 { return None; }
+            log.counts[n] += 1;
+        }
+        log.current = n;
+    }
+    log.row[i] = log.current;
+    log.n = i+1;
+    reason[0] = 0;
+    Some(())
+}
+
+fn text(w: &mut Writer, d: &[u8], i: usize) -> Option<()> uses alloc {
+    let s = column(&d,i,32)?;
+    if s.start > s.end || s.end > d.len() { return None; }
+    let encoded = encode(&d[s.start..s.end])?;
+    put(&mut w,&encoded);
+    Some(())
+}
+
+fn marker(w: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    text(&mut w,&d,0)?;
+    put(&mut w,b",");
+    let mut sample = false;
+    if starts_with(&d,b"L ") {
+        match column(&d,3,32) {
+            None => {},
+            Some(_) => { sample = true; },
+        }
+    }
+    if sample { text(&mut w,&d,3)?; }
+    else { put(&mut w,b"\"\""); }
+    Some(())
+}
+
+fn decision(w: &mut Writer, d: &[u8], ordinal: usize) -> Option<()> uses alloc {
+    number(&mut w,ordinal as u64);
+    for i in 2usize..5usize {
+        let part = column(&d,i,32)?;
+        if part.start >= part.end || part.end > d.len() { return None; }
+        put(&mut w,b",");
+        put(&mut w,&d[part.start..part.end]);
+    }
+    Some(())
+}
+
+fn event(w: &mut Writer, d: &[u8], branch: bool) -> Option<()> uses alloc {
+    if branch {
+        number(&mut w,value(&d,3)?);
+        put(&mut w,b",");
+        number(&mut w,value(&d,4)?);
+    } else {
+        put(&mut w,b"0,");
+        number(&mut w,value(&d,3)?);
+    }
+    Some(())
+}
+
+fn groups(w: &mut Writer, raw: &[u8], log: &Index, mode: usize) -> Option<usize> uses alloc {
+    let mut total = 0usize;
+    put(&mut w,b"[");
+    for n in 1usize..36usize {
+        if n > 1 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        let mut comma = false;
+        for i in 0usize..log.n {
+            if i >= 2048 { return None; }
+            if log.row[i] != n { continue; }
+            let start = log.start[i];
+            let stop = log.stop[i];
+            if start >= stop || stop > raw.len() { return None; }
+            let g = log.guards[i];
+            if (mode == 0 && g) || (mode == 1 && !g) { continue; }
+            if mode == 2 && !g && !starts_with(&raw[start..stop],b"L ") { continue; }
+            if comma { put(&mut w,b","); }
+            put(&mut w,b"[");
+            if mode == 0 { marker(&mut w,&raw[start..stop])?; }
+            else if mode == 1 { decision(&mut w,&raw[start..stop],log.ordinals[i])?; }
+            else { event(&mut w,&raw[start..stop],g)?; }
+            put(&mut w,b"]");
+            comma = true;
+            if total >= 2048 { return None; }
+            total += 1;
+        }
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"]");
+    Some(total)
+}
+
+pub fn split(raw: &[u8], mode: usize, reason: &mut [u8;1]) -> Option<Vec<u8>> {
+    if mode > 2 { return None; }
+    let mut log = Index { n:0, guards:[false;2048], ordinals:[0usize;2048],
+                          row:[0usize;2048], start:[0usize;2048], stop:[0usize;2048],
+                          counts:[0usize;36], current:0 };
+    let mut out = writer();
+    if mode == 0 { put(&mut out,b"[["); }
+    let mut p = 0usize;
+    let mut comma = false;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let row = line(&raw,p)?;
+        let i = log.n;
+        if i >= 2048 || row.end < p || row.end > raw.len() || row.next <= p || row.next > raw.len() {
+            return None;
+        }
+        index(&mut log,&raw[p..row.end],&mut reason)?;
+        log.start[i] = p;
+        log.stop[i] = row.end;
+        if mode == 0 && !log.guards[i] {
+            if comma { put(&mut out,b","); }
+            let text = encode(&raw[p..row.end])?;
+            put(&mut out,&text);
+            comma = true;
+        }
+        p = row.next;
+    }
+    if mode == 1 {
+        let total = groups(&mut out,&raw,&log,2)?;
+        if total != 810 { reason[0] = 3; return None; }
+    } else {
+        if mode == 0 { put(&mut out,b"],"); } else { put(&mut out,b"["); }
+        let markers = groups(&mut out,&raw,&log,0)?;
+        put(&mut out,b",");
+        let decisions = groups(&mut out,&raw,&log,1)?;
+        put(&mut out,b"]");
+    }
+    finish(out)
+}

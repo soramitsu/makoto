@@ -1,0 +1,504 @@
+// Independent of the flattened-C machine. Bindings hold compact JSON
+// terms, with an empty entry for a variable declared but undefined.
+use std::byte_fields::identifier;
+use std::byte_fields::delimited;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::signed_decimal::format_integer;
+use std::source_text::words;
+
+struct Env {
+    names: Pool,
+    parameters: usize,
+    values: Vec<Vec<u8>>,
+    history: Writer,
+    first: bool,
+    tests: Pool,
+    missing: Vec<u8>,
+}
+
+fn bind(env: &mut Env, key: &[u8], value: Vec<u8>) -> Option<()> uses alloc {
+    let i = intern(&mut env.names,&key)?;
+    if i == env.values.len() {
+        let room = vec_try_reserve(&mut env.values,1);
+        if !room { return None; }
+        vec_push(&mut env.values,value);
+    } else {
+        if i >= env.values.len() { return None; }
+        env.values[i] = value;
+    }
+    Some(())
+}
+
+fn read(env: &Env, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let i = locate(&env.names,&key)?;
+    if i >= env.values.len() || env.values[i].len() == 0 { return None; }
+    copy(&env.values[i])
+}
+
+fn record(env: &mut Env, term: &[u8], test: bool) uses alloc {
+    if !env.first { put(&mut env.history,b","); }
+    env.first = false;
+    if test { put(&mut env.history,b"[\"test\","); }
+    put(&mut env.history,&term);
+    if test { put(&mut env.history,b"]"); }
+}
+
+fn choose(env: &mut Env, choices: &[u8], term: &[u8]) -> Option<bool> uses alloc {
+    record(&mut env,&term,true);
+    let i = intern(&mut env.tests,&term)?;
+    if i >= choices.len() {
+        env.missing = copy(&term)?;
+        return None;
+    }
+    Some(choices[i] == 1)
+}
+
+fn word(text: &[u8]) -> bool {
+    match identifier(&text,0) {
+        Some(s) => s.start == 0 && s.end == text.len(),
+        None => false,
+    }
+}
+
+fn pure(k: &[u8]) -> bool {
+    equal(&k,b"Elem_read") || equal(&k,b"Elem_set") || equal(&k,b"DIV") || equal(&k,b"MOD")
+    || equal(&k,b"SignedSat") || equal(&k,b"UnsignedSat") || equal(&k,b"SatQ") || equal(&k,b"Sat")
+    || equal(&k,b"SInt") || equal(&k,b"UInt") || equal(&k,b"asl_Int") || equal(&k,b"Zeros")
+    || equal(&k,b"Ones") || equal(&k,b"Abs") || equal(&k,b"Min") || equal(&k,b"Max")
+    || equal(&k,b"LSL") || equal(&k,b"LSR") || equal(&k,b"ASR") || equal(&k,b"EOR")
+    || equal(&k,b"not_vec") || equal(&k,b"Extend") || equal(&k,b"CountLeadingSignBits")
+    || equal(&k,b"CountLeadingZeroBits") || equal(&k,b"BitCount") || equal(&k,b"BitReverse")
+    || equal(&k,b"Reverse") || equal(&k,b"Real") || equal(&k,b"RoundTowardsZero")
+    || equal(&k,b"PolynomialMult") || equal(&k,b"ZeroExtend") || equal(&k,b"IsZeroBit")
+    || equal(&k,b"ActivePredicateElement") || equal(&k,b"AnyActiveElement")
+    || equal(&k,b"IsEven") || equal(&k,b"not_bool") || equal(&k,b"ShiftSat") || equal(&k,b"negate")
+}
+
+// Nonnegative integer literals in the accepted expression grammar.
+fn integer(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return None; }
+    let mut base = 10u8;
+    if starts_with(&text,b"0b") || starts_with(&text,b"0B") { base = 2; }
+    if starts_with(&text,b"0o") || starts_with(&text,b"0O") { base = 8; }
+    if starts_with(&text,b"0x") || starts_with(&text,b"0X") { base = 16; }
+    let start = if base == 10 { 0usize } else { 2usize };
+    if start >= text.len() { return None; }
+    let mut n: BigInt = 0;
+    let mut separator = false;
+    for i in start..text.len() {
+        let c = text[i];
+        if c == 95 {
+            if separator { return None; }
+            separator = true;
+        } else {
+            let mut d = 16u8;
+            if c >= 48 && c <= 57 { d = c-48; }
+            if c >= 65 && c <= 70 { d = c-55; }
+            if c >= 97 && c <= 102 { d = c-87; }
+            if d >= base { return None; }
+            n = n * (base as BigInt) + (d as BigInt);
+            separator = false;
+        }
+    }
+    if separator || (base == 10 && text[0] == 48 && n != 0) { return None; }
+    format_integer(n)
+}
+
+struct Split {
+    index: usize,
+    width: usize,
+    precedence: u8,
+}
+
+// Skip nested operands. For a left-associative operator, split at the
+// rightmost occurrence with the lowest binding power. Chained comparisons
+// cannot be represented by a single binary term.
+fn split(text: &[u8], separator: u8) -> Option<Split> {
+    let mut s = Split { index: text.len(), width: 0, precedence: 9 };
+    let mut pos = 0usize;
+    while pos < text.len()
+        invariant pos <= text.len()
+        decreases text.len()-pos
+    {
+        let c = text[pos];
+        if c == 40 {
+            let group = delimited(&text,pos,40,41)?;
+            pos = group.next;
+        } else if c == 91 {
+            let sel = delimited(&text,pos,91,93)?;
+            if separator == 0 && sel.next == text.len() && s.precedence == 9 {
+                s = Split { index: pos, width: 1, precedence: 7 };
+            }
+            pos = sel.next;
+        } else {
+            if separator != 0 && c == separator {
+                return Some(Split { index: pos, width: 1, precedence: 0 });
+            }
+            if separator == 58 && starts_with(&text[pos..text.len()],b" .. ") {
+                return Some(Split { index: pos, width: 4, precedence: 0 });
+            }
+            let mut prec = 9u8;
+            let mut n = 1usize;
+            if separator == 0 {
+                if starts_with(&text[pos..text.len()],b"==") || starts_with(&text[pos..text.len()],b">=") {
+                    prec = 1;
+                    n = 2;
+                } else if starts_with(&text[pos..text.len()],b"<<") || starts_with(&text[pos..text.len()],b">>") {
+                    prec = 4;
+                    n = 2;
+                } else if c == 60 { prec = 1; }
+                else if c == 124 { prec = 2; }
+                else if c == 38 { prec = 3; }
+                else if c == 43 || c == 45 { prec = 5; }
+                else if c == 42 || c == 47 { prec = 6; }
+            }
+            if prec == 1 && s.precedence == 1 { return None; }
+            if prec < 9 && prec <= s.precedence {
+                s = Split { index: pos, width: n, precedence: prec };
+            }
+            if n == 0 || n > text.len()-pos { return None; }
+            pos += n;
+        }
+    }
+    Some(s)
+}
+
+fn expression(env: &mut Env, raw: &[u8], depth: usize)
+    -> Option<Vec<u8>> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let text = words(&raw)?;
+    if text.len() == 0 { return None; }
+    let s = split(&text,0)?;
+    let mut out = writer();
+    if s.precedence < 7 {
+        if s.index >= text.len() || s.width > text.len()-s.index { return None; }
+        let a = expression(&mut env,&text[0..s.index],depth-1)?;
+        let b = expression(&mut env,&text[s.index+s.width..text.len()],depth-1)?;
+        put(&mut out,b"[\"");
+        put(&mut out,&text[s.index..s.index+s.width]);
+        put(&mut out,b"\",");
+        put(&mut out,&a);
+        put(&mut out,b",");
+        put(&mut out,&b);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if s.precedence == 7 {
+        if s.index >= text.len() { return None; }
+        let sl = delimited(&text,s.index,91,93)?;
+        if sl.next != text.len() { return None; }
+        let bounds = copy(&text[sl.start..sl.end])?;
+        let interval = split(&bounds,58)?;
+        let cut = interval.index;
+        let n = interval.width;
+        if cut >= bounds.len() || n > bounds.len()-cut { return None; }
+        let upper = split(&bounds[cut+n..bounds.len()],58)?;
+        if upper.index > bounds.len()-(cut+n) { return None; }
+        let end = cut+n+upper.index;
+        if end > bounds.len() || bounds.len()-end != upper.width { return None; }
+        let x = expression(&mut env,&text[0..s.index],depth-1)?;
+        let a = expression(&mut env,&bounds[0..cut],depth-1)?;
+        let b = expression(&mut env,&bounds[cut+n..end],depth-1)?;
+        put(&mut out,b"[\"slice\",");
+        put(&mut out,&x);
+        put(&mut out,b",");
+        put(&mut out,&a);
+        put(&mut out,b",");
+        put(&mut out,&b);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if text[0] == 40 {
+        let g = delimited(&text,0,40,41)?;
+        if g.next != text.len() { return None; }
+        return expression(&mut env,&text[g.start..g.end],depth-1);
+    }
+    if text[0] >= 48 && text[0] <= 57 { return integer(&text); }
+    let token = identifier(&text,0)?;
+    if token.start != 0 { return None; }
+    let k = copy(&text[0..token.end])?;
+    if token.end == text.len() { return read(&env,&k); }
+    let call = words(&text[token.end..text.len()])?;
+    let g = delimited(&call,0,40,41)?;
+    if g.next != call.len() { return None; }
+    let effect = equal(&k,b"P_read") || equal(&k,b"Z_read") || equal(&k,b"X_read");
+    if !effect && !pure(&k) { return None; }
+    put(&mut out,b"[\"");
+    put(&mut out,&k);
+    put(&mut out,b"\"");
+    let args = words(&call[g.start..g.end])?;
+    let mut i = 0usize;
+    while i < args.len()
+        invariant i <= args.len()
+        decreases args.len()-i
+    {
+        let a = split(&args[i..args.len()],44)?;
+        if a.index > args.len()-i { return None; }
+        let next = i+a.index;
+        let value = expression(&mut env,&args[i..next],depth-1)?;
+        put(&mut out,b",");
+        put(&mut out,&value);
+        if next == args.len() { break; }
+        if next >= args.len() || next < i { return None; }
+        i = next+1;
+    }
+    put(&mut out,b"]");
+    let term = finish(out)?;
+    if effect { record(&mut env,&term,false); }
+    Some(term)
+}
+
+fn value(env: &mut Env, decisions: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&text,b"if ") { return expression(&mut env,&text,128); }
+    let then_at = find(&text,b" then ",3);
+    if then_at < 3 || then_at > text.len() || text.len()-then_at < 6 { return None; }
+    let else_at = find(&text,b" else ",then_at+6);
+    if else_at < then_at+6 || else_at > text.len() || text.len()-else_at < 6 { return None; }
+    let q = expression(&mut env,&text[3..then_at],128)?;
+    let yes = choose(&mut env,&decisions,&q)?;
+    if yes {
+        return expression(&mut env,&text[then_at+6..else_at],128);
+    }
+    expression(&mut env,&text[else_at+6..text.len()],128)
+}
+fn temporary(name: &[u8]) -> bool {
+    equal(&name,b"res") || equal(&name,b"element") || equal(&name,b"element1")
+        || equal(&name,b"element2") || equal(&name,b"shift")
+}
+
+// let 'name and let name optionally carry a bits(size) annotation.
+fn binding_name(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&name,b"let ") || name.len() <= 4 { return None; }
+    let at = if name[4] == 39 { 5usize } else { 4usize };
+    let id = identifier(&name,at)?;
+    if id.start != at { return None; }
+    if id.end < name.len() {
+        if !starts_with(&name[id.end..name.len()],b" : bits(") || name.len()-id.end < 10
+            || !ends_with(&name,b")") { return None; }
+        let mut p = id.end+8;
+        if starts_with(&name[p..name.len()],b"2 * ") {
+            if name.len()-p < 4 { return None; }
+            p += 4;
+        }
+        if p >= name.len() { return None; }
+        if name[p] == 39 { p += 1; }
+        if p >= name.len() || !word(&name[p..name.len()-1]) { return None; }
+    }
+    copy(&name[id.start..id.end])
+}
+
+fn assign(env: &mut Env, decisions: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let pos = find(&text,b" = ",0);
+    if pos >= text.len() || text.len()-pos < 3 { return None; }
+    let name = copy(&text[0..pos])?;
+    let rhs = copy(&text[pos+3..text.len()])?;
+    let mut key = copy(&name)?;
+    let mut bare = name.len();
+    if bare >= 6 && ends_with(&name,b" : int") { bare -= 6; }
+    if bare > name.len() { return None; }
+    if equal(&name,b"result") {
+        if !starts_with(&rhs,b"Elem_set(") { return None; }
+    } else if temporary(&name[0..bare]) {
+        key = copy(&name[0..bare])?;
+        if equal(&rhs,b"undefined") {
+            let empty: Vec<u8> = vec_new();
+            return bind(&mut env,&key,empty);
+        }
+    } else if equal(&name,b"result : bits('VL)") {
+        key = copy(b"result")?;
+        match read(&env,&key) { Some(_) => { return None; }, None => (), }
+    } else if equal(&name,b"let (__tup_0 : bits('esize), _)") {
+        key = copy(b"__tup_0")?;
+        if !starts_with(&rhs,b"SatQ(") { return None; }
+    } else {
+        key = binding_name(&name)?;
+        match locate(&env.names,&key) {
+            Some(i) => {
+                if i < env.parameters && !(equal(&key,b"VL") && equal(&rhs,b"VL")) { return None; }
+            },
+            None => (),
+        }
+    }
+    if equal(&key,b"result") && equal(&rhs,b"undefined") {
+        let init = copy(b"[\"undefined\",[\"arg\",0]]")?;
+        return bind(&mut env,&key,init);
+    }
+    let term = value(&mut env,&decisions,&rhs)?;
+    bind(&mut env,&key,term)
+}
+
+fn arm(env: &mut Env, decisions: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = find(&text,b" then { ",0);
+    if pos < 3 || pos > text.len() || text.len()-pos < 8 { return None; }
+    let block = delimited(&text,pos+6,123,125)?;
+    let rest = words(&text[block.next..text.len()])?;
+    if rest.len() > 0 && !starts_with(&rest,b"else ") { return None; }
+    let mut other: Vec<u8> = vec_new();
+    if rest.len() != 0 {
+        if rest.len() < 5 { return None; }
+        other = copy(&rest[5..rest.len()])?;
+        if starts_with(&other,b"{") {
+            let alt = delimited(&other,0,123,125)?;
+            if alt.next != other.len() { return None; }
+            let inside = words(&other[alt.start..alt.end])?;
+            other = inside;
+        }
+    }
+    let q = value(&mut env,&decisions,&text[3..pos])?;
+    let yes = choose(&mut env,&decisions,&q)?;
+    if yes { return words(&text[block.start..block.end]); }
+    Some(other)
+}
+
+fn boundary(text: &[u8], first: usize, head: bool) -> Option<usize> {
+    if first >= text.len() { return None; }
+    let mut pos = first;
+    while pos < text.len()
+        invariant first <= pos && pos <= text.len()
+        decreases text.len()-pos
+    {
+        if !head && text[pos] == 123 {
+            let block = delimited(&text,pos,123,125)?;
+            pos = block.next;
+        } else if text[pos] == 125 && !head { return None; }
+        else if text[pos] == 59 { break; }
+        else { pos += 1; }
+    }
+    Some(pos)
+}
+
+fn statements(env: &mut Env, decisions: &[u8], text: &[u8], head: bool, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || text.len() == 0 { return None; }
+    let mut first = 0usize;
+    while first < text.len()
+        invariant first <= text.len()
+        decreases text.len()-first
+    {
+        let end = boundary(&text,first,head)?;
+        if end < first || end > text.len() { return None; }
+        let stmt = words(&text[first..end])?;
+        if starts_with(&stmt,b"if ") {
+            let selected = arm(&mut env,&decisions,&stmt)?;
+            if selected.len() != 0 {
+                statements(&mut env,&decisions,&selected,false,depth-1)?;
+            }
+        } else if !equal(&stmt,b"()") {
+            assign(&mut env,&decisions,&stmt)?;
+        }
+        if end == text.len() { return Some(()); }
+        if end >= text.len() { return None; }
+        first = end+1;
+        if head && (first >= text.len() || text[first] != 32) { return None; }
+    }
+    None
+}
+
+fn setup(doc: &[u8], formals: &[usize]) -> Option<Env> uses alloc {
+    let mut env = Env { names: pool(), parameters: formals.len(), values: vec_new(),
+                        history: writer(), first: true, tests: pool(), missing: vec_new() };
+    for i in 0usize..formals.len() {
+        let k = string(&doc,item(&doc,formals[i],0))?;
+        let mut buf = writer();
+        put(&mut buf,b"[\"arg\",");
+        number(&mut buf,i as u64);
+        put(&mut buf,b"]");
+        let name = finish(buf)?;
+        bind(&mut env,&k,name)?;
+    }
+    if env.values.len() != formals.len() { return None; }
+    Some(env)
+}
+
+fn attempt(env: &mut Env, text: &[u8], decisions: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = find(&text,b"foreach (e from 0 to (elements - 1) by 1 in inc) { ",0);
+    if pos < 21 || pos > text.len() || text.len()-pos < 51
+        || !starts_with(&text,b"CheckSVEEnabled(); ") || !ends_with(&text[0..pos],b"; ") {
+        return None;
+    }
+    statements(&mut env,&decisions,&text[19..pos-2],true,128)?;
+    let init = read(&env,b"result")?;
+    let n = read(&env,b"elements")?;
+    let lane = copy(b"[\"lane\"]")?;
+    let prev = copy(b"[\"previous\"]")?;
+    bind(&mut env,b"e",lane)?;
+    bind(&mut env,b"result",prev)?;
+    let group = delimited(&text,pos+49,123,125)?;
+    if group.end <= pos+51 || text[group.end-1] != 32 { return None; }
+    statements(&mut env,&decisions,&text[pos+51..group.end-1],false,128)?;
+    let step = read(&env,b"result")?;
+    let tail = copy(&text[group.next..text.len()])?;
+    if tail.len() < 23 || !starts_with(&tail,b"; Z_set(") || !ends_with(&tail,b", VL) = result")
+        || !word(&tail[8..tail.len()-14]) { return None; }
+    let dst = read(&env,&tail[8..tail.len()-14])?;
+    let log = take(&mut env.history)?;
+    let mut out = writer();
+    put(&mut out,b"[\"done\",[[");
+    put(&mut out,&log);
+    put(&mut out,b"],");
+    put(&mut out,&init);
+    put(&mut out,b",");
+    put(&mut out,&n);
+    put(&mut out,b",");
+    put(&mut out,&step);
+    put(&mut out,b",");
+    put(&mut out,&dst);
+    put(&mut out,b",[\"arg\",0]]]");
+    finish(out)
+}
+
+// Re-evaluate each prefix from a fresh environment. Repeated tests of
+// the same term reuse the original decision, even after a rebinding.
+fn explore(out: &mut Writer, text: &[u8], doc: &[u8], formals: &[usize],
+           choices: [u8;7], depth: usize) -> Option<()> uses alloc decreases depth
+{
+    if depth > 7 { return None; }
+    let used = 7usize-depth;
+    let mut env = setup(&doc,&formals)?;
+    let verdict = attempt(&mut env,&text,&choices[0..used]);
+    match verdict {
+        Some(leaf) => { put(&mut out,&leaf); return Some(()); },
+        None => (),
+    }
+    if depth == 0 || env.missing.len() == 0 { return None; }
+    put(&mut out,b"[\"if\",");
+    put(&mut out,&env.missing);
+    put(&mut out,b",");
+    let mut branch = choices;
+    branch[used] = 1;
+    explore(&mut out,&text,&doc,&formals,branch,depth-1)?;
+    put(&mut out,b",");
+    branch[used] = 0;
+    explore(&mut out,&text,&doc,&formals,branch,depth-1)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn project(text: &[u8], doc: &[u8], params: usize) -> Option<Vec<u8>> {
+    // The prelude, statement separator and loop opening alone occupy
+    // 19 + 2 + 51 bytes, before any bindings, updates or the final write.
+    if text.len() <= 72 { return None; }
+    let formals = array_offsets(&doc,params)?;
+    let mut out = writer();
+    explore(&mut out,&text,&doc,&formals,[0u8;7],7)?;
+    finish(out)
+}

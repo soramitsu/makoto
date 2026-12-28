@@ -130,9 +130,10 @@ def positions(parent):
     traces,bindings = [json.loads(parent[k+".json"]) for k in ("traces","bindings")]
     out = []
     skipped = {"first_a32_carry","second_a32_carry","first_t32_carry","second_t32_carry"}
+    contracts = writes.proof.contracts(traces)
     for k,i,j,x,y,index,needs,_ in bindings:
         trace = traces[index]
-        keys = writes.rows.contracts(freeze(trace))
+        keys = contracts[index]
         check(keys+(["ConditionPassed"] if trace[0] else [])==needs,"changed replies")
         if not keys or skipped.intersection(keys):
             continue

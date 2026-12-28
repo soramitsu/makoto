@@ -1,0 +1,696 @@
+// Reconstruct the Lean rows from independently decoded source and object
+// transfers. Each side has its own namespace and postorder numbering.
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::is_value;
+use std::file_args::read_argument;
+use std::json_string::encode;
+use std::source_text::replace_first;
+use std::source_text::words;
+use std::source_text::section;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_text::compact;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    read_argument(i, 64 * 1024 * 1024)
+}
+
+fn document(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn name(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let s = string(&doc, p)?;
+    let span = identifier(&s, 0)?;
+    if span.start != 0 || span.end != s.len() { return None; }
+    Some(s)
+}
+
+fn symbol(out: &mut Writer, prefix: &[u8], i: usize) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, i as u64);
+}
+
+fn flag(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn expr(out: &mut Writer, keys: &mut Pool, prefix: &[u8], doc: &[u8], p: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 || p >= doc.len() { return None; }
+    let stop = end(&doc, p);
+    if stop <= p || stop > doc.len() { return None; }
+    match locate(&keys, &doc[p..stop]) {
+        Some(i) => { return Some(i); },
+        None => (),
+    }
+    let mut rhs = writer();
+    if doc[p] != 91 {
+        put(&mut rhs, b".lit ");
+        number(&mut rhs, unsigned(&doc, p)?);
+    } else {
+        let n = count(&doc, p)?;
+        let op = name(&doc, item(&doc, p, 0))?;
+        if equal(&op, b"arg") {
+            if n != 2 { return None; }
+            put(&mut rhs, b".param ");
+            number(&mut rhs, unsigned(&doc, item(&doc, p, 1))?);
+        } else if equal(&op, b"lane") || equal(&op, b"previous") {
+            if n != 1 { return None; }
+            put(&mut rhs, b".");
+            put(&mut rhs, &op);
+        } else {
+            if n == 0 || n > 4 { return None; }
+            put(&mut rhs, b".node .");
+            put(&mut rhs, &op);
+            for i in 1usize..4 {
+                let child = if i < n {
+                    expr(&mut out, &mut keys, &prefix, &doc, item(&doc, p, i), depth-1)?
+                } else {
+                    expr(&mut out, &mut keys, &prefix, b"0", 0, depth-1)?
+                };
+                put(&mut rhs, b" ");
+                symbol(&mut rhs, &prefix, child);
+            }
+        }
+    }
+    let text = finish(rhs)?;
+    let id = intern(&mut keys, &doc[p..stop])?;
+    put(&mut out, b"def ");
+    symbol(&mut out, &prefix, id);
+    put(&mut out, b" : Expr := ");
+    put(&mut out, &text);
+    put(&mut out, b"\n");
+    Some(id)
+}
+
+fn plan(out: &mut Writer, keys: &mut Pool, prefix: &[u8], doc: &[u8], p: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if count(&doc, p)? != 5 { return None; }
+    let mut value = writer();
+    put(&mut value, b"\xe2\x9f\xa8");
+    for i in 0usize..2 {
+        number(&mut value, unsigned(&doc, item(&doc, p, i))?);
+        put(&mut value, b",");
+    }
+    for i in 2usize..4 {
+        flag(&mut value, boolean(&doc, item(&doc, p, i))?);
+        put(&mut value, b",");
+    }
+    let key = expr(&mut out, &mut keys, &prefix, &doc, item(&doc, p, 4), 128)?;
+    symbol(&mut value, &prefix, key);
+    put(&mut value, b"\xe2\x9f\xa9");
+    finish(value)
+}
+
+fn pages(out: &mut Writer, list: &[u8], prefix: &[u8], n: usize) uses alloc {
+    put(&mut out, b"def ");
+    put(&mut out, &list);
+    put(&mut out, b" := [");
+    for i in 0usize..n {
+        if i % 96 == 0 {
+            if i > 0 { put(&mut out, b","); }
+            symbol(&mut out, &prefix, i);
+        }
+    }
+    put(&mut out, b"].flatten");
+}
+
+fn targets(out: &mut Writer, rows: &[u8], vector: bool) -> Option<Pool> uses alloc {
+    let mut source = pool();
+    let mut emitted = pool();
+    let mut names = pool();
+    let offsets = array_offsets(&rows, 0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let r = offsets[i];
+        let k = name(&rows, field(&rows, r, b"target"))?;
+        let id = intern(&mut names, &k)?; if id != i { return None; }
+        let a = field(&rows, r, b"source");
+        let b = field(&rows, r, b"emitted");
+        let left = if vector { plan(&mut out, &mut source, b"source", &rows, a)? }
+                   else { name(&rows, a)? };
+        let right = if vector { plan(&mut out, &mut emitted, b"c", &rows, b)? }
+                    else { name(&rows, b)? };
+        put(&mut out, b"def ");
+        symbol(&mut out, b"target", i);
+        put(&mut out, b" : Target := \xe2\x9f\xa8\"");
+        put(&mut out, &k);
+        put(&mut out, b"\",");
+        number(&mut out, count(&rows, field(&rows, r, b"parameters"))? as u64);
+        if vector { put(&mut out, b","); } else { put(&mut out, b",."); }
+        put(&mut out, &left);
+        if vector { put(&mut out, b","); } else { put(&mut out, b",."); }
+        put(&mut out, &right);
+        if vector { put(&mut out, b",rfl"); }
+        put(&mut out, b",rfl\xe2\x9f\xa9\n");
+    }
+    if !vector { put(&mut out, b"def targets := ["); }
+    for i in 0usize..offsets.len() {
+        if vector && i % 96 == 0 {
+            put(&mut out, b"def ");
+            symbol(&mut out, b"targets", i);
+            put(&mut out, b" : List (Target) := [");
+        } else if i > 0 { put(&mut out, b","); }
+        symbol(&mut out, b"target", i);
+        if vector && (i % 96 == 95 || i + 1 == offsets.len()) { put(&mut out, b"]\n"); }
+    }
+    if vector { pages(&mut out, b"targets", b"targets", offsets.len()); }
+    else { put(&mut out, b"]"); }
+    Some(names)
+}
+
+// The program number is the little-endian nibble index in this numeral.
+fn arities(programs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let starts = array_offsets(&programs, 0)?;
+    if starts.len() != 4817 { return None; }
+    let mut widths: Vec<u8> = vec_new();
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let p = starts[i];
+        if count(&programs, p)? != 2 { return None; }
+        let n = count(&programs, item(&programs, p, 1))?;
+        if n >= 16 { return None; }
+        let ok = vec_try_reserve(&mut widths, 1);
+        if !ok { return None; }
+        vec_push(&mut widths, n as u8);
+    }
+    Some(widths)
+}
+
+fn arity(out: &mut Writer, widths: &[u8], vector: bool) uses alloc {
+    if !vector {
+        put(&mut out, b"\ndef arity := VectorEffect.arity");
+        return;
+    }
+    put(&mut out, b"\ndef arity (i : Nat) : Nat := ((0x");
+    let mut started = false;
+    for j in 0usize..widths.len() {
+        let w = widths[widths.len()-1-j];
+        if started || w != 0 || j + 1 == widths.len() {
+            hexadecimal(&mut out, w as u64, 1);
+            started = true;
+        }
+    }
+    put(&mut out, b" : Nat) >>> (4*i)) &&& 15");
+}
+
+fn binding(out: &mut Writer, names: &Pool, calls: &[u8], p: usize, widths: &[u8])
+    -> Option<usize> uses alloc
+{
+    let decoder = name(&calls, item(&calls, p, 1))?;
+    let ordinal = unsigned(&calls, item(&calls, p, 2))?;
+    let target = name(&calls, item(&calls, p, 3))?;
+    let id = locate(&names, &target)?;
+    let program = unsigned(&calls, item(&calls, p, 4))? as usize;
+    if program >= widths.len() { return None; }
+    put(&mut out, b"some \xe2\x9f\xa8\"");
+    put(&mut out, &decoder);
+    put(&mut out, b"\",");
+    number(&mut out, ordinal);
+    symbol(&mut out, b",target", id);
+    put(&mut out, b",");
+    number(&mut out, program as u64);
+    put(&mut out, b"\xe2\x9f\xa9");
+    Some(widths[program] as usize)
+}
+
+fn bindings(out: &mut Writer, prefix: &[u8], names: &Pool, calls: &[u8], widths: &[u8])
+    -> Option<usize> uses alloc
+{
+    let mut sites = [0usize;11235];
+    let entries = array_offsets(&calls, 0)?;
+    for j in 0usize..entries.len() {
+        if j >= entries.len() { return None; }
+        let p = entries[j];
+        let i = unsigned(&calls, item(&calls, p, 0))? as usize;
+        if p == 0 || i >= sites.len() || sites[i] != 0 { return None; }
+        sites[i] = p;
+    }
+    let mut slots = 0usize;
+    for i in 0usize..sites.len() {
+        if i % 96 == 0 {
+            put(&mut out, b"def ");
+            symbol(&mut out, &prefix, i);
+            put(&mut out, b" : List (Option Binding) := [");
+        } else { put(&mut out, b","); }
+        if sites[i] == 0 { put(&mut out, b"none"); }
+        else {
+            let k = binding(&mut out, &names, &calls, sites[i], &widths)?;
+            if k >= 16 || slots > 180000 { return None; }
+            slots = slots + k;
+        }
+        if i % 96 == 95 || i + 1 == sites.len() { put(&mut out, b"]\n"); }
+    }
+    pages(&mut out, b"bindings", &prefix, sites.len());
+    Some(slots)
+}
+
+fn substitute(text: &[u8], key: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out, n as u64);
+    let s = finish(out)?;
+    replace_unique(&text, &key, &s)
+}
+
+fn render(mode: &[u8], rows: &[u8], calls: &[u8], programs: &[u8], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let vector = equal(&mode, b"vector");
+    let mut top = writer();
+    let names = targets(&mut top, &rows, vector)?;
+    let widths = arities(&programs)?;
+    arity(&mut top, &widths, vector);
+    let first = finish(top)?;
+    let mut bottom = writer();
+    let slots = if vector { bindings(&mut bottom, b"bindings", &names, &calls, &widths)? }
+                else { bindings(&mut bottom, b"chunk", &names, &calls, &widths)? };
+    let last = finish(bottom)?;
+    let a = if vector { replace_unique(&template, b"@targets@", &first)? } else {
+        let family = if equal(&mode, b"predicate") { b"PredicateEffect" } else { b"RemainingEffect" };
+        let effect = replace_all(&template, b"VectorEffect", &family)?;
+        let base = replace_unique(&effect, b"p.2.length) := by rfl", b"p.2.length) := VectorEffect.correctArity")?;
+        replace_unique(&base, b"@targets@", &first)?
+    };
+    let b = replace_unique(&a, b"@bindings@", &last)?;
+    let c = substitute(&b, b"NUMTARGETS", size(&names))?;
+    let d = substitute(&c, b"NUMCALLS", count(&calls, 0)?)?;
+    substitute(&d, b"NUMSLOTS", slots)
+}
+
+fn matches_observations(distinct: usize, n: usize, expected: &[u8], observed: &[u8],
+                         denied: &[u8], width: usize) -> bool
+{
+    if width == 0 || observed.len() % width != 0 || observed.len()/width != n { return false; }
+    if !equal(&observed, &expected) { return false; }
+    if denied.len() < 336 || denied.len() % 336 != 0 { return false; }
+    if denied.len()/336 - 1 != distinct { return false; }
+    if !equal(&denied[0..16], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x66\x00\x00\x00\x00") {
+        return false;
+    }
+    for i in 336usize..denied.len() {
+        if denied[i] != denied[i % 336] { return false; }
+    }
+    true
+}
+
+fn controls(labels: &[u8], expected: &[u8], observed: &mut [u8], denied: &mut [u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let rows = array_offsets(&labels,0)?;
+    let mut names = pool();
+    let mut widths = [0u64;4];
+    let sizes = [8u64,16,32,64];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&labels,row)? != 4 { return None; }
+        let target = name(&labels,item(&labels,row,0))?;
+        let id = intern(&mut names,&target)?;
+        let w = unsigned(&labels,item(&labels,row,1))?;
+        let mut found = false;
+        for k in 0usize..4 {
+            if sizes[k] == w {
+                if widths[k] == u64::MAX { return None; }
+                widths[k] += 1;
+                found = true;
+            }
+        }
+        if !found { return None; }
+    }
+    let distinct = size(&names);
+    let n = rows.len();
+    if !matches_observations(distinct,n,&expected,&observed,&denied,256) { return None; }
+    if observed.len() < 256 || denied.len() <= 344 { return None; }
+
+    // Run the identical checker on the changed bytes. Restore each edit
+    // before trying the next one, so the controls are independent.
+    let last = observed.len()-1;
+    let positions = [0usize,255,last];
+    for i in 0usize..3 {
+        let at = positions[i];
+        if at >= observed.len() { return None; }
+        observed[at] = observed[at] ^ 1;
+        let accepted = matches_observations(distinct,n,&expected,&observed,&denied,256);
+        observed[at] = observed[at] ^ 1;
+        if accepted { return None; }
+    }
+    if matches_observations(distinct,n,&expected,&observed[0..observed.len()-256],&denied,256) {
+        return None;
+    }
+    denied[344] = denied[344] ^ 1;
+    let accepted = matches_observations(distinct,n,&expected,&observed,&denied,256);
+    denied[344] = denied[344] ^ 1;
+    if accepted { return None; }
+
+    let mut out = writer();
+    put(&mut out,b"{\"controls\":[\"low\",\"upper\",\"last\",\"omitted\",\"trap\"],\"targets\":");
+    number(&mut out,distinct as u64);
+    put(&mut out,b",\"widths\":{");
+    let mut first = true;
+    for i in 0usize..4 {
+        if widths[i] != 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"\"");
+            number(&mut out,sizes[i]);
+            put(&mut out,b"\":");
+            number(&mut out,widths[i]);
+        }
+    }
+    put(&mut out,b"}}\n");
+    finish(out)
+}
+
+fn verify(info: &[u8], expected: &[u8], observed: &[u8], denied: &[u8], width: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let distinct = unsigned(&info, item(&info, 0, 0))? as usize;
+    let n = unsigned(&info, item(&info, 0, 1))? as usize;
+    if !matches_observations(distinct,n,&expected,&observed,&denied,width) { return None; }
+    let mut out = writer();
+    put(&mut out, b"ok\n");
+    finish(out)
+}
+
+fn vector_length(doc: &[u8], row: usize) -> Option<usize> uses alloc {
+    let first = item(&doc, row, 0);
+    if count(&doc, first)? != 2 { return None; }
+    if !is_value(&doc, item(&doc, first, 0), b"\"integer_literal\"") { return None; }
+    let vl = unsigned(&doc, item(&doc, first, 1))?;
+    if vl == 128 { return Some(0); }
+    if vl == 256 { return Some(1); }
+    if vl == 512 { return Some(2); }
+    if vl == 1024 { return Some(3); }
+    if vl == 2048 { return Some(4); }
+    None
+}
+
+fn check_fields(doc: &[u8], row: usize, target: &[u8], predicate: bool, ordinal: usize)
+    -> Option<usize> uses alloc
+{
+    let scale = vector_length(&doc, row)?;
+    if predicate {
+        if ordinal != scale { return None; }
+        if find(&target, b"zexecute_CMP", 0) == 0 {
+            let tag = item(&doc, row, 6);
+            if !is_value(&doc, item(&doc, tag, 0), b"\"enumVal\"")
+                || !is_value(&doc, item(&doc, tag, 1), b"\"SVECmp\"")
+                || unsigned(&doc, item(&doc, tag, 2))? >= 6 { return None; }
+        }
+    } else if equal(&target, b"zexecute_PMOV_Z_PI_B") {
+        if !is_value(&doc, item(&doc, row, 3), b"[\"local_literal\",0]") { return None; }
+    }
+    count(&doc, row)
+}
+
+fn selector(mode: &[u8], programs: &[u8], p: usize) -> bool {
+    let history = item(&programs, p, 0);
+    let fields = item(&programs, p, 1);
+    if equal(&mode, b"duplicateQ") {
+        return is_value(&programs, history, b"[]")
+            && is_value(&programs, item(&programs, fields, 2), b"\"w7\"")
+            && is_value(&programs, item(&programs, fields, 3), b"\"w8\"");
+    }
+    if equal(&mode, b"rotate") {
+        return is_value(&programs, history, b"[\"p1\"]")
+            && is_value(&programs, item(&programs, fields, 4), b"\"s21\"");
+    }
+    true
+}
+
+struct Population {
+    decoders: Pool,
+    reached: Pool,
+    calls: usize,
+    slots: usize,
+    ordinary: usize,
+}
+
+fn checked_site(out: &mut Writer, pop: &mut Population, n: usize, decoder: &[u8],
+                ordinal: usize, target: &[u8], p: usize, j: usize, arity: usize,
+                complete: bool, predicate: bool) -> Option<()> uses alloc
+{
+    let d = intern(&mut pop.decoders, &decoder)?;
+    let t = intern(&mut pop.reached, &target)?;
+    if pop.calls >= 215 || pop.ordinary >= 216 || pop.slots >= 1590 || arity > 15 { return None; }
+    if pop.calls > 0 { put(&mut out, b","); }
+    pop.calls = pop.calls + 1;
+    pop.slots = pop.slots + arity;
+    if complete { pop.ordinary = pop.ordinary + 1; }
+    symbol(&mut out, b"[", n);
+    put(&mut out, b",\"");
+    put(&mut out, &decoder);
+    symbol(&mut out, b"\",", ordinal);
+    put(&mut out, b",\"");
+    put(&mut out, &target);
+    symbol(&mut out, b"\",", p);
+    symbol(&mut out, b",", j);
+    symbol(&mut out, b",", arity);
+    if !predicate {
+        put(&mut out, b",");
+        flag(&mut out, complete);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+// Match by the decoder's local ordinal, then follow the program and
+// operand indices independently. Do not assume the sites are grouped.
+fn select_sites(rows: &[u8], labels: &[u8], sites: &[u8], positions: &[u8],
+                programs: &[u8], predicate: bool) -> Option<Vec<u8>> uses alloc
+{
+    let records = array_offsets(&rows, 0)?;
+    let mut selected = pool();
+    for i in 0usize..records.len() {
+        if i >= records.len() { return None; }
+        let key = name(&rows, field(&rows, records[i], b"target"))?;
+        let id = intern(&mut selected, &key)?;
+        if id != i { return None; }
+    }
+    let left = array_offsets(&labels, 0)?;
+    let right = array_offsets(&sites, 0)?;
+    if left.len() != right.len() { return None; }
+    let calls = field(&positions, 0, b"calls");
+    let shapes = array_offsets(&positions, field(&positions, 0, b"rows"))?;
+    let flags = array_offsets(&positions, field(&positions, 0, b"complete"))?;
+    let code = array_offsets(&programs, 0)?;
+    let mut pop = Population { decoders: pool(), reached: pool(), calls: 0, slots: 0, ordinary: 0 };
+    let mut out = writer();
+    put(&mut out, b"[");
+    for n in 0usize..left.len() {
+        if n >= left.len() || n >= right.len() { return None; }
+        let l = left[n];
+        let site = right[n];
+        if count(&labels, l)? != 3 || count(&sites, site)? != 2 { return None; }
+        let t = name(&labels, item(&labels, l, 2))?;
+        match locate(&selected, &t) {
+            None => (),
+            Some(i) => {
+                if i >= records.len() || boolean(&sites, item(&sites, site, 0))? { return None; }
+                let r = records[i];
+                let decoder = name(&labels, item(&labels, l, 0))?;
+                let local = unsigned(&labels, item(&labels, l, 1))? as usize;
+                let p = unsigned(&sites, item(&sites, site, 1))? as usize;
+                let indices = field(&positions, calls, &decoder);
+                let j = unsigned(&positions, item(&positions, indices, local))? as usize;
+                if j >= shapes.len() || j >= flags.len() || p >= code.len() { return None; }
+                let complete = boolean(&positions, flags[j])?;
+                if predicate && !complete { return None; }
+                let arity = check_fields(&positions, shapes[j], &t, predicate, local)?;
+                if count(&rows, field(&rows, r, b"parameters"))? != arity
+                    || count(&programs, item(&programs, code[p], 1))? != arity { return None; }
+                let mode = name(&rows, field(&rows, r, b"source"))?;
+                if !predicate && !selector(&mode, &programs, code[p]) { return None; }
+                let done = checked_site(&mut out, &mut pop, n, &decoder, local, &t,
+                                        p, j, arity, complete, predicate)?;
+            },
+        }
+    }
+    let needed = if predicate { 43usize } else { 21usize };
+    if size(&pop.decoders) != needed || size(&pop.reached) != needed
+        || size(&selected) != needed { return None; }
+    if predicate {
+        if pop.calls != 215 || pop.slots != 1590 { return None; }
+    } else if pop.calls != 120 || pop.slots != 665 || pop.ordinary != 95 { return None; }
+    put(&mut out, b"]\n");
+    finish(out)
+}
+
+// Regenerate the negative inputs before replay through the two independent
+// readers. The original and the edited body must differ in every case.
+fn change(out: &mut Writer, index: usize, source: bool, label: &[u8], raw: &[u8],
+          before: &[u8], after: &[u8], all: bool) -> Option<()> uses alloc
+{
+    let changed = if all { replace_all(&raw, &before, &after)? }
+                  else { replace_first(&raw, &before, &after)? };
+    if equal(&raw, &changed) { return None; }
+    let text = encode(&changed)?;
+    symbol(&mut out, b"[", index);
+    put(&mut out, b",");
+    flag(&mut out, source);
+    put(&mut out, b",\"");
+    put(&mut out, &label);
+    put(&mut out, b"\",");
+    put(&mut out, &text);
+    put(&mut out, b"]\n");
+    Some(())
+}
+
+fn changes(doc: &[u8], predicate: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let rows = array_offsets(&doc, 0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let sail = string(&doc, item(&doc, p, 0))?;
+        let c = string(&doc, item(&doc, p, 1))?;
+        if predicate {
+            let a = change(&mut out, i, true, b"Sail destination", &sail, b"P_set(d, PL)", b"P_set(0, PL)", true)?;
+            let b = change(&mut out, i, false, b"C trap", &c, b"if (have_exception)", b"if (true)", false)?;
+            if find(&c, b"zPSTATE.zN =", 0) < c.len() {
+                let f = change(&mut out, i, false, b"C flag write", &c, b"zPSTATE.zN =", b"zPSTATE.zC =", false)?;
+            }
+            if boolean(&doc, item(&doc, p, 2))? {
+                let d = change(&mut out, i, false, b"C enum", &c, b"zCmp_EQ !=", b"zCmp_NE !=", false)?;
+                let e = change(&mut out, i, false, b"C relation", &c, b" = eq_int(", b" = zneq_int(", false)?;
+            }
+            if boolean(&doc, item(&doc, p, 3))? {
+                let l = change(&mut out, i, true, b"Sail predicate", &sail,
+                               b"ActivePredicateElement(mask, e,", b"ActivePredicateElement(operand1, e,", false)?;
+            }
+        } else {
+            let a = change(&mut out, i, true, b"Sail destination", &sail, b"Z_set(", b"X_set(", true)?;
+            let b = change(&mut out, i, true, b"Sail increment", &sail, b"by 1 in inc", b"by 2 in inc", true)?;
+            let d = change(&mut out, i, false, b"C trap", &c, b"if (have_exception)", b"if (true)", false)?;
+            let e = change(&mut out, i, false, b"C upper bound", &c, b" > ", b" < ", false)?;
+            if find(&c, b"sail_assert", 0) < c.len() {
+                let f = change(&mut out, i, false, b"C assertion", &c, b"sail_assert(", b"wire_assert(", true)?;
+            }
+            if find(&c, b"div_real", 0) < c.len() {
+                let h = change(&mut out, i, false, b"C quotient", &c, b"div_real(", b"mult_int(", true)?;
+            }
+            if find(&c, b"update_lbits", 0) < c.len() {
+                let j = change(&mut out, i, false, b"C bit write", &c, b"update_lbits(", b"update_sbits(", true)?;
+            }
+            if find(&c, b"zSP_read", 0) < c.len() {
+                let k = change(&mut out, i, false, b"C stack selector", &c, b" == INT64_C(31)", b" == INT64_C(30)", true)?;
+            }
+        }
+    }
+    finish(out)
+}
+
+fn extension_guards(rows: &[u8], sail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&rows, 0)?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let r = offsets[i];
+        if is_value(&rows, field(&rows, r, b"source"), b"\"extend\"") {
+            let target = name(&rows, field(&rows, r, b"target"))?;
+            if target.len() <= 9 || find(&target, b"zexecute_", 0) != 0 { return None; }
+            let domain = field(&rows, r, b"domain");
+            let sizes = field(&rows, domain, b"s_esize");
+            if count(&rows, sizes)? != 1 { return None; }
+            let width = unsigned(&rows, item(&rows, sizes, 0))?;
+            let mut key = writer();
+            put(&mut key, b"function decode_");
+            put(&mut key, &target[9..target.len()]);
+            put(&mut key, b" ");
+            let start = finish(key)?;
+            let chunk = section(&sail, &start, b"match VL")?;
+            let body = words(&chunk)?;
+            let mut guard = writer();
+            put(&mut guard, b"if ");
+            if width == 16 {
+                put(&mut guard, b"(match size { [bitzero, _] => true, _ => false }) : bool");
+            } else { put(&mut guard, b"size != 0b11"); }
+            put(&mut guard, b" then { throw(Error_Undefined()) }; let 'esize = (8 << UInt(size)); let 's_esize = ");
+            number(&mut guard, width);
+            put(&mut guard, b";");
+            let test = finish(guard)?;
+            if find(&body, &test, 0) == body.len() { return None; }
+        }
+    }
+    let mut out = writer();
+    put(&mut out, b"ok\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    if equal(&mode, b"changes-predicate") || equal(&mode, b"changes-remaining") {
+        let bodies = document(2)?;
+        return changes(&bodies, equal(&mode, b"changes-predicate"));
+    }
+    if equal(&mode, b"extension-guards") {
+        let rows = document(2)?;
+        let sail = input(3)?;
+        return extension_guards(&rows, &sail);
+    }
+    if equal(&mode, b"select-predicate") || equal(&mode, b"select-remaining") {
+        let rows = document(2)?;
+        let labels = document(3)?;
+        let sites = document(4)?;
+        let positions = document(5)?;
+        let programs = document(6)?;
+        return select_sites(&rows, &labels, &sites, &positions, &programs, equal(&mode, b"select-predicate"));
+    }
+    if equal(&mode, b"verify-vector") {
+        let labels = document(2)?;
+        let expected = input(3)?;
+        let mut observed = input(4)?;
+        let mut denied = input(5)?;
+        let report = controls(&labels,&expected,&mut observed,&mut denied)?;
+        return Some(report);
+    }
+    if equal(&mode, b"verify-predicate") || equal(&mode, b"verify-remaining") {
+        let info = document(2)?;
+        let expected = input(3)?;
+        let observed = input(4)?;
+        let denied = input(5)?;
+        let width = if equal(&mode, b"verify-predicate") { 40usize } else { 256usize };
+        return verify(&info, &expected, &observed, &denied, width);
+    }
+    if equal(&mode, b"vector") || equal(&mode, b"predicate") || equal(&mode, b"remaining") {
+        let rows = document(2)?;
+        let calls = document(3)?;
+        let programs = document(4)?;
+        let template = input(5)?;
+        return render(&mode, &rows, &calls, &programs, &template);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid vector table or observation\n"); 1 },
+    }
+}

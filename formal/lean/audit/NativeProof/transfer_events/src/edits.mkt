@@ -1,0 +1,70 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+
+fn site(d: &[u8], sites: &[usize], tag: u8, row: u64, kind: u64) -> Option<usize> {
+    let name = [34u8,tag,34u8];
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let p = sites[i];
+        if is_value(&d,item(&d,p,0),&name) && unsigned(&d,item(&d,p,1))? == row &&
+           unsigned(&d,item(&d,p,3))? == kind { return Some(i); }
+    }
+    None
+}
+
+fn change(d: &[u8], p: usize, new: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if p >= d.len() || is_value(&d,p,&new) { return None; }
+    replace_span(&d,p,end(&d,p),&new)
+}
+
+fn redirect(d: &[u8], p: usize, q: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&d,q);
+    if q >= stop || stop > d.len() { return None; }
+    change(&d,p,&d[q..stop])
+}
+
+pub fn altered(d: &[u8], edit: usize) -> Option<Vec<u8>> {
+    if edit >= 13 || d.len() < 2 { return None; }
+    let sites = array_offsets(&d,item(&d,0,4))?;
+    let tags = [84u8,84,84,84,84,84,84,84,84,70,70,70,70];
+    let rows = [10u64,10,22,22,22,23,23,5,16,10,7,36,36];
+    let kinds = [0u64,0,4,4,4,4,4,1,5,0,1,1,1];
+    let i = site(&d,&sites,tags[edit],rows[edit],kinds[edit])?;
+    if i >= sites.len() { return None; }
+    let p = sites[i];
+    if edit == 0 { return change(&d,item(&d,p,2),b"3"); }
+    if edit == 1 { return redirect(&d,item(&d,p,6),item(&d,p,4)); }
+    if edit == 2 { return change(&d,item(&d,p,3),b"0"); }
+    if edit == 3 {
+        let before = item(&d,p,7);
+        return redirect(&d,item(&d,before,0),item(&d,before,2));
+    }
+    if edit == 4 {
+        return change(&d,item(&d,item(&d,p,8),1),b"340282366920938463463374607431768211456");
+    }
+    if edit == 5 || edit == 7 { return redirect(&d,item(&d,p,4),item(&d,p,6)); }
+    if edit == 6 { return change(&d,item(&d,p,5),b"48"); }
+    if edit == 8 {
+        let port = item(&d,p,4);
+        let address = unsigned(&d,port)?;
+        if address < 24 { return None; }
+        let mut w = writer();
+        number(&mut w,address-24);
+        let text = finish(w)?;
+        return change(&d,port,&text);
+    }
+    if edit == 9 { return change(&d,item(&d,p,3),b"1"); }
+    if edit == 10 {
+        if i+1 >= sites.len() { return None; }
+        return redirect(&d,item(&d,p,4),item(&d,sites[i+1],4));
+    }
+    if edit == 11 { return change(&d,item(&d,p,6),b"1"); }
+    change(&d,item(&d,p,5),b"96")
+}

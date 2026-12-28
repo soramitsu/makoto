@@ -1,0 +1,139 @@
+use source::inner;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::ascii_lowercase;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::snake_case;
+use std::source_text::lower_camel_case;
+use std::source_tokens::next;
+use std::template::render;
+
+fn selectors(schema: &[u8], group: usize, spelling: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&schema,item(&schema,0,group))?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let raw = string(&schema,rows[i])?;
+        let name = snake_case(&raw)?;
+        let id = lower_camel_case(&name)?;
+        if group == 1 {
+            if i > 0 { put(&mut out,b" | "); }
+            put(&mut out,b".");
+            put(&mut out,&id);
+        } else if spelling {
+            put(&mut out,b"  | .");
+            put(&mut out,&id);
+            put(&mut out,b" => \"");
+            put(&mut out,&name);
+            put(&mut out,b"\"\n");
+        } else {
+            put(&mut out,b"  | ");
+            put(&mut out,&id);
+            put(&mut out,b"\n");
+        }
+    }
+    finish(out)
+}
+
+// Step's source order determines the constructor ordinals. Use the
+// extracted type map only for the arguments, never for their order.
+fn step(out: &mut Writer, schema: &[u8], name: &[u8], encoding: bool) -> Option<()> uses alloc {
+    let id = lower_camel_case(&name)?;
+    let pos = field(&schema,item(&schema,0,2),&name);
+    let unit = is_value(&schema,pos,b"null");
+    let tag = is_value(&schema,pos,b"\"Translation\"");
+    let pair = is_value(&schema,pos,b"\"u16, u16\"");
+    let signed = is_value(&schema,pos,b"\"i16\"");
+    if !(unit || tag || pair || signed || is_value(&schema,pos,b"\"u16\"")) { return None; }
+    put(&mut out,b"  | ");
+    if encoding { put(&mut out,b"."); }
+    put(&mut out,&id);
+    if encoding {
+        if !unit { put(&mut out,b" p0"); }
+        if pair { put(&mut out,b" p1"); }
+        put(&mut out,b" => (\"");
+        put(&mut out,&name);
+        put(&mut out,b"\", ");
+        if unit { put(&mut out,b"none"); }
+        else if tag { put(&mut out,b"some (.text (selectorName p0))"); }
+        else if pair { put(&mut out,b"some (.pair p0.toNat p1.toNat)"); }
+        else if signed { put(&mut out,b"some (.num p0.toInt)"); }
+        else { put(&mut out,b"some (.num p0.toNat)"); }
+        put(&mut out,b")");
+    } else {
+        if tag { put(&mut out,b" (p0 : Selector)"); }
+        else if !unit { put(&mut out,b" (p0 : BitVec 16)"); }
+        if pair { put(&mut out,b" (p1 : BitVec 16)"); }
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn steps(schema: &[u8], body: &[u8], encoding: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < body.len()
+        decreases body.len()-p
+    {
+        let s = line(&body,p)?;
+        if s.end > p {
+            let id = next(&body[p..s.end],0)?;
+            let name = snake_case(&body[p+id.start..p+id.end])?;
+            step(&mut out,&schema,&name,encoding)?;
+        }
+        p = s.next;
+    }
+    finish(out)
+}
+
+fn profile(out: &mut Writer, text: &[u8], index: usize) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    for i in 0usize..index {
+        let row = line(&text,p)?;
+        p = row.next;
+    }
+    let s = line(&text,p)?;
+    let colon = find(&text,b":",p);
+    let quote = find(&text,b"\"",p);
+    if p >= s.end || s.end-p <= 6 || colon <= p+6 || colon >= quote || quote >= s.end-1 { return None; }
+    let lower = ascii_lowercase(&text[p+6..colon])?;
+    let name = lower_camel_case(&lower)?;
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : String := ");
+    put(&mut out,&text[quote..s.end-1]);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn profiles(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    // Keep the historical Lean declaration order, which predates the
+    // guardedData and closedConstructor names.
+    for i in 0usize..6usize { profile(&mut out,&text,i)?; }
+    for i in 8usize..30usize { profile(&mut out,&text,i)?; }
+    profile(&mut out,&text,7)?;
+    profile(&mut out,&text,6)?;
+    finish(out)
+}
+
+pub fn declarations(items: &Items, schema: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if schema.len() == 0 || template.len() == 0 { return None; }
+    let step_body = inner(&items.step)?;
+    let p = find(&items.limit,b"<< ",0);
+    if p >= items.limit.len() || items.limit.len()-p < 5 { return None; }
+    let exponent = copy(&items.limit[p+3..items.limit.len()-1])?;
+    let values = [selectors(&schema,0,false)?,steps(&schema,&step_body,false)?,
+                  selectors(&schema,0,true)?,steps(&schema,&step_body,true)?,
+                  selectors(&schema,1,false)?,exponent,profiles(&items.profiles)?];
+    render(&template,&values)
+}

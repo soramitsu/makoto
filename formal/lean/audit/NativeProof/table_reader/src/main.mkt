@@ -1,0 +1,856 @@
+mod dispatch;
+mod destruction;
+use dispatch::decode_dispatch;
+use std::json_string::encode;
+use std::json::count;
+use std::decimal::parse_u64;
+use std::json::is_value;
+use destruction::trace;
+// Decode the reviewed C bodies before consulting any Lean template. The
+// omission pass deliberately uses the decoder without the release pin.
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::source_text::replace_all;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::member;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::sha256::hex;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn string(d: &[u8], start: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, start);
+    if start >= q || q > d.len() { return None; }
+    decode(&d[start..q])
+}
+
+fn join(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn consume(data: &[u8], pos: usize, part: &[u8]) -> Option<usize> {
+    if pos > data.len() || part.len() > data.len() - pos { return None; }
+    let next = pos + part.len();
+    if !equal(&data[pos..next], &part) { return None; }
+    Some(next)
+}
+
+// A body starts at its own unique header line and ends at the next
+// column-zero closing brace. Declarations in the schema are required as
+// separate lines in the translation unit, never inferred from definitions.
+fn locate(text: &[u8], head: &[u8]) -> Option<usize>
+    uses alloc
+{
+    let key = join(b"\n", &head, b"\n")?;
+    let i = find(&text, &key, 0);
+    let initial = join(&head, b"\n", b"")?;
+    if consume(&text, 0, &initial) != None {
+        if i != text.len() { return None; }
+        return Some(0);
+    }
+    if i >= text.len() || find(&text, &key, i + 1) != text.len() { return None; }
+    Some(i + 1)
+}
+
+fn collect(schema: &[u8], text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let mut prior = 0usize;
+    let mut p = 0usize;
+    while p < schema.len()
+        decreases schema.len() - p
+    {
+        let s = line(&schema, p)?;
+        if s.start >= s.end { return None; }
+        let pos = locate(&text, &schema[s.start..s.end])?;
+        if schema[s.end - 1] == 59 {
+            put(&mut out, &schema[s.start..s.end]);
+            put(&mut out, b"\n");
+            p = s.next;
+        } else {
+            if schema[s.end - 1] != 123 { return None; }
+            // The allocator pair was reviewed as one contiguous fragment.
+            if find(&schema[s.start..s.end], b"*mk_heap_realloc(", 0) < s.end - s.start
+                && pos != prior { return None; }
+            let stop = find(&text, b"\n}\n", pos);
+            let q = find(&schema, b"\n}\n", s.end);
+            if stop <= pos || stop >= text.len() || text.len() - stop < 3 { return None; }
+            if q <= p || q >= schema.len() || schema.len() - q < 3 { return None; }
+            prior = stop + 3;
+            put(&mut out, &text[pos..stop + 3]);
+            p = q + 3;
+        }
+    }
+    finish(out)
+}
+
+// An option is a pair of C and Lean spellings. The longest match wins
+// (for example "at + 1" before "at"). Empty options express an omitted
+// operator. Keep the chosen pair's position to compare repeated operands.
+struct Choice {
+    index: usize,
+    next: usize,
+}
+
+fn choose(plan: &[u8], options: usize, text: &[u8], start: usize) -> Option<Choice>
+    uses alloc
+{
+    let mut key = 0usize;
+    let mut stop = start;
+    for i in 0usize..16 {
+        let pair = item(&plan, options, i);
+        if pair >= plan.len() { break; }
+        let value = string(&plan, item(&plan, pair, 0))?;
+        match consume(&text, start, &value) {
+            Some(next) => {
+                if next == stop && key != 0 { return None; }
+                if key == 0 || next > stop {
+                    key = pair;
+                    stop = next;
+                }
+            },
+            None => {},
+        }
+    }
+    if key == 0 { return None; }
+    Some(Choice { index: key, next: stop })
+}
+
+// Replacement uses a saved descriptor with block scope. Slot 8 models
+// the stored value field and slot 9 models the saved local. All other
+// locations are the actual numbered C locals, including arguments.
+fn descriptor(name: &[u8], setter: bool) -> Option<usize> {
+    if setter {
+        if equal(&name, b"v1") { return Some(1); }
+        if equal(&name, b"v4") { return Some(4); }
+        if equal(&name, b"v5") { return Some(5); }
+        if equal(&name, b"(*v0).f1") { return Some(8); }
+        if equal(&name, b"previous") { return Some(9); }
+    } else {
+        if equal(&name, b"v2") { return Some(2); }
+        if equal(&name, b"v6") { return Some(6); }
+        if equal(&name, b"v7") { return Some(7); }
+    }
+    None
+}
+
+fn location(out: &mut Writer, i: usize)
+    uses alloc
+{
+    if i == 8 { put(&mut out, b".field"); }
+    else if i == 9 { put(&mut out, b".saved"); }
+    else {
+        put(&mut out, b"(.localId ");
+        number(&mut out, i as u64);
+        put(&mut out, b")");
+    }
+}
+
+fn assignment(out: &mut Writer, row: &[u8], setter: bool, ready: &mut [bool; 10]) -> Option<bool>
+    uses alloc
+{
+    let mut start = 0usize;
+    while start < row.len() && (row[start] == 32 || row[start] == 9)
+        decreases row.len() - start
+    {
+        start += 1;
+    }
+    let sep = find(&row, b" = ", start);
+    if sep <= start || sep >= row.len() || row.len() - sep <= 4 || row[row.len() - 1] != 59 { return None; }
+    let from = descriptor(&row[sep + 3..row.len() - 1], setter)?;
+    if from >= 10 || !ready[from] { return None; }
+    let save = equal(&row[start..sep], b"mk_vec_uint8_t previous");
+    let to = if save { 9usize } else { descriptor(&row[start..sep], setter)? };
+    if to >= 10 || (save && (!setter || ready[9])) || (!save && to == 9 && !ready[9]) { return None; }
+    ready[to] = true;
+    put(&mut out, b".assign ");
+    location(&mut out, to);
+    put(&mut out, b" ");
+    location(&mut out, from);
+    put(&mut out, b", ");
+    Some(true)
+}
+
+fn steps(text: &[u8], start: usize, setter: bool, stop: &mut [usize; 1]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut ready = [false; 10];
+    if setter {
+        ready[1] = true;
+        ready[8] = true;
+    } else {
+        ready[2] = true;
+        ready[6] = true;
+    }
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut p = start;
+    let rows = if setter { 5usize } else { 1usize };
+    for i in 0usize..rows {
+        let s = line(&text, p)?;
+        if setter && i == 3 {
+            if !ready[9] || !equal(&text[s.start..s.end], b"    }") { return None; }
+            ready[9] = false;
+        } else {
+            if i > 3 && find(&text[s.start..s.end], b"previous", 0) != s.end - s.start { return None; }
+            let assigned = assignment(&mut out, &text[s.start..s.end], setter, &mut ready);
+            if !assigned? { return None; }
+        }
+        p = s.next;
+    }
+    let r = line(&text, p)?;
+    let a = consume(&text, p, b"    return ")?;
+    if r.end <= a || text[r.end - 1] != 59 { return None; }
+    let result_slot = descriptor(&text[a..r.end - 1], setter)?;
+    if result_slot >= 10 || !ready[result_slot] { return None; }
+    put(&mut out, b".done ");
+    location(&mut out, result_slot);
+    put(&mut out, b"]");
+    stop[0] = r.end;
+    finish(out)
+}
+
+fn project(plan: &[u8], schema: &[u8], raw: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let text = collect(&schema, &raw)?;
+    let fields = field(&plan, 0, b"fields");
+    let mut code = string(&plan, field(&plan, 0, b"result"))?;
+    let mut pos = 0usize;
+    let mut p = 0usize;
+    let mut choices = [0usize; 32];
+    let mut names = [0usize; 32];
+    let mut count = 0usize;
+    while p < schema.len()
+        decreases schema.len() - p
+    {
+        let q = find(&schema, b"@", p);
+        if q < p || q > schema.len() { return None; }
+        pos = consume(&text, pos, &schema[p..q])?;
+        if q == schema.len() { break; }
+        let r = find(&schema, b"@", q + 1);
+        if r <= q + 1 || r >= schema.len() { return None; }
+        let setter = equal(&schema[q + 1..r], b"swap");
+        if setter || equal(&schema[q + 1..r], b"tail") {
+            let mut stop = [0usize; 1];
+            let sequence = steps(&text, pos, setter, &mut stop)?;
+            code = replace_unique(&code, &schema[q..r + 1], &sequence)?;
+            pos = stop[0];
+            p = r + 1;
+            continue;
+        }
+        let options = field(&plan, fields, &schema[q + 1..r]);
+        let choice = choose(&plan, options, &text, pos)?;
+        let mut known = false;
+        for k in 0usize..count {
+            if k >= 32 { return None; }
+            if names[k] == options {
+                if choices[k] != choice.index { return None; }
+                known = true;
+            }
+        }
+        if !known {
+            if count >= 32 { return None; }
+            names[count] = options;
+            choices[count] = choice.index;
+            let value = string(&plan, item(&plan, choice.index, 1))?;
+            code = replace_unique(&code, &schema[q..r + 1], &value)?;
+            count += 1;
+        }
+        pos = choice.next;
+        p = r + 1;
+    }
+    if pos != text.len() || count == 0 || find(&code, b"@", 0) != code.len() { return None; }
+    if fields >= plan.len() || plan[fields] != 123 { return None; }
+    let mut i = fields + 1;
+    let mut n = 0usize;
+    while i < plan.len()
+        decreases plan.len() - i
+    {
+        if plan[i] == 125 { break; }
+        let entry = member(&plan, i)?;
+        if n >= count { return None; }
+        i = entry.next;
+        n += 1;
+    }
+    if n != count { return None; }
+    Some(code)
+}
+
+fn edit(plan: &[u8], row: usize, text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let head = string(&plan, item(&plan, row, 1))?;
+    let before = string(&plan, item(&plan, row, 2))?;
+    let after = string(&plan, item(&plan, row, 3))?;
+    let start = locate(&text, &head)?;
+    let stop = find(&text, b"\n}\n", start);
+    if start >= stop || stop >= text.len() { return None; }
+    let first = line(&text, start)?;
+    if first.next >= stop || !unique(&text, &text[first.next..stop]) { return None; }
+    let body = replace_unique(&text[start..stop], &before, &after)?;
+    join(&text[0..start], &body, &text[stop..text.len()])
+}
+
+// Repeat parsing after deleting each body line in turn. The full-file
+// digest only guards the original input. Omission failures must come from
+// decoding the C, including its local declarations and nested braces.
+fn omissions(plan: &[u8], schema: &[u8], text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let mut p = 0usize;
+    put(&mut out, b"{");
+    let mut first = true;
+    while p < schema.len()
+        decreases schema.len() - p
+    {
+        let head = line(&schema, p)?;
+        if head.start >= head.end { return None; }
+        if schema[head.end - 1] == 59 {
+            p = head.next;
+            continue;
+        }
+        let start = locate(&text, &schema[p..head.end])?;
+        let body = line(&text, start)?;
+        let stop = find(&text, b"\n}\n", start);
+        if body.next >= stop || stop >= text.len() { return None; }
+        let end_name = find(&schema, b"(", p);
+        if end_name >= head.end || end_name <= p { return None; }
+        let mut a = end_name;
+        while a > p && a <= schema.len() && schema[a - 1] != 32 && schema[a - 1] != 42
+            decreases a
+        {
+            a -= 1;
+        }
+        if a >= end_name || end_name > schema.len() { return None; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        put(&mut out, b"\"");
+        put(&mut out, &schema[a..end_name]);
+        put(&mut out, b"\":");
+        let mut n = 0usize;
+        let mut i = body.next;
+        while i <= stop && i < text.len()
+            decreases text.len() - i
+        {
+            let row = line(&text, i)?;
+            let changed = join(&text[0..i], b"", &text[row.next..text.len()])?;
+            match project(&plan, &schema, &changed) {
+                Some(_) => { return None; },
+                None => {},
+            }
+            if n >= text.len() { return None; }
+            n += 1;
+            i = row.next;
+        }
+        number(&mut out, n as u64);
+        let q = find(&schema, b"\n}\n", head.end);
+        if q <= p || q >= schema.len() || schema.len() - q < 3 { return None; }
+        p = q + 3;
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// Compile altered search operands separately. A mutated accessor is also
+// called through a renamed copy of the original hash loop.
+fn definition(text: &[u8], header: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let start = locate(&text, &header)?;
+    let stop = find(&text, b"\n}\n", start);
+    if start >= stop || stop >= text.len() || text.len() - stop < 3 { return None; }
+    join(&text[start..stop + 3], b"", b"")
+}
+
+fn search_case(plan: &[u8], schema: &[u8], text: &[u8], original: &[u8], label: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let list = field(&plan, 0, b"edits");
+    for i in 0usize..13 {
+        let row = item(&plan, list, i);
+        let name = string(&plan, item(&plan, row, 0))?;
+        if !equal(&name, &label) { continue; }
+        let header = string(&plan, item(&plan, row, 1))?;
+        let changed = edit(&plan, row, &text)?;
+        let projected = project(&plan, &schema, &changed)?;
+        if equal(&projected, &original) { return None; }
+        let start = find(&header, b"mk_fn", 0);
+        let paren = find(&header, b"(", 0);
+        if start >= paren || paren >= header.len() || paren - start != 7 { return None; }
+        let accessor = equal(&header[start + 5..paren], b"33") || equal(&header[start + 5..paren], b"38");
+        let mut code = definition(&changed, &header)?;
+        if accessor {
+            let caller = definition(&changed, b"static uint64_t mk_fn25(mk_s5 *v0) {")?;
+            let added = append(&mut code, &caller);
+            if !added { return None; }
+        }
+        let renamed = join(&name, b"_", &header[start + 5..paren + 1])?;
+        let body = replace_all(&code, &header[start..paren + 1], &renamed)?;
+        if !accessor { return Some(body); }
+        let hash = join(&name, b"_25(", b"")?;
+        return replace_all(&body, b"mk_fn25(", &hash);
+    }
+    None
+}
+
+fn search_cases(plan: &[u8], schema: &[u8], text: &[u8], original: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let mut p = 0usize;
+    for i in 0usize..13 {
+        let start = find(&schema, b"@", p);
+        if start >= schema.len() { return None; }
+        let stop = find(&schema, b"@", start + 1);
+        if stop <= start + 1 || stop >= schema.len() { return None; }
+        let body = search_case(&plan, &schema, &text, &original, &schema[start + 1..stop])?;
+        put(&mut out, &body);
+        p = stop + 1;
+    }
+    let edits = field(&plan, 0, b"edits");
+    if find(&schema, b"@", p) != schema.len() || item(&plan, edits, 13) != plan.len() { return None; }
+    finish(out)
+}
+
+// Keep each original function body. Add a descriptor probe and a heap
+// request probe, then give all seven functions distinct names per case.
+fn destructor_case(plan: &[u8], text: &[u8], label: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let functions = field(&plan, 0, b"destructors");
+    let mut out = writer();
+    for i in 0usize..7 {
+        let row = item(&plan, functions, i);
+        let header = string(&plan, item(&plan, row, 1))?;
+        let code = definition(&text, &header)?;
+        let first = line(&code, 0)?;
+        if i > 0 { put(&mut out, b"\n"); }
+        put(&mut out, &code[0..first.next]);
+        if i == 0 { put(&mut out, b"    request(p, size, align);\n"); }
+        if i == 1 { put(&mut out, b"    descriptor(x);\n"); }
+        if first.next >= code.len() { return None; }
+        put(&mut out, &code[first.next..code.len() - 1]);
+    }
+    let mut program = finish(out)?;
+    for i in 0usize..7 {
+        let row = item(&plan, functions, i);
+        let symbol = string(&plan, item(&plan, row, 0))?;
+        let key = join(&symbol, b"(", b"")?;
+        let name = join(&label, b"_", &key)?;
+        if find(&program, &key, 0) == program.len() { return None; }
+        program = replace_all(&program, &key, &name)?;
+    }
+    if item(&plan, functions, 7) != plan.len() { return None; }
+    Some(program)
+}
+
+fn observation(out: &mut Writer, seen: &mut Vec<u8>, label: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let events = trace(&label)?;
+    let key = join(b"\n", &events, b"\n")?;
+    if find(&seen, &key, 0) != seen.len() { return None; }
+    let added = append(&mut seen, &key);
+    if !added { return None; }
+    put(&mut out, &label);
+    put(&mut out, &events);
+    put(&mut out, b"\n");
+    Some(true)
+}
+
+fn destruction_cases(plan: &[u8], schema: &[u8], raw: &[u8], original: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut programs = writer();
+    let mut calls = writer();
+    let mut log = writer();
+    let mut seen: Vec<u8> = vec_new();
+    let fresh = observation(&mut log, &mut seen, b"fresh");
+    let retained = observation(&mut log, &mut seen, b"retained");
+    if !fresh? || !retained? { return None; }
+    let edits = field(&plan, 0, b"edits");
+    for i in 0usize..8 {
+        let mut label = join(b"original", b"", b"")?;
+        let mut body: Vec<u8> = vec_new();
+        if i > 0 {
+            let row = item(&plan, edits, i - 1);
+            label = string(&plan, item(&plan, row, 0))?;
+            let altered = edit(&plan, row, &raw)?;
+            let next = project(&plan, &schema, &altered)?;
+            if equal(&next, &original) { return None; }
+            body = destructor_case(&plan, &altered, &label)?;
+            put(&mut programs, b"\n");
+            put(&mut calls, b"\n");
+        } else {
+            body = destructor_case(&plan, &raw, &label)?;
+        }
+        let ok = observation(&mut log, &mut seen, &label);
+        if !ok? { return None; }
+        put(&mut programs, &body);
+        put(&mut calls, b"    run(\"");
+        put(&mut calls, &label);
+        put(&mut calls, b"\", ");
+        put(&mut calls, &label);
+        put(&mut calls, b"_mk_drop_mk_s4, mixed);");
+    }
+    if item(&plan, edits, 7) != plan.len() { return None; }
+    let functions = finish(programs)?;
+    let invocations = finish(calls)?;
+    let expected = finish(log)?;
+    let bodies = replace_unique(&template, b"/* @BODIES@ */", &functions)?;
+    let harness = replace_unique(&bodies, b"/* @CALLS@ */", &invocations)?;
+    join(&expected, b"\n", &harness)
+}
+
+// Locate both unique declarations and definitions. Apply the independent
+// parser to each edited body, without consulting the release digest.
+fn caller_body(text: &[u8], header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if header.len() < 3 { return None; }
+    let declaration = join(&header[0..header.len() - 2], b";", b"")?;
+    let declared = locate(&text, &declaration)?;
+    let start = locate(&text, &header)?;
+    if declared >= start { return None; }
+    let head = line(&text, start)?;
+    let stop = find(&text, b"\n}\n", start);
+    if stop >= text.len() || stop <= head.next { return None; }
+    join(&text[head.next..stop + 1], b"", b"")
+}
+
+fn drop_line(out: &mut Writer, name: &[u8], index: usize, source: &[u8]) -> Option<()> uses alloc {
+    let mut a = 0usize;
+    while a < source.len() && source[a] == 32
+        invariant a <= source.len()
+        decreases source.len() - a
+    { a += 1; }
+    let text = encode(&source[a..source.len()])?;
+    put(&mut out, b"[\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",");
+    number(&mut out, index as u64);
+    put(&mut out, b",");
+    put(&mut out, &text);
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn named_omission(plan: &[u8], callers: usize, header: &[u8], source: &[u8]) -> Option<bool> uses alloc {
+    for i in 2usize..12 {
+        let row = item(&plan, callers, i);
+        if is_value(&plan, item(&plan, row, 3), b"\"\"") {
+            let head = string(&plan, item(&plan, row, 1))?;
+            let removed = string(&plan, item(&plan, row, 2))?;
+            if equal(&head, &header) && equal(&removed, &source) { return Some(true); }
+        }
+    }
+    Some(false)
+}
+
+fn dispatch_omissions(plan: &[u8], rules: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut counts = writer();
+    let mut changes = writer();
+    put(&mut counts, b"{");
+    let mut changed = 0usize;
+    let mut rejected = 0usize;
+    let callers = field(&plan, 0, b"callers");
+    for k in 0usize..2 {
+        let insert = k == 0;
+        let header = string(&plan, item(&plan, item(&plan, callers, k), 1))?;
+        let body = caller_body(&text, &header)?;
+        let program = decode_dispatch(&body, &rules, insert)?;
+        let start = locate(&text, &header)?;
+        let mut lineno = 2usize;
+        for i in 0usize..start {
+            if i >= text.len() || lineno == usize::MAX { return None; }
+            if text[i] == 10 { lineno += 1; }
+        }
+        let name = if insert { join(b"mk_fn22", b"", b"")? } else { join(b"mk_fn24", b"", b"")? };
+        let mut n = 0usize;
+        let mut p = 0usize;
+        let mut statements = false;
+        while p < body.len()
+            decreases body.len() - p
+        {
+            let s = line(&body, p)?;
+            if s.end <= p { return None; }
+            if find(&body[p..s.end], b"MK_UNUSED_LOCAL ", 0) == s.end - p
+                && find(&body[p..s.end], b"(void)&", 0) == s.end - p { statements = true; }
+            let executable = statements && (body[s.end - 1] == 59 || find(&body[p..s.end], b"if ", 0) < s.end - p);
+            let omitted = join(&body[0..p], b"", &body[s.next..body.len()])?;
+            match decode_dispatch(&omitted, &rules, insert) {
+                None => {
+                    if executable {
+                        if rejected == usize::MAX { return None; }
+                        rejected += 1;
+                    }
+                },
+                Some(edited) => {
+                    if !executable || equal(&edited, &program) || changed >= 3 { return None; }
+                    let named = named_omission(&plan, callers, &header, &body[p..s.next])?;
+                    if !named { return None; }
+                    if changed > 0 { put(&mut changes, b","); }
+                    drop_line(&mut changes, &name, lineno, &body[p..s.end])?;
+                    changed += 1;
+                },
+            }
+            if s.next <= p || s.next > body.len() || lineno == usize::MAX || n == usize::MAX { return None; }
+            n += 1;
+            lineno += 1;
+            p = s.next;
+        }
+        if !insert { put(&mut counts, b","); }
+        put(&mut counts, b"\"");
+        put(&mut counts, &name);
+        put(&mut counts, b"\":");
+        number(&mut counts, n as u64);
+    }
+    if changed != 3 || rejected != 43 { return None; }
+    let altered = finish(changes)?;
+    put(&mut counts, b",\"changed\":[");
+    put(&mut counts, &altered);
+    put(&mut counts, b"]}");
+    finish(counts)
+}
+
+fn ident(label: &[u8]) -> bool {
+    if label.len() == 0 { return false; }
+    for i in 0usize..label.len() {
+        let c = label[i];
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue; }
+        if i == 0 || (c != 95 && (c < 48 || c > 57)) { return false; }
+    }
+    true
+}
+
+fn dispatch_observer(plan: &[u8], bodies: &[u8], template: &[u8], which: &[bool; 12]) -> Option<Vec<u8>> uses alloc {
+    let mut seen = [false; 12];
+    let mut log = writer();
+    let mut calls = writer();
+    let cases = field(&plan, 0, b"cases");
+    let callers = field(&plan, 0, b"callers");
+    if count(&plan, cases) != Some(16) { return None; }
+    let mut keys: Vec<u8> = vec_new();
+    for i in 0usize..16 {
+        let row = item(&plan, cases, i);
+        let label = string(&plan, item(&plan, row, 0))?;
+        let expected = string(&plan, item(&plan, row, 3))?;
+        let mut found = false;
+        let mut insert = false;
+        for j in 0usize..12 {
+            let name = string(&plan, item(&plan, item(&plan, callers, j), 0))?;
+            if equal(&label, &name) {
+                if found { return None; }
+                seen[j] = true;
+                found = true;
+                insert = which[j];
+            }
+        }
+        if !found { return None; }
+        let p = item(&plan, row, 1);
+        let q = end(&plan, p);
+        if q <= p || q > plan.len() { return None; }
+        let key = parse_u64(&plan[p..q])?;
+        let ok = item(&plan, row, 2);
+        if i != 0 { put(&mut calls, b"\n"); }
+        if insert { put(&mut calls, b"    insert_case(\""); }
+        else { put(&mut calls, b"    remove_case(\""); }
+        put(&mut calls, &label);
+        put(&mut calls, b"\", observe_");
+        put(&mut calls, &label);
+        put(&mut calls, b", ");
+        number(&mut calls, key);
+        if insert {
+            if is_value(&plan, ok, b"1") { put(&mut calls, b", 1"); }
+            else if is_value(&plan, ok, b"0") { put(&mut calls, b", 0"); }
+            else { return None; }
+        } else if !is_value(&plan, ok, b"null") { return None; }
+        let stop = end(&plan, ok);
+        if stop <= row || stop > plan.len() { return None; }
+        let token = join(b"\n", &plan[row..stop], b"\n")?;
+        if find(&keys, &token, 0) != keys.len() { return None; }
+        let added = append(&mut keys, &token);
+        if !added { return None; }
+        put(&mut calls, b");");
+        put(&mut log, &label);
+        put(&mut log, b" ");
+        put(&mut log, &expected);
+        put(&mut log, b"\n");
+    }
+    for k in 0usize..12 { if !seen[k] { return None; } }
+    let invocations = finish(calls)?;
+    let expected = finish(log)?;
+    let code = replace_unique(&template, b"/* @BODIES@ */", &bodies)?;
+    let result_code = replace_unique(&code, b"/* @CASES@ */", &invocations)?;
+    join(&expected, b"\n", &result_code)
+}
+
+fn dispatch(plan: &[u8], rules: &[u8], text: &[u8], mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let callers = field(&plan, 0, b"callers");
+    if count(&plan, callers) != Some(12) { return None; }
+    let insert_head = string(&plan, item(&plan, item(&plan, callers, 0), 1))?;
+    let remove_head = string(&plan, item(&plan, item(&plan, callers, 1), 1))?;
+    let inserted = caller_body(&text, &insert_head)?;
+    let removed = caller_body(&text, &remove_head)?;
+    let insert_code = decode_dispatch(&inserted, &rules, true)?;
+    let remove_code = decode_dispatch(&removed, &rules, false)?;
+    if equal(&mode, b"insert") { return Some(insert_code); }
+    if equal(&mode, b"remove") { return Some(remove_code); }
+    let pin = hex(&text);
+    if !equal(&pin, b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+    let inventory = dispatch_omissions(&plan, &rules, &text)?;
+    if equal(&mode, b"omissions") { return Some(inventory); }
+    let mut controls = writer();
+    let mut programs = writer();
+    let mut which = [false; 12];
+    for i in 0usize..12 {
+        let row = item(&plan, callers, i);
+        let label = string(&plan, item(&plan, row, 0))?;
+        let head = string(&plan, item(&plan, row, 1))?;
+        if !ident(&label) { return None; }
+        let insert = equal(&head, &insert_head);
+        if !insert && !equal(&head, &remove_head) { return None; }
+        which[i] = insert;
+        let mut caller = definition(&text, &head)?;
+        if i >= 2 {
+            let before = string(&plan, item(&plan, row, 2))?;
+            let after = string(&plan, item(&plan, row, 3))?;
+            caller = replace_unique(&caller, &before, &after)?;
+            let row0 = line(&caller, 0)?;
+            let stop = find(&caller, b"\n}\n", row0.next);
+            if stop <= row0.next || stop >= caller.len() { return None; }
+            let program = decode_dispatch(&caller[row0.next..stop + 1], &rules, insert)?;
+            if (insert && equal(&program, &insert_code)) || (!insert && equal(&program, &remove_code)) { return None; }
+            if i > 2 { put(&mut controls, b"\n\n"); }
+            put(&mut controls, b"private def ");
+            put(&mut controls, &label);
+            if insert { put(&mut controls, b" (v1 : K) (v2 : V)"); }
+            else { put(&mut controls, b" (zero : V) (v1 : K)"); }
+            put(&mut controls, b" : Event K V :=\n");
+            put(&mut controls, &program);
+        }
+        let symbol = join(b"observe_", &label, b"")?;
+        let body = if insert { replace_unique(&caller, b"mk_fn22", &symbol)? }
+                   else { replace_unique(&caller, b"mk_fn24", &symbol)? };
+        if body.len() == 0 { return None; }
+        if i > 0 { put(&mut programs, b"\n"); }
+        put(&mut programs, &body[0..body.len() - 1]);
+    }
+    let template = input(5)?;
+    if equal(&mode, b"dispatch") {
+        let bodies = finish(programs)?;
+        return dispatch_observer(&plan, &bodies, &template, &which);
+    }
+    if !equal(&mode, b"render") { return None; }
+    let edits = finish(controls)?;
+    let a = replace_unique(&template, b"@insert@", &insert_code)?;
+    let b = replace_unique(&a, b"@remove@", &remove_code)?;
+    replace_unique(&b, b"@edits@", &edits)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let raw = input(2)?;
+    let schema = input(3)?;
+    let data = input(4)?;
+    let plan = compact(&data)?;
+    if field(&plan, 0, b"callers") != plan.len() {
+        return dispatch(&plan, &schema, &raw, &mode);
+    }
+    let program = project(&plan, &schema, &raw)?;
+    if equal(&mode, b"project") { return Some(program); }
+    let pin = hex(&raw);
+    if !equal(&pin, b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+    if equal(&mode, b"omissions") { return omissions(&plan, &schema, &raw); }
+    if equal(&mode, b"search") { return search_cases(&plan, &schema, &raw, &program); }
+    if equal(&mode, b"drop") {
+        let harness = input(5)?;
+        return destruction_cases(&plan, &schema, &raw, &program, &harness);
+    }
+    let render = equal(&mode, b"render");
+    if !render && !equal(&mode, b"variant") { return None; }
+    let mut key = [0u8; 64];
+    let n = os_arg(5, &mut key);
+    if !render && n <= 0 { return None; }
+    let mut source: Vec<u8> = vec_new();
+    let mut named = false;
+    if render {
+        let template = input(5)?;
+        source = replace_unique(&template, b"@program@", &program)?;
+        named = find(&schema, b"@swap@", 0) < schema.len();
+    }
+    let mut changes: Vec<u8> = vec_new();
+    let edits = field(&plan, 0, b"edits");
+    for i in 0usize..32 {
+        let row = item(&plan, edits, i);
+        if row >= plan.len() { break; }
+        let label = string(&plan, item(&plan, row, 0))?;
+        if !render && !equal(&label, &key[0..n as usize]) { continue; }
+        let altered = edit(&plan, row, &raw)?;
+        let next = project(&plan, &schema, &altered)?;
+        if equal(&next, &program) { return None; }
+        if !render { return Some(altered); }
+        if named {
+            let marker = join(b"@", &label, b"@")?;
+            source = replace_unique(&source, &marker, &next)?;
+        }
+        let name = join(b"private def ", &label, b" : Program := ")?;
+        if find(&changes, &name, 0) != changes.len()
+            || find(&changes, &next, 0) != changes.len() { return None; }
+        if i != 0 {
+            let newline = append(&mut changes, b"\n");
+            if !newline { return None; }
+        }
+        let a = append(&mut changes, &name);
+        let b = append(&mut changes, &next);
+        if !a || !b { return None; }
+    }
+    if !render || changes.len() == 0 || item(&plan, edits, 32) != plan.len() { return None; }
+    if named { return Some(source); }
+    replace_unique(&source, b"@edits@", &changes)
+}
+
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid C projection or control\n"); 1 },
+    }
+}

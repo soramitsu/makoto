@@ -1,0 +1,95 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json::member;
+use std::json::element;
+use std::json::is_value;
+
+// Select layout tests by both operands. An unrelated Eq/Ne must remain
+// unchanged, even if it is nested in the same postcondition.
+fn examine(d: &[u8], b: usize, positions: &mut Vec<usize>) -> Option<bool> uses alloc {
+    if count(&d, b)? != 3 { return None; }
+    let left = field(&d, item(&d, b, 1), b"kind");
+    let right = field(&d, item(&d, b, 2), b"kind");
+    if !is_value(&d, left, b"{\"Local\":3}") || field(&d, right, b"Variant") >= d.len() {
+        return Some(true);
+    }
+    let op = item(&d, b, 0);
+    if !is_value(&d, op, b"\"Ne\"") && !is_value(&d, op, b"\"Eq\"") { return None; }
+    let ok = vec_try_reserve(&mut positions, 1);
+    if !ok { return None; }
+    vec_push(&mut positions, op);
+    Some(true)
+}
+
+fn walk(d: &[u8], p: usize, depth: usize, positions: &mut Vec<usize>)
+    -> Option<bool> uses alloc decreases depth
+{
+    if depth == 0 || p >= d.len() { return None; }
+    let object = d[p] == 123;
+    if !object && d[p] != 91 { return Some(true); }
+    let n = count(&d, p)?;
+    let mut pos = p+1;
+    for i in 0usize..n {
+        if object {
+            let m = member(&d, pos)?;
+            if is_value(&d, m.key, b"\"Binary\"") { examine(&d, m.value, &mut positions)?; }
+            walk(&d, m.value, depth-1, &mut positions)?;
+            pos = m.next;
+        } else {
+            let a = element(&d, pos)?;
+            walk(&d, pos, depth-1, &mut positions)?;
+            pos = a.next;
+        }
+    }
+    Some(true)
+}
+
+fn layout(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut found: Vec<usize> = vec_new();
+    walk(&d, 0, 96, &mut found)?;
+    if found.len() != 2 { return None; }
+    let mut out = writer();
+    let mut head = 0usize;
+    for i in 0usize..2 {
+        if i >= found.len() { return None; }
+        let op = found[i];
+        if op < head || op >= d.len() { return None; }
+        put(&mut out, &d[head..op]);
+        if is_value(&d, op, b"\"Eq\"") { put(&mut out, b"\"Ne\""); }
+        else { put(&mut out, b"\"Eq\""); }
+        head = end(&d, op);
+    }
+    if head > d.len() { return None; }
+    put(&mut out, &d[head..d.len()]);
+    finish(out)
+}
+
+fn polarity(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prop = field(&d, item(&d, 0, 0), b"prop");
+    let arms = item(&d, field(&d, field(&d, prop, b"kind"), b"Match"), 1);
+    let arm = item(&d, arms, 1);
+    if !is_value(&d, field(&d, arm, b"pattern"), b"\"None\"") { return None; }
+    let body = field(&d, arm, b"body");
+    let kind = field(&d, body, b"kind");
+    if count(&d, kind)? != 1 { return None; }
+    let node = field(&d, kind, b"Not");
+    let stop = end(&d, node);
+    let limit = end(&d, body);
+    if body >= node || node >= stop || stop >= limit || limit > d.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &d[0..body]);
+    put(&mut out, &d[node..stop]);
+    put(&mut out, &d[limit..d.len()]);
+    finish(out)
+}
+
+pub fn alternate(d: &[u8], lengths: bool) -> Option<Vec<u8>> {
+    let data = if lengths { layout(&d)? } else { polarity(&d)? };
+    if data.len() == 0 || data.len() > d.len() { return None; }
+    Some(data)
+}

@@ -10,10 +10,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from evidence_decoder import item, require
 from ground_mutations import compile_probe, mutations
 from ground_shapes import bounded, codec_admission, scalar_terms, selectors, sequences
-from runtime_arithmetic import block
+from runtime_arithmetic import block, item, require
 from source_mutations import check_mutations
 
 HERE = Path(__file__).resolve().parent

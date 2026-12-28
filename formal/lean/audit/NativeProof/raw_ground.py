@@ -7,11 +7,10 @@ import re
 import subprocess
 import tempfile
 
-from evidence_decoder import item, require
 from ground_mutations import compile_probe
 from ground_source import HERE, ROOT, GROUND, arithmetic_source, word_source, update
 from ground_shapes import scalar_terms, sequences
-from runtime_arithmetic import block
+from runtime_arithmetic import block, item, require
 
 
 def dispatch(source, syntax):

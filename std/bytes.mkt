@@ -10,6 +10,67 @@ pub fn append(out: &mut Vec<u8>, data: &[u8]) -> bool {
     true
 }
 
+pub fn copy(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    proof {
+        assert out.len() == 0;
+        assert out@.concat(data@) == data@;
+    }
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(out)
+}
+
+pub fn repeat(byte: u8, size: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, size);
+    if !room { return None; }
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size
+        invariant out.len() == i
+        invariant capacity(out) >= size
+        invariant forall |j in 0..i| out[j] == byte
+        decreases size - i
+    {
+        proof { repeat_push(out@, byte); }
+        vec_push(&mut out, byte);
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn ascii_lowercase(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = copy(&data)?;
+    let mut i = 0usize;
+    while i < data.len()
+        invariant i <= data.len() && out.len() == data.len()
+        decreases data.len() - i
+    {
+        let byte = data[i];
+        if byte >= 65 && byte <= 90 {
+            out[i] = byte + 32;
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+pub fn concat(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() > usize::MAX - right.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, left.len() + right.len());
+    if !room { return None; }
+    proof {
+        concat_length(out@, left@);
+        assert out@.concat(left@) == left@;
+    }
+    vec_extend_from_slice(&mut out, &left);
+    proof { concat_length(out@, right@); }
+    vec_extend_from_slice(&mut out, &right);
+    Some(out)
+}
+
 pub fn append_decimal(out: &mut Vec<u8>, value: u64) -> bool {
     // Even u64::MAX fits in 20 decimal digits. Fill the suffix first,
     // then reserve once so allocation failure cannot leave partial output.
@@ -79,4 +140,39 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
         }
     }
     true
+}
+
+pub fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > data.len() { return false; }
+    for i in 0usize..prefix.len()
+        invariant forall |j in 0..i| data[j] == prefix[j]
+    {
+        if data[i] != prefix[i] { return false; }
+    }
+    true
+}
+
+pub fn ends_with(data: &[u8], suffix: &[u8]) -> bool {
+    if suffix.len() > data.len() { return false; }
+    for i in 0usize..suffix.len()
+        invariant forall |j in 0..i| data[data.len()-suffix.len()+j] == suffix[j]
+    {
+        if data[data.len()-suffix.len()+i] != suffix[i] { return false; }
+    }
+    true
+}
+
+pub fn occurrences(data: &[u8], needle: &[u8]) -> usize {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < data.len()
+        invariant count <= at && at <= data.len()
+        decreases data.len()-at
+    {
+        let next = find(&data,&needle,at);
+        if next == data.len() { break; }
+        at = next+needle.len();
+        count += 1;
+    }
+    count
 }

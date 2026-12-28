@@ -5,9 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import itertools
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
-import concrete_vector_arm as hardware
 import concrete_vector_bind as bind
 import concrete_vector_cases as cases
 import concrete_vector_convert as conversion
@@ -128,6 +128,17 @@ def collect(valid,invalid,paths,forms,binaries=(),scheduler=map):
     return counters,index,bytes(inputs)
 
 
+def observe(folder, source_c, assembly, inputs):
+    (folder / "native.c").write_bytes(source_c)
+    (folder / "cases.s").write_bytes(assembly)
+    subprocess.run(["/usr/bin/clang", "-O0", "-Wl,-reproducible", "native.c", "cases.s", "-o", "native"],
+                   check=True, cwd=folder)
+    exe = folder.resolve() / "native"
+    run = subprocess.run([exe], cwd=folder, input=inputs, capture_output=True, timeout=120)
+    check(not run.returncode and not run.stderr, f"hardware comparison {run.returncode} {run.stderr[:200]!r}")
+    return run.stdout, proof.digest(exe.read_bytes())
+
+
 def execute(a,model,lib,changed,source,words,asm,c):
     if a.archive:
         return read(a.archive/"hardware.bin",2<<20,DATA),[]
@@ -136,8 +147,8 @@ def execute(a,model,lib,changed,source,words,asm,c):
     second = policy.verify_folder(a.policy_build,changed,lib)
     folder = a.temp/"host"
     folder.mkdir()
-    inputs = b"".join(hardware.FRAME.pack(*state) for state in cases.seeds())
-    raw,pin = hardware.run(folder,c,asm,inputs)
+    inputs = b"".join(cases.FRAME.pack(*state) for state in cases.seeds())
+    raw,pin = observe(folder,c,asm,inputs)
     check(pin==HOST,"wrong hardware observer")
     binaries = []
     for i,object_file in enumerate((obj,second)):
@@ -175,7 +186,7 @@ def main():
     check(source==trial.driver(changed),"different observer ABI")
     words,bindings = select.selected(a.packet,a.arm,model)
     roles = bind.bind(a.packet,model,bindings)
-    asm,c = hardware.source(words)
+    asm,c = cases.source(words)
     forms,rejected = conversion.forms(words)
     with TemporaryDirectory() as tmp:
         a.temp = Path(tmp).resolve()

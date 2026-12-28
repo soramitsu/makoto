@@ -1,0 +1,248 @@
+// The independent reader supplies Core names and checked file intervals.
+// Reopen each candidate with the same reader before constructing the claims.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json::end;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::compact_ascii;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+struct Site {
+    id: usize,
+    start: usize,
+    size: usize,
+    kind: usize,
+}
+
+// 0 and 1 are the two release rotations, 2 the literal digit encoder.
+fn collect(d: &[u8], length: usize) -> Option<Vec<Site>> uses alloc, io {
+    let names = array_offsets(&d,field(&d,0,b"fns"))?;
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    let mut sites: Vec<Site> = vec_new();
+    let mut digit = Site { id: 0, start: 0, size: 0, kind: 2 };
+    let mut found = [false;3];
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let id = unsigned(&d,item(&d,row,0))? as usize;
+        if id >= names.len() { return None; }
+        let key = names[id];
+        let module = field(&d,key,b"module");
+        let name = field(&d,key,b"name");
+        let start = unsigned(&d,item(&d,row,2))? as usize;
+        let n = unsigned(&d,item(&d,row,3))? as usize;
+        if start > length || n > length-start || n % 4 != 0 || n == 0 { return None; }
+        let mut kind = 3usize;
+        if is_value(&d,name,b"\"digit\"") && is_value(&d,module,b"\"literal\"") { kind = 2; }
+        if n == 8 && is_value(&d,name,b"\"rotate_right\"") {
+            if is_value(&d,module,b"\"sha2\"") { kind = 0; }
+            if is_value(&d,module,b"\"sha512\"") { kind = 1; }
+        }
+        if kind < 3 {
+            if found[kind] { return None; }
+            found[kind] = true;
+            let s = Site { id: id, start: start, size: n, kind: kind };
+            if kind == 2 { digit = s; }
+            else {
+                let ok = vec_try_reserve(&mut sites,1);
+                if !ok { return None; }
+                vec_push(&mut sites,s);
+            }
+        }
+    }
+    if !found[2] { return None; }
+    if found[0] != found[1] {
+        eprint_bytes(b"incomplete release rotation control\n");
+        return None;
+    }
+    let ok = vec_try_reserve(&mut sites,1);
+    if !ok { return None; }
+    vec_push(&mut sites,digit);
+    Some(sites)
+}
+
+fn digit_pos(data: &[u8], start: usize, size: usize) -> Option<usize> {
+    if start > data.len() || size > data.len()-start { return None; }
+    let limit = start + size;
+    let mut at = start;
+    let mut pos = data.len();
+    while at < limit
+        decreases limit-at
+    {
+        if limit-at < 4 { return None; }
+        if load32(&data,at) == 0x1100dd0a {
+            if pos != data.len() { return None; }
+            pos = at;
+        }
+        at += 4;
+    }
+    if pos >= data.len() { return None; }
+    Some(pos)
+}
+
+fn example_image(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    let table = collect(&d,image.len())?;
+    if i >= table.len() { return None; }
+    let mut data = copy(&image)?;
+    let mut out = writer();
+    put(&mut out,b"{\"id\":");
+    number(&mut out,table[i].id as u64);
+    let at = table[i].start;
+    if table[i].kind == 2 {
+        let pos = digit_pos(&image,at,table[i].size)?;
+        let ok = store32(&mut data,pos,0x1100d90a);
+        if !ok { return None; }
+        put(&mut out,b",\"label\":\"digit\",\"last\":true}\n");
+    } else {
+        if at > image.len() || image.len()-at < 8 { return None; }
+        let word = load32(&image,at);
+        if (word != 0x1ac12c00 && word != 0x9ac12c00) || load32(&image,at+4) != 0xd65f03c0 {
+            eprint_bytes(b"unexpected rotate lowering\n");
+            return None;
+        }
+        let ok = store32(&mut data,at,word ^ 0x10000);
+        if !ok { return None; }
+        if table[i].kind == 0 { put(&mut out,b",\"label\":\"sha2\",\"last\":false}\n"); }
+        else { put(&mut out,b",\"label\":\"sha512\",\"last\":false}\n"); }
+    }
+    put(&mut out,&data);
+    finish(out)
+}
+
+fn render(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 1 && rows.len() != 3 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import Std\nset_option linter.unusedVariables false\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d,row)? != 3 { return None; }
+        let label = item(&d,row,0);
+        let digit = is_value(&d,label,b"\"digit\"");
+        if digit != (i+1 == rows.len()) { return None; }
+        if !digit && !is_value(&d,label,b"\"sha2\"") && !is_value(&d,label,b"\"sha512\"") { return None; }
+        let args = string(&d,item(&d,row,1))?;
+        let prop = string(&d,item(&d,row,2))?;
+        if args.len() == 0 || prop.len() == 0 { return None; }
+        if i != 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"example : \xc2\xac (\xe2\x88\x80 ");
+        put(&mut out,&args);
+        put(&mut out,b",\n  ");
+        put(&mut out,&prop);
+        put(&mut out,b") := by\n  intro allInputs\n");
+        if digit { put(&mut out,b"  exact Bool.noConfusion (allInputs 0xA000 0 0 0 0 0)\n"); }
+        else { put(&mut out,b"  have impossible := allInputs 1 2 0 0 0 0\n  exact Bool.noConfusion impossible\n"); }
+    }
+    finish(out)
+}
+
+// Preserve object order and each embedded evidence string. The independent
+// reader checks the contents of those strings after decoding the envelope.
+fn altered(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let fields = index(&d,0)?;
+    if i == 0 {
+        let p = get(&fields,b"image_sha256")?;
+        let digest = hex(&image);
+        let mut buf = writer();
+        put(&mut buf,b"\"");
+        put(&mut buf,&digest);
+        put(&mut buf,b"\"");
+        let text = finish(buf)?;
+        return replace_value(&d,p,&text);
+    }
+    let evidence = get(&fields,b"evidence")?;
+    let keys = index(&d,evidence)?;
+    let p = get(&keys,b"payload::fits")?;
+    if i == 1 {
+        let q = get(&keys,b"text::length")?;
+        let limit = end(&d,q);
+        if q >= limit || limit > d.len() { return None; }
+        return replace_value(&d,p,&d[q..limit]);
+    }
+    if i == 2 { return remove_member(&d,evidence,b"payload::fits"); }
+    None
+}
+
+// The packet is a single JSON header, then exactly image.len() bytes,
+// then the changed bundle (empty for a fresh evidence production).
+fn envelope(d: &[u8], image: &[u8], bundle: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    let at = unsigned(&d,item(&d,0,0))? as usize;
+    if count(&d,0)? != 2 || unsigned(&d,item(&d,0,1))? != 8 ||
+        at > image.len() || image.len()-at < 8 ||
+        load32(&image,at) != 0x52800000 || load32(&image,at+4) != 0xd65f03c0 {
+        eprint_bytes(b"unexpected Unit adapter\n");
+        return None;
+    }
+    let mut data = copy(&image)?;
+    let mut out = writer();
+    if i == 0 {
+        let ok = store32(&mut data,at,0x52800020);
+        if !ok { return None; }
+        put(&mut out,b"[\"changed-immediate\",\"W0103\"]\n");
+    } else if i == 1 {
+        put(&mut out,b"[\"swapped-evidence\",\"W0103\"]\n");
+    } else if i == 2 {
+        put(&mut out,b"[\"omitted-function\",\"does not match the inputs\"]\n");
+    } else if i == 3 {
+        let ok = store32(&mut data,at+4,0xd65f0020);
+        if !ok { return None; }
+        put(&mut out,b"[\"changed-return-register\",\"W0006\"]\n");
+    } else { return None; }
+    put(&mut out,&data);
+    if i != 3 {
+        let changed = altered(&bundle,&data,i)?;
+        let ascii = compact_ascii(&changed)?;
+        let packet = spaced(&ascii)?;
+        put(&mut out,&packet);
+    }
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, io, alloc {
+    let input = read_argument(2,67108864)?;
+    let d = compact(&input)?;
+    if equal(&mode,b"render") { return render(&d); }
+    let image = read_argument(3,67108864)?;
+    if equal(&mode,b"examples") {
+        let n = argument(4,2)?;
+        return example_image(&d,&image,n as usize);
+    }
+    if equal(&mode,b"envelope") {
+        let raw = read_argument(4,67108864)?;
+        let bundle = compact(&raw)?;
+        let n = argument(5,3)?;
+        return envelope(&d,&image,&bundle,n as usize);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid scalar control or bundle\n"); 1 },
+    }
+}

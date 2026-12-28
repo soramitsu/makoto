@@ -1,0 +1,623 @@
+mod vector;
+use vector::Plan;
+mod tail;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render;
+
+fn n(out: &mut Writer, prefix: &[u8], value: u64)
+    uses alloc
+{
+    put(&mut out, &prefix);
+    number(&mut out, value);
+}
+
+fn arg(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()>
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok {
+        return None;
+    }
+    vec_push(&mut args, value);
+    Some(())
+}
+
+fn decimal(args: &mut Vec<Vec<u8>>, x: u64) -> Option<()>
+    uses alloc
+{
+    let mut out = writer();
+    number(&mut out, x);
+    arg(&mut args, finish(out)?)?;
+    Some(())
+}
+
+fn numbers(out: &mut Writer, xs: &[usize])
+    uses alloc
+{
+    put(&mut out, b"[");
+    for i in 0usize..xs.len() {
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        number(&mut out, xs[i] as u64);
+    }
+    put(&mut out, b"]");
+}
+
+fn array(out: &mut Writer, words: &[u64], spaced: bool)
+    uses alloc
+{
+    put(&mut out, b"[");
+    for i in 0usize..words.len() {
+        if i > 0 {
+            put(&mut out, b",");
+            if spaced {
+                put(&mut out, b" ");
+            }
+        }
+        number(&mut out, words[i]);
+    }
+    put(&mut out, b"]");
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()>
+    uses alloc
+{
+    let escaped = encode(&text)?;
+    put(&mut out, &escaped);
+    Some(())
+}
+
+fn costs(args: &mut Vec<Vec<u8>>, report: &mut Writer, xs: &[usize; 16], first: usize) -> Option<()>
+    uses alloc
+{
+    if first > 1 || xs[15] < xs[first] || xs[15] >= 1024 {
+        return None;
+    }
+    let slope = (xs[15] - xs[first] + 14 - first) / (15 - first);
+    if slope >= 1024 {
+        return None;
+    }
+    let mut overhead = 0usize;
+    let mut maximum = 0usize;
+    for i in first..16 {
+        let x = xs[i];
+        if x > maximum {
+            maximum = x;
+        }
+        if x > slope * i && x - slope * i > overhead {
+            overhead = x - slope * i;
+        }
+    }
+    let mut values = writer();
+    numbers(&mut values, &xs);
+    arg(&mut args, finish(values)?)?;
+    decimal(&mut args, slope as u64)?;
+    decimal(&mut args, overhead as u64)?;
+    decimal(&mut args, maximum as u64)?;
+    if first == 1 {
+        put(&mut report, b",\"max_steps_by_nonempty_tail\":");
+    } else {
+        put(&mut report, b",\"max_steps_by_dispatch_length\":");
+    }
+    numbers(&mut report, &xs[first..16]);
+    if first == 1 {
+        put(&mut report, b",\"scalar_linear\":");
+    } else {
+        put(&mut report, b",\"dispatch_linear\":");
+    }
+    n(&mut report, b"{\"slope\":", slope as u64);
+    n(&mut report, b",\"constant\":", overhead as u64);
+    n(&mut report, b",\"maximum\":", maximum as u64);
+    put(&mut report, b"}");
+    Some(())
+}
+
+fn scalar(d: &[u8], words: &[u64], base: u64, template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if base > u64::MAX - 2048 || base % 4 != 0 || words.len() != 132 {
+        return None;
+    }
+    let ranks = tail::proposals(&words, false)?;
+    let mut packet = writer();
+    let mut code = writer();
+    put(
+        &mut code,
+        b"import Utf8ScalarModel\nnamespace Norito.Release.Utf8Scalar\nset_option maxHeartbeats 0\nset_option maxRecDepth 32768\ndef code : Array Nat := #",
+    );
+    array(&mut code, &words, false);
+    put(&mut code, b"\ndef ranks : Array Nat := ");
+    put(&mut code, &ranks.rows);
+    put(&mut code, b"\nend Norito.Release.Utf8Scalar\n");
+    put(&mut packet, b"[");
+    let code_bytes = finish(code)?;
+    quote(&mut packet, &code_bytes)?;
+    // The kernel reductions are split into eight interleaved modules.
+    for part in 0usize..8 {
+        let mut chunk = writer();
+        put(
+            &mut chunk,
+            b"import Utf8ScalarCode\nnamespace Norito.Release.Utf8Scalar\nset_option maxHeartbeats 0\nset_option maxRecDepth 32768\n",
+        );
+        for i in 0usize..132 {
+            if i % 8 == part {
+                n(&mut chunk, b"theorem checked", i as u64);
+                n(&mut chunk, b" : checkRow code ranks ", i as u64);
+                put(&mut chunk, b" = true := by decide +kernel\n");
+            }
+        }
+        put(&mut chunk, b"end Norito.Release.Utf8Scalar\n");
+        put(&mut packet, b",");
+        let chunk_bytes = finish(chunk)?;
+        quote(&mut packet, &chunk_bytes)?;
+    }
+    let mut indices = writer();
+    let mut proofs = writer();
+    put(&mut indices, b"[");
+    for i in 0usize..132 {
+        if i > 0 {
+            put(&mut indices, b", ");
+            put(&mut proofs, b", ");
+        }
+        number(&mut indices, i as u64);
+        n(&mut proofs, b"checked", i as u64);
+    }
+    put(&mut indices, b"]");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args, finish(indices)?)?;
+    arg(&mut args, finish(proofs)?)?;
+    let mut report = writer();
+    n(&mut report, b"{\"routine\":\"simdutf8::valid_utf8\",\"start\":", base);
+    n(&mut report, b",\"entry\":", base + 0x370);
+    n(&mut report, b",\"dispatch_entry\":", base + 0x220);
+    n(&mut report, b",\"checked_states\":", ranks.reached as u64);
+    costs(&mut args, &mut report, &ranks.leads, 1)?;
+    costs(&mut args, &mut report, &ranks.dispatch, 0)?;
+    let ret = [7u64, 127u64, 131u64];
+    put(&mut report, b",\"returns\":{");
+    for i in 0usize..3 {
+        let pc = ret[i];
+        if pc >= 132 {
+            return None;
+        }
+        let address = base + 0x220 + 4 * pc;
+        decimal(&mut args, address)?;
+        if i == 0 {
+            n(&mut report, b"\"empty\":", address);
+        } else if i == 1 {
+            n(&mut report, b",\"success\":", address);
+        } else {
+            n(&mut report, b",\"reject\":", address);
+        }
+    }
+    decimal(&mut args, base + 0x220)?;
+    // Bind the concrete interpreter's loop witness to the same word
+    // and packed state used by the proof of the changed control.
+    let witness = field(&d, 0, b"mutation");
+    let remaining = unsigned(&d, field(&d, witness, b"remaining"))?;
+    let need = unsigned(&d, field(&d, witness, b"need"))?;
+    let left = unsigned(&d, field(&d, witness, b"left"))?;
+    let replacement = unsigned(&d, field(&d, witness, b"replacement"))?;
+    if remaining >= 16 || need >= 4 || left != 1 || replacement != 0x54000001 {
+        return None;
+    }
+    if unsigned(&d, field(&d, witness, b"pc"))? != base + 0x40c
+        || words[123] != 0x54ffff81
+        || unsigned(&d, field(&d, witness, b"original"))? != words[123] {
+        return None;
+    }
+    let state = ((123 * 16 + remaining) * 4 + need) * 4 + left;
+    decimal(&mut args, replacement)?;
+    decimal(&mut args, state)?;
+    decimal(&mut args, state + 256)?;
+    let body = render(&template, &args)?;
+    put(&mut packet, b",");
+    quote(&mut packet, &body)?;
+    put(&mut packet, b",");
+    put(&mut report, b"},\"mutation\":");
+    put_json(&mut report, &d, witness)?;
+    put(
+        &mut report,
+        b",\"initial\":\"nonempty scalar entry: valid X1 cursor, 1≤X2≤15, W8=W0=1, live Darwin frame\",\"theorem\":\"Norito.Release.Utf8Scalar.scalarTerminates\",\"dispatch_theorem\":\"Norito.Release.Utf8Scalar.dispatchTerminates\",\"semantics\":\"progress overapproximates all byte-dependent branches; exhaustive check_scalar reruns UTF-8 classification, cursor updates and load bounds\"}",
+    );
+    let report_bytes = finish(report)?;
+    put(&mut packet, &report_bytes);
+    put(&mut packet, b"]");
+    finish(packet)
+}
+
+fn image(out: &mut Writer, words: &[u64], plan: &Plan, private: bool)
+    uses alloc
+{
+    put(&mut out, b"def raw : Array Nat := #");
+    array(&mut out, &words, !private);
+    n(&mut out, b"\ndef scale : Nat := ", plan.scale);
+    put(&mut out, b"\n");
+    put(&mut out, &plan.source);
+}
+
+// Return the index, immutable word and fixed control edit from the
+// unique high-bit test. The Lean decoder replays both words.
+fn choice(words: &[u64], base: u64, pc: u64) -> Option<[u64; 3]> {
+    if pc < base || (pc - base) % 4 != 0 || (pc - base) / 4 >= words.len() as u64 {
+        return None;
+    }
+    let i = (pc - base) / 4;
+    if i as usize >= words.len() {
+        return None;
+    }
+    let w = words[i as usize];
+    Some([i, w, w & 0xfff8001f])
+}
+
+fn public(
+    words: &[u64],
+    base: u64,
+    memcpy: u64,
+    imports: &[u8],
+    model: &[u8],
+    template: &[u8],
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    if base > u64::MAX - 2048 || words.len() < 19 {
+        return None;
+    }
+    let plan = vector::certificate(&words, base, memcpy, false, false)?;
+    let pc = plan.branch;
+    let change = choice(&words, base, pc)?;
+    if pc > u64::MAX - 4 || plan.scale > 513 {
+        return None;
+    }
+    let slope = 2 * plan.scale;
+    let vector_bound = slope + 19;
+    let mut source = writer();
+    put(
+        &mut source,
+        b"import Flow\nimport Std.Tactic\nset_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\nset_option maxRecDepth 32768\nset_option maxHeartbeats 6000000\n",
+    );
+    put(&mut source, &imports);
+    put(&mut source, b"\n");
+    put(&mut source, &model);
+    put(&mut source, b"\nnamespace Norito.Release.Utf8Progress\n");
+    image(&mut source, &words, &plan, false);
+    let mut prefix = writer();
+    array(&mut prefix, &words[0..19], true);
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args, finish(prefix)?)?;
+    let fields = [
+        base,
+        base + 0x1d8,
+        base + 0x414,
+        plan.scale,
+        plan.copy,
+        memcpy,
+        base + 0x370,
+        base + 0x22c,
+        change[0],
+        change[2],
+        pc,
+        pc + 4,
+    ];
+    for i in 0usize..12 {
+        decimal(&mut args, fields[i])?;
+    }
+    let body = render(&template, &args)?;
+    put(&mut source, &body);
+    let text = finish(source)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    quote(&mut out, &text)?;
+    n(&mut out, b",{\"name\":\"simdutf8::valid_utf8\",\"start\":", base);
+    n(&mut out, b",\"checked_control_points\":", plan.points as u64);
+    n(&mut out, b",\"scale\":", plan.scale);
+    n(&mut out, b",\"scalar_entry\":", base + 0x370);
+    n(&mut out, b",\"tail_copy\":", plan.copy);
+    n(&mut out, b",\"vector_or_scalar_step_bound\":\"", slope);
+    n(&mut out, b"*(last-first)+", vector_bound);
+    n(&mut out, b"\",\"mutation\":{\"pc\":", pc);
+    n(&mut out, b",\"original\":", change[1]);
+    n(&mut out, b",\"mutant\":", change[2]);
+    put(
+        &mut out,
+        b"},\"premise\":\"valid readable slice and 128-byte private stack; bounded Darwin tail memcpy returns\"}]",
+    );
+    finish(out)
+}
+
+fn private_rows(packet: &mut Writer, live: &[usize], args: &mut Vec<Vec<u8>>) -> Option<()>
+    uses alloc
+{
+    // Only nonempty rows require explicit checked lemmas. The sparse
+    // projection in WordsComplete proves that all others are empty.
+    for part in 0usize..4 {
+        let mut chunk = writer();
+        put(
+            &mut chunk,
+            b"import WordsImage\nnamespace Norito.Release.WordScan\nset_option maxHeartbeats 0\nset_option maxRecDepth 32768\n",
+        );
+        for i in 0usize..live.len() {
+            if i % 4 == part {
+                n(&mut chunk, b"theorem at", live[i] as u64);
+                n(&mut chunk, b" : validRow scalar scalarRanks ", live[i] as u64);
+                put(&mut chunk, b" = true := by decide +kernel\n");
+            }
+        }
+        put(&mut chunk, b"end Norito.Release.WordScan\n");
+        let text = finish(chunk)?;
+        put(&mut packet, b",");
+        quote(&mut packet, &text)?;
+    }
+    let mut indices = writer();
+    numbers(&mut indices, &live);
+    arg(&mut args, finish(indices)?)?;
+    let mut proofs = writer();
+    put(&mut proofs, b"    rcases put with ");
+    for i in 0usize..live.len() {
+        if i > 0 {
+            put(&mut proofs, b" | ");
+        }
+        put(&mut proofs, b"rfl");
+    }
+    put(&mut proofs, b"\n");
+    for i in 0usize..live.len() {
+        n(&mut proofs, b"    · exact at", live[i] as u64);
+        put(&mut proofs, b"\n");
+    }
+    arg(&mut args, finish(proofs)?)?;
+    Some(())
+}
+
+fn scanner(words: &[u64], base: u64, memcpy: u64, template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if base > u64::MAX - 2048 {
+        return None;
+    }
+    let mut plan = vector::certificate(&words, base, memcpy, true, true)?;
+    let pc = plan.branch;
+    let change = choice(&words, base, pc)?;
+    let ranks = tail::proposals(&words, true)?;
+    let mut maximum = 0u64;
+    for i in 0usize..16 {
+        if ranks.leads[i] as u64 > maximum {
+            maximum = ranks.leads[i] as u64;
+        }
+    }
+    if pc > u64::MAX - 4 || maximum >= 1024 || plan.scale > 513 {
+        return None;
+    }
+    let slope = 2 * plan.scale;
+    let bound = 15 + slope + maximum;
+    let mut source = writer();
+    put(
+        &mut source,
+        b"import WordsModel\nnamespace Norito.Release.WordScan\nopen Norito.Release.Utf8Progress (Op Row rank Safe eval)\nset_option maxHeartbeats 6000000\nset_option maxRecDepth 32768\nset_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n",
+    );
+    image(&mut source, &words, &plan, true);
+    put(&mut source, b"def scalarRanks : Array Nat := ");
+    put(&mut source, &ranks.rows);
+    put(&mut source, b"\ndef scalar := tailOp raw 20 333\nend Norito.Release.WordScan\n");
+    let text = finish(source)?;
+    let mut packet = writer();
+    put(&mut packet, b"[");
+    quote(&mut packet, &text)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    private_rows(&mut packet, &ranks.live, &mut args)?;
+    let route = mem_replace(&mut plan.route, vec_new());
+    arg(&mut args, route)?;
+    let fields = [
+        maximum,
+        base,
+        base + 0x3c,
+        base + 0x2c8,
+        base + 84,
+        slope,
+        bound,
+        plan.scale,
+        change[0],
+        change[2],
+        memcpy,
+        base + 0x478,
+        pc,
+        pc + 4,
+    ];
+    for i in 0usize..14 {
+        decimal(&mut args, fields[i])?;
+    }
+    let body = render(&template, &args)?;
+    put(&mut packet, b",");
+    quote(&mut packet, &body)?;
+    n(&mut packet, b",{\"name\":\"simdutf8::utf8_words\",\"start\":", base);
+    n(&mut packet, b",\"words\":", words.len() as u64);
+    n(&mut packet, b",\"scalar_states\":", ranks.reached as u64);
+    n(&mut packet, b",\"vector_rows\":", plan.points as u64);
+    n(&mut packet, b",\"scalar_maximum\":", maximum);
+    n(&mut packet, b",\"linear_bound\":{\"scale\":", slope);
+    n(&mut packet, b",\"constant\":", bound);
+    put(
+        &mut packet,
+        b"},\"domain\":\"typed start ≤ end ≤ slice length, nonwrapping readable slice, private 160-byte Darwin stack and returning memcpy\"",
+    );
+    n(&mut packet, b",\"mutation\":{\"pc\":", pc);
+    n(&mut packet, b",\"original_word\":", change[1]);
+    n(&mut packet, b",\"replacement_word\":", change[2]);
+    put(&mut packet, b",\"span_bytes\":64}}]");
+    finish(packet)
+}
+
+fn instructions(d: &[u8], p: usize) -> Option<Vec<u64>>
+    uses alloc
+{
+    let offsets = array_offsets(&d, p)?;
+    if offsets.len() == 0 || offsets.len() > 512 {
+        return None;
+    }
+    let mut words: Vec<u64> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() {
+            return None;
+        }
+        let op = unsigned(&d, offsets[i])?;
+        let ok = vec_try_reserve(&mut words, 1);
+        if op > 4294967295 || !ok {
+            return None;
+        }
+        vec_push(&mut words, op);
+    }
+    Some(words)
+}
+
+fn complete(
+    d: &[u8],
+    words: &[u64],
+    base: u64,
+    memcpy: u64,
+    model: &[u8],
+    template: &[u8],
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    let wrap = unsigned(&d, field(&d, 0, b"wrapper"))?;
+    let payload = instructions(&d, field(&d, 0, b"payload"))?;
+    let v = field(&d, 0, b"vector");
+    let s = field(&d, 0, b"scalar");
+    let cap = unsigned(&d, field(&d, field(&d, s, b"scalar_linear"), b"maximum"))?;
+    if cap == 0 || cap >= 1024 || base > u64::MAX - 2048 || payload.len() != 10 {
+        return None;
+    }
+    let plan = vector::certificate(&words, base, memcpy, false, true)?;
+    let pc = plan.branch;
+    let change = choice(&words, base, pc)?;
+    let mutation = field(&d, v, b"mutation");
+    if plan.scale > 513
+        || unsigned(&d, field(&d, v, b"start"))? != base
+        || unsigned(&d, field(&d, s, b"start"))? != base
+        || unsigned(&d, field(&d, v, b"scalar_entry"))? != base + 0x370
+        || unsigned(&d, field(&d, v, b"tail_copy"))? != plan.copy
+        || unsigned(&d, field(&d, v, b"scale"))? != plan.scale
+        || unsigned(&d, field(&d, mutation, b"pc"))? != pc
+        || unsigned(&d, field(&d, mutation, b"original"))? != change[1]
+        || unsigned(&d, field(&d, mutation, b"mutant"))? != change[2] {
+        return None;
+    }
+    let slope = 2 * plan.scale;
+    let bound = 19 + slope + cap;
+    if bound > 4096 {
+        return None;
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let mut route = writer();
+    put(&mut route, &plan.route);
+    arg(&mut args, finish(route)?)?;
+    let mut wrapper = writer();
+    array(&mut wrapper, &payload, true);
+    arg(&mut args, finish(wrapper)?)?;
+    let fields = [base + 0x1d8, base, slope, bound, cap, wrap, bound + 10];
+    for i in 0usize..7 {
+        decimal(&mut args, fields[i])?;
+    }
+    let body = render(&template, &args)?;
+    let mut source = writer();
+    put(
+        &mut source,
+        b"import Utf8Progress\nimport Utf8ScalarProgress\nset_option linter.unusedVariables false\n",
+    );
+    put(&mut source, &model);
+    put(&mut source, b"\n");
+    put(&mut source, &body);
+    let text = finish(source)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    quote(&mut out, &text)?;
+    n(&mut out, b",{\"name\":\"simdutf8::valid_utf8\",\"start\":", base);
+    n(&mut out, b",\"payload_start\":", wrap);
+    put(
+        &mut out,
+        b",\"entries\":[\"simdutf8::valid_utf8\",\"payload::valid_utf8\"],\"scope\":\"all 64-bit slice bounds, valid readable slice and private stack, Darwin memcpy returns under its checked sub-16-byte domain\"",
+    );
+    n(&mut out, b",\"main_instruction_bound\":\"", slope);
+    n(&mut out, b"*(end-start)+", bound);
+    n(&mut out, b"\",\"payload_additional_words\":", payload.len() as u64);
+    n(&mut out, b",\"scalar_maximum\":", cap);
+    n(&mut out, b",\"scalar_entry\":", base + 0x370);
+    n(&mut out, b",\"call\":", plan.copy);
+    n(&mut out, b",\"vector_mutation\":{\"pc\":", pc);
+    n(&mut out, b",\"original\":", change[1]);
+    n(&mut out, b",\"mutant\":", change[2]);
+    put(&mut out, b",\"input\":\"64 bytes of FF\",\"prefix_pcs\":");
+    put(&mut out, &plan.route);
+    put(&mut out, b"},\"scalar_mutation\":");
+    put_json(&mut out, &d, field(&d, s, b"mutation"))?;
+    put(&mut out, b"}]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let len = os_arg(1, &mut mode);
+    if len <= 0 {
+        return None;
+    }
+    let scalar_mode = equal(&mode[0..len as usize], b"scalar");
+    let words_mode = equal(&mode[0..len as usize], b"words");
+    let public_mode = equal(&mode[0..len as usize], b"vector");
+    let join_mode = equal(&mode[0..len as usize], b"complete");
+    if !scalar_mode && !words_mode && !public_mode && !join_mode {
+        return None;
+    }
+    let end = if public_mode { 6usize } else if join_mode { 5usize } else { 4usize };
+    let mut extra = [0u8; 1];
+    let trailing = os_arg(end, &mut extra);
+    if trailing != -2 {
+        return None;
+    }
+    let raw = read_argument(2, 131072)?;
+    let d = compact(&raw)?;
+    let words = instructions(&d, field(&d, 0, b"code"))?;
+    let base = unsigned(&d, field(&d, 0, b"base"))?;
+    let template = read_argument(end - 1, 131072)?;
+    if scalar_mode {
+        return scalar(&d, &words, base, &template);
+    }
+    let memcpy = unsigned(&d, field(&d, 0, b"memcpy"))?;
+    if words_mode {
+        return scanner(&words, base, memcpy, &template);
+    }
+    let first = read_argument(3, 262144)?;
+    if join_mode {
+        return complete(&d, &words, base, memcpy, &first, &template);
+    }
+    let model = read_argument(4, 262144)?;
+    public(&words, base, memcpy, &first, &model, &template)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            0
+        },
+        None => {
+            eprint_bytes(b"invalid UTF-8 progress observations\n");
+            1
+        },
+    }
+}

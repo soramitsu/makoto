@@ -7,9 +7,8 @@ must still check both outputs before reporting success.
 from pathlib import Path
 
 if __package__:
-    from . import retail_monitor, vector_continuous as continuous
+    from . import vector_continuous as continuous
 else:
-    import retail_monitor
     import vector_continuous as continuous
 
 check = continuous.check
@@ -22,7 +21,7 @@ def replace(data, key, replacement):
 
 
 def instrument(work):
-    for name, pin in retail_monitor.ADAPTER.items():
+    for name, pin in continuous.ADAPTER.items():
         check(continuous.digest((work/name).read_bytes()) == pin, "changed observer "+name)
     (work/"step_stream.h").write_bytes((HERE/"step_stream.h").read_bytes())
     adapter = work/"vector_continuous.h"

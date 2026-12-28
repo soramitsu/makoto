@@ -1,0 +1,110 @@
+// Generate a Vesta implementation or specification from one Pallas source.
+// This is a byte filter. Identifiers in strings and comments are specialized
+// too, in the same pass as code. Emit only after checking the complete input.
+
+fn word_byte(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || (c >= 48 && c <= 57) || c == 95;
+}
+
+fn equal(word: &[u8], name: &[u8]) -> bool {
+    if word.len() != name.len() { return false; }
+    let mut i: usize = 0;
+    while i < word.len()
+        invariant i <= word.len() && word.len() == name.len()
+        decreases word.len() - i
+    {
+        if word[i] != name[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> bool uses alloc
+    ensures result ==> out.len() <= 131072
+{
+    if bytes.len() > 131072 || out.len() > 131072 - bytes.len() { return false; }
+    let room = vec_try_reserve(&mut out, bytes.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut out, &bytes);
+    return out.len() <= 131072;
+}
+
+fn specialize_word(word: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    if equal(&word, b"Fp") { return append(&mut out, b"Fq"); }
+    if equal(&word, b"Fq") { return append(&mut out, b"Fp"); }
+    if equal(&word, b"Pallas") { return append(&mut out, b"Vesta"); }
+    if equal(&word, b"Vesta") { return append(&mut out, b"Pallas"); }
+    if word.len() >= 3 && word[0] == 102 && word[2] == 95 {
+        if word[1] == 112 {
+            let prefix = append(&mut out, b"fq_");
+            if !prefix { return false; }
+            return append(&mut out, &word[3..word.len()]);
+        }
+        if word[1] == 113 {
+            let prefix = append(&mut out, b"fp_");
+            if !prefix { return false; }
+            return append(&mut out, &word[3..word.len()]);
+        }
+    }
+    return append(&mut out, &word);
+}
+
+fn specialize(source: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut at: usize = 0;
+    while at < source.len()
+        decreases source.len() - at
+    {
+        let start = at;
+        at += 1;
+        if word_byte(source[start]) {
+            while at < source.len() && word_byte(source[at])
+                invariant start < at && at <= source.len()
+                decreases source.len() - at
+            { at += 1; }
+            let written = specialize_word(&source[start..at], &mut out);
+            if !written { return false; }
+        } else {
+            let written = append(&mut out, &source[start..at]);
+            if !written { return false; }
+        }
+    }
+    return true;
+}
+
+fn read_ascii(source: &mut Vec<u8>) -> bool uses io, alloc {
+    // The extra read distinguishes an exact 64 KiB source from excess input.
+    let mut remaining: usize = 65537;
+    while remaining > 0
+        decreases remaining
+    {
+        match read_byte() {
+            Some(c) => {
+                if c >= 128 || source.len() >= 65536 { return false; }
+                let room = vec_try_reserve(&mut source, 1);
+                if !room { return false; }
+                vec_push(&mut source, c);
+            }
+            None => { return true; }
+        }
+        remaining -= 1;
+    }
+    return false;
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut source: Vec<u8> = vec_new();
+    let valid = read_ascii(&mut source);
+    if !valid {
+        eprint_bytes(b"Expected at most 65536 bytes of ASCII input.\n");
+        return 1;
+    }
+    let mut output: Vec<u8> = vec_new();
+    let written = specialize(&source, &mut output);
+    if !written {
+        eprint_bytes(b"Could not generate Vesta source.\n");
+        return 1;
+    }
+    print_bytes(&output);
+    return 0;
+}

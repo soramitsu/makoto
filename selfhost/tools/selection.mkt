@@ -1,7 +1,9 @@
 // Select complete premises, recomputing relevance after each batch.
 // Every removal is a weakening. The allocation order of a binder never
 // changes its rank relative to another premise.
-fn references(m: &[u64], p: usize, d: &mut [u64; 65535], depth: usize) -> bool {
+fn references(m: &[u64], p: usize, d: &mut [u64; 65535], depth: usize) -> bool
+    decreases depth
+{
     if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 || d[0] == 0 { return false; }
     d[0] -= 1;
     let op = m[p];
@@ -10,7 +12,7 @@ fn references(m: &[u64], p: usize, d: &mut [u64; 65535], depth: usize) -> bool {
     if op == 5 {
         let start = d[1] as usize;
         let end = d[2] as usize;
-        if l == 0 || l > 1024 || end >= 65535 { return false; }
+        if l == 0 || l > 1024 || start < 1030 || start > end || end >= 65535 { return false; }
         let mut i = start;
         while i < end
             decreases end - i
@@ -19,7 +21,7 @@ fn references(m: &[u64], p: usize, d: &mut [u64; 65535], depth: usize) -> bool {
             i += 1;
         }
         d[end] = l as u64;
-        d[2] += 1;
+        d[2] = (end + 1) as u64;
         return true;
     }
     if op <= 6 || op == 28 { return true; }
@@ -70,11 +72,12 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
         }
         i += 1;
     }
-    d[3 + i] = d[2];
+    d[4 + total] = d[2];
     let mut left = keep;
     while left > 0
         decreases left
     {
+        let before = left;
         let mut top: [u64; 8] = [0; 8];
         i = 1;
         while i <= total
@@ -92,7 +95,9 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
                     decreases end - h
                 {
                     if h >= 65535 || d[h] > 1024 { return false; }
-                    overlap += active[d[h] as usize];
+                    let marked = active[d[h] as usize];
+                    if marked > 1 || overlap >= 1024 { return false; }
+                    overlap += marked;
                     h += 1;
                 }
                 if direct || overlap > 0 {
@@ -103,10 +108,12 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
                         if l >= p { return false; }
                         if m[l] == 5 {
                             if m[l + 1] > 1024 { return false; }
-                            priority += active[m[l + 1] as usize];
+                            let flag = active[m[l + 1] as usize];
+                            if flag > 1 { return false; }
+                            priority += flag;
                         }
                     }
-                    if end < start || end - start > 1024 { return false; }
+                    if priority > 3 || overlap > 1024 || end < start || end - start > 1024 { return false; }
                     let mut key = ((priority * 1025 + overlap) * 1025 + (1024 - (end - start) as u64)) * 1025 + i as u64;
                     let mut j: usize = 0;
                     while j < 8 && j < left
@@ -143,6 +150,7 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
             j += 1;
             left -= 1;
         }
+        if left >= before { return false; }
     }
     let mut n: usize = 0;
     i = 1;
@@ -157,5 +165,5 @@ fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
         i += 1;
     }
     goal[0] = n as u64;
-    return true;
+    return goal[0] <= keep as u64;
 }

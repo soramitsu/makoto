@@ -1,0 +1,487 @@
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::sha256::hex;
+use std::source_text::section;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::utf8::valid;
+// Generate independent arithmetic expectations. A sum of two u64 values
+// multiplied by any of the seven widths fits in u128, even at the edges.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::fs::write_new;
+
+const LIMIT: u64 = 4611686018427387904;
+
+fn field(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out, n);
+    put(&mut out, b" ");
+}
+
+fn scaled(amount: u128, width: u64) -> u128 {
+    if amount > 36893488147419103230 || width > 72 { return u128::MAX; }
+    amount * (width as u128)
+}
+
+fn small(value: u128) -> u64 {
+    if value > (LIMIT as u128) { return u64::MAX; }
+    value as u64
+}
+
+fn row(out: &mut Writer, wide: bool, rust: bool, width: u64, len: u64,
+       cap: u64, add: u64, deny: bool) uses alloc {
+    if wide && !rust { field(&mut out, width); }
+    field(&mut out, len);
+    field(&mut out, cap);
+    field(&mut out, add);
+    if deny { put(&mut out, b"1 "); } else { put(&mut out, b"0 "); }
+
+    let want = (len as u128) + (add as u128);
+    let twice = 2 * (cap as u128);
+    let fits = want <= cap as u128;
+    let mut request = 0u128;
+    let mut after = cap;
+    if !fits && scaled(want, width) <= LIMIT as u128 {
+        let mut next = want;
+        if twice > next && scaled(twice, width) <= LIMIT as u128 { next = twice; }
+        request = scaled(next, width);
+        if !deny { after = small(next); }
+    }
+    if fits || (request != 0 && !deny) { put(&mut out, b"1 "); }
+    else { put(&mut out, b"0 "); }
+    field(&mut out, after);
+    number(&mut out, small(request));
+    if rust {
+        put(&mut out, b" ");
+        number(&mut out, width);
+    }
+    put(&mut out, b"\n");
+}
+
+fn difference(a: u64, b: u64) -> u64 {
+    if a > b { return a - b; }
+    0
+}
+
+// Visit the distinct additions in ascending order, including the two
+// wraparound probes and the first size over the allocation limit.
+fn edges(out: &mut Writer, wide: bool, rust: bool, width: u64, limit: u64, cap: u64) uses alloc {
+    if limit == u64::MAX { return; }
+    let mut one = 1u64;
+    if wide || cap == 0 { one = 0; }
+    let lens = [0u64, one, cap / 2, cap];
+    for i in 0usize..4 {
+        let len = lens[i];
+        if (i > 0 && len == 0) || (i > 1 && len == one) || (i == 3 && len == cap / 2) { continue; }
+        let fit = difference(cap, len);
+        let mut more = fit;
+        if fit < u64::MAX { more += 1; }
+        let adds = [0u64, 1, fit, more, difference(limit, len), difference(limit + 1, len),
+                    u64::MAX - len, u64::MAX];
+        let mut last = 0u64;
+        for j in 0usize..8 {
+            let mut add = u64::MAX;
+            for k in 0usize..8 {
+                if adds[k] < add && (j == 0 || adds[k] > last) { add = adds[k]; }
+            }
+            // Synthetic headers must never reach a real allocation.
+            row(&mut out, wide, rust, width, len, cap, add, true);
+            if wide && rust && cap > 16 {
+                row(&mut out, true, true, width, len, cap, add, false);
+            }
+            if add == u64::MAX { break; }
+            last = add;
+        }
+    }
+}
+
+fn cases(out: &mut Writer, wide: bool, rust: bool) uses alloc {
+    let mut width = 1u64;
+    let mut additions = 41usize;
+    if wide { width = 48; additions = 34; }
+    for cap in 0usize..17 {
+        for len in 0usize..cap + 1 {
+            for add in 0usize..additions {
+                row(&mut out, wide, rust, width, len as u64, cap as u64, add as u64, false);
+                row(&mut out, wide, rust, width, len as u64, cap as u64, add as u64, true);
+            }
+        }
+    }
+    let widths = [1u64, 2, 3, 8, 24, 48, 72];
+    for i in 0usize..7 {
+        let w = widths[i];
+        if w == 0 { return; }
+        let limit = LIMIT / w;
+        let half = limit / 2;
+        if half < 1 || half == u64::MAX || limit == 0 || limit == u64::MAX { return; }
+        let caps = [0u64, 1, half - 1, half, half + 1, limit - 1, limit, limit + 1, u64::MAX];
+        for j in 0usize..9 {
+            if wide && j >= 7 { break; }
+            edges(&mut out, wide, rust, w, limit, caps[j]);
+        }
+        if !wide { break; }
+    }
+    // A zero marker denotes a padded stride outside the u64 range.
+    if rust && wide { put(&mut out, b"0 0 0 0 1 0 0 0\n0 0 1 0 0 0 0 0\n"); }
+}
+
+fn save(name: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&name, &data) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+fn generate(wide: bool, rust: bool) -> Option<()> uses fs, alloc {
+    let mut out = writer();
+    if !wide { cases(&mut out, false, rust); }
+    if wide || rust { cases(&mut out, true, rust); }
+    let data = finish(out)?;
+    if rust { return save(b"rust.rows", &data); }
+    save(b"c.rows", &data)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    let data = match read(&path[0..n as usize], 16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    if !valid(&data) { return None; }
+    Some(data)
+}
+
+fn join(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn review(data: &[u8], expected: &[u8]) -> Option<()> {
+    let actual = hex(&data);
+    if !equal(&actual, &expected) { return None; }
+    Some(())
+}
+
+fn fragment(d: &[u8], first: &[u8], stop: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !unique(&d, &first) { return None; }
+    section(&d, &first, &stop)
+}
+
+fn pin(d: &[u8], first: &[u8], stop: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let data = fragment(&d, &first, &stop)?;
+    review(&data, &expected)
+}
+
+fn layout(source: &[u8]) -> Option<()> {
+    let q = find(&source, b"#[cfg(test)]", 0);
+    review(&source[0..q], b"537baa845b3d525a940e6742d5b87f3f406e504f76dbc306d31422eb5e0b7965")
+}
+
+fn layouts() -> Option<()> uses fs, env, alloc {
+    let interpreter = input(2)?;
+    layout(&interpreter)?;
+    let emitter = input(3)?;
+    pin(&emitter, b"    fn define(", b"    fn scalar_name(",
+        b"5e5f3c44d1d19b0a209866a000bcc6b23b287c2eb3e06cc6498b8b71502f8d7a")?;
+    let ty = input(4)?;
+    pin(&ty, b"    pub fn bits(", b"\n    }",
+        b"681777d65c44d2cd792a181baddfb936a0d28ca58af0b5d574d7d5c8718d7928")?;
+    pin(&ty, b"    pub fn base<'a>", b"\n    }",
+        b"287225c9f0693cf7ca828c2e5c1edb2a75713d23412b9aa0cc3ca9a8cd94708c")
+}
+
+// Inspect exactly the neighbouring lines that set up and complete each
+// operation. The entry site is inventoried separately from the byte sites.
+fn sites(source: &[u8], copy: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut prev2 = 0usize;
+    let mut prev = 0usize;
+    let mut p = 0usize;
+    let mut seen = false;
+    let mut bytes = 0usize;
+    if !copy {
+        let mut offset = 0usize;
+        for i in 0usize..7 {
+            let location = find(&source, b"mk_vec_grow(", offset);
+            if location >= source.len() { return None; }
+            offset = location + 1;
+        }
+        if find(&source, b"mk_vec_grow(", offset) != source.len() { return None; }
+    }
+    while p < source.len()
+        decreases source.len() - p
+    {
+        let s = line(&source, p)?;
+        let size = s.end - p;
+        let grow = find(&source[p..s.end], b" = mk_vec_grow(", 0) < size;
+        let memcpy = find(&source[p..s.end], b"if (count) memcpy", 0) < size;
+        if (copy && memcpy) || (!copy && grow) {
+            let mut start = prev;
+            if copy { start = prev2; }
+            let next = line(&source, s.next)?;
+            if start >= p || next.end > source.len() || next.end < p { return None; }
+            if seen { put(&mut out, b"\n"); }
+            put(&mut out, &source[start..next.end]);
+            if find(&source[start..next.end], b"sizeof(uint8_t)", 0) < next.end - start {
+                if bytes == usize::MAX { return None; }
+                bytes += 1;
+            }
+            seen = true;
+        }
+        prev2 = prev;
+        prev = p;
+        p = s.next;
+    }
+    if !copy && bytes != 5 { return None; }
+    finish(out)
+}
+
+fn model(source: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    let mut out = writer();
+    let mut first = true;
+    while p < source.len()
+        decreases source.len() - p
+    {
+        let s = line(&source, p)?;
+        if p < s.end && (find(&source[p..s.end], b"abbrev ", 0) == 0
+            || find(&source[p..s.end], b"structure ", 0) == 0
+            || find(&source[p..s.end], b"inductive ", 0) == 0
+            || find(&source[p..s.end], b"def ", 0) == 0) {
+            let q = find(&source, b"\n\n", p);
+            if q <= p || q >= source.len() { return None; }
+            if !first { put(&mut out, b"\n"); }
+            first = false;
+            put(&mut out, &source[p..q]);
+            p = q;
+        } else { p = s.next; }
+    }
+    let data = finish(out)?;
+    review(&data, &expected)
+}
+
+// Require the three actual emitted definitions to agree with both their
+// emitter templates and the fragments reviewed against ByteReserve.
+fn helper(process: &[u8], tasks: &[u8], tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let header = join(b"const ", &tag, b": &str = r#\"")?;
+    let body = fragment(&tasks, &header, b"\"#;")?;
+    let p = header.len();
+    let q = find(&body, b"(", p);
+    if q <= p || q >= body.len() { return None; }
+    let code = fragment(&process, &body[p..q], b"\n}\n")?;
+    let emitted = join(&code, b"\n}\n", b"")?;
+    if !equal(&emitted, &body[p..body.len()]) { return None; }
+    Some(emitted)
+}
+
+fn growth_edit(data: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return replace_unique(&data, b"n <= *cap - len", b"len + n <= *cap"); }
+    if i == 1 { return replace_unique(&data, b"n > limit - len", b"n >= limit - len"); }
+    if i == 2 { return replace_unique(&data, b"*cap ? ptr : 0", b"ptr"); }
+    if i == 3 { return replace_unique(&data, b"? old_size :", b"? old_size - 1 :"); }
+    replace_unique(&data, b"if (!grown) return ptr;", b"if (!grown) { *cap = next; return ptr; }")
+}
+
+fn harness(process: &[u8], tasks: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let alloc_body = helper(&process, &tasks, b"PROCESS_ALLOC")?;
+    let realloc_body = helper(&process, &tasks, b"PROCESS_REALLOC")?;
+    let grow = helper(&process, &tasks, b"VEC_GROW")?;
+    let code = join(&alloc_body, &realloc_body, &grow)?;
+    review(&code, b"9da94c7776f12af90aba172234b874f74ec3cd06dbba083c649497bd5a2d32c3")?;
+    let mut implementations = writer();
+    let mut functions = writer();
+    put(&mut implementations, &code);
+    put(&mut functions, b"mk_vec_grow");
+    for i in 0usize..5 {
+        let changed = growth_edit(&code, i)?;
+        let mut name = writer();
+        put(&mut name, b"changed");
+        number(&mut name, i as u64);
+        put(&mut name, b"_");
+        let prefix = finish(name)?;
+        let variant = replace_all(&changed, b"mk_", &prefix)?;
+        put(&mut implementations, b"\n");
+        put(&mut implementations, &variant);
+        put(&mut functions, b", ");
+        put(&mut functions, &prefix);
+        put(&mut functions, b"vec_grow");
+    }
+    let all = finish(implementations)?;
+    let names = finish(functions)?;
+    let text = replace_unique(&template, b"@HELPERS@", &all)?;
+    replace_unique(&text, b"@FUNCTIONS@", &names)
+}
+
+fn decision() -> Option<Vec<u8>> uses fs, env, alloc {
+    let builtin = input(5)?;
+    let limit = fragment(&builtin, b"const RESERVE_LIMIT:", b"\n")?;
+    let body = fragment(&builtin, b"            HeapOp::VecTryReserve => {", b"            HeapOp::VecPush => {")?;
+    let pair = join(&limit, b"\n", &body)?;
+    review(&pair, b"63572fba50085c0bfbbb353d20f6f604877f7d77d60aa1ad5f6f5048fb905fec")?;
+    let decision = fragment(&body, b"let limit = stride.map_or(", b"\n                Value::Bool(ok)")?;
+    let layout_file = input(6)?;
+    layout(&layout_file)?;
+    let machine = input(7)?;
+    let counter = fragment(&machine, b"    pub(crate) fn allocate(", b"\n    }\n")?;
+    review(&counter, b"175bcf8054e178d43b72a61a9393d664825c8d5a5e513bb11e26e3e81687b1bb")?;
+    let full = join(&counter, b"\n    }", b"")?;
+    let sched = input(8)?;
+    let rng = fragment(&sched, b"pub(crate) struct SplitMix64(", b"\n}\n")?;
+    let random = join(&rng, b"\n}", b"")?;
+    let template = input(13)?;
+    let a = replace_unique(&template, b"@LIMIT@", &limit)?;
+    let b = replace_unique(&a, b"@DECISION@", &decision)?;
+    let c = replace_unique(&b, b"@COUNTER@", &full)?;
+    replace_unique(&c, b"@RNG@", &random)
+}
+
+fn reservation(process: &[u8]) -> Option<()> uses fs, env, alloc {
+    let tasks = input(3)?;
+    let c_template = input(12)?;
+    let code = harness(&process, &tasks, &c_template)?;
+    let operations = sites(&process, false)?;
+    review(&operations, b"ac858948d4ab48a606bb307e3eac7f8246a9eddb4a2f1eb583623fbb6139e0c1")?;
+    let emitter = input(4)?;
+    pin(&emitter, b"            VecNew => {", b"            VecPush => {",
+        b"f686b268bec096ede9eb754505757b273ec70c59a3cbf7b71e5a88f6552ba908")?;
+    let rust = decision()?;
+    let contract = input(9)?;
+    pin(&contract, b"pub fn vec_try_reserve<", b"\npub fn vec_push<",
+        b"c2effadaa2ee5b87ff43f689e21c71f03d9ca7a54ad639cdaaaf806fde79cfc7")?;
+    let byte = input(10)?;
+    model(&byte, b"610f9593c76b90b03d37c785cee94f2d9399b8657184b3ce2c0118e61c4d6a29")?;
+    let wide = input(11)?;
+    model(&wide, b"1508e5fbac8c29a7d19d1de57604f860852e4e3a8e246c2fd44db24090a7c31f")?;
+    save(b"growth.c", &code)?;
+    save(b"decision.rs", &rust)?;
+    generate(false, false)?;
+    generate(false, true)
+}
+
+// All four sites copy byte elements without a reference count. Check the
+// source side as well as both sides of each emitted length update.
+fn copy_sites(data: &[u8]) -> Option<()> uses alloc {
+    let code = sites(&data, true)?;
+    review(&code, b"f1edd5349730d7e72a7b8a66dee687d3b1a6a6d9cc1c9c68c1f7cb56902ea36b")?;
+    let mut offset = 0usize;
+    while offset < data.len()
+        decreases data.len() - offset
+    {
+        let p = find(&data, b"mk_", offset);
+        if p >= data.len() { break; }
+        let mut boundary = p == 0;
+        if p > 0 {
+            let c = data[p - 1];
+            boundary = !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95);
+        }
+        if boundary && (find(&data, b"mk_big", p) == p || find(&data, b"mk_keep_", p) == p) {
+            return None;
+        }
+        if p < offset { return None; }
+        offset = p + 1;
+    }
+    Some(())
+}
+
+fn copies(process: &[u8]) -> Option<()> uses fs, env, alloc {
+    let emit = input(3)?;
+    let drop_glue = input(4)?;
+    let builtin = input(5)?;
+    let contract = input(6)?;
+    pin(&emit, b"            VecExtendFromSlice => {", b"            VecReverse | SliceSwap => {",
+        b"d35f8d748cd4c32a497758cbf47c186b5ace8ad32b0d499d3d4f21e0a134fdf0")?;
+    pin(&drop_glue, b"    pub fn keep(", b"\n    }\n",
+        b"72ca977c5db6bd8f49b8759faeec1e4c2a1c453030b9f3718364bc856e157596")?;
+    pin(&emit, b"    fn constant_slice(", b"\n    }",
+        b"9044fbe5675f476fe9068e37f29675d905928abdf52239331f6938e959c49149")?;
+    pin(&builtin, b"            HeapOp::VecExtendFromSlice => {", b"            HeapOp::VecReverse => {",
+        b"5b3d91c8ec27a71d84c6faae261478b210aeae88e004be218cbeb8f5f06e7d75")?;
+    pin(&contract, b"pub fn vec_extend_from_slice<", b"\n\n",
+        b"541dcf0c64c5c54971480dfb379a425f263361158334d6cdc6282fa33de1a34a")?;
+    copy_sites(&process)?;
+    let update = b"            (v9).len += count;\n";
+    let retain = b"            for (uint64_t i = 0; i < count; ++i) mk_big_retain((v9).ptr[(v9).len + i]);\n";
+    let left = join(&retain, &update, b"")?;
+    let right = join(&update, &retain, b"")?;
+    let a = replace_unique(&process, &update, &left)?;
+    let b = replace_unique(&process, &update, &right)?;
+    let x = copy_sites(&a);
+    let y = copy_sites(&b);
+    if x != None || y != None { return None; }
+    Some(())
+}
+
+fn edit(process: &[u8], name: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses fs, alloc {
+    let changed = replace_unique(&process, &before, &after)?;
+    save(&name, &changed)
+}
+
+fn wide_controls(process: &[u8]) -> Option<()> uses fs, alloc {
+    edit(&process, b"edit1.c", b"UINT64_C(4611686018427387904) / size", b"UINT64_C(4611686018427387904)")?;
+    edit(&process, b"edit2.c", b"*cap <= limit / 2", b"*cap <= limit")?;
+    edit(&process, b"edit3.c", b"*cap * size, next * size", b"*cap, next * size")?;
+    edit(&process, b"edit4.c", b"UINT64_C(1), sizeof(mk_s6),", b"UINT64_C(1), sizeof(uint8_t),")?;
+    edit(&process, b"edit5.c", b"mk_drop_mk_s6(&(v1));", b"(void)v1;")?;
+    edit(&process, b"edit6.c", b"(*v0).f1 = v15;", b"(*v0).f1 = NULL;")?;
+    Some(())
+}
+
+fn copy_controls(process: &[u8]) -> Option<()> uses fs, alloc {
+    edit(&process, b"edit1.c", b"if (count) memcpy(&(v9)", b"if (count > 1) memcpy(&(v9)")?;
+    edit(&process, b"edit2.c", b"((*v0).f0).ptr, (size_t)count *", b"((*v0).f0).ptr, (size_t)(count - 1) *")?;
+    edit(&process, b"edit3.c", b"uint64_t count = ((*v0)).len;", b"uint64_t count = ((*v0)).len - (((*v0)).len != 0);")?;
+    edit(&process, b"edit4.c", b"&((*v0).f0).ptr[((*v0).f0).len]", b"&((*v0).f0).ptr[0]")?;
+    Some(())
+}
+
+fn outcomes() -> Option<()> uses fs, env, alloc {
+    let c = input(2)?;
+    let rust = input(3)?;
+    if !equal(&rust, b"24608\n") { return None; }
+    let mut p = 0usize;
+    for i in 0usize..7 {
+        let s = word(&c, p)?;
+        let value = parse_u64(&c[s.start..s.end])?;
+        if (i == 0 && value != 12739) || (i == 1 && value != 0) || (i > 1 && value == 0) { return None; }
+        p = s.next;
+    }
+    match word(&c, p) { Some(_) => { return None; }, None => (), };
+    Some(())
+}
+
+fn run(mode: &[u8]) -> Option<()> uses env, fs, alloc {
+    if equal(&mode, b"layout") { return layouts(); }
+    if equal(&mode, b"outcomes") { return outcomes(); }
+    let process = input(2)?;
+    if equal(&mode, b"byte_reserve") { return reservation(&process); }
+    if equal(&mode, b"wide_reserve") {
+        review(&process, b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc")?;
+        generate(true, false)?;
+        return wide_controls(&process);
+    }
+    if !equal(&mode, b"byte_copy") { return None; }
+    copies(&process)?;
+    copy_controls(&process)
+}
+fn main() -> u8 uses fs, env, alloc, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid reservation or byte copy audit input\n"); 1 },
+    }
+}

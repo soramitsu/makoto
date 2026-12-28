@@ -1,0 +1,182 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::is_value;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+
+// The pinned arena has at most 80 allocations. Distinguish an absent
+// argument (null) from an empty vector (owner 0) in the portable routes.
+const ABSENT: u64 = 81;
+const SINGLE: u64 = 82;
+
+fn inc(n: u64) -> u64 { if n == 0 || n == ABSENT { return 0; } 1 }
+
+fn owner(d: &[u8], pos: usize) -> Option<u64> {
+    let n = unsigned(&d,pos)?;
+    if n > 80 { return None; }
+    Some(n)
+}
+
+fn comma(w: &mut Writer, n: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,n);
+}
+
+// A site carries the allocator tick, the number of preceding markers,
+// its owners, and an optional link to an earlier observed object.
+fn sample(w: &mut Writer, site: u64, tick: u64, order: u64,
+          a: u64, b: u64, earlier: u64, offset: u64) uses alloc {
+    if site != 1 { put(&mut w,b","); }
+    put(&mut w,b"[");
+    number(&mut w,site);
+    comma(&mut w,tick);
+    comma(&mut w,order);
+    put(&mut w,b",[");
+    if a == ABSENT { put(&mut w,b"null"); }
+    else { number(&mut w,a); }
+    if b != SINGLE { comma(&mut w,b); }
+    put(&mut w,b"]");
+    comma(&mut w,earlier);
+    comma(&mut w,offset);
+    put(&mut w,b"]");
+}
+
+fn key(w: &mut Writer, tick: u64, pos: u64, a: u64, src: u64) uses alloc {
+    sample(&mut w,40,tick,pos,a,SINGLE,src,0);
+    sample(&mut w,41,tick,pos,a,SINGLE,40,0);
+}
+
+fn entry(w: &mut Writer, tick: u64, pos: u64, a: u64, b: u64, src: u64) -> Option<()> uses alloc {
+    sample(&mut w,39,tick,pos,a,b,src,0);
+    key(&mut w,tick,pos,a,39);
+    let d = inc(a);
+    if tick >= 1000 || pos >= 1000 || d >= 2 { return None; }
+    sample(&mut w,41,tick+d,pos+d,b,SINGLE,39,24);
+    Some(())
+}
+
+fn slot(rows: &[u8], row: usize) -> Option<usize> uses alloc {
+    let bytes = array_offsets(&rows,field(&rows,row,b"key"))?;
+    let mut hash_slot = 0usize;
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() || hash_slot >= 4 { return None; }
+        let x = unsigned(&rows,bytes[i])?;
+        if x > 255 { return None; }
+        hash_slot = (hash_slot*3+x as usize)%4;
+    }
+    Some(hash_slot)
+}
+
+fn route(w: &mut Writer, d: &[u8], call: usize, prior: usize, insert: bool, bucket: usize,
+         hit: usize) -> Option<()> uses alloc {
+    if bucket >= 4 || hit > 35 { return None; }
+    let k = owner(&d,field(&d,call,b"key"))?;
+    let vpos = field(&d,call,b"value");
+    let v = if is_value(&d,vpos,b"null") { ABSENT } else { owner(&d,vpos)? };
+    if (v == ABSENT) == insert { return None; }
+    let a = inc(k);
+    let b = inc(v);
+    if a > 1 || b > 1 { return None; }
+    let start = a+b;
+    if start > 2 { return None; }
+    sample(&mut w,1,start,1,k,SINGLE,0,0);
+    sample(&mut w,2,start,1,v,SINGLE,0,0);
+    let source = if insert { 0u64 } else { 1u64 };
+    sample(&mut w,3,start,1,k,SINGLE,source,0);
+    if insert { sample(&mut w,4,start,1,v,SINGLE,0,0); }
+    if hit == 35 {
+        if !insert { key(&mut w,start,3,k,1); return Some(()); }
+        for j in 5usize..8usize { sample(&mut w,j as u64,start,2,k,v,0,0); }
+        let grant = inc(owner(&d,field(&d,call,b"grant"))?);
+        let retired = count(&d,field(&d,call,b"retired"))?;
+        if grant > 1 || retired > 80 { return None; }
+        let ready = start+grant+retired as u64;
+        let place = 3u64+grant+2*(retired as u64);
+        sample(&mut w,8,ready,place,k,v,7,0);
+        if boolean(&d,field(&d,call,b"error"))? { entry(&mut w,ready,place,k,v,8)?; }
+        return Some(());
+    }
+    if prior == 0 { return None; }
+    let chain = item(&d,field(&d,prior,b"buckets"),bucket);
+    let pair = item(&d,chain,hit);
+    let first = owner(&d,item(&d,pair,0))?;
+    let prior_value = owner(&d,item(&d,pair,1))?;
+    let dropped = if insert { inc(k) } else { inc(first) };
+    if dropped > 1 { return None; }
+    let mut tick = start+dropped;
+    let mut pos = if insert { 4u64+dropped } else { 5u64+dropped };
+    if insert {
+        sample(&mut w,9,start,2,v,SINGLE,0,0);
+        sample(&mut w,10,start,2,v,SINGLE,0,0);
+        sample(&mut w,11,start,3,prior_value,SINGLE,0,0);
+        sample(&mut w,12,start,3,v,SINGLE,10,0);
+        for i in 13usize..22usize { sample(&mut w,i as u64,start,4,prior_value,SINGLE,0,0); }
+        sample(&mut w,22,start,4,k,SINGLE,3,0);
+        key(&mut w,start,4,k,22);
+        sample(&mut w,23,tick,pos,prior_value,SINGLE,0,0);
+    } else {
+        sample(&mut w,25,start,3,first,prior_value,0,0);
+        for i in 26usize..31usize {
+            let src = if i == 26 { 25u64 } else { 0u64 };
+            sample(&mut w,i as u64,start,5,first,prior_value,src,0);
+        }
+        sample(&mut w,31,start,5,0,SINGLE,0,0);
+        sample(&mut w,32,start,5,0,SINGLE,0,0);
+        sample(&mut w,33,start,5,prior_value,SINGLE,0,0);
+        sample(&mut w,34,start,5,first,0,30,0);
+        for i in 35usize..38usize { sample(&mut w,i as u64,start,5,prior_value,SINGLE,0,0); }
+        entry(&mut w,start,5,first,0,34)?;
+        sample(&mut w,38,tick,pos,prior_value,SINGLE,0,0);
+    }
+    sample(&mut w,24,tick,pos,prior_value,SINGLE,0,0);
+    if !insert {
+        key(&mut w,tick,pos+1,k,1);
+        let dkey = inc(k);
+        if dkey > 1 { return None; }
+        tick += dkey;
+        pos += dkey;
+    }
+    sample(&mut w,41,tick,pos+1,prior_value,SINGLE,24,0);
+    Some(())
+}
+
+pub fn routes(rows: &[u8], owners: &[u8], input: &[u8], observed: bool) -> Option<Vec<u8>> {
+    if rows.len() == 0 { return None; }
+    let entries = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let start = if observed { field(&input,0,b"results") } else { 0usize };
+    let selected = array_offsets(&input,start)?;
+    if entries.len() != 35 || calls.len() != 35 || selected.len() != 35 { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut prior = 0usize;
+    for i in 0usize..35usize {
+        if i >= entries.len() || i >= calls.len() || i >= selected.len() { return None; }
+        let op = field(&rows,entries[i],b"op");
+        let insert = is_value(&rows,op,b"\"insert\"");
+        if !insert && !is_value(&rows,op,b"\"remove\"") { return None; }
+        let p = selected[i];
+        let bucket = if observed { slot(&rows,entries[i])? }
+                     else { unsigned(&input,item(&input,p,1))? as usize };
+        let pos = if observed { p } else { item(&input,p,0) };
+        let mut hit = 35usize;
+        if !is_value(&input,pos,b"null") {
+            hit = unsigned(&input,pos)? as usize;
+            if hit >= 35 { return None; }
+        }
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        route(&mut w,&owners,calls[i],prior,insert,bucket,hit)?;
+        put(&mut w,b"]");
+        prior = calls[i];
+    }
+    put(&mut w,b"]");
+    finish(w)
+}

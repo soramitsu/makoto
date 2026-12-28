@@ -1,3 +1,4 @@
+use symbols::sequence_item;
 use symbols::record_tail;
 use number::unsigned_total;
 use symbols::indexed_name;
@@ -10,6 +11,8 @@ use symbols::param_annotation;
 use symbols::variant_type;
 use symbols::is_enum;
 use lex::at;
+use lex::contract_attribute;
+use symbols::function_effects;
 use lex::ch;
 use lex::end;
 use lex::literal_next;
@@ -29,9 +32,11 @@ use symbols::body_start_in;
 use symbols::find_fn;
 use symbols::same_module;
 use symbols::indexed_section;
+use symbols::section_named;
 use symbols::type_code;
 use symbols::result_payload;
 use symbols::result_type_in;
+use symbols::clause_block_end;
 use symbols::type_code_in;
 use tokens::closing;
 use tokens::body_close;
@@ -101,33 +106,6 @@ fn interface(catalog: &[u64], s: &[u8], path: usize, is_spec: bool) -> usize {
     return section_named(&catalog, &s, path, b"file");
 }
 
-fn section_named(catalog: &[u64], s: &[u8], path: usize, kind: &[u8]) -> usize {
-    if path == 0 || path >= s.len() { return s.len(); }
-    let mut slot: usize = 1;
-    let mut p: usize = skip(&s, 0);
-    while p < s.len() && (catalog.len() == 0 || slot < catalog.len())
-        decreases s.len() - p
-    {
-        let prior: usize = p;
-        let mut item: usize = p;
-        if catalog.len() > 0 {
-            item = catalog[slot] as usize;
-            slot = slot + 1;
-        }
-        if frame_marker(&s, item) {
-            let marker: usize = next(&s, item);
-            let name: usize = next(&s, marker);
-            if same_token(&s, name, path) && at(&s, marker, &kind) {
-                return name;
-            }
-        }
-        if catalog.len() == 0 && at(&s, item, b"{") { item = closing(&s, item); }
-        p = next(&s, item);
-        if p <= prior { return s.len(); }
-    }
-    return s.len();
-}
-
 // Validation uses the entire prefix, including later collisions.
 // Ordinary lookup may instead use the module's cached import rows.
 fn lookup_path(catalog: &[u64], s: &[u8], start: usize, name: usize) -> usize {
@@ -146,6 +124,17 @@ fn imported_path(catalog: &[u64], s: &[u8], file: usize, name: usize) -> usize {
 // distinguishes constants, spec functions and executable contracts.
 fn interface_item(catalog: &[u64], s: &[u8], path: usize, name: usize, kind: usize) -> usize {
     let module: usize = interface(&catalog, &s, path, true);
+    let item = exported_item(&s, module, name, kind);
+    if kind != 1 { return item; }
+    let file = interface(&catalog, &s, path, false);
+    let table = exported_item(&s, file, name, kind);
+    if item < s.len() && table < s.len() { return s.len(); }
+    if table < s.len() { return table; }
+    return item;
+}
+
+fn exported_item(s: &[u8], module: usize, name: usize, kind: usize) -> usize {
+    if module >= s.len() { return s.len(); }
     let mut p: usize = next(&s, module);
     while p < s.len() && !frame_marker(&s, p)
         decreases s.len() - p
@@ -284,8 +273,10 @@ fn module_slot(s: &[u8], modules: &[u64; 8192], n: usize, name: usize) -> usize 
 // Remove every vertex with no remaining dependencies. If a nonempty
 // round makes no progress, the remaining directed graph contains a cycle.
 // State 0 is pending, 1 is blocked in this round and 2 is complete.
-fn drain_modules(edges: &[u64; 65535], count: usize, vertices: usize) -> bool {
-    if count > 65535 || vertices > 8192 { return false; }
+// A positive result names a remaining vertex (one-based). The
+// sentinel 8193 denotes an invalid graph and must also be rejected.
+fn blocked_vertex(edges: &[u64; 65535], count: usize, vertices: usize) -> usize {
+    if count > 65535 || vertices > 8192 { return 8193; }
     let mut state: [u8; 8192] = [0; 8192];
     let mut left: usize = vertices;
     while left > 0
@@ -298,7 +289,7 @@ fn drain_modules(edges: &[u64; 65535], count: usize, vertices: usize) -> bool {
         {
             let a: usize = (edges[i] / 8192) as usize;
             let b: usize = (edges[i] % 8192) as usize;
-            if a >= vertices || b >= vertices { return false; }
+            if a >= vertices || b >= vertices { return 8193; }
             if state[b] != 2 && state[a] != 2 { state[a] = 1; }
             i += 1;
         }
@@ -309,15 +300,24 @@ fn drain_modules(edges: &[u64; 65535], count: usize, vertices: usize) -> bool {
         {
             if state[k] == 1 { state[k] = 0; }
             else if state[k] == 0 {
-                if left == 0 { return false; }
+                if left == 0 { return 8193; }
                 left -= 1;
                 state[k] = 2;
             }
             k += 1;
         }
-        if left >= previous { return false; }
+        if left >= previous {
+            let mut blocked: usize = 0;
+            while blocked < vertices
+                decreases vertices - blocked
+            {
+                if state[blocked] != 2 { return blocked + 1; }
+                blocked += 1;
+            }
+            return 8193;
+        }
     }
-    return true;
+    return 0;
 }
 
 pub fn acyclic(s: &[u8]) -> bool {
@@ -363,7 +363,7 @@ pub fn acyclic(s: &[u8]) -> bool {
         }
         p = step;
     }
-    return drain_modules(&edges, count, n);
+    return blocked_vertex(&edges, count, n) == 0;
 }
 
 fn permitted(catalog: &[u64], s: &[u8], owner: usize, file: usize) -> bool {
@@ -399,8 +399,9 @@ pub fn qualified_value(catalog: &[u64], s: &[u8], owner: usize, path: usize, mod
     return interface_item(&catalog, &s, path, name, 2);
 }
 
-// An empty implementation may serve a module defined by models in
-// its companion. The companion pass validates all definitions and imports.
+// An implementation may be empty when the companion supplies the
+// constants, data or model definitions. All items still pass the type,
+// companion and import checks, including later function declarations.
 pub fn model_module(catalog: &[u64], s: &[u8], marker: usize) -> bool {
     if !at(&s, marker, b"#") || !at(&s, next(&s, marker), b"file") { return false; }
     let file: usize = next(&s, next(&s, marker));
@@ -408,7 +409,10 @@ pub fn model_module(catalog: &[u64], s: &[u8], marker: usize) -> bool {
     let companion: usize = interface(&catalog, &s, file, true);
     if companion >= s.len() { return false; }
     let mut item: usize = interface_imports(&catalog, &s, companion);
+    let record = record_name(&s, item);
+    if record < s.len() { return record_tail(&s, record) < s.len(); }
     if at(&s, item, b"pub") { item = next(&s, item); }
+    if at(&s, item, b"const") { return ident(&s, next(&s, item)); }
     return at(&s, item, b"spec") && at(&s, next(&s, item), b"fn");
 }
 
@@ -509,7 +513,7 @@ pub fn scalar_end(s: &[u8], first: usize, t: usize) -> usize {
         if at(&s, first, b"true") || at(&s, first, b"false") { return tail; }
         return s.len();
     }
-    let signed: bool = t == 18 || t == 28 || t == 52;
+    let signed: bool = t == 18 || t == 28 || t == 52 || t == 60 || t == 61;
     let word: bool = signed || (t >= 3 && t <= 6) || t == 27 || t == 39;
     if at(&s, tail, b"::") {
         let member: usize = next(&s, tail);
@@ -533,6 +537,8 @@ pub fn scalar_end(s: &[u8], first: usize, t: usize) -> usize {
     }
     if literal != 9 && literal != t { return s.len(); }
     let n: u64 = number_value(&s, value);
+    if t == 60 && (n > 128 || (!negative && n > 127)) { return s.len(); }
+    if t == 61 && (n > 32768 || (!negative && n > 32767)) { return s.len(); }
     if t == 28 && (n > 2147483648 || (!negative && n > 2147483647)) { return s.len(); }
     if t == 18 && (n > 9223372036854775808 || (!negative && n > 9223372036854775807)) { return s.len(); }
     if (t == 27 && n > 65535) || (t == 3 && n > 255) || (t == 4 && n > 4294967295) { return s.len(); }
@@ -542,8 +548,9 @@ pub fn scalar_end(s: &[u8], first: usize, t: usize) -> usize {
 fn constant_item(catalog: &[u64], s: &[u8], file: usize, name: usize, signed: bool) -> usize {
     let colon: usize = next(&s, name);
     let ann: usize = next(&s, colon);
-    let eq: usize = next(&s, ann);
     let t: usize = type_code_in(&catalog, &s, ann);
+    let mut eq: usize = next(&s, ann);
+    if t >= 100 && t <= 16777316 { eq = after_type_in(&catalog, &s, ann); }
     let value: usize = next(&s, eq);
     if !signed && (t == 18 || t == 28 || t == 52) { return s.len(); }
     let mut semi: usize = scalar_end(&s, value, t);
@@ -552,8 +559,9 @@ fn constant_item(catalog: &[u64], s: &[u8], file: usize, name: usize, signed: bo
         if semi == 0 { return s.len(); }
     }
     if t >= 100 && t <= 16777316 {
-        if !same_token(&s, value, ann) || !at(&s, next(&s, value), b"{") { return s.len(); }
-        semi = next(&s, closing(&s, next(&s, value)));
+        let open = after_type_in(&catalog, &s, value);
+        if type_code_in(&catalog, &s, value) != t || !at(&s, open, b"{") { return s.len(); }
+        semi = next(&s, closing(&s, open));
     }
     if !ident(&s, name) || !at(&s, colon, b":") || !at(&s, eq, b"=") || !at(&s, semi, b";") { return s.len(); }
     if find_constant(&catalog, &s, file, name) != name || find_fn(&catalog, &s, name) != s.len() { return s.len(); }
@@ -584,7 +592,7 @@ fn table_word(s: &[u8], value: usize, element: usize) -> bool {
     if element == 3 { return n <= 255; }
     if element == 27 { return n <= 65535; }
     if element == 4 { return n <= 4294967295; }
-    return element == 5;
+    return element == 5 || element == 6;
 }
 
 fn table_values(s: &[u8], list: usize, count: u64, element: usize, emit: bool) -> bool uses io {
@@ -635,7 +643,7 @@ fn matching_table(catalog: &[u64], s: &[u8], ann: usize, kind: usize, count: u64
 
 fn resolve_array(catalog: &[u64], s: &[u8], owner: usize, ann: usize, value: usize, emit: bool) -> bool uses io {
     let kind: usize = type_code_in(&catalog, &s, ann);
-    if kind != 8 && kind != 12 && kind != 19 && kind != 47 { return false; }
+    if kind != 8 && kind != 12 && kind != 19 && kind != 47 && kind != 35 { return false; }
     let count: u64 = array_len_in(&catalog, &s, ann);
     let mut list: usize = value;
     let mut decl: usize = owner;
@@ -672,11 +680,15 @@ pub fn private_constant(catalog: &[u64], s: &[u8], p: usize, proto: bool) -> usi
     let mut semi: usize = next(&s, list);
     if at(&s, list, b"[") { semi = next(&s, closing(&s, list)); }
     if !at(&s, semi, b";") { return s.len(); }
+    // Record tables are validated and emitted after the record layouts.
+    let shape = type_code_in(&catalog, &s, ann);
+    if shape >= 153554534 && shape < 170331751 && sequence_item(shape) != 0 { return semi; }
     if proto {
         let element: usize = type_code_in(&catalog, &s, next(&s, alias_form(&catalog, &s, ann)));
         if element == 3 { print_str("static const m_u8 k_"); }
         else if element == 27 { print_str("static const m_u16 k_"); }
         else if element == 5 { print_str("static const m_u64 k_"); }
+        else if element == 6 { print_str("static const m_usize k_"); }
         else { print_str("static const m_u32 k_"); }
         print_uint(name as u64);
         print_str("[");
@@ -901,6 +913,27 @@ fn allocation_origin(catalog: &[u64], s: &[u8], name: usize, fuel: usize) -> boo
     return true;
 }
 
+// A record may be imported in the implementation and fully qualified
+// in its companion, or the reverse. Both spellings must resolve to the
+// same public declaration. Never collapse a path in an argument name.
+fn signature_record(catalog: &[u64], s: &[u8], path: usize, short: usize) -> bool {
+    let sep = next(&s, path);
+    if !at(&s, sep, b"::") || at(&s, next(&s, short), b"::") || !same_token(&s, next(&s, sep), short) { return false; }
+    let item = type_code_in(&catalog, &s, path);
+    return item >= 100 && item <= 16777316 && item == type_code_in(&catalog, &s, short);
+}
+
+// A disabled example still has to use a valid relation. A unit
+// transition may specify the expected output in its argument list.
+fn example_relation(catalog: &[u64], s: &[u8], subject: usize, open: usize) -> bool {
+    if !at(&s, open, b"(") { return false; }
+    let op: usize = next(&s, closing(&s, open));
+    if at(&s, op, b";") { return result_type_in(&catalog, &s, subject) == 1; }
+    if !at(&s, op, b"admits") && !at(&s, op, b"forbids") && !at(&s, op, b"==") && !at(&s, op, b"!=") { return false; }
+    let value: usize = next(&s, op);
+    return value < s.len() && !at(&s, value, b";");
+}
+
 fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
     if at(&s, item, b"use") { return interface_import(&catalog, &s, file, item); }
     let mut p: usize = item;
@@ -912,9 +945,14 @@ fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
         p = next(&s, p);
         let subject: usize = find_fn(&catalog, &s, p);
         if subject >= s.len() || !same_token(&s, file_of(&catalog, &s, subject), file) { return s.len(); }
+        if !example_relation(&catalog, &s, subject, next(&s, p)) { return s.len(); }
     } else {
-        let alloc_check: bool = at(&s, p, b"#");
-        if alloc_check {
+        let annotation = contract_attribute(&s, p);
+        let model = annotation && at(&s, next(&s, next(&s, p)), b"contract_model");
+        let alloc_check: bool = !annotation && at(&s, p, b"#");
+        if annotation {
+            p = next(&s, closing(&s, next(&s, p)));
+        } else if alloc_check {
             let left: usize = next(&s, p);
             let attr: usize = next(&s, left);
             let right: usize = next(&s, attr);
@@ -945,34 +983,71 @@ fn contract_item(catalog: &[u64], s: &[u8], file: usize, item: usize) -> usize {
         if alloc_check && !allocation_origin(&catalog, &s, impl_name, 16) { return s.len(); }
         let origin: usize = file_of(&catalog, &s, impl_name);
         if origin == 0 || !same_token(&s, origin, file) || public != exported(&s, origin, impl_name) { return s.len(); }
+        if model {
+            if function_effects(&catalog, &s, impl_name) != 0 { return s.len(); }
+            // A test has no model, even when its signature matches.
+            let mut marker = next(&s, origin);
+            while marker < impl_name
+                decreases impl_name - marker
+            {
+                let step = next(&s, marker);
+                if step <= marker { return s.len(); }
+                if at(&s, marker, b"#") && at(&s, step, b"[") {
+                    let tag = next(&s, step);
+                    let head = next(&s, next(&s, tag));
+                    if at(&s, tag, b"test") && next(&s, head) == impl_name { return s.len(); }
+                }
+                marker = step;
+            }
+        }
         let mut q: usize = impl_name;
         let implementation_end: usize = closing(&s, next(&s, impl_name));
         let companion_end: usize = closing(&s, next(&s, p));
+        let mut in_type = false;
         while q < s.len() && !at(&s, q, b"{")
             decreases s.len() - q
         {
             // A sealed declaration cannot replace inline contracts.
-            if at(&s, q, b"requires") || at(&s, q, b"ensures") || at(&s, q, b"decreases") || !same_token(&s, p, q) { return s.len(); }
+            if at(&s, q, b"requires") || at(&s, q, b"ensures") || at(&s, q, b"decreases") { return s.len(); }
+            let mut current = q;
+            if !same_token(&s, p, q) {
+                if !in_type { return s.len(); }
+                if signature_record(&catalog, &s, p, q) { p = next(&s, next(&s, p)); }
+                else if signature_record(&catalog, &s, q, p) { current = next(&s, next(&s, q)); }
+                else { return s.len(); }
+            }
+            in_type = at(&s, current, b":") || at(&s, current, b"->") || (in_type && (at(&s, current, b"&") || at(&s, current, b"mut")));
             p = signature_step(&s, p, companion_end);
-            let after: usize = signature_step(&s, q, implementation_end);
+            let after: usize = signature_step(&s, current, implementation_end);
             if after <= q { return s.len(); }
             q = after;
         }
-        if at(&s, p, b"uses") { p = after_effects(&s, p); }
+        if at(&s, p, b"uses") {
+            if model { return s.len(); }
+            p = after_effects(&s, p);
+        }
         pre = at(&s, p, b"requires");
         if !pre && !at(&s, p, b"ensures") && !at(&s, p, b"decreases") && !at(&s, p, b";") { return s.len(); }
     }
     // Both examples and contracts can contain nested indexes. Inspect
     // the contents too, so brackets cannot hide a declaration or effect.
     let mut depth: usize = 0;
-    while p < s.len() && (depth != 0 || !at(&s, p, b";"))
+    let mut block_end: usize = 0;
+    while p < s.len() && (depth != 0 || p < block_end || !at(&s, p, b";"))
         decreases s.len() - p
     {
-        if depth != 0 && (at(&s, p, b"requires") || at(&s, p, b"ensures") || at(&s, p, b"decreases") || at(&s, p, b"example")) { return s.len(); }
+        if (depth != 0 || p < block_end) && (at(&s, p, b"requires") || at(&s, p, b"ensures") || at(&s, p, b"decreases") || at(&s, p, b"example")) { return s.len(); }
+        if at(&s, p, b"requires") || at(&s, p, b"ensures") {
+            block_end = clause_block_end(&s, next(&s, p));
+        }
+        if p >= block_end && at(&s, p, b"{") && at(&s, next(&s, p), b"let") {
+            block_end = closing(&s, p);
+            if block_end >= s.len() { return s.len(); }
+        }
         if at(&s, p, b"ensures") || at(&s, p, b"decreases") { pre = false; }
         if at(&s, p, b"#") || at(&s, p, b"const") || at(&s, p, b"uses") || at(&s, p, b"fn") || at(&s, p, b"assume")
             || at(&s, p, b"axiom") || (!pre && at(&s, p, b"requires")) { return s.len(); }
-        if at(&s, p, b";") && !at(&s, item, b"example") {
+        if at(&s, p, b";") && !at(&s, item, b"example") && (p >= block_end || depth != 0) {
             let size = next(&s, p);
             if size >= s.len() || s[size] < 48 || s[size] > 57
                 || !at(&s, next(&s, size), b"]") { return s.len(); }
@@ -1019,10 +1094,10 @@ fn companion_file(s: &[u8], first: usize, file: usize) -> bool {
 
 // Source order is irrelevant to calls in the same model module. Track
 // every local call in a lemma or predicate, including its contracts.
-// A qualified name still contributes its final identifier here.
-// Calls to a different module already use the checked module graph. A
-// direct self call is checked separately against its declared measure.
-fn model_graph(catalog: &[u64], s: &[u8]) -> bool {
+// A qualified local call still contributes its final identifier. Only
+// a resolved foreign model can use the checked module graph instead.
+// A direct self call is checked separately against its declared measure.
+fn model_error(catalog: &[u64], s: &[u8], first: usize) -> usize {
     let mut nodes: [u64; 8192] = [0; 8192];
     let mut n: usize = 0;
     let mut p: usize = skip(&s, 0);
@@ -1033,18 +1108,18 @@ fn model_graph(catalog: &[u64], s: &[u8]) -> bool {
         let before: usize = p;
         let is_model: bool = at(&s, p, b"spec") && at(&s, next(&s, p), b"fn");
         if is_model || at(&s, p, b"lemma") {
-            if n >= 8192 { return false; }
+            if n >= 8192 { return before; }
             if is_model { p = next(&s, p); }
             let name: usize = next(&s, p);
             nodes[n] = name as u64;
             n += 1;
             p = closing(&s, body_start_in(&catalog, &s, name));
-            if p >= s.len() { return false; }
+            if p >= s.len() { return before; }
         } else if at(&s, p, b"{") {
             p = closing(&s, p);
         }
         p = next(&s, p);
-        if p <= before { return false; }
+        if p <= before { return before; }
     }
     let mut edges: [u64; 65535] = [0; 65535];
     let mut count: usize = 0;
@@ -1057,13 +1132,21 @@ fn model_graph(catalog: &[u64], s: &[u8]) -> bool {
         let limit: usize = closing(&s, body_start_in(&catalog, &s, owner));
         p = next(&s, owner);
         let mut field: bool = false;
+        let mut foreign = s.len();
         while p < limit
             invariant count <= 65535
             decreases limit - p
         {
             let step: usize = next(&s, p);
-            if step <= p { return false; }
-            if !field && ident(&s, p) && at(&s, step, b"(") {
+            if step <= p { return p; }
+            if at(&s, step, b"::") && ident(&s, p) {
+                let member = next(&s, step);
+                if at(&s, next(&s, member), b"(") {
+                    let model = qualified_value(&catalog, &s, owner, p, true);
+                    if model < s.len() && !same_module(&catalog, &s, owner, model) { foreign = member; }
+                }
+            }
+            if !field && p != foreign && ident(&s, p) && at(&s, step, b"(") {
                 let mut j: usize = 0;
                 while j < n
                     invariant count <= 65535
@@ -1071,7 +1154,7 @@ fn model_graph(catalog: &[u64], s: &[u8]) -> bool {
                 {
                     let target: usize = nodes[j] as usize;
                     if i != j && same_token(&s, p, target) && same_module(&catalog, &s, owner, target) {
-                        if count >= 65535 { return false; }
+                        if count >= 65535 { return p; }
                         edges[count] = (i * 8192 + j) as u64;
                         count += 1;
                     }
@@ -1083,7 +1166,12 @@ fn model_graph(catalog: &[u64], s: &[u8]) -> bool {
         }
         i += 1;
     }
-    return drain_modules(&edges, count, n);
+    let blocked = blocked_vertex(&edges, count, n);
+    if blocked == 0 { return s.len(); }
+    if blocked > n || blocked > 8192 { return first; }
+    let site = nodes[blocked - 1] as usize;
+    if site >= s.len() { return first; }
+    return site;
 }
 
 // A proof file can import public lemmas into that file alone. Check
@@ -1114,54 +1202,54 @@ fn proof_prefix(catalog: &[u64], s: &[u8], file: usize) -> usize {
 }
 
 pub fn companions(catalog: &[u64], s: &[u8], first: usize) -> bool {
-    if first >= s.len() || !at(&s, skip(&s, 0), b"mod") { return false; }
+    return first < s.len() && companion_error(&catalog, &s, first) == s.len();
+}
+
+// Within a companion stream, s.len() means success. Keep the offset
+// of the current declaration when its parser returns the end sentinel.
+pub fn companion_error(catalog: &[u64], s: &[u8], first: usize) -> usize {
+    if first >= s.len() || !at(&s, skip(&s, 0), b"mod") { return 0; }
     let mut p: usize = first;
     while p < s.len()
         decreases s.len() - p
     {
         let before: usize = p;
-        if !at(&s, p, b"#") || !at(&s, next(&s, p), b"spec") { return false; }
+        if !at(&s, p, b"#") || !at(&s, next(&s, p), b"spec") { return p; }
         let file: usize = next(&s, next(&s, p));
-        if !ident(&s, file) || !companion_file(&s, first, file) { return false; }
+        if !ident(&s, file) || !companion_file(&s, first, file) { return p; }
         p = interface_imports(&catalog, &s, file);
-        if p >= s.len() || frame_marker(&s, p) { return false; }
+        if p >= s.len() || frame_marker(&s, p) { return before; }
         while p < s.len() && !frame_marker(&s, p)
             decreases s.len() - p
         {
             let semi: usize = contract_item(&catalog, &s, file, p);
-            if semi >= s.len() { return false; }
+            if semi >= s.len() { return p; }
             let after: usize = next(&s, semi);
-            if after <= p { return false; }
+            if after <= p { return p; }
             p = after;
         }
         if at(&s, p, b"#") && at(&s, next(&s, p), b"proof") {
             let module_name: usize = next(&s, next(&s, p));
-            if !same_token(&s, file, module_name) { return false; }
+            if !same_token(&s, file, module_name) { return p; }
             p = proof_prefix(&catalog, &s, module_name);
-            if p >= s.len() || at(&s, p, b"#") { return false; }
+            if p >= s.len() || at(&s, p, b"#") { return before; }
             while p < s.len() && !at(&s, p, b"#")
                 decreases s.len() - p
             {
                 let prior: usize = p;
                 if at(&s, p, b"pub") { p = next(&s, p); }
-                if at(&s, p, b"spec") {
-                    let end: usize = predicate_item(&catalog, &s, p);
-                    if end >= s.len() { return false; }
-                    p = next(&s, end);
-                } else {
-                    if !at(&s, p, b"lemma") { return false; }
-                    let name: usize = next(&s, p);
-                    if !ident(&s, name) || find_fn(&catalog, &s, name) < s.len() { return false; }
-                    if spec_target(&catalog, &s, name, name) < s.len() { return false; }
-                    if lemma_target(&catalog, &s, name, name, s.len()) != name { return false; }
-                    let stop: usize = closing(&s, body_start_in(&catalog, &s, name));
-                    if stop >= s.len() { return false; }
-                    p = next(&s, stop);
-                }
-                if p <= prior { return false; }
+                // Resolve both models and lemmas against this module
+                // and its explicit imports. An unrelated private function
+                // with the same spelling does not shadow a proof item.
+                let end = predicate_item(&catalog, &s, p);
+                if end >= s.len() { return prior; }
+                p = next(&s, end);
+                if p <= prior { return prior; }
             }
         }
-        if p <= before { return false; }
+        if p <= before { return before; }
     }
-    return model_graph(&catalog, &s);
+    let fault = model_error(&catalog, &s, first);
+    if fault > s.len() { return first; }
+    return fault;
 }

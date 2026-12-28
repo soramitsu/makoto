@@ -1,0 +1,105 @@
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::json::count;
+use std::json::end;
+use std::json::member;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_unique;
+
+// Core string literals for this proof are printable ASCII without the
+// two characters requiring Lean escapes. Decode JSON escapes first.
+fn literal(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c < 32 || c > 126 || c == 34 || c == 92 { return None; }
+    }
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn render(out: &mut Writer, doc: &[u8], pos: usize, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if pos >= doc.len() || fuel == 0 { return None; }
+    let token = doc[pos];
+    if token == 123 {
+        let n = count(&doc,pos)?;
+        let mut p = pos+1;
+        let mut keys = pool();
+        put(&mut out,b".obj [");
+        for i in 0usize..n {
+            let pair = member(&doc,p)?;
+            let key = string(&doc,pair.key)?;
+            let id = intern(&mut keys,&key)?;
+            if id != i { return None; }
+            if i != 0 { put(&mut out,b", "); }
+            put(&mut out,b"(");
+            let label = literal(&mut out,&key)?;
+            put(&mut out,b", ");
+            let value = render(&mut out,&doc,pair.value,fuel-1)?;
+            put(&mut out,b")");
+            p = pair.next;
+        }
+        put(&mut out,b"]");
+    } else if token == 91 {
+        let entries = array_offsets(&doc,pos)?;
+        put(&mut out,b".arr [");
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            if i != 0 { put(&mut out,b", "); }
+            let value = render(&mut out,&doc,entries[i],fuel-1)?;
+        }
+        put(&mut out,b"]");
+    } else if token == 34 {
+        let name = string(&doc,pos)?;
+        put(&mut out,b".str ");
+        let _name = literal(&mut out,&name)?;
+    } else if is_value(&doc,pos,b"null") { put(&mut out,b".nil"); }
+    else if is_value(&doc,pos,b"true") { put(&mut out,b".bool true"); }
+    else if is_value(&doc,pos,b"false") { put(&mut out,b".bool false"); }
+    else {
+        // Keep the original bound n < 10^20 without narrowing to u64.
+        let stop = end(&doc,pos);
+        if stop <= pos || stop > doc.len() || stop-pos > 20 { return None; }
+        put(&mut out,b".nat ");
+        put(&mut out,&doc[pos..stop]);
+        for i in pos..stop {
+            if i >= doc.len() || doc[i] < 48 || doc[i] > 57 { return None; }
+        }
+    }
+    Some(())
+}
+
+pub fn tree(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let mut out = writer();
+    let root = render(&mut out,&doc,0,256)?;
+    finish(out)
+}
+
+pub fn sample(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let data = tree(&raw)?;
+    let mut out = writer();
+    number(&mut out,raw.len() as u64);
+    let size = take(&mut out)?;
+    hex_bytes(&mut out, &raw, true);
+    let bytes = finish(out)?;
+    let a = replace_unique(&template,b"@size@",&size)?;
+    let b = replace_unique(&a,b"@hex@",&bytes)?;
+    replace_unique(&b,b"@tree@",&data)
+}

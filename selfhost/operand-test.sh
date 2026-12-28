@@ -15,6 +15,7 @@ fn accepts(data: &[u8], count: usize) -> bool
     count > 0
 }
 fn main() {
+    facts::snapshots();
     assert accepts(b"k", 1);
     assert !accepts(b"", 0);
     let mut data: [u8; 4] = [3, 5, 7, 11];
@@ -47,13 +48,36 @@ fn main() {
     }
 }
 #file facts
+fn keep(scratch: &mut [usize])
+    ensures scratch == old(scratch)
+{
+    scratch[1] = 8;
+}
+fn stable(words: &mut [u64])
+    ensures words == old(words)
+{
+    words[0] = 3;
+}
+pub fn snapshots() {
+    let mut scratch = [2usize, 8usize];
+    keep(&mut scratch);
+    let mut words = [3u64, 9u64];
+    stable(&mut words);
+    let mut local = [5u8; 4];
+    ghost let initial = local;
+    local[1] = 19;
+    proof { checked(initial, local); }
+}
 pub fn present(data: &[u8]) -> Option<usize> { Some(data.len()) }
 pub fn replace(data: &mut [u8]) {
     ghost let before = data;
     data[1] = 19;
+    assert data[1] != old(data)[1];
+    assert data.len() == length(data);
     proof { checked(before, data); }
 }
 #spec facts
+pub fn snapshots();
 spec fn length(data: Seq<u8>) -> int { data.len() as int }
 pub fn present(data: &[u8]) -> Option<usize>
     ensures match result {
@@ -97,6 +121,8 @@ refuse() {
 for compiler in "$seed" "$checked"; do
     run "$work/good" 0
     refuse 's/let empty: \[u8; 0\]/let empty: [u8; 1]/'
+    refuse 's/old(data)/old(before)/'
+    refuse 's/length(data);/length(true);/'
     refuse 's/ghost let before/ghost let data/'
     refuse 's/ghost let before/ghost let mut before/'
     refuse 's/ghost let before = data/ghost let before = before/'
@@ -106,8 +132,13 @@ for compiler in "$seed" "$checked"; do
     refuse 's/exists |i in 0/exists |i in true/'
     refuse 's/assert i == 4/assert j == 4/'
     refuse 's/None => false }/None => k == 0 }/'
+    refuse 's/ghost let initial = local/ghost let initial = initial/'
+    refuse 's/local\[1\] = 19/initial[1] = 19/'
     # Only the checked build evaluates companion postconditions.
     [ "$compiler" = "$checked" ] || continue
+    refuse 's/old(scratch)/old(words)/'
+    refuse 's/old(scratch)/old(scratch, scratch)/'
+    refuse 's/scratch == old/scratch <= old/'
     refuse 's/None => false,/None => n == 0,/'
     refuse 's/0\.\.n| j < n/0..n| j < k/'
     refuse 's/requires if count == 0/requires if result/'
@@ -123,6 +154,11 @@ for edit in 's/0\.\.n| j < n/0..n| j > n/' \
     's/data.len() == count/data.len() != count/' \
     's/x as% i8/x as i8/' \
     's/x as% i16/x as i16/' \
+    's/checked(initial, local)/checked(local, local)/' \
+    's/scratch\[1\] = 8/scratch[1] = 7/' \
+    's/words\[0\] = 3/words[0] = 0/' \
+    's/!= old(data)/== old(data)/' \
+    's/== length(data);/!= length(data);/' \
     's/checked(before, data)/checked(data, data)/' \
     's/1\.\.i| data/1..i + 1| data/'
 do

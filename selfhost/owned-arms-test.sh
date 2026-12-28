@@ -108,13 +108,66 @@ fn main() uses io {
     }
 }
 MKT
+cat > "$tmp/fresh" <<'MKT'
+enum Reject { Empty, Later }
+enum Wrong { Empty, Later }
+fn fresh(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    if n == 0 { return None; }
+    let ok = vec_try_reserve(&mut bytes, 1);
+    if !ok { return None; }
+    vec_push(&mut bytes, 41);
+    Some(bytes)
+}
+fn decide(n: usize) -> Result<usize, Reject> {
+    if n > 1 { return Err(Reject::Later); }
+    Ok(n)
+}
+fn get(n: usize) -> Result<Vec<u8>, Reject> uses alloc {
+    let mut out = match fresh(n) {
+        Some(v) => v,
+        None => { return Err(Reject::Empty); }
+    };
+    out[0] += 1;
+    let next = decide(n);
+    match next {
+        Ok(size) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+fn forward(n: usize) -> Result<Vec<u8>, Reject> uses alloc {
+    let prefix = get(1)?;
+    let next = get(n)?;
+    assert prefix.len() == next.len();
+    Ok(next)
+}
+fn main() uses alloc, io {
+    let first: Result<Vec<u8>, Reject> = forward(0);
+    match first {
+        Ok(_) => print_uint(99),
+        Err(e) => { assert e == Reject::Empty; print_uint(1); }
+    }
+    let second: Result<Vec<u8>, Reject> = forward(1);
+    match second {
+        Ok(bytes) => { assert bytes.len() == 1; print_uint(bytes[0] as u64); },
+        Err(_) => print_uint(99),
+    }
+    let third: Result<Vec<u8>, Reject> = forward(2);
+    match third {
+        Ok(_) => print_uint(99),
+        Err(e) => { assert e == Reject::Later; print_uint(2); }
+    }
+}
+MKT
 for compiler in "$regular" "$checked"; do
-    for input in bytes linear; do
+    for input in bytes linear fresh; do
         "$compiler" < "$tmp/$input" > "$tmp/client.c" || fail "compile $input"
         link
         out=$("$tmp/program") || fail "cleanup $input"
         if [ "$input" = bytes ]; then
             [ "$out" = 243 ] || fail "vector field transfer"
+        elif [ "$input" = fresh ]; then
+            [ "$out" = 1422 ] || fail "fresh option transfer"
         else
             [ "$out" = 7 ] || fail "linear call"
         fi
@@ -130,6 +183,28 @@ reject() {
     rejects=$((rejects + 1))
 }
 
+reject fresh 's/Some(v) => v,/Some(v) => vec_new(),/'
+reject fresh 's/Some(v) => v,/Some(v) => v, Some(w) => w,/'
+reject fresh 's/Some(v) => v,/Some(v) => other,/'
+reject fresh 's/Some(v) => v,/Some(_) => v,/'
+reject fresh 's/Some(v) => v,/Some(v) => { v },/'
+reject fresh 's/None => { return Err(Reject::Empty); }/None => { }/'
+reject fresh 's/match fresh(n)/match fresh(n) + 1/'
+reject fresh 's/match fresh(n)/match fresh(false)/'
+reject fresh 's/match fresh(n)/match fresh(n, n)/'
+reject fresh 's/let mut out =/let mut out: Vec<u64> =/'
+reject fresh 's/Ok(out)/Ok(n)/'
+reject fresh 's/let prefix = get(1)?/let prefix: Vec<u64> = get(1)?/'
+reject fresh 's/let next = get(n)?/let next = get(n)??/'
+reject fresh 's/let next = get(n)?/let next = get(false)?/'
+reject fresh 's/let next = get(n)?/let next = prefix?/'
+reject fresh 's/let prefix = get(1)?/let prefix = get(1)? + 1/'
+reject fresh 's/Ok(out)/Ok(v)/'
+reject fresh 's/Err(Reject::Empty)/Err(Wrong::Empty)/'
+reject fresh 's/let first:/let mut first:/'
+reject fresh 's/let second: Result<Vec<u8>, Reject>/let second: Result<Vec<u8>, Wrong>/'
+reject fresh 's/assert bytes.len()/bytes[0] = 0; assert bytes.len()/'
+reject fresh 's/let third:/let alias = second; let third:/'
 reject linear 's/let pending:/let mut pending:/'
 reject linear 's/match pending {/return; match pending {/'
 reject linear 's/match pending {/let alias = pending; match pending {/'

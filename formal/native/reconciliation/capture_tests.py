@@ -13,9 +13,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import capture_archive as archive, room_tests
+    from . import lifetime_archive as archive, room_tests
 else:
-    import capture_archive as archive
+    import lifetime_archive as archive
     import room_tests
 
 audit, require = archive.audit, archive.require
@@ -51,7 +51,7 @@ def proof_controls(root, rebuilt, lean_bin):
             result = subprocess.run(
                 [lean, "-j1", "-s65536", "-DautoImplicit=false", "-DwarningAsError=true", edited.name],
                 cwd=tmp, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            qualified = "NiuePay." + audit.PRINTS[name][0] + "." + theorem
+            qualified = "NiuePay." + audit.PLAN["capture"]["modules"][name][0] + "." + theorem
             ax = re.search(re.escape("'" + qualified + "' depends on axioms: ") + r"\[([^\]]*)\]",
                            result.stdout)
             require(result.returncode == 1 and ax and "sorryAx" in ax[1],
@@ -62,9 +62,10 @@ def proof_controls(root, rebuilt, lean_bin):
 
 def check(root):
     previous, out = root / "stack", root / "proof"
-    run = audit.run_path(previous)
-    modules, machine = audit.generate(previous)
-    record = archive.proof(previous, out)
+    run = audit.capture_path(previous)
+    modules, machine = audit.generate("capture", None, previous)
+    prior = {"modules": 78, "reports": 290}
+    _, _, record = archive.extension("capture", previous, out, prior)
     require(sum(record["rejected_bits"].values()) == 8288, "instruction edit coverage")
     tested = []
 
@@ -152,21 +153,21 @@ def check(root):
         ):
             path = tree / ("Capture" + name + ".lean")
             changed = path.read_text().replace(old, new, 1).encode()
-            with room_tests.edited(path, changed), reject(label, "changed driver source"):
-                audit.report(previous, tree, modules, machine)
+            with room_tests.edited(path, changed), reject(label, "capture report: invalid proof extension"):
+                audit.report(previous, tree, modules, machine, stage="capture")
         log = tree / "CaptureDriver.log"
         with room_tests.edited(log, log.read_bytes().replace(b"propext", b"sorryAx", 1)), \
-                reject("axiom", "unexpected dependencies"):
-            audit.report(previous, tree, modules, machine)
-        with room_tests.edited(tree / "SpillImage.olean", b""), reject("parent object", "changed stack rebuild"):
-            audit.report(previous, tree, modules, machine)
+                reject("axiom", "capture report: invalid proof extension"):
+            audit.report(previous, tree, modules, machine, stage="capture")
+        with room_tests.edited(tree / "SpillImage.olean", b""), reject("parent object", "capture report: invalid proof extension"):
+            audit.report(previous, tree, modules, machine, stage="capture")
         with room_tests.edited(tree / "CaptureReceipt.olean", b""), reject("object", "changed data"):
-            archive.compare(tree / "capture-report.json", audit.report(previous, tree, modules, machine))
+            archive.compare(tree / "capture-report.json", audit.report(previous, tree, modules, machine, stage="capture"))
         with room_tests.edited(tree / "CaptureDriver.log", b""), reject("rebuild", "different proof rebuild"):
             archive.caller.compare_proofs(out, tree)
         (tree / "extra.log").touch()
         with reject("unexpected file", "driver proof inventory"):
-            archive.proof(previous, tree)
+            archive.extension("capture", previous, tree, prior)
 
     probe = json.loads((root / "probe.json").read_bytes())
     return {"reader_changes": tested, "rejected_bits": record["rejected_bits"],
@@ -176,7 +177,7 @@ def check(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--rebuilt", type=Path, help="trusted local build from capture_verify.py")
+    parser.add_argument("--rebuilt", type=Path, help="trusted local build from projection_verify.py --stage capture")
     parser.add_argument("--lean-bin", type=Path, help="also check the source edits through local Lean")
     args = parser.parse_args()
     if bool(args.rebuilt) != bool(args.lean_bin):

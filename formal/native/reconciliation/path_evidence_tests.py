@@ -17,7 +17,7 @@ CONTRADICTION = b"p cnf 1 2\n1 0\n-1 0\n"
 
 class PathEvidence(unittest.TestCase):
     def test_archive_replacement_during_replay(self):
-        import core_lrat
+        import core_binding
         with TemporaryDirectory() as folder:
             directory = Path(folder)
             data = CONTRADICTION
@@ -25,7 +25,7 @@ class PathEvidence(unittest.TestCase):
             cnf, cert = directory / "problem.cnf", directory / "refutation.lrat"
             cnf.write_bytes(data)
             cert.write_bytes(evidence)
-            original = core_lrat.replay
+            original = core_binding.replay
 
             def replace(problem, proof):
                 self.assertNotEqual(problem.parent, directory)
@@ -34,7 +34,7 @@ class PathEvidence(unittest.TestCase):
                 cert.write_bytes(b"not the accepted proof")
                 original(problem, proof)
 
-            with patch.object(core_lrat, "replay", side_effect=replace):
+            with patch.object(core_binding, "replay", side_effect=replace):
                 self.assertEqual(paths.certify(data, directory, None, 1),
                                  [paths.digest(data), paths.digest(evidence)])
 
@@ -70,7 +70,13 @@ class PathEvidence(unittest.TestCase):
                 paths.snapshot(directory, CONTRADICTION)
 
     def test_solver_success_requires_a_valid_proof(self):
+        run = paths.subprocess.run
+
         def empty_proof(cmd, **kwargs):
+            # Only replace the solver. The native reader and its compiler
+            # must run normally to reject this empty certificate.
+            if cmd[0] != "solver":
+                return run(cmd, **kwargs)
             Path(cmd[-1]).write_bytes(b"")
             return paths.subprocess.CompletedProcess(cmd, 20)
 

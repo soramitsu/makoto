@@ -1,0 +1,43 @@
+
+#include <unistd.h>
+#include <sys/wait.h>
+struct zEDSCR_Type {uint64_t zbits;};
+extern struct zEDSCR_Type z_EDSCR;
+extern struct zexception *current_exception;
+extern bool zHaveSME(unit);
+static void output(uint64_t x) {
+    if(fwrite(&x,8,1,stdout)!=1) _exit(15);
+}
+int main(void) {
+    model_init();
+    if(z__InitSystem(UNIT)!=UNIT || have_exception || !zHaveSVE(UNIT)) return 10;
+    for(int i=0;i<24;i++) {
+        pid_t child=fork();
+        if(child<0) return 11;
+        if(child==0) {
+            zCPTR_EL3.zbits=((i&1)<<8)|((i&2)<<9)|((i&4)<<10);
+            zPSTATE=(struct zProcState){.zEL=3,.zD=1,.zA=1,.zI=1,.zF=1,.zSM=(i>>3)&1};
+            z_EDSCR.zbits=i<16?1:65536;
+            zESR_EL3.zbits=0;
+            struct zProcState before=zPSTATE;
+            uint64_t pc=z_PC;
+            output(zHaveSME(UNIT));
+            if(have_exception || zCheckSVEEnabled(UNIT)!=UNIT) _exit(12);
+            int exception=have_exception?current_exception->kind:0;
+            if(have_exception && exception!=Kind_zError_ExceptionTaken &&
+               exception!=Kind_zError_Undefined) _exit(13);
+            if(exception!=Kind_zError_ExceptionTaken &&
+               (memcmp(&before,&zPSTATE,sizeof before)!=0 || pc!=z_PC)) _exit(14);
+            output(exception);
+            output(zESR_EL3.zbits);
+            output(zPSTATE.zEL);
+            if(fflush(stdout)!=0) _exit(16);
+            _exit(0);
+        }
+        int code;
+        if(waitpid(child,&code,0)!=child || !WIFEXITED(code)) return 17;
+        if(WEXITSTATUS(code)!=0) return WEXITSTATUS(code);
+    }
+    model_fini();
+    return 0;
+}

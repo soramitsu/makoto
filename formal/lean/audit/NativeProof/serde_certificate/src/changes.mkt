@@ -1,0 +1,83 @@
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::fs::create_dir_all;
+use std::fs::write_new;
+use std::fs::read;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::replace_first;
+use std::source_text::find_last;
+
+fn file_at(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&dir,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn stage(root: &[u8], dir: &[u8], name: &[u8], edits: &[u8], pos: usize) -> Option<bool> uses alloc,fs {
+    let input = file_at(&root,&name)?;
+    let output = file_at(&dir,&name)?;
+    let parent = find_last(&output,b"/");
+    if parent >= output.len() { return None; }
+    match create_dir_all(&output[0..parent]) { Ok(_) => {}, Err(_) => { return None; }, }
+    let raw = match read(&input,16777216) { Ok(data) => data, Err(_) => { return None; }, };
+    let file = string(&edits,item(&edits,pos,0))?;
+    let edit = equal(&file,&name);
+    let text = if edit {
+        let before = string(&edits,item(&edits,pos,1))?;
+        let after = string(&edits,item(&edits,pos,2))?;
+        if equal(&before,&after) { return None; }
+        replace_first(&raw,&before,&after)?
+    } else { raw };
+    match write_new(&output,&text) { Ok(_) => Some(edit), Err(_) => None, }
+}
+
+pub fn prepare(root: &[u8], work: &[u8], edits: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || work.len() == 0 { return None; }
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 6 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let id = digits(i as u64)?;
+        let name = concat(b"changed-",&id)?;
+        let dir = file_at(&work,&name)?;
+        let a = stage(&root,&dir,b"crates/kamotsu/src/native_proof/mod.rs",&edits,p)?;
+        let b = stage(&root,&dir,b"crates/kamotsu/src/native_proof/derivation.rs",&edits,p)?;
+        let c = stage(&root,&dir,b"crates/makoto-base/src/canon.rs",&edits,p)?;
+        let linear = stage(&root,&dir,b"crates/kamotsu/src/native_proof/linear4.rs",&edits,p)?;
+        let digest = stage(&root,&dir,b"crates/makoto-base/src/digest.rs",&edits,p)?;
+        let model = stage(&root,&dir,b"crates/ukehi/src/model.rs",&edits,p)?;
+        if !(a || b || c) || linear || digest || model { return None; }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn observed(edits: &[u8], statuses: &[u8], original: &[u8], altered: &[u8]) -> Option<()> {
+    if edits.len() == 0 || statuses.len() == 0 || original.len() == 0 || altered.len() == 0 || equal(&original,&altered) {
+        return None;
+    }
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 6 { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let expected = unsigned(&edits,item(&edits,rows[i],3))?;
+        let record = line(&statuses,pos)?;
+        if canonical_u64(&statuses[pos..record.end])? != expected { return None; }
+        if (i == 0 && expected != 0) || (i == 1 && expected != 3) || (i > 1 && expected != 1) { return None; }
+        pos = record.next;
+    }
+    if pos != statuses.len() { return None; }
+    Some(())
+}

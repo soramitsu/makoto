@@ -1,0 +1,340 @@
+mod planned;
+use planned::plan;
+mod source;
+use source::caller;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+
+const QUERY: u8 = 81;
+const HASH: u8 = 72;
+const BUCKET: u8 = 66;
+const CANDIDATE: u8 = 75;
+const COMPARE: u8 = 67;
+const EXIT: u8 = 69;
+const ORDER: u8 = 1;
+
+fn comma(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,n);
+}
+
+fn parse_line(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    if d.len() < 3 || d[1] != 32 { return None; }
+    let tag = d[0];
+    let mut fields = 6usize;
+    if tag == EXIT { fields = 9; }
+    else if tag == CANDIDATE { fields = 7; }
+    else if tag != HASH && tag != BUCKET && tag != QUERY && tag != COMPARE { return None; }
+    put(&mut out,b"[\"");
+    put(&mut out,&d[0..1]);
+    put(&mut out,b"\"");
+    let mut p = 2usize;
+    for j in 1usize..16usize {
+        if j <= fields {
+            let s = separated(&d,p,32)?;
+            if s.end <= p || s.end > d.len() { return None; }
+            let n = canonical_u64(&d[p..s.end])?;
+            if tag == CANDIDATE && j == 6 {
+                if n > 8 { return None; }
+                fields = 7+(n as usize);
+            }
+            if j > 7 && tag == CANDIDATE && n >= 256 { return None; }
+            if (s.end == d.len()) != (j == fields) { return None; }
+            comma(&mut out,n);
+            p = s.next;
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn parse(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = separated(&raw,p,10)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        if p > 0 { put(&mut out,b","); }
+        parse_line(&mut out,&raw[p..s.end])?;
+        p = s.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn tag(d: &[u8], p: usize) -> Option<u8> {
+    if p >= d.len() || d.len()-p < 5 || d[p] != 91 || d[p+1] != 34 ||
+       d[p+3] != 34 || d[p+4] != 44 { return None; }
+    Some(d[p+2])
+}
+
+fn value(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+// Keep the actual operand addresses, including the deliberately swapped
+// variant. The generated query and probe checks remain independent.
+fn comparisons(sites: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&sites,0)?;
+    let mut next = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for n in 1usize..36usize {
+        if n != 1 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let mut first = true;
+        if next > rows.len() { return None; }
+        while next < rows.len()
+            invariant next <= rows.len()
+            decreases rows.len()-next
+        {
+            let p = rows[next];
+            let k = value(&sites,p,1)?;
+            if k < (n as u64) || k > 35 { return None; }
+            if k != (n as u64) { break; }
+            let kind = tag(&sites,p)?;
+            if kind == COMPARE {
+                let a = item(&sites,p,3);
+                let b = end(&sites,p);
+                if a >= b || b >= sites.len() { return None; }
+                if !first { put(&mut out,b","); }
+                put(&mut out,b"[");
+                put(&mut out,&sites[a..b]);
+                first = false;
+            }
+            next += 1;
+        }
+        put(&mut out,b"]");
+    }
+    if next != rows.len() { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Difference { kind: u8, row: u64 }
+
+fn difference(expected: &[u8], actual: &[u8]) -> Option<Difference> uses alloc {
+    let planned = array_offsets(&expected,0)?;
+    let observed = array_offsets(&actual,0)?;
+    if end(&actual,0) != actual.len() { return None; }
+    for i in 0usize..planned.len() {
+        if i >= planned.len() { return None; }
+        let p = planned[i];
+        let stop = end(&expected,p);
+        if p >= stop || stop > expected.len() { return None; }
+        if i >= observed.len() || !is_value(&actual,observed[i],&expected[p..stop]) {
+            let n = value(&expected,p,1)?;
+            let tick = value(&expected,p,2)?;
+            let kind = tag(&expected,p)?;
+            if i < observed.len() {
+                let q = observed[i];
+                let found = tag(&actual,q)?;
+                let row = value(&actual,q,1)?;
+                let clock = value(&actual,q,2)?;
+                if found == kind && row == n && clock == tick {
+                    return Some(Difference { kind:kind, row:n });
+                }
+            }
+            return Some(Difference { kind:ORDER, row:n });
+        }
+    }
+    if planned.len() != observed.len() { return None; }
+    Some(Difference { kind:0, row:0 })
+}
+
+fn explain(diff: &Difference) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"wrong ");
+    if diff.kind == QUERY { put(&mut out,b"caller query"); }
+    else if diff.kind == HASH { put(&mut out,b"caller hash"); }
+    else if diff.kind == BUCKET { put(&mut out,b"caller bucket"); }
+    else if diff.kind == CANDIDATE { put(&mut out,b"candidate"); }
+    else if diff.kind == COMPARE { put(&mut out,b"comparison"); }
+    else if diff.kind == EXIT { put(&mut out,b"caller result"); }
+    else { put(&mut out,b"lookup order"); }
+    put(&mut out,b" at call ");
+    number(&mut out,diff.row);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+
+fn locate(d: &[u8], rows: &[usize], letter: u8, row: u64, skip: usize) -> Option<usize> {
+    let mut n = skip;
+    for i in 0usize..rows.len() {
+        let p = rows[i];
+        let found = tag(&d,p)?;
+        if found == letter {
+            let call = value(&d,p,1)?;
+            if call == row {
+                if n == 0 { return Some(p); }
+                n -= 1;
+            }
+        }
+    }
+    None
+}
+
+fn reject(wanted: &[u8], changed: &[u8], kind: u8, row: u64) -> Option<()> uses alloc {
+    let diff = difference(&wanted,&changed)?;
+    if diff.kind != kind || diff.row != row { return None; }
+    Some(())
+}
+
+fn insert_comparison(d: &[u8], p: usize, row: u64, left: u64, right: u64, size: u64, code: u64)
+    -> Option<Vec<u8>> uses alloc {
+    let tick = value(&d,p,2)?;
+    let mut out = writer();
+    put(&mut out,b"[\"C\"");
+    comma(&mut out,row);
+    comma(&mut out,tick);
+    comma(&mut out,left);
+    comma(&mut out,right);
+    comma(&mut out,size);
+    comma(&mut out,code);
+    put(&mut out,b"],");
+    let extra = finish(out)?;
+    replace_span(&d,p,p,&extra)
+}
+
+fn reorder(d: &[u8], p: usize, copy: bool) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&d,p);
+    if p >= stop || stop >= d.len() || d[stop] != 44 { return None; }
+    if copy { return replace_span(&d,p,p,&d[p..stop+1]); }
+    replace_span(&d,p,stop+1,b"")
+}
+
+fn controls(d: &[u8], wanted: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let q = locate(&d,&rows,QUERY,16,0)?;
+    let h = locate(&d,&rows,HASH,16,0)?;
+    let b = locate(&d,&rows,BUCKET,16,0)?;
+    let k = locate(&d,&rows,CANDIDATE,18,2)?;
+    let c = locate(&d,&rows,COMPARE,16,0)?;
+    let second = locate(&d,&rows,COMPARE,18,0)?;
+    let e21 = locate(&d,&rows,EXIT,21,0)?;
+    let e16 = locate(&d,&rows,EXIT,16,0)?;
+    let e13 = locate(&d,&rows,EXIT,13,0)?;
+    let e10 = locate(&d,&rows,EXIT,10,0)?;
+    let left = value(&d,c,3)?;
+    let right = value(&d,c,4)?;
+    let width = value(&d,c,5)?;
+    let code = value(&d,c,6)?;
+    let bucket = value(&d,b,3)?;
+    let addr = value(&d,k,4)?;
+    if left == right || width != 1 || code != 2 || bucket > 18446744073709551591 || addr < 48 {
+        return None;
+    }
+
+    // Query object and payload, hash step, bucket, candidate (including
+    // an embedded zero), comparison operands and final decision.
+    let positions = [q,q,h,h,h,h,h,b,b,b,b,k,k,k,k,k,c,c,second,c,e21,e16,e13,e10];
+    let fields = [3usize,4,2,3,4,5,6,3,4,5,6,3,4,5,7,9,3,4,5,6,6,7,8,9];
+    let values = [0u64,left,0,1,left,101,2,bucket+24,0,4,5,1,addr-48,0,4,1,right,left,1,1,0,0,1,1];
+    let mut checked = 0u64;
+    for i in 0usize..24usize {
+        let p = positions[i];
+        let call = value(&d,p,1)?;
+        let kind = tag(&d,p)?;
+        let start = item(&d,p,fields[i]);
+        let stop = end(&d,start);
+        let mut w = writer();
+        number(&mut w,values[i]);
+        let replacement = finish(w)?;
+        let altered = replace_span(&d,start,stop,&replacement)?;
+        let why = if fields[i] == 2 { ORDER } else { kind };
+        reject(&wanted,&altered,why,call)?;
+        if checked >= 24 { return None; }
+        checked += 1;
+    }
+    // The empty key and a first candidate with a different size both
+    // skip comparison. Moving, adding and removing records must fail at
+    // the call where the two streams first disagree.
+    let empty = locate(&d,&rows,EXIT,4,0)?;
+    let unequal = locate(&d,&rows,CANDIDATE,11,1)?;
+    let a = insert_comparison(&d,empty,4,0,0,0,2)?;
+    reject(&wanted,&a,ORDER,4)?;
+    let b2 = insert_comparison(&d,unequal,11,left,right,1,1)?;
+    reject(&wanted,&b2,ORDER,11)?;
+    let missing = reorder(&d,c,false)?;
+    reject(&wanted,&missing,ORDER,16)?;
+    let extra = reorder(&d,c,true)?;
+    reject(&wanted,&extra,ORDER,16)?;
+    let skipped = reorder(&d,k,false)?;
+    reject(&wanted,&skipped,ORDER,18)?;
+    if checked != 24 { return None; }
+    Some(checked+5)
+}
+
+fn decode(record: &[u8], sites: &[u8], mutations: bool) -> Option<Vec<u8>> uses io,alloc {
+    let mut predicted = plan(&record,mutations)?;
+    let diff = difference(&predicted.sites,&sites)?;
+    if diff.kind != 0 {
+        let message = explain(&diff)?;
+        eprint_bytes(&message);
+        return None;
+    }
+    let trace = mem_replace(&mut predicted.trace,vec_new());
+    if !mutations { return Some(trace); }
+    let count = controls(&sites,&predicted.sites)?;
+    let operands = comparisons(&sites)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,count);
+    put(&mut out,b",");
+    put(&mut out,&trace);
+    put(&mut out,b",");
+    put(&mut out,&operands);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut data = [0u8;32];
+    let n = os_arg(1,&mut data);
+    n > 0 && n <= 32 && equal(&data[0..n as usize],&name)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let raw = read_argument(2,4194304)?;
+    if arg(b"parse") { return parse(&raw); }
+    if arg(b"comparisons") { return comparisons(&raw); }
+    let data = read_argument(3,4194304)?;
+    if arg(b"check") { return decode(&raw,&data,false); }
+    if arg(b"controls") { return decode(&raw,&data,true); }
+    if arg(b"predicate") { return caller(1,&raw,&data,b""); }
+    if arg(b"prepare") {
+        let probes = read_argument(4,4194304)?;
+        return caller(2,&raw,&data,&probes);
+    }
+    if arg(b"source-edits") {
+        let changes = read_argument(4,4194304)?;
+        return caller(3,&raw,&data,&changes);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => 1,
+    }
+}

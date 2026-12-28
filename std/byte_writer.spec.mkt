@@ -17,16 +17,70 @@ pub fn number(out: &mut Writer, n: u64)
     uses alloc
     ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len();
 
+/// Append the unsigned decimal spelling, including a single digit for zero.
+pub fn number128(out: &mut Writer, n: u128)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len()
+    ensures out.ok ==> out.data.len() <= old(out).data.len() + 39;
+
 /// Write an unsigned hexadecimal number without a prefix. Width is a
 /// minimum in 0..=16. An invalid width fails the writer.
 pub fn hexadecimal(out: &mut Writer, n: u64, width: usize)
     uses alloc
     ensures out.ok ==> old(out).ok && width <= 16 && out.data.len() >= old(out).data.len() + width;
 
+/// Append an array of decimal byte values in input order. Set spaced
+/// for a space after each comma, as in [0, 10, 255].
+pub fn decimal_bytes(out: &mut Writer, data: &[u8], spaced: bool)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() >= old(out).data.len() + data.len() + 2
+    ensures out.ok ==> out.data.len() >= old(out).data.len() + 2 * data.len() + 1
+    ensures out.ok && spaced ==> out.data.len() >= old(out).data.len() + 3 * data.len();
+
+example decimal_bytes(Writer { data: [35], ok: true } =>
+    Writer { data: [35,91,48,44,49,48,44,50,53,53,93], ok: true }, [0,10,255], false);
+example decimal_bytes(Writer { data: [], ok: true } =>
+    Writer { data: [91,48,44,32,49,48,44,32,50,53,53,93], ok: true }, [0,10,255], true);
+example decimal_bytes(Writer { data: [], ok: true } => Writer { data: [91,93], ok: true }, [], false);
+example decimal_bytes(Writer { data: [], ok: true } => Writer { data: [91,54,53,93], ok: true }, b"A", true);
+example decimal_bytes(Writer { data: [35], ok: false } => Writer { data: [35], ok: false }, [1], true);
+example decimal_bytes(Writer { data: [], ok: true } =>
+    Writer { data: [91,49,44,50,93], ok: true }, [1,2], true) forbids ();
+
+/// Append two lowercase hexadecimal digits per byte, preserving leading
+/// zeroes. Use reverse to write the last byte first for little-endian words.
+pub fn hex_bytes(out: &mut Writer, data: &[u8], reverse: bool)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() == old(out).data.len() + 2 * data.len();
+
+example hex_bytes(Writer { data: [35], ok: true } =>
+    Writer { data: [35,48,48,48,97,102,102], ok: true }, [0,10,255], false);
+example hex_bytes(Writer { data: [], ok: true } =>
+    Writer { data: [102,102,48,97,48,48], ok: true }, [0,10,255], true);
+example hex_bytes(Writer { data: [35], ok: true } => Writer { data: [35], ok: true }, b"", true);
+example hex_bytes(Writer { data: [35], ok: false } => Writer { data: [35], ok: false }, b"A", false);
+example hex_bytes(Writer { data: [], ok: true } => Writer { data: [97], ok: true }, [10], false) forbids ();
+
+/// Append the unsigned integer represented by any number of bytes as
+/// lowercase hexadecimal digits without a prefix or leading zeroes.
+/// Empty and all-zero encodings both produce one zero.
+pub fn hex_integer(out: &mut Writer, data: &[u8], little_endian: bool)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len();
+
+example hex_integer(Writer { data: [35], ok: true } =>
+    Writer { data: [35,97,102,102,48,48], ok: true }, [0,10,255,0], false);
+example hex_integer(Writer { data: [], ok: true } =>
+    Writer { data: [102,102,48,97,48,48], ok: true }, [0,10,255,0], true);
+example hex_integer(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, [], false);
+example hex_integer(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, [0,0], true);
+example hex_integer(Writer { data: [35], ok: false } => Writer { data: [35], ok: false }, [1], true);
+example hex_integer(Writer { data: [], ok: true } => Writer { data: [], ok: true }, [10], false) forbids ();
+
 pub fn finish(out: Writer) -> Option<Vec<u8>>
     uses alloc
     ensures match result {
-        Some(bytes) => out.ok && bytes.len() == out.data.len(),
+        Some(bytes) => out.ok && bytes.len() == out.data.len() && bytes@ == out.data@,
         None => !out.ok,
     };
 
@@ -36,7 +90,58 @@ example put(Writer { data: [], ok: true } => Writer { data: [65], ok: true }, b"
 example put(Writer { data: [], ok: false } => Writer { data: [65], ok: true }, b"A") forbids ();
 example number(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, 0);
 example number(Writer { data: [], ok: true } => Writer { data: [], ok: true }, 0) forbids ();
+example number128(Writer { data: [35], ok: true } => Writer { data: [35, 48], ok: true }, 0);
+example number128(Writer { data: [], ok: true } =>
+    Writer { data: [49,56,52,52,54,55,52,52,48,55,51,55,48,57,53,53,49,54,49,54], ok: true }, 18446744073709551616);
+example number128(Writer { data: [], ok: true } =>
+    Writer { data: [51,52,48,50,56,50,51,54,54,57,50,48,57,51,56,52,54,51,52,54,51,51,55,52,54,48,55,52,51,49,55,54,56,50,49,49,52,53,53], ok: true }, u128::MAX);
+example number128(Writer { data: [85], ok: false } => Writer { data: [85], ok: false }, 7);
+example number128(Writer { data: [], ok: true } => Writer { data: [], ok: true }, 1) forbids ();
 example hexadecimal(Writer { data: [], ok: true } => Writer { data: [48, 97], ok: true }, 10, 2);
 example hexadecimal(Writer { data: [], ok: true } => Writer { data: [97], ok: true }, 10, 2) forbids ();
 example finish(Writer { data: [65], ok: true }) admits Some([65]);
 example finish(Writer { data: [65], ok: false }) forbids Some([65]);
+
+/// Finish a writer held in a mutable field and reset it for the next record.
+/// If any write failed, discard the incomplete record and return None.
+pub fn take(out: &mut Writer) -> Option<Vec<u8>>
+    uses alloc
+    ensures out.ok && out.data.len() == 0
+    ensures match result {
+        Some(bytes) => old(out).ok && bytes.len() == old(out).data.len() && bytes@ == old(out).data@,
+        None => !old(out).ok,
+    };
+
+example take(Writer { data: [65, 66], ok: true } => Writer { data: [], ok: true }) admits Some([65, 66]);
+example take(Writer { data: [65], ok: false } => Writer { data: [], ok: true }) admits None;
+example take(Writer { data: [65], ok: false } => Writer { data: [], ok: true }) forbids Some([65]);
+
+/// Copy a complete encoded value from a validated compact JSON document.
+/// Return None without appending for missing values. A failed writer or
+/// allocation also returns None and retains the failed state.
+pub fn put_json(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()>
+    uses alloc
+    ensures match result {
+        Some(_) => out.ok && old(out).ok && pos < doc.len() && out.data.len() > old(out).data.len(),
+        None => true,
+    };
+
+example put_json(Writer { data: [58], ok: true } => Writer { data: [58,49,50], ok: true }, b"[12,3]", 1) admits Some(());
+example put_json(Writer { data: [], ok: true } => Writer { data: [91,49,93], ok: true }, b"[[1]]", 1) admits Some(());
+example put_json(Writer { data: [35], ok: true } => Writer { data: [35], ok: true }, b"[]", 2) admits None;
+example put_json(Writer { data: [], ok: false } => Writer { data: [], ok: false }, b"1", 0) admits None;
+example put_json(Writer { data: [], ok: true } => Writer { data: [], ok: true }, b"[]", 2) forbids Some(());
+
+/// Append a signed decimal integer, including the full magnitude of i64::MIN.
+pub fn integer(out: &mut Writer, n: i64)
+    uses alloc
+    ensures out.ok ==> old(out).ok && out.data.len() > old(out).data.len();
+
+example integer(Writer { data: [35], ok: true } => Writer { data: [35,45,49], ok: true }, -1);
+example integer(Writer { data: [], ok: true } => Writer { data: [48], ok: true }, 0);
+example integer(Writer { data: [], ok: true } =>
+    Writer { data: [45,57,50,50,51,51,55,50,48,51,54,56,53,52,55,55,53,56,48,56], ok: true }, i64::MIN);
+example integer(Writer { data: [], ok: true } =>
+    Writer { data: [57,50,50,51,51,55,50,48,51,54,56,53,52,55,55,53,56,48,55], ok: true }, i64::MAX);
+example integer(Writer { data: [], ok: false } => Writer { data: [], ok: false }, 9);
+example integer(Writer { data: [], ok: true } => Writer { data: [], ok: true }, -1) forbids ();

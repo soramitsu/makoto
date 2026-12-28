@@ -146,10 +146,25 @@ def typed (p : Program) (f : Func) (s : Store) :=
   s.locals.length == f.locals.length &&
     (s.locals.zip f.locals).all fun (x,d) => fits p true 64 d.ty x
 
+/-- Proof-only integer sequences have a coordinate but no executable
+    representation. Their only possible typed runtime content is a hole. -/
+def ghostSlot (d : LocalDecl) : Bool :=
+  match d.ty with
+  | .Seq (.Int _) => d.ghost && !d.isMutable
+  | _ => false
+
+def slotKinds (count : Nat) (locals : List LocalDecl) : Bool :=
+  locals.zipIdx.all fun (d,i) => !d.ghost || (decide (count ≤ i) && ghostSlot d)
+
+theorem slotKindsPlain {locals : List LocalDecl} {count : Nat}
+    (plain : (locals.all fun d => !d.ghost) = true) : slotKinds count locals = true := by
+  refine List.all_eq_true.mpr fun ⟨d,i⟩ inside => Bool.or_eq_true_iff.mpr (.inl ?_)
+  exact List.all_eq_true.mp plain d (List.mem_of_getElem? (List.mk_mem_zipIdx_iff_getElem?.mp inside))
+
 def init (p : Program) (f : Func) (args : List Value) : Option Store := do
   guard (args.length = f.params.length ∧ args.length ≤ f.locals.length)
   guard (f.params.zipIdx.all fun (param,i) => param.localId == i && decide (param.mode = .Value))
-  guard (f.locals.all fun l => !l.ghost)
+  guard (slotKinds f.params.length f.locals)
   guard (args.all Value.live)
   let s : Store := ⟨args ++ List.replicate (f.locals.length - args.length) empty,[],[]⟩
   guard (typed p f s && decide s.inventory.Nodup)

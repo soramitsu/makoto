@@ -13,9 +13,8 @@ import frame_closed
 import frame_read
 import frame_write
 from core_expr import Terms, boolean
-from core_lrat import replay as check_lrat
+from core_binding import replay as check_lrat, FORMAL, audit_module
 from flow import signed, words
-from frame_kernel import FORMAL, audit_module
 from macho import Image, require
 from norito import sha, write_json
 from prepared_frame import MASK, Stack, lit
@@ -149,7 +148,7 @@ def lean(out, name, source, *, sat=False, previous=None, paths=()):
     env = dict(os.environ, LEAN_PATH=os.pathsep.join(str(p) for p in (out, *paths)))
     opts = []
     if sat:
-        opts = [f"-Dsat.solver={HERE / 'core_lrat.py'}"]
+        opts = [f"-Dsat.solver={HERE / 'core_lrat.sh'}"]
         env["MAKOTO_CORE_LRAT_DIR"] = str(out)
         env.pop("MAKOTO_CORE_REPLAY_DIR", None)
         if previous is not None:

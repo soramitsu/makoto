@@ -1,7 +1,7 @@
 """Regression controls for the seeded retail proof and its recorded PCs."""
 from hashlib import sha256
 from importlib.util import find_spec
-from itertools import islice
+import json
 import os
 from pathlib import Path
 from struct import pack
@@ -11,9 +11,9 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from . import retail_pc as pc
+    from . import vector_schedule as pc
 else:
-    import retail_pc as pc
+    import vector_schedule as pc
 
 AVAILABLE = all(find_spec(n) for n in ("unicorn", "z3", "capstone", "pypcode"))
 if AVAILABLE:
@@ -47,7 +47,11 @@ class SeedInputs(unittest.TestCase):
     def test_each_column(self):
         row = (bytes([1]), pack("<Q", 10), pack("<Q", 10), bytes(8),
                pack("<Q", 1), pack("<Q", 1), pack("<Q", 10), bytes([11]))
-        initial, first = islice(seed.candidates(row), 2)
+
+        def endpoints(columns):
+            return json.loads(seed.run_checker("reconciliation/seed_chunks", ["prefix"], columns))
+
+        initial, first = map(tuple, endpoints(row))
         self.assertEqual(initial, (0x0123456789abcdef, 0, 0, 0, 0, 0, 0, 0))
         self.assertEqual(first, (5349038068458057920, 0, 0, 0, 0, 1, 1, 10))
         for i, value in enumerate(row):
@@ -55,7 +59,17 @@ class SeedInputs(unittest.TestCase):
                 changed = list(row)
                 changed[i] = value[:-1]+bytes([value[-1] ^ 1])
                 with self.assertRaisesRegex(ValueError, "different seeded column bytes"):
-                    list(islice(seed.candidates(changed), 2))
+                    endpoints(changed)
+
+    def test_seed_modules(self):
+        # Digest of the original state table, 16 batches and certificate.
+        ends, batches, certificate = seed.seed_inputs(pc.columns_for_seed())
+        self.assertEqual(ends[-1], [0xff8d2e91565dc952, *pc.EXPECTED])
+        self.assertEqual(list(batches), [f"RetailChunk{i:02d}" for i in range(16)])
+        table = json.dumps(ends, separators=(",", ":")).encode()
+        code = b"\0".join((table, *batches.values(), certificate))
+        self.assertEqual(sha256(code).hexdigest(),
+                         "ec87aeee718e18a5418a861f9e126703b547b477e0d149909566806a213f78a0")
 
     def test_changed_driver(self):
         with TemporaryDirectory() as tmp:
@@ -109,12 +123,12 @@ class RecordedPCs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.archive = Path(SEGMENTS)
-        cls.image, cls.rebuild = (pc.read(ROOT/variant/"chain/measure", 1 << 20, "missing image")
+        cls.image, cls.rebuild = (pc.read_regular(ROOT/variant/"chain/measure", 1 << 20, "missing image")
                                   for variant in ("niuepay-vector", "niuepay-vector-rebuild"))
 
     def test_both_links(self):
-        sources, report = pc.proof_inputs(self.image, self.archive)
-        other, rebuilt = pc.proof_inputs(self.rebuild, self.archive)
+        sources, report = pc.trace_inputs(self.image, self.archive)
+        other, rebuilt = pc.trace_inputs(self.rebuild, self.archive)
         self.assertEqual(sources, other)
         self.assertEqual(report["pages_sha256"], rebuilt["pages_sha256"])
         self.assertEqual(len(report["pages_sha256"]), 5)
@@ -126,25 +140,25 @@ class RecordedPCs(unittest.TestCase):
 
     def test_wrong_image(self):
         with self.assertRaisesRegex(ValueError, "wrong retail image"):
-            pc.proof_inputs(self.image[:-1], self.archive)
+            pc.trace_inputs(self.image[:-1], self.archive)
 
     def reject(self, index, replacement, message):
         # Substitute only the specified read. The archive remains immutable.
         target = self.archive/str(index)/"pc.bin"
-        read = pc.read
+        read = pc.read_regular
 
         def altered(path, *args):
             return replacement if path == target else read(path, *args)
 
-        with patch.object(pc, "read", altered), self.assertRaisesRegex(ValueError, message):
-            pc.proof_inputs(self.image, self.archive)
+        with patch.object(pc, "read_regular", altered), self.assertRaisesRegex(ValueError, message):
+            pc.trace_inputs(self.image, self.archive)
 
     def test_truncated_offset(self):
-        raw = pc.read(self.archive/"0/pc.bin", 8_000_000, "missing first PC")
+        raw = pc.read_regular(self.archive/"0/pc.bin", 8_000_000, "missing first PC")
         self.reject(0, raw[:-1], "PC expansion mismatch at segment 0")
 
     def test_changed_offset(self):
-        raw = pc.read(self.archive/"0/pc.bin", 8_000_000, "missing first PC")
+        raw = pc.read_regular(self.archive/"0/pc.bin", 8_000_000, "missing first PC")
         self.reject(0, bytes([raw[0] ^ 4])+raw[1:], "PC expansion mismatch at segment 0")
 
     def test_missing_scalar(self):
@@ -153,23 +167,15 @@ class RecordedPCs(unittest.TestCase):
     def test_reordered_scalar_rows(self):
         # Exchange one payment with one charge. The mutated stream still
         # decodes to a legal program with exactly the same byte count.
-        def exchange(piece):
-            tag, *args = piece
-            if tag == "pair":
-                return pc.join(exchange(args[0]), exchange(args[1]))
-            if tag == "choices":
-                n, bits, charge, payment = args
-                zeros = (~bits) & ((1 << n)-1)
-                self.assertTrue(bits and zeros)
-                swapped = bits ^ (bits & -bits) ^ (zeros & -zeros)
-                return (tag, n, swapped, charge, payment)
-            return piece
-
-        raw = pc.read(self.archive/"1/pc.bin", 8_000_000, "missing batch trace")
-        changed = pc.expand(exchange(pc.batch(raw, 65535)))
+        raw = pc.read_regular(self.archive/"1/pc.bin", 8_000_000, "missing batch trace")
+        # Derive the two paths from the independent seeded scheduler.
+        kinds = bytearray(pc.columns_for_seed()[0][65280:65535])
+        self.assertEqual(pc.batch_trace(65535, kinds), raw)
+        payment, charge = kinds.index(1), kinds.index(0)
+        kinds[payment], kinds[charge] = 0, 1
+        changed = pc.batch_trace(65535, kinds)
         self.assertEqual(len(changed), len(raw))
         self.assertNotEqual(changed, raw)
-        self.assertEqual(pc.expand(pc.batch(changed, 65535)), changed)
         self.reject(1, changed, "wrong retail trace")
 
 

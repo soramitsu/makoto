@@ -7,7 +7,7 @@ from pathlib import Path
 
 import mixes
 import paired_stats
-import timing
+from run import check_timing
 
 
 def compare(primary, first, repeat, matched, matched_repeat, *, room=False,
@@ -15,7 +15,7 @@ def compare(primary, first, repeat, matched, matched_repeat, *, room=False,
     fixture = (mixes.room_fixture if room else mixes.pay_fixture)(primary)
     body = mixes.check_inputs(primary, fixture)
     manifest = json.loads((primary / "manifest.json").read_bytes())
-    primary_times = timing.check(primary, manifest)
+    primary_times = check_timing(primary, manifest)
     measurements = {}
     missed = []
     if not primary_times["faster"]:

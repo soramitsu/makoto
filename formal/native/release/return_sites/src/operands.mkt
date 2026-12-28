@@ -1,0 +1,173 @@
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::hex::parse_u64;
+
+fn kind(op: &[u8]) -> Option<usize> {
+    if equal(&op,b"stp") { return Some(1); }
+    if equal(&op,b"str") { return Some(2); }
+    if equal(&op,b"strb") { return Some(3); }
+    if equal(&op,b"strh") { return Some(4); }
+    if equal(&op,b"stur") { return Some(5); }
+    if equal(&op,b"sturb") { return Some(6); }
+    if equal(&op,b"sturh") { return Some(7); }
+    if starts_with(&op,b"st") { return None; }
+    Some(0)
+}
+
+fn reg(s: &[u8]) -> Option<u64> {
+    if equal(&s,b"sp") || equal(&s,b"xzr") || equal(&s,b"wzr") { return Some(31); }
+    if s.len() < 2 || find(b"xwqds",&s[0..1],0) == 5 { return None; }
+    let n = canonical_u64(&s[1..s.len()])?;
+    if n > 31 { return None; }
+    Some(n)
+}
+
+fn width(k: usize, first: u8) -> Option<u64> {
+    if k == 3 || k == 6 { return Some(1); }
+    if k == 4 || k == 7 { return Some(2); }
+    if first == 113 { return Some(16); } // q
+    if first == 120 || first == 100 { return Some(8); } // x, d
+    if first == 115 || first == 119 { return Some(4); } // s, w
+    None
+}
+
+struct Imm { negative: bool, value: u64 }
+
+fn immediate(s: &[u8]) -> Option<Imm> {
+    if s.len() < 2 || s[0] != 35 { return None; }
+    let mut i = 1usize;
+    if s[1] == 45 { i += 1; }
+    let negative = i == 2;
+    let mut n = 0u64;
+    if starts_with(&s[i..s.len()],b"0x") || starts_with(&s[i..s.len()],b"0X") {
+        n = parse_u64(&s[i+2..s.len()])?;
+    } else {
+        n = canonical_u64(&s[i..s.len()])?;
+    }
+    Some(Imm {negative: negative && n != 0, value: n})
+}
+
+fn signed(out: &mut Writer, imm: &Imm) uses alloc {
+    put(&mut out,b"(");
+    if imm.negative { put(&mut out,b"-"); }
+    number(&mut out,imm.value);
+    put(&mut out,b")");
+}
+
+fn extension(s: &[u8]) -> Option<u64> {
+    if equal(&s,b"uxtw") { return Some(2); }
+    if equal(&s,b"lsl") { return Some(3); }
+    if equal(&s,b"sxtw") { return Some(6); }
+    if equal(&s,b"sxtx") { return Some(7); }
+    None
+}
+
+fn indexed(out: &mut Writer, index: &[u8]) -> Option<()> uses alloc {
+    let end = find(&index,b", ",0);
+    if end == 0 { return None; }
+    let rm = reg(&index[0..end])?;
+    let mut ext = 3u64;
+    let mut scale = 1u64;
+    if end < index.len() {
+        let head = word(&index,end+2)?;
+        ext = extension(&index[head.start..head.end])?;
+        match word(&index,head.next) {
+            Some(tail) => {
+                let shift = immediate(&index[tail.start..index.len()])?;
+                if shift.negative || shift.value >= 64 { return None; }
+                scale = 1u64 <<% (shift.value as u32);
+            },
+            None => {},
+        }
+    }
+    let narrow = ext == 2 || ext == 6;
+    if (narrow && index[0] != 119) || (!narrow && index[0] != 120) { return None; }
+    put(&mut out,b".reg ");
+    number(&mut out,rm);
+    put(&mut out,b" ");
+    number(&mut out,ext);
+    put(&mut out,b" ");
+    number(&mut out,scale);
+    Some(())
+}
+
+fn address(out: &mut Writer, mem: &[u8], wb: &[u8], pair: bool) -> Option<()> uses alloc {
+    let end = find(&mem,b", ",0);
+    let base = reg(&mem[0..end])?;
+    number(&mut out,base);
+    put(&mut out,b",");
+    let mut off = Imm {negative: false, value: 0};
+    if end < mem.len() {
+        if end+2 >= mem.len() { return None; }
+        if mem[end+2] != 35 {
+            if wb.len() != 0 || pair { return None; }
+            indexed(&mut out,&mem[end+2..mem.len()])?;
+            put(&mut out,b",none");
+            return Some(());
+        }
+        off = immediate(&mem[end+2..mem.len()])?;
+    }
+    put(&mut out,b".imm ");
+    signed(&mut out,&off);
+    if wb.len() == 0 {
+        put(&mut out,b",none");
+    } else {
+        if starts_with(&wb,b", ") {
+            off = immediate(&wb[2..wb.len()])?;
+        } else if !equal(&wb,b"!") {
+            return None;
+        }
+        put(&mut out,b",some ");
+        signed(&mut out,&off);
+    }
+    Some(())
+}
+
+pub fn operand(op: &[u8], args: &[u8]) -> Option<Operand> {
+    if op.len() == 0 { return None; }
+    let k = kind(&op)?;
+    let mut out = writer();
+    if k == 0 {
+        put(&mut out,b"none");
+        return Some(Operand {kind: 0, claim: finish(out)?});
+    }
+    let pair = k == 1;
+    let left = find(&args,b", [",0);
+    if left == args.len() || left == 0 { return None; }
+    let right = find(&args,b"]",left+3);
+    if right == args.len() { return None; }
+    let split = find(&args,b", ",0);
+    if (split < left) != pair { return None; }
+    let head = args[0];
+    let bytes = width(k,head)?;
+    if bytes > 16 { return None; }
+    let src = reg(&args[0..split])?;
+    put(&mut out,b"some \xE2\x9F\xA8");
+    address(&mut out,&args[left+3..right],&args[right+1..args.len()],pair)?;
+    if head == 113 || head == 100 || head == 115 {
+        put(&mut out,b",true,");
+    } else {
+        put(&mut out,b",false,");
+    }
+    number(&mut out,src);
+    if pair {
+        if split+2 >= left { return None; }
+        put(&mut out,b",some ");
+        number(&mut out,reg(&args[split+2..left])?);
+        put(&mut out,b",");
+        number(&mut out,2*bytes);
+    } else {
+        put(&mut out,b",none,");
+        number(&mut out,bytes);
+    }
+    put(&mut out,b"\xE2\x9F\xA9");
+    Some(Operand {kind: k, claim: finish(out)?})
+}

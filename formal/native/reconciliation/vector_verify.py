@@ -3,7 +3,7 @@
 
 Supply a fresh output directory. Only the maintainer tools are executed.
 The images, source inventory and RUP certificates are data. The separate
-vector_studies command checks the timing claims.
+qualify_collected.py --grouped command checks the timing claims.
 """
 import argparse
 from hashlib import sha256
@@ -12,12 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import (vector_studies as studies, adaptive_verify as av, residual_verify,
+    from . import (qualify_collected as studies, adaptive_verify as av, residual_verify,
                    vector_entry, vector_step, vector_commit, vector_scalar, vector_caller,
                    vector_isa, path_evidence, vector_execution, vector_result, vector_caller_isa,
                    vector_retail, vector_chain, vector_selector, vector_fields, delta_verify as delta)
 else:
-    import vector_studies as studies
+    import qualify_collected as studies
     import adaptive_verify as av
     import residual_verify
     import vector_entry
@@ -36,7 +36,7 @@ else:
     import delta_verify as delta
     import path_evidence
 
-q, require, blocked = studies.q, studies.require, studies.blocked
+q, require, blocked = studies, studies.require, studies.blocked
 HERE = Path(__file__).resolve().parent
 PRINTS = {name: (name, targets) for name, targets in {
     "BlockedTotals": "paymentBound addRow commitIff append acceptedBound publishedIndex "

@@ -1,0 +1,1146 @@
+mod lexer;
+use lexer::tokens;
+use lexer::execution;
+use std::json::end;
+use std::json::count;
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::string;
+
+// Grammar 0 reads helper C with flattened labels. Grammar 1 preserves
+// structured execution C. Grammar 2 reads the corresponding Sail block.
+struct Cursor {
+    grammar: u8,
+    words: Vec<Vec<u8>>,
+    pos: usize,
+}
+
+fn at(p: &Cursor, offset: usize, needle: &[u8]) -> bool {
+    if p.pos >= p.words.len() || offset >= p.words.len()-p.pos { return false; }
+    equal(&p.words[p.pos+offset],&needle)
+}
+
+fn take(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    if p.pos >= p.words.len() { return None; }
+    let x = copy(&p.words[p.pos])?;
+    p.pos += 1;
+    Some(x)
+}
+
+fn expect(p: &mut Cursor, word: &[u8]) -> Option<()> {
+    if p.pos >= p.words.len() || !at(&p,0,&word) { return None; }
+    p.pos += 1;
+    Some(())
+}
+
+fn ident(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    let t = take(&mut p)?;
+    let s = identifier(&t,0)?;
+    if s.start >= t.len() || s.end != t.len() || (s.start != 0 && (s.start != 1 || t[0] != 39))
+       || (t[s.start] >= 48 && t[s.start] <= 57) { return None; }
+    copy(&t[s.start..s.end])
+}
+
+fn macro_name(k: &[u8]) -> bool {
+    equal(&k,b"CONVERT_OF") || equal(&k,b"CREATE") || equal(&k,b"RECREATE")
+    || equal(&k,b"COPY") || equal(&k,b"KILL") || equal(&k,b"UNDEFINED")
+}
+
+fn macro_key(p: &mut Cursor, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b":");
+    expect(&mut p,b"(")?;
+    if !at(&p,0,b")") {
+        let mut fuel = p.words.len();
+        let mut first = true;
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            if !first { put(&mut out,b":"); }
+            first = false;
+            let ty = ident(&mut p)?;
+            put(&mut out,&ty);
+            if !at(&p,0,b",") { break; }
+            expect(&mut p,b",")?;
+        }
+    }
+    expect(&mut p,b")")?;
+    finish(out)
+}
+
+fn c_precedence(op: &[u8]) -> u8 {
+    if equal(&op,b"||") { return 1; }
+    if equal(&op,b"&&") { return 2; }
+    if equal(&op,b"|") { return 3; }
+    if equal(&op,b"&") { return 4; }
+    if equal(&op,b"==") || equal(&op,b"!=") { return 5; }
+    if equal(&op,b"<") || equal(&op,b">") || equal(&op,b"<=") || equal(&op,b">=") { return 6; }
+    if equal(&op,b"<<") || equal(&op,b">>") { return 7; }
+    if equal(&op,b"+") || equal(&op,b"-") { return 8; }
+    if equal(&op,b"*") { return 9; }
+    0
+}
+
+fn precedence(op: &[u8], grammar: u8) -> u8 {
+    if grammar == 0 { return c_precedence(&op); }
+    if grammar == 1 {
+        if equal(&op,b"wireXor") { return 7; }
+        let n = c_precedence(&op);
+        if n > 9 { return 0; }
+        return n*2;
+    }
+    if equal(&op,b"|") { return 1; }
+    if equal(&op,b"&") { return 2; }
+    if equal(&op,b"==") || equal(&op,b"!=") || equal(&op,b"<") || equal(&op,b">")
+        || equal(&op,b"<=") || equal(&op,b">=") || equal(&op,b"in") { return 3; }
+    if equal(&op,b"@") { return 4; }
+    if equal(&op,b"<<") || equal(&op,b">>") { return 5; }
+    if equal(&op,b"+") || equal(&op,b"-") { return 6; }
+    if equal(&op,b"*") || equal(&op,b"wireDiv") { return 7; }
+    if equal(&op,b"wirePower") { return 8; }
+    0
+}
+
+fn tag(term: &[u8], label: &[u8]) -> bool {
+    is_value(&term,item(&term,0,0),&label)
+}
+
+fn part(term: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let start = item(&term,0,i);
+    let stop = end(&term,start);
+    if start >= stop || stop > term.len() { return None; }
+    copy(&term[start..stop])
+}
+
+fn member(base: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !tag(&base,b"\"var\"") {
+        let name = encode(&key)?;
+        return binary(b"member",&base,&name);
+    }
+    let x = string(&base,item(&base,0,1))?;
+    let prefix = concat(&x,b".")?;
+    let path = concat(&prefix,&key)?;
+    atom(b"var",&path)
+}
+
+fn address(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    expect(&mut p,b"&")?;
+    if p.grammar == 1 && at(&p,0,b"(") {
+        expect(&mut p,b"(")?;
+        expect(&mut p,b"(")?;
+        expect(&mut p,b"&")?;
+        let base = ident(&mut p)?;
+        expect(&mut p,b")")?;
+        expect(&mut p,b"-")?;
+        expect(&mut p,b">")?;
+        let key = ident(&mut p)?;
+        expect(&mut p,b")")?;
+        let prefix = concat(&base,b".")?;
+        let name = concat(&prefix,&key)?;
+        return atom(b"ref",&name);
+    }
+    let key = ident(&mut p)?;
+    atom(b"ref",&key)
+}
+
+fn unary(tag: &[u8], x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&tag);
+    put(&mut out,b"\",");
+    put(&mut out,&x);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn atom(tag: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let value = encode(&raw)?;
+    unary(&tag,&value)
+}
+
+fn binary(tag: &[u8], x: &[u8], y: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&tag);
+    put(&mut out,b"\",");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn triple(tag: &[u8], x: &[u8], y: &[u8], z: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&tag);
+    put(&mut out,b"\",");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b",");
+    put(&mut out,&z);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The Pratt reader calls the statement reader inside block expressions,
+// and statements call the Pratt reader for every operand. A shared
+// recursion budget bounds both directions of the grammar.
+const EXPRESSION: u8 = 0;
+const VALUE: u8 = 1;
+const BLOCK: u8 = 2;
+const STATEMENT: u8 = 3;
+const TYPED: u8 = 4;
+const ARMS: u8 = 5;
+const ARM: u8 = 6;
+const BINDING: u8 = 7;
+
+fn array2(x: &[u8], y: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn singleton(x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&x);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn append(xs: &[u8], x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if xs.len() < 2 || xs[0] != 91 || xs[xs.len()-1] != 93 { return None; }
+    let mut out = writer();
+    put(&mut out,&xs[0..xs.len()-1]);
+    if xs.len() > 2 { put(&mut out,b","); }
+    put(&mut out,&x);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn next_is(p: &Cursor, n: usize, c: u8) -> bool {
+    if p.pos >= p.words.len() || n >= p.words.len()-p.pos { return false; }
+    let i = p.pos+n;
+    i < p.words.len() && p.words[i].len() != 0 && p.words[i][0] == c
+}
+
+fn membership(p: &Cursor) -> bool {
+    if p.pos >= p.words.len() || p.words.len()-p.pos < 3 || !at(&p,1,b"{") { return false; }
+    let i = p.pos+2;
+    if i >= p.words.len() || p.words[i].len() == 0 { return false; }
+    let c = p.words[i][0];
+    c >= 48 && c <= 57
+}
+
+fn write_value(dest: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !tag(&dest,b"\"call\"") { return None; }
+    let name = string(&dest,item(&dest,0,1))?;
+    if find(&name,b"_set",0) == name.len() && find(&name,b"_write",0) == name.len() {
+        return None;
+    }
+    let key = encode(&name)?;
+    let args = part(&dest,2)?;
+    let updated = append(&args,&value)?;
+    let call = binary(b"call",&key,&updated)?;
+    unary(b"eval",&call)
+}
+
+fn arm_keys(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    if !at(&p,0,b"[") {
+        let token = take(&mut p)?;
+        return encode(&token);
+    }
+    expect(&mut p,b"[")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if !at(&p,0,b"]") {
+        let mut fuel = p.words.len();
+        let mut first = true;
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let key = ident(&mut p)?;
+            let name = encode(&key)?;
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,&name);
+            if !at(&p,0,b",") { break; }
+            expect(&mut p,b",")?;
+        }
+    }
+    expect(&mut p,b"]")?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn flag_write(p: &mut Cursor) -> Option<()> {
+    expect(&mut p,b"(")?;
+    expect(&mut p,b"PSTATE")?;
+    expect(&mut p,b".")?;
+    expect(&mut p,b"N")?;
+    expect(&mut p,b"@")?;
+    expect(&mut p,b"PSTATE")?;
+    expect(&mut p,b".")?;
+    expect(&mut p,b"Z")?;
+    expect(&mut p,b"@")?;
+    expect(&mut p,b"PSTATE")?;
+    expect(&mut p,b".")?;
+    expect(&mut p,b"C")?;
+    expect(&mut p,b"@")?;
+    expect(&mut p,b"PSTATE")?;
+    expect(&mut p,b".")?;
+    expect(&mut p,b"V")?;
+    expect(&mut p,b")")?;
+    expect(&mut p,b"=")?;
+    Some(())
+}
+
+fn expr(p: &mut Cursor, minimum: u8, depth: usize) -> Option<Vec<u8>> uses alloc {
+    parse(&mut p,EXPRESSION,minimum,depth)
+}
+
+fn parse(p: &mut Cursor, mode: u8, minimum: u8, depth: usize)
+    -> Option<Vec<u8>> uses alloc decreases depth
+{
+    if depth == 0 || p.pos >= p.words.len() || minimum == 0 { return None; }
+    let token = copy(&p.words[p.pos])?;
+    if token.len() == 0 { return None; }
+    if mode == VALUE {
+        if !at(&p,0,b"{") { return parse(&mut p,EXPRESSION,1,depth-1); }
+        let body = parse(&mut p,BLOCK,1,depth-1)?;
+        let n = count(&body,0)?;
+        if n == 0 { return None; }
+        let last = part(&body,n-1)?;
+        if !tag(&last,b"\"eval\"") { return None; }
+        return unary(b"block",&body);
+    }
+    if mode == BLOCK {
+        expect(&mut p,b"{")?;
+        let mut out = writer();
+        put(&mut out,b"[");
+        let mut first = true;
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            if at(&p,0,b"}") { break; }
+            let row = parse(&mut p,STATEMENT,1,depth-1)?;
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,&row);
+            if at(&p,0,b";") { expect(&mut p,b";")?; }
+            else if !at(&p,0,b"}") { return None; }
+        }
+        expect(&mut p,b"}")?;
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if mode == ARMS {
+        expect(&mut p,b"{")?;
+        let mut out = writer();
+        put(&mut out,b"[");
+        if !at(&p,0,b"}") {
+            let mut first = true;
+            let mut fuel = p.words.len();
+            while fuel > 0
+                decreases fuel
+            {
+                fuel -= 1;
+                let row = parse(&mut p,ARM,1,depth-1)?;
+                if !first { put(&mut out,b","); }
+                first = false;
+                put(&mut out,&row);
+                if !at(&p,0,b",") { break; }
+                expect(&mut p,b",")?;
+            }
+        }
+        expect(&mut p,b"}")?;
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if mode == ARM {
+        if at(&p,0,b"wireBound") {
+            expect(&mut p,b"wireBound")?;
+            expect(&mut p,b"if")?;
+            let test = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"=>")?;
+            let body = parse(&mut p,BLOCK,1,depth-1)?;
+            let key = unary(b"bound",&test)?;
+            return array2(&key,&body);
+        }
+        let key = arm_keys(&mut p)?;
+        expect(&mut p,b"=>")?;
+        if at(&p,0,b"{") {
+            let body = parse(&mut p,BLOCK,1,depth-1)?;
+            return array2(&key,&body);
+        }
+        let mut stmt: Vec<u8> = vec_new();
+        if at(&p,0,b"true") || at(&p,0,b"false") {
+            let e = parse(&mut p,EXPRESSION,1,depth-1)?;
+            stmt = unary(b"eval",&e)?;
+        } else { stmt = parse(&mut p,STATEMENT,1,depth-1)?; }
+        let body = singleton(&stmt)?;
+        return array2(&key,&body);
+    }
+    // Typed names retain the width of a bits declaration. This matters
+    // when an undefined initializer carries no size of its own.
+    if mode == TYPED {
+        let key = ident(&mut p)?;
+        let name = encode(&key)?;
+        let mut width = copy(b"null")?;
+        if at(&p,0,b":") {
+            expect(&mut p,b":")?;
+            if at(&p,0,b"{") {
+                expect(&mut p,b"{")?;
+                if !at(&p,0,b"}") {
+                    let mut fuel = p.words.len();
+                    while fuel > 0
+                        decreases fuel
+                    {
+                        fuel -= 1;
+                        let token = take(&mut p)?;
+                        if !at(&p,0,b",") { break; }
+                        expect(&mut p,b",")?;
+                    }
+                }
+                expect(&mut p,b"}")?;
+            } else {
+                let ty = ident(&mut p)?;
+                if at(&p,0,b"(") {
+                    expect(&mut p,b"(")?;
+                    if equal(&ty,b"bits") {
+                        width = parse(&mut p,EXPRESSION,1,depth-1)?;
+                    } else if !at(&p,0,b")") {
+                        let mut fuel = p.words.len();
+                        while fuel > 0
+                            decreases fuel
+                        {
+                            fuel -= 1;
+                            let term = parse(&mut p,EXPRESSION,1,depth-1)?;
+                            if !at(&p,0,b",") { break; }
+                            expect(&mut p,b",")?;
+                        }
+                    }
+                    expect(&mut p,b")")?;
+                }
+            }
+        }
+        return array2(&name,&width);
+    }
+    if mode == STATEMENT {
+        if equal(&token,b"while") {
+            expect(&mut p,b"while")?;
+            let test = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"do")?;
+            let body = parse(&mut p,BLOCK,1,depth-1)?;
+            return binary(b"while",&test,&body);
+        }
+        if equal(&token,b"foreach") {
+            expect(&mut p,b"foreach")?;
+            expect(&mut p,b"(")?;
+            let key = ident(&mut p)?;
+            let name = encode(&key)?;
+            expect(&mut p,b"from")?;
+            let start = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"to")?;
+            let stop = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"by")?;
+            let step = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"in")?;
+            let order = take(&mut p)?;
+            if !equal(&order,b"inc") && !equal(&order,b"dec") { return None; }
+            let direction = encode(&order)?;
+            expect(&mut p,b")")?;
+            let body = parse(&mut p,BLOCK,1,depth-1)?;
+            let head = triple(b"each",&name,&start,&stop)?;
+            let with_step = append(&head,&step)?;
+            let range = append(&with_step,&direction)?;
+            return append(&range,&body);
+        }
+        if equal(&token,b"if") {
+            expect(&mut p,b"if")?;
+            let cond = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"then")?;
+            let yes = parse(&mut p,BLOCK,1,depth-1)?;
+            let mut no = copy(b"[]")?;
+            if at(&p,0,b"else") {
+                expect(&mut p,b"else")?;
+                if at(&p,0,b"{") { no = parse(&mut p,BLOCK,1,depth-1)?; }
+                else {
+                    let alt = parse(&mut p,STATEMENT,1,depth-1)?;
+                    no = singleton(&alt)?;
+                }
+            }
+            return triple(b"if",&cond,&yes,&no);
+        }
+        if equal(&token,b"match") {
+            expect(&mut p,b"match")?;
+            let subject = parse(&mut p,EXPRESSION,1,depth-1)?;
+            let arms = parse(&mut p,ARMS,1,depth-1)?;
+            return binary(b"match",&subject,&arms);
+        }
+        if equal(&token,b"(") && at(&p,2,b"@") {
+            let dest = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return binary(b"pairwrite",&dest,&value);
+        }
+        if equal(&token,b"(") && at(&p,1,b"PSTATE") {
+            flag_write(&mut p)?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return unary(b"flags",&value);
+        }
+        if at(&p,1,b"[") || at(&p,1,b".") {
+            let index = at(&p,1,b"[");
+            let dest = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if !at(&p,0,b"=") { return unary(b"eval",&dest); }
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if index || tag(&dest,b"\"at\"") || tag(&dest,b"\"slice\"") {
+                return binary(b"replace",&dest,&value);
+            }
+            if !tag(&dest,b"\"var\"") { return None; }
+            let key = part(&dest,1)?;
+            return triple(b"assign",&key,&value,b"false");
+        }
+        if equal(&token,b"let") && next_is(&p,1,39) && at(&p,4,b"in") {
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return unary(b"eval",&value);
+        }
+        if !equal(&token,b"let") && at(&p,1,b"(") {
+            let call = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if !at(&p,0,b"=") { return unary(b"eval",&call); }
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return write_value(&call,&value);
+        }
+        return parse(&mut p,BINDING,1,depth-1);
+    }
+    if mode == BINDING {
+        let local = equal(&token,b"let");
+        if local { expect(&mut p,b"let")?; }
+        if (at(&p,0,b"(") && at(&p,1,b")")) || at(&p,1,b"(")
+            || (!local && (at(&p,1,b"}") || at(&p,1,b";"))) {
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            return unary(b"eval",&value);
+        }
+        if at(&p,0,b"(") {
+            expect(&mut p,b"(")?;
+            let mut params = writer();
+            put(&mut params,b"[");
+            let mut first = true;
+            let mut fuel = p.words.len();
+            while fuel > 0
+                decreases fuel
+            {
+                fuel -= 1;
+                let decl = parse(&mut p,TYPED,1,depth-1)?;
+                let name = part(&decl,0)?;
+                if !first { put(&mut params,b","); }
+                first = false;
+                put(&mut params,&name);
+                if !at(&p,0,b",") { break; }
+                expect(&mut p,b",")?;
+            }
+            expect(&mut p,b")")?;
+            expect(&mut p,b"=")?;
+            put(&mut params,b"]");
+            let names = finish(params)?;
+            let rhs = parse(&mut p,EXPRESSION,1,depth-1)?;
+            let mut body = copy(b"[]")?;
+            if at(&p,0,b"in") {
+                expect(&mut p,b"in")?;
+                body = parse(&mut p,BLOCK,1,depth-1)?;
+            }
+            return triple(b"tuple",&names,&rhs,&body);
+        }
+        let start = p.pos;
+        let decl = parse(&mut p,TYPED,1,depth-1)?;
+        let name = part(&decl,0)?;
+        let width = part(&decl,1)?;
+        expect(&mut p,b"=")?;
+        let mut rhs = parse(&mut p,EXPRESSION,1,depth-1)?;
+        if !equal(&width,b"null") && equal(&rhs,b"[\"var\",\"undefined\"]") {
+            rhs = unary(b"undef",&width)?;
+        }
+        if local && at(&p,0,b"in") {
+            expect(&mut p,b"in")?;
+            let body = parse(&mut p,BLOCK,1,depth-1)?;
+            let value = triple(b"let",&name,&rhs,&body)?;
+            return unary(b"eval",&value);
+        }
+        if equal(&rhs,b"[\"var\",\"undefined\"]") {
+            p.pos = start;
+            let key = ident(&mut p)?;
+            expect(&mut p,b":")?;
+            let ty = parse(&mut p,EXPRESSION,1,depth-1)?;
+            expect(&mut p,b"=")?;
+            expect(&mut p,b"undefined")?;
+            rhs = unary(b"undefined",&ty)?;
+        }
+        if local { return triple(b"assign",&name,&rhs,b"true"); }
+        return triple(b"assign",&name,&rhs,b"false");
+    }
+    if mode != EXPRESSION { return None; }
+    let mut x: Vec<u8> = vec_new();
+    if equal(&token,b"(") {
+        expect(&mut p,b"(")?;
+        if at(&p,0,b")") {
+            if p.grammar == 0 { x = atom(b"lit",b"0")?; }
+            else { x = copy(b"[\"unit\"]")?; }
+        }
+        else {
+            x = parse(&mut p,EXPRESSION,1,depth-1)?;
+            if p.grammar == 2 && at(&p,0,b":") {
+                expect(&mut p,b":")?;
+                let ty = ident(&mut p)?;
+                let t = encode(&ty)?;
+                let value = binary(b"typed",&x,&t)?;
+                x = value;
+            }
+            if p.grammar == 2 && at(&p,0,b",") {
+                expect(&mut p,b",")?;
+                let mut tuple = writer();
+                put(&mut tuple,b"[\"tuple\",");
+                put(&mut tuple,&x);
+                if !at(&p,0,b")") {
+                    let mut fuel = p.words.len();
+                    while fuel > 0
+                        decreases fuel
+                    {
+                        fuel -= 1;
+                        let component = parse(&mut p,EXPRESSION,1,depth-1)?;
+                        put(&mut tuple,b",");
+                        put(&mut tuple,&component);
+                        if !at(&p,0,b",") { break; }
+                        expect(&mut p,b",")?;
+                    }
+                }
+                put(&mut tuple,b"]");
+                x = finish(tuple)?;
+            }
+        }
+        expect(&mut p,b")")?;
+    } else if equal(&token,b"!") {
+        expect(&mut p,b"!")?;
+        let level = if p.grammar == 0 { 10u8 } else { 22u8 };
+        let term = parse(&mut p,EXPRESSION,level,depth-1)?;
+        x = unary(b"not",&term)?;
+    } else if equal(&token,b"&") {
+        if p.grammar == 2 { return None; }
+        x = address(&mut p)?;
+    } else if p.grammar != 0 && equal(&token,b"-") {
+        expect(&mut p,b"-")?;
+        let term = parse(&mut p,EXPRESSION,22,depth-1)?;
+        x = unary(b"neg",&term)?;
+    } else if equal(&token,b"if") {
+        if p.grammar != 2 { return None; }
+        expect(&mut p,b"if")?;
+        let test = parse(&mut p,EXPRESSION,1,depth-1)?;
+        expect(&mut p,b"then")?;
+        let yes = parse(&mut p,VALUE,1,depth-1)?;
+        expect(&mut p,b"else")?;
+        let no = parse(&mut p,VALUE,1,depth-1)?;
+        x = triple(b"if",&test,&yes,&no)?;
+    } else if p.grammar != 0 && equal(&token,b"match") {
+        expect(&mut p,b"match")?;
+        let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+        let arms = parse(&mut p,ARMS,1,depth-1)?;
+        x = binary(b"case",&value,&arms)?;
+    } else if p.grammar != 0 && equal(&token,b"let") {
+        if p.grammar != 2 { return None; }
+        expect(&mut p,b"let")?;
+        let decl = parse(&mut p,TYPED,1,depth-1)?;
+        let key = part(&decl,0)?;
+        expect(&mut p,b"=")?;
+        let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+        expect(&mut p,b"in")?;
+        let body = parse(&mut p,BLOCK,1,depth-1)?;
+        x = triple(b"let",&key,&value,&body)?;
+    } else if equal(&token,b"[") {
+        if p.grammar == 1 { return None; }
+        expect(&mut p,b"[")?;
+        let term = parse(&mut p,EXPRESSION,1,depth-1)?;
+        if p.grammar == 0 { x = term; }
+        else if at(&p,0,b"with") {
+            expect(&mut p,b"with")?;
+            let pos = parse(&mut p,EXPRESSION,1,depth-1)?;
+            let mut last = copy(&pos)?;
+            if at(&p,0,b"..") {
+                expect(&mut p,b"..")?;
+                last = parse(&mut p,EXPRESSION,1,depth-1)?;
+            }
+            expect(&mut p,b"=")?;
+            let value = parse(&mut p,EXPRESSION,1,depth-1)?;
+            let head = triple(b"with",&term,&pos,&last)?;
+            x = append(&head,&value)?;
+        } else { x = unary(b"pack",&term)?; }
+        expect(&mut p,b"]")?;
+    } else if (token[0] >= 48 && token[0] <= 57) || token[0] == 34 {
+        expect(&mut p,&token)?;
+        if token[0] == 34 { x = atom(b"string",&token)?; }
+        else { x = atom(b"lit",&token)?; }
+    } else {
+        let set = equal(&token,b"{");
+        let mut key: Vec<u8> = vec_new();
+        if !set {
+            key = ident(&mut p)?;
+            if p.grammar != 2 && macro_name(&key) {
+                let name = macro_key(&mut p,&key)?;
+                key = name;
+            }
+        }
+        if set || at(&p,0,b"(") {
+            let mut close = copy(b")")?;
+            if set {
+                expect(&mut p,b"{")?;
+                close = copy(b"}")?;
+            } else { expect(&mut p,b"(")?; }
+            let mut args = writer();
+            put(&mut args,b"[");
+            if !at(&p,0,&close) {
+                let mut fuel = p.words.len();
+                let mut first = true;
+                while fuel > 0
+                    decreases fuel
+                {
+                    fuel -= 1;
+                    if !first { put(&mut args,b","); }
+                    first = false;
+                    let arg = parse(&mut p,EXPRESSION,1,depth-1)?;
+                    put(&mut args,&arg);
+                    if !at(&p,0,b",") { break; }
+                    expect(&mut p,b",")?;
+                }
+            }
+            expect(&mut p,&close)?;
+            put(&mut args,b"]");
+            let row = finish(args)?;
+            if set { x = unary(b"set",&row)?; }
+            else {
+                let name = encode(&key)?;
+                x = binary(b"call",&name,&row)?;
+            }
+        } else {
+            if p.grammar == 0 && at(&p,0,b".") {
+                expect(&mut p,b".")?;
+                let field = ident(&mut p)?;
+                let prefix = concat(&key,b".")?;
+                key = concat(&prefix,&field)?;
+            }
+            x = atom(b"var",&key)?;
+        }
+        if p.grammar == 0 && !set && at(&p,0,b"[") {
+            expect(&mut p,b"[")?;
+            let high = parse(&mut p,EXPRESSION,1,depth-1)?;
+            let mut low = copy(&high)?;
+            if at(&p,0,b"..") {
+                expect(&mut p,b"..")?;
+                low = parse(&mut p,EXPRESSION,1,depth-1)?;
+            }
+            expect(&mut p,b"]")?;
+            let slice = triple(b"slice",&x,&high,&low)?;
+            x = slice;
+        }
+    }
+    if p.grammar != 0 {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            if at(&p,0,b".") {
+                expect(&mut p,b".")?;
+                let field = ident(&mut p)?;
+                let t = member(&x,&field)?;
+                x = t;
+            } else if at(&p,0,b"[") {
+                expect(&mut p,b"[")?;
+                let hi = parse(&mut p,EXPRESSION,1,depth-1)?;
+                if at(&p,0,b"..") {
+                    expect(&mut p,b"..")?;
+                    let lo = parse(&mut p,EXPRESSION,1,depth-1)?;
+                    let term = triple(b"slice",&x,&hi,&lo)?;
+                    x = term;
+                } else {
+                    let term = binary(b"at",&x,&hi)?;
+                    x = term;
+                }
+                expect(&mut p,b"]")?;
+            } else { break; }
+        }
+    }
+    if p.grammar == 2 && at(&p,0,b":") && tag(&x,b"\"case\"") {
+        expect(&mut p,b":")?;
+        let key = ident(&mut p)?;
+        let ty = encode(&key)?;
+        let term = binary(b"typed",&x,&ty)?;
+        x = term;
+    }
+    let mut left = p.words.len();
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        if p.pos >= p.words.len() { break; }
+        let n = precedence(&p.words[p.pos],p.grammar);
+        if n == 0 || n < minimum { break; }
+        if at(&p,0,b"in") && !membership(&p) { break; }
+        if n == 255 { return None; }
+        let op = take(&mut p)?;
+        let rhs = parse(&mut p,EXPRESSION,n+1,depth-1)?;
+        let value = binary(&op,&x,&rhs)?;
+        x = value;
+    }
+    Some(x)
+}
+
+fn kind(p: &mut Cursor, signature: bool) -> Option<Vec<u8>> uses alloc {
+    let mut key = ident(&mut p)?;
+    if equal(&key,b"enum") || equal(&key,b"struct") {
+        let name = ident(&mut p)?;
+        let mut separator = b":";
+        if signature { separator = b" "; }
+        let prefix = concat(&key,&separator)?;
+        key = concat(&prefix,&name)?;
+    }
+    if signature && at(&p,0,b"*") {
+        expect(&mut p,b"*")?;
+        return concat(&key,b"*");
+    }
+    Some(key)
+}
+
+fn declarations(p: &Cursor) -> bool {
+    (p.grammar == 1 && (at(&p,0,b"real") || at(&p,0,b"zz5vecz8z5bvz9")))
+    || at(&p,0,b"enum") || at(&p,0,b"struct") || at(&p,0,b"unit")
+    || at(&p,0,b"uint64_t") || at(&p,0,b"sbits") || at(&p,0,b"fbits")
+    || at(&p,0,b"int64_t") || at(&p,0,b"bool") || at(&p,0,b"sail_int")
+    || at(&p,0,b"lbits") || at(&p,0,b"sail_string")
+}
+
+struct Code {
+    rows: Vec<Vec<u8>>,
+    length: usize,
+    labels: Pool,
+    targets: Vec<usize>,
+}
+
+fn emit(code: &mut Code, row: Vec<u8>) -> Option<usize> uses alloc {
+    let i = code.length;
+    if i > code.rows.len() || i == usize::MAX { return None; }
+    if i < code.rows.len() { code.rows[i] = row; }
+    else {
+        let room = vec_try_reserve(&mut code.rows,1);
+        if !room { return None; }
+        vec_push(&mut code.rows,row);
+    }
+    code.length = i+1;
+    Some(i)
+}
+
+fn jump(destination: usize) -> Option<Vec<u8>> uses alloc {
+    let index = digits(destination as u64)?;
+    unary(b"jump",&index)
+}
+
+fn labels(p: &mut Cursor, code: &mut Code) -> Option<()> uses alloc {
+    expect(&mut p,b"__label__")?;
+    if !at(&p,0,b";") {
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let key = ident(&mut p)?;
+            let i = intern(&mut code.labels,&key)?;
+            let n = code.targets.len();
+            if i != n { return None; }
+            let room = vec_try_reserve(&mut code.targets,1);
+            if !room { return None; }
+            vec_push(&mut code.targets,usize::MAX);
+            if !at(&p,0,b",") { break; }
+            expect(&mut p,b",")?;
+        }
+    }
+    expect(&mut p,b";")
+}
+
+fn declaration(p: &mut Cursor, code: &mut Code) -> Option<()> uses alloc {
+    let dead = at(&p,0,b"struct") && at(&p,3,b"=");
+    let ty = kind(&mut p,false)?;
+    let name = ident(&mut p)?;
+    let left = encode(&name)?;
+    let right = encode(&ty)?;
+    let row = binary(b"declare",&left,&right)?;
+    emit(&mut code,row)?;
+    // The exception exit may use a dummy struct initializer. It does
+    // not introduce an ordinary assignment or a usable return value.
+    if dead {
+        expect(&mut p,b"=")?;
+        expect(&mut p,b"{")?;
+        expect(&mut p,b".")?;
+        let field = ident(&mut p)?;
+        expect(&mut p,b"=")?;
+        dummy(&mut p)?;
+        if equal(&field,b"ztup0") {
+            expect(&mut p,b",")?;
+            expect(&mut p,b".")?;
+            expect(&mut p,b"ztup1")?;
+            expect(&mut p,b"=")?;
+            dummy(&mut p)?;
+        } else if !equal(&field,b"zbits") { return None; }
+        expect(&mut p,b"}")?;
+        let marker = copy(b"[\"dead\"]")?;
+        emit(&mut code,marker)?;
+    }
+    expect(&mut p,b";")
+}
+
+fn dummy(p: &mut Cursor) -> Option<()> {
+    expect(&mut p,b"UINT64_C")?;
+    expect(&mut p,b"(")?;
+    expect(&mut p,b"0xdeadc0de")?;
+    expect(&mut p,b")")
+}
+
+fn plain(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    if at(&p,0,b"goto") {
+        expect(&mut p,b"goto")?;
+        let key = ident(&mut p)?;
+        return atom(b"goto",&key);
+    }
+    if at(&p,0,b"return") {
+        expect(&mut p,b"return")?;
+        let term = expr(&mut p,1,128)?;
+        return unary(b"return",&term);
+    }
+    let x = expr(&mut p,1,128)?;
+    if !at(&p,0,b"=") { return unary(b"eval",&x); }
+    expect(&mut p,b"=")?;
+    if !is_value(&x,item(&x,0,0),b"\"var\"") { return None; }
+    let key = string(&x,item(&x,0,1))?;
+    let lhs = encode(&key)?;
+    let rhs = expr(&mut p,1,128)?;
+    triple(b"assign",&lhs,&rhs,b"false")
+}
+
+// Structured execution consumers need both nested arms and the original
+// goto names. Cut a completed sub-block off the instruction stack.
+fn block(code: &mut Code, start: usize) -> Option<Vec<u8>> uses alloc {
+    if start > code.length || code.length > code.rows.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in start..code.length {
+        if i >= code.rows.len() { return None; }
+        if i != start { put(&mut out,b","); }
+        put(&mut out,&code.rows[i]);
+    }
+    put(&mut out,b"]");
+    code.length = start;
+    finish(out)
+}
+
+// Lower branches to the same instruction indices as the explicit
+// labels. The false edge skips the true arm and its mandatory jump.
+fn statement(p: &mut Cursor, code: &mut Code, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 || p.pos >= p.words.len() { return None; }
+    if at(&p,0,b"__label__") { return labels(&mut p,&mut code); }
+    if at(&p,1,b":") {
+        let key = ident(&mut p)?;
+        let idx = locate(&code.labels,&key)?;
+        if p.grammar == 1 {
+            let row = atom(b"label",&key)?;
+            emit(&mut code,row)?;
+        } else {
+            if idx >= code.targets.len() || code.targets[idx] != usize::MAX { return None; }
+            code.targets[idx] = code.rows.len();
+        }
+        expect(&mut p,b":")?;
+        return expect(&mut p,b";");
+    }
+    if at(&p,0,b"{") {
+        expect(&mut p,b"{")?;
+        let mut fuel = p.words.len();
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            if at(&p,0,b"}") { break; }
+            statement(&mut p,&mut code,depth-1)?;
+        }
+        return expect(&mut p,b"}");
+    }
+    if at(&p,0,b"if") {
+        expect(&mut p,b"if")?;
+        expect(&mut p,b"(")?;
+        let cond = expr(&mut p,1,128)?;
+        expect(&mut p,b")")?;
+        if p.grammar == 1 {
+            let start = code.length;
+            statement(&mut p,&mut code,depth-1)?;
+            let yes = block(&mut code,start)?;
+            if at(&p,0,b"else") {
+                expect(&mut p,b"else")?;
+                statement(&mut p,&mut code,depth-1)?;
+            }
+            let no = block(&mut code,start)?;
+            let row = triple(b"if",&cond,&yes,&no)?;
+            emit(&mut code,row)?;
+            return Some(());
+        }
+        let empty: Vec<u8> = vec_new();
+        let test = emit(&mut code,empty)?;
+        statement(&mut p,&mut code,depth-1)?;
+        let gap: Vec<u8> = vec_new();
+        let exit = emit(&mut code,gap)?;
+        let other = digits(code.rows.len() as u64)?;
+        if at(&p,0,b"else") {
+            expect(&mut p,b"else")?;
+            statement(&mut p,&mut code,depth-1)?;
+        }
+        if test >= code.rows.len() { return None; }
+        let branch = binary(b"test",&cond,&other)?;
+        let after = jump(code.rows.len())?;
+        code.rows[test] = branch;
+        if exit >= code.rows.len() { return None; }
+        code.rows[exit] = after;
+        return Some(());
+    }
+    if declarations(&p) { return declaration(&mut p,&mut code); }
+    let row = plain(&mut p)?;
+    expect(&mut p,b";")?;
+    emit(&mut code,row)?;
+    Some(())
+}
+
+fn resolve(code: &Code) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..code.rows.len() {
+        if i >= code.rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let row = copy(&code.rows[i])?;
+        if row.len() == 0 { return None; }
+        if is_value(&row,item(&row,0,0),b"\"goto\"") {
+            let key = string(&row,item(&row,0,1))?;
+            let index = locate(&code.labels,&key)?;
+            if index >= code.targets.len() { return None; }
+            let goal = code.targets[index];
+            if goal > code.rows.len() || goal == i || (goal < i && !starts_with(&key,b"for_start_")) {
+                return None;
+            }
+            let site = jump(goal)?;
+            put(&mut out,&site);
+        } else { put(&mut out,&row); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn arguments(p: &mut Cursor) -> Option<Vec<u8>> uses alloc {
+    let mut names = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    expect(&mut p,b"(")?;
+    if !at(&p,0,b")") {
+        let mut fuel = p.words.len();
+        let mut n = 0usize;
+        while fuel > 0
+            decreases fuel
+        {
+            fuel -= 1;
+            let ty = kind(&mut p,true)?;
+            let key = ident(&mut p)?;
+            let idx = intern(&mut names,&key)?;
+            if (p.grammar == 0 && idx != n) || n == usize::MAX { return None; }
+            if n > 0 { put(&mut out,b","); }
+            n += 1;
+            let a = encode(&ty)?;
+            let b = encode(&key)?;
+            put(&mut out,b"[");
+            put(&mut out,&a);
+            put(&mut out,b",");
+            put(&mut out,&b);
+            put(&mut out,b"]");
+            if !at(&p,0,b",") { break; }
+            expect(&mut p,b",")?;
+        }
+    }
+    expect(&mut p,b")")?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let key = read_argument(1,1048576)?;
+    let raw = read_argument(2,16777216)?;
+    if equal(&key,b":effect-s") {
+        let source = execution(&raw,true)?;
+        let mut sail = Cursor { words: source, pos: 0, grammar: 2 };
+        let tree = parse(&mut sail,BLOCK,1,256)?;
+        if sail.pos != sail.words.len() { return None; }
+        return Some(tree);
+    }
+    let effect = equal(&key,b":effect-c");
+    let mut words: Vec<Vec<u8>> = vec_new();
+    if effect { words = execution(&raw,false)?; }
+    else { words = tokens(&raw)?; }
+    let mut p = Cursor { words: words, pos: 0, grammar: if effect { 1u8 } else { 0u8 } };
+    let ty = kind(&mut p,true)?;
+    let name = ident(&mut p)?;
+    if effect {
+        if !equal(&ty,b"unit") { return None; }
+    } else if !equal(&name,&key) { return None; }
+    let args = arguments(&mut p)?;
+    if !at(&p,0,b"{") { return None; }
+    let mut code = Code { rows: vec_new(), length: 0, labels: pool(), targets: vec_new() };
+    statement(&mut p,&mut code,128)?;
+    if p.pos != p.words.len() { return None; }
+    if effect { return block(&mut code,0); }
+    let ins = resolve(&code)?;
+    let mut out = writer();
+    let result_type = encode(&ty)?;
+    put(&mut out,b"[");
+    put(&mut out,&result_type);
+    put(&mut out,b",");
+    put(&mut out,&args);
+    put(&mut out,b",");
+    put(&mut out,&ins);
+    put(&mut out,b"]");
+    finish(out)
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid helper or execution definition\n"); 1 },
+    }
+}

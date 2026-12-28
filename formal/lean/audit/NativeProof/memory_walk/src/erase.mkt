@@ -1,0 +1,224 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn head(d: &[u8], p: usize, op: &[u8]) -> bool {
+    is_value(&d,item(&d,p,0),&op)
+}
+
+fn unary(d: &[u8], p: usize, op: &[u8]) -> bool {
+    head(&d,p,&op) && count(&d,p) == Some(2)
+}
+
+fn call(d: &[u8], p: usize, op: &[u8]) -> bool {
+    head(&d,p,b"\"call\"") && is_value(&d,item(&d,p,1),&op)
+}
+
+// This is a positive list. Nested calls, updates, assignments and all
+// unreviewed syntax prevent the enclosing probe from being erased.
+fn disposable(d: &[u8], p: usize, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if p >= d.len() || fuel == 0 { return false; }
+    if d[p] != 91 { return true; }
+    let op = item(&d,p,0);
+    if !is_value(&d,op,b"\"load\"") && !is_value(&d,op,b"\"&\"") && !is_value(&d,op,b"\"*\"") &&
+       !is_value(&d,op,b"\".\"") && !is_value(&d,op,b"\"[]\"") && !is_value(&d,op,b"\"sizeof\"") &&
+       !is_value(&d,op,b"\"cast\"") && !is_value(&d,op,b"\"enum\"") && !is_value(&d,op,b"\"!\"") &&
+       !is_value(&d,op,b"\"&&\"") && !is_value(&d,op,b"\"<=\"") { return false; }
+    let parts = match array_offsets(&d,p) { Some(v) => v, None => { return false; }, };
+    for i in 0usize..parts.len() {
+        if i >= parts.len() || !disposable(&d,parts[i],fuel-1) { return false; }
+    }
+    true
+}
+
+fn erase(d: &[u8], args: &[usize], start: usize, stop: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if start > stop { return None; }
+    for i in start..stop {
+        if i >= args.len() || !disposable(&d,args[i],256) {
+            put(&mut err,b"unsupported erased operand"); return None;
+        }
+    }
+    Some(())
+}
+
+fn test(d: &[u8], p: usize) -> usize {
+    if unary(&d,p,b"\"!\"") {
+        let inner = item(&d,p,1);
+        if unary(&d,inner,b"\"!\"") { return item(&d,inner,1); }
+    }
+    d.len()
+}
+
+fn guarded(d: &[u8], condition: usize, sample: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let site = item(&d,condition,2);
+    let mut check = condition;
+    if call(&d,condition,b"\"local_guard\"") && count(&d,condition) == Some(4) &&
+       (is_value(&d,site,b"7") || is_value(&d,site,b"9")) {
+        let actual = test(&d,item(&d,condition,3));
+        if actual < d.len() { check = actual; }
+    }
+    if !disposable(&d,check,256) { put(&mut err,b"unsupported erased operand"); return None; }
+    let args = array_offsets(&d,sample)?;
+    erase(&d,&args,2,args.len(),&mut err)?;
+    Some(())
+}
+
+fn out(d: &[u8], p: usize) -> bool {
+    let value = if head(&d,p,b"\"load\"") && count(&d,p) == Some(4) { item(&d,p,3) } else { p };
+    is_value(&d,value,b"\"__stdoutp\"") || is_value(&d,value,b"\"stdout\"")
+}
+
+fn moved(w: &mut Writer, d: &[u8], args: &[usize], start: usize, stop: usize) -> Option<()> uses alloc {
+    if start > stop { return None; }
+    for i in start..stop {
+        if i >= args.len() { return None; }
+        put(&mut w,b",");
+        put_json(&mut w,&d,args[i])?;
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+// Recreate the direct library operation, preserving the exact arguments.
+// Returning d.len() tells the caller that the expression is already emitted.
+// A zero requests normal recursion. A child offset unwraps a guard or test.
+fn operation(w: &mut Writer, d: &[u8], name: usize, a: &[usize], probes: &[u8],
+             erased: &[usize], err: &mut Writer) -> Option<usize> uses alloc {
+    let n = a.len();
+    if n < 2 { return None; }
+    let op = a[1];
+    for j in 0usize..erased.len() {
+        if j >= erased.len() { return None; }
+        if same_encoded(&probes,erased[j],&d,op) {
+            erase(&d,&a,2,n,&mut err)?;
+            put(&mut w,b"null");
+            return Some(d.len());
+        }
+    }
+    let last = a[n-1];
+    if n >= 3 && (is_value(&d,op,b"\"local_guard\"") || is_value(&d,op,b"\"local_limit\"")) {
+        let actual = test(&d,last);
+        if actual < d.len() {
+            erase(&d,&a,2,n-1,&mut err)?;
+            return Some(actual);
+        }
+    }
+    if n >= 3 && is_value(&d,op,b"\"lookup_predicate\"") {
+        erase(&d,&a,2,n-1,&mut err)?;
+        return Some(last);
+    }
+    if n >= 3 && (is_value(&d,op,b"\"lookup_read\"") || is_value(&d,op,b"\"lookup_candidate\"") ||
+                  is_value(&d,op,b"\"lookup_bucket\"")) && unary(&d,last,b"\"&\"") {
+        erase(&d,&a,2,n-1,&mut err)?;
+        put_json(&mut w,&d,item(&d,last,1))?;
+        return Some(d.len());
+    }
+    if is_value(&d,op,b"\"lookup_compare\"") {
+        put(&mut w,b"[\"call\",\"memcmp\"");
+        moved(&mut w,&d,&a,2,n)?;
+    } else if is_value(&d,op,b"\"transfer_copy\"") && n == 6 {
+        if is_value(&d,name,b"\"mk_heap_realloc\"") && is_value(&d,a[2],b"0") {
+            put(&mut w,b"[\"call\",\"memcpy\"");
+        } else if is_value(&d,name,b"\"mk_fn32\"") && is_value(&d,a[2],b"4") {
+            put(&mut w,b"[\"call\",\"memmove\"");
+        } else {
+            put(&mut err,b"wrong move kind"); return None;
+        }
+        moved(&mut w,&d,&a,3,n)?;
+    } else if n >= 3 && is_value(&d,op,b"\"output_fprintf\"") && out(&d,a[2]) {
+        put(&mut w,b"[\"call\",\"printf\"");
+        moved(&mut w,&d,&a,3,n)?;
+    } else if n == 4 && is_value(&d,op,b"\"output_fputc\"") && out(&d,a[3]) {
+        put(&mut w,b"[\"call\",\"putchar\"");
+        moved(&mut w,&d,&a,2,3)?;
+    } else if is_value(&d,op,b"\"output_fputs\"") {
+        put(&mut w,b"[\"call\",\"fputs\"");
+        moved(&mut w,&d,&a,2,n)?;
+    } else if n == 7 && (is_value(&d,op,b"\"output_fprintf\"") || is_value(&d,op,b"\"fprintf\"")) &&
+               (is_value(&d,a[4],b"\"row\"") || is_value(&d,a[4],b"[\"load\",\"size_t\",\"size_t\",\"row\"]")) {
+        match unsigned(&d,a[5]) { Some(_) => {}, None => { return Some(0); }, }
+        put(&mut w,b"[\"diagnostic\"");
+        for i in 2usize..5 { put(&mut w,b","); put_json(&mut w,&d,a[i])?; }
+        moved(&mut w,&d,&a,6,n)?;
+    } else { return Some(0); }
+    Some(d.len())
+}
+
+fn visit(d: &[u8], name: usize, p: usize, probes: &[u8], erased: &[usize], fuel: usize, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    let mut w = writer();
+    if d[p] != 91 {
+        put_json(&mut w,&d,p)?;
+        return finish(w);
+    }
+    let a = array_offsets(&d,p)?;
+    let n = a.len();
+    if n == 0 { return None; }
+    let compound = is_value(&d,a[0],b"\"CompoundStmt\"");
+    if compound && n == 3 &&
+       (is_value(&d,a[2],b"[\"call\",\"lookup_hash\",\"slot\"]") ||
+        is_value(&d,a[2],b"[\"call\",\"lookup_hash\",[\"load\",\"size_t\",\"size_t\",\"slot\"]]")) {
+        let first = visit(&d,name,a[1],&probes,&erased,fuel-1,&mut err)?;
+        let marker = visit(&d,name,a[2],&probes,&erased,fuel-1,&mut err)?;
+        if !equal(&marker,b"null") { return None; }
+        return Some(first);
+    }
+    if n == 3 && is_value(&d,a[0],b"\"IfStmt\"") && call(&d,a[2],b"\"local_sample\"") {
+        guarded(&d,a[1],a[2],&mut err)?;
+        put(&mut w,b"null");
+        return finish(w);
+    }
+    if is_value(&d,a[0],b"\"call\"") {
+        let next = operation(&mut w,&d,name,&a,&probes,&erased,&mut err)?;
+        if next == d.len() { return finish(w); }
+        if next != 0 {
+            let expr = visit(&d,name,next,&probes,&erased,fuel-1,&mut err)?;
+            return Some(expr);
+        }
+    }
+    put(&mut w,b"[");
+    let mut written = false;
+    for i in 0usize..n {
+        if i >= a.len() { return None; }
+        let value = visit(&d,name,a[i],&probes,&erased,fuel-1,&mut err)?;
+        if compound && equal(&value,b"null") { continue; }
+        if written { put(&mut w,b","); }
+        put(&mut w,&value);
+        written = true;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+pub fn project(d: &[u8], name: usize, p: usize, probes: &[u8]) -> Result<Vec<u8>,Vec<u8>> {
+    let mut err = writer();
+    if p < d.len() {
+        match array_offsets(&probes,0) {
+            Some(ops) => {
+                let answer = visit(&d,name,p,&probes,&ops,256,&mut err);
+                match answer { Some(text) => { return Ok(text); }, None => {}, }
+            },
+            None => {},
+        }
+    }
+    match finish(err) {
+        Some(text) => Err(text),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

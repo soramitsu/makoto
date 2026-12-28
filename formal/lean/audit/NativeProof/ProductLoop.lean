@@ -185,14 +185,14 @@ def observation (result : Bool × Digits) : Option (Val × Option Val) :=
   some (.flag result.1,some (.words (Addition.normalized result.2)))
 
 private theorem add_run (p : Nat → Option Fn) (aid : Nat) (adder : p aid = some Addition.compiled)
-    (fuel k a w : Nat) (x : Digits) (enough : 150 ≤ fuel) :
+    (fuel k a w : Nat) (x : Digits) (enough : 24*(7-k)+10 ≤ fuel) :
     observe p fuel aid [.words (Addition.normalized x), .word k, .word (part a*part w)] (some 0) =
       some (.flag ((addPart x k a w).1=0),some (.words (Addition.normalized (addPart x k a w).2))) := by
   have fits : part a * part w < 2^64 := by
     change part a * part w < Limbs.base*Limbs.base
     exact Nat.mul_lt_mul_of_lt_of_le (part_lt _) (Nat.le_of_lt (part_lt _)) (by decide)
-  have h := Addition.all_digits p aid adder x k (part a * part w) (fuel-(20*(7-k)+10)) fits
-  rw [show fuel-(20*(7-k)+10)+20*(7-k)+10=fuel by omega] at h
+  have h := Addition.all_digits p aid adder x k (part a * part w) (fuel-(24*(7-k)+10)) fits
+  rw [show fuel-(24*(7-k)+10)+24*(7-k)+10=fuel by omega] at h
   exact h
 
 private theorem loop_result (p : Nat → Option Fn) (aid : Nat) (adder : p aid = some Addition.compiled)

@@ -1,0 +1,581 @@
+// Decode actual stdio writes independently of the C observer's FILE* table.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::little_endian::load16;
+use std::little_endian::store16;
+use std::source_text::replace_unique;
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    read_argument(i, 16 * 1024 * 1024)
+}
+
+struct Event {
+    op: u8,
+    fd: u8,
+    tag: u8,
+    start: usize,
+    stop: usize,
+}
+
+fn decode(raw: &[u8], i: usize) -> Result<Event, u8> {
+    if i > raw.len() || raw.len()-i < 5 { return Err(1); }
+    let n = load16(&raw, i+3) as usize;
+    if n > 4096 || n > raw.len()-i-5 { return Err(2); }
+    Ok(Event { op: raw[i], fd: raw[i+1], tag: raw[i+2], start: i+5, stop: i+5+n })
+}
+
+fn diagnostic(code: u8) uses io {
+    if code == 1 { eprint_bytes(b"short submission header\n"); }
+    else if code == 2 { eprint_bytes(b"short or oversized submission\n"); }
+    else if code == 3 { eprint_bytes(b"unknown destination\n"); }
+    else if code == 4 { eprint_bytes(b"aliased open\n"); }
+    else if code == 5 { eprint_bytes(b"wrong open mode\n"); }
+    else if code == 6 { eprint_bytes(b"wrong descriptor\n"); }
+    else if code == 7 { eprint_bytes(b"bad close\n"); }
+    else if code == 8 { eprint_bytes(b"unexpected write\n"); }
+    else if code == 9 { eprint_bytes(b"interior LF in submission\n"); }
+    else if code == 10 { eprint_bytes(b"observer disagrees with readback\n"); }
+    else if code == 11 { eprint_bytes(b"incomplete capture\n"); }
+    else if code == 12 { eprint_bytes(b"unaccounted file bytes\n"); }
+    else if code == 13 { eprint_bytes(b"unaccounted completion order\n"); }
+    else if code == 14 { eprint_bytes(b"wrong submission order\n"); }
+    else { eprint_bytes(b"invalid submission trace or control\n"); }
+}
+
+fn entries(raw: &[u8], out: &mut Writer) -> Result<(), u8> uses alloc {
+    put(&mut out, b"[");
+    let mut i = 0usize;
+    while i < raw.len()
+        decreases raw.len()-i
+    {
+        let e = decode(&raw, i)?;
+        if e.start > e.stop || e.stop > raw.len() || e.stop <= i { return Err(2); }
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, e.op as u64);
+        put(&mut out, b",");
+        number(&mut out, e.fd as u64);
+        put(&mut out, b",");
+        number(&mut out, e.tag as u64);
+        put(&mut out, b",\"");
+        for j in e.start..e.stop {
+            hexadecimal(&mut out, raw[j] as u64, 2);
+        }
+        put(&mut out, b"\"]");
+        i = e.stop;
+    }
+    put(&mut out, b"]");
+    Ok(())
+}
+
+struct Files {
+    arena: Vec<u8>,
+    search: Vec<u8>,
+    reply: Vec<u8>,
+    transfer: Vec<u8>,
+    lookup: Vec<u8>,
+    journal: Vec<u8>,
+}
+
+fn files() -> Option<Files> uses alloc, fs, env {
+    Some(Files { arena: input(3)?, search: input(4)?, reply: input(5)?, transfer: input(6)?,
+                 lookup: input(7)?, journal: input(8)? })
+}
+
+fn contains(set: &[u8], byte: u8) -> bool {
+    let one = [byte];
+    find(&set, &one, 0) < set.len()
+}
+
+fn echo(raw: &[u8], e: &Event) -> Result<usize, u8> {
+    if e.stop == raw.len() { return Err(10); }
+    let other = decode(&raw, e.stop)?;
+    if e.start > e.stop || e.stop > raw.len() || other.start > other.stop || other.stop > raw.len() ||
+       other.op != 111 || other.fd != e.fd || other.tag != e.tag { return Err(10); }
+    if !equal(&raw[e.start..e.stop], &raw[other.start..other.stop]) { return Err(10); }
+    Ok(other.stop)
+}
+
+// Compare a fragment directly with the independent file. On LF, append
+// the entire line including any earlier fragments from before another write.
+fn part(file: &[u8], out: &mut Writer, tag: u8, start: usize, offset: usize, data: &[u8], lf: bool)
+    -> bool uses alloc
+{
+    if start > offset || offset > file.len() || data.len() > file.len()-offset { return false; }
+    let stop = offset + data.len();
+    if !equal(&file[offset..stop], &data) { return false; }
+    if lf {
+        let label = [tag];
+        put(&mut out, &label);
+        put(&mut out, &file[start..stop]);
+    }
+    true
+}
+
+fn fragment(f: &Files, out: &mut Writer, e: &Event, start: usize, offset: usize, data: &[u8], lf: bool)
+    -> bool uses alloc
+{
+    if e.tag == 65 { return part(&f.arena, &mut out, e.tag, start, offset, &data, lf); }
+    if e.tag == 80 { return part(&f.search, &mut out, e.tag, start, offset, &data, lf); }
+    if e.tag == 82 { return part(&f.reply, &mut out, e.tag, start, offset, &data, lf); }
+    if e.tag == 84 { return part(&f.transfer, &mut out, e.tag, start, offset, &data, lf); }
+    part(&f.lookup, &mut out, e.tag, start, offset, &data, lf)
+}
+
+fn check(raw: &[u8], f: &Files, report: &mut Writer) -> Result<(), u8> uses alloc {
+    let mut live = [0u8;256];
+    live[1] = 82;
+    live[2] = 65;
+    let mut open = [false;256];
+    open[65] = true;
+    open[82] = true;
+    let mut used = [false;256];
+    let mut start = [0usize;256];
+    let mut offset = [0usize;256];
+    let mut counts = [0usize;256];
+    let mut completed = writer();
+    let mut valid = true;
+    let mut pos = 0usize;
+    put(&mut report, b"[[");
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let e = decode(&raw, pos)?;
+        if e.start > e.stop || e.stop > raw.len() || e.stop <= pos { return Err(2); }
+        if !contains(b"APRTL", e.tag) || e.fd == 0 { return Err(3); }
+        let fd = e.fd as usize;
+        let tag = e.tag as usize;
+        let n = e.stop - e.start;
+        let mut code = 0u64;
+        let mut next = e.stop;
+        if contains(b"wa", e.op) {
+            if n != 0 || fd <= 2 || live[fd] != 0 || open[tag] { return Err(4); }
+            if (e.op == 119) != (!used[tag] && tag != 84) { return Err(5); }
+            live[fd] = e.tag;
+            open[tag] = true;
+            used[tag] = true;
+            if e.op == 97 { code = 1; }
+        } else {
+            if live[fd] != e.tag { return Err(6); }
+            if e.op == 99 {
+                if n != 0 || fd <= 2 || start[tag] != offset[tag] { return Err(7); }
+                live[fd] = 0;
+                open[tag] = false;
+                code = 3;
+            } else {
+                if !contains(b"pstb", e.op) || (e.op == 116 && n != 1) { return Err(8); }
+                if n != 0 && find(&raw[e.start..e.stop-1], b"\n", 0) < n-1 { return Err(9); }
+                next = echo(&raw, &e)?;
+                let lf = n > 0 && raw[e.stop-1] == 10;
+                let at = offset[tag];
+                if at > e.start { return Err(2); }
+                let ok = fragment(&f, &mut completed, &e, start[tag], at, &raw[e.start..e.stop], lf);
+                if !ok { valid = false; }
+                offset[tag] = at + n;
+                if lf { start[tag] = at + n; }
+                code = 2;
+            }
+        }
+        if next <= pos || next > raw.len() { return Err(2); }
+        let count = counts[e.op as usize];
+        if count > pos { return Err(2); }
+        counts[e.op as usize] = count + 1;
+        // The route theorem uses 0 for standard error and 1 for standard output.
+        let handle = if e.fd == 2 { 0u64 } else { e.fd as u64 };
+        if pos > 0 { put(&mut report, b","); }
+        number(&mut report, code + 4 * (e.tag as u64 + 256 * handle));
+        pos = next;
+    }
+    if open[80] || open[76] || open[84] || !used[80] || !used[76] || !used[84] ||
+       start[65] != offset[65] || start[82] != offset[82] { return Err(11); }
+    if !valid || offset[65] != f.arena.len() || offset[80] != f.search.len() ||
+       offset[82] != f.reply.len() || offset[84] != f.transfer.len() || offset[76] != f.lookup.len() {
+        return Err(12);
+    }
+    let journal = match finish(completed) { Some(v) => { v }, None => { return Err(15); } };
+    if !equal(&journal, &f.journal) { return Err(13); }
+    put(&mut report, b"],{");
+    let labels = b"abcpstw";
+    let mut any = false;
+    for i in 0usize..7usize {
+        let n = counts[labels[i] as usize];
+        if n > 0 {
+            if any { put(&mut report, b","); }
+            put(&mut report, b"\"");
+            put(&mut report, &labels[i..i+1]);
+            put(&mut report, b"\":");
+            number(&mut report, n as u64);
+            any = true;
+        }
+    }
+    put(&mut report, b"}]");
+    Ok(())
+}
+
+// Predict each interruptible prefix using the Core rows and independently
+// validated payload identities, without reading the C submission log.
+fn value(out: &mut Writer, data: &[u8], pos: usize, name: &[u8]) -> Option<()> uses alloc {
+    let start = field(&data, pos, &name);
+    let stop = end(&data, start);
+    if start >= stop || stop > data.len() { return None; }
+    put(&mut out, &data[start..stop]);
+    Some(())
+}
+
+fn prefix(rows: &[u8], row: usize, owners: &[u8], owner: usize, phase: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if phase < 2 {
+        put(&mut out, b"{\"key\":");
+        value(&mut out, &owners, owner, b"key")?;
+        put(&mut out, b",\"value\":");
+        value(&mut out, &owners, owner, b"value")?;
+        if phase == 1 {
+            put(&mut out, b",\"request\":");
+            value(&mut out, &owners, owner, b"request")?;
+            put(&mut out, b",\"grant\":");
+            value(&mut out, &owners, owner, b"grant")?;
+            put(&mut out, b",\"error\":");
+            value(&mut out, &owners, owner, b"error")?;
+            put(&mut out, b",\"previous\":");
+            value(&mut out, &owners, owner, b"previous")?;
+        }
+    } else {
+        put(&mut out, b"{\"attempts\":");
+        value(&mut out, &rows, row, b"attempts")?;
+        put(&mut out, b",\"requests\":[");
+        let request = unsigned(&owners, field(&owners, owner, b"request"))?;
+        if request > 0 { number(&mut out, request); }
+        put(&mut out, b"],\"reply\":");
+        value(&mut out, &rows, row, b"reply")?;
+        put(&mut out, b",\"previous\":");
+        if phase == 3 { value(&mut out, &rows, row, b"previous")?; }
+    }
+    finish(out)
+}
+
+fn anchor(data: &[u8], row: usize, phase: usize) -> Option<bool> {
+    if data.len() < 4 || data[0] != 84 || data[2] != 32 { return Some(false); }
+    if !contains(b"UGL", data[1]) { return Some(false); }
+    let index = word(&data, 3)?;
+    let tick = word(&data, index.next)?;
+    let kind = word(&data, tick.next)?;
+    if index.start > index.end || index.end > data.len() || kind.start > kind.end || kind.end > data.len() {
+        return None;
+    }
+    if parse_u64(&data[index.start..index.end])? != row as u64 { return Some(false); }
+    if phase == 0 { return Some(data[1] == 85 && equal(&data[kind.start..kind.end], b"Q")); }
+    if phase == 1 { return Some(data[1] == 71 && equal(&data[kind.start..kind.end], b"10")); }
+    if phase == 2 { return Some(data[1] == 71 && equal(&data[kind.start..kind.end], b"11")); }
+    Some(data[1] == 76 && equal(&data[kind.start..kind.end], b"41"))
+}
+
+fn repeat(out: &mut Writer, tag: u8, n: usize) uses alloc {
+    let one = [tag];
+    for i in 0usize..n { put(&mut out, &one); }
+}
+
+fn extend(out: &mut Writer, tag: u8, sent: &[u8], full: &[u8]) -> Option<()> uses alloc {
+    if sent.len() >= full.len() || !equal(&full[0..sent.len()], &sent) { return None; }
+    repeat(&mut out, tag, full.len()-sent.len());
+    Some(())
+}
+
+fn schedule(journal: &[u8], rows: &[u8], owners: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let all = array_offsets(&rows, 0)?;
+    let calls = array_offsets(&owners, field(&owners, 0, b"calls"))?;
+    if all.len() != calls.len() { return None; }
+    let mut out = writer();
+    let mut arena: Vec<u8> = vec_new();
+    let mut reply: Vec<u8> = vec_new();
+    let mut row = 0usize;
+    let mut phase = 0usize;
+    let mut i = 0usize;
+    while i < journal.len()
+        decreases journal.len()-i
+    {
+        let part = line(&journal, i)?;
+        if part.next > journal.len() || part.next <= i + 1 { return None; }
+        if row < all.len() && row < calls.len() && anchor(&journal[i..part.next], row+1, phase)? {
+            let next = prefix(&rows, all[row], &owners, calls[row], phase)?;
+            if phase < 2 {
+                extend(&mut out, 65, &arena, &next)?;
+                arena = next;
+            } else {
+                extend(&mut out, 82, &reply, &next)?;
+                reply = next;
+            }
+            let hit = !is_value(&rows, field(&rows, all[row], b"previous"), b"null");
+            if phase == 3 || (phase == 2 && !hit) {
+                phase = 0;
+                row += 1;
+            } else if phase < 3 { phase += 1; }
+            else { return None; }
+        }
+        let tag = journal[i];
+        if tag == 65 {
+            extend(&mut out, tag, &arena, &journal[i+1..part.next])?;
+            arena = vec_new();
+        } else if tag == 82 {
+            extend(&mut out, tag, &reply, &journal[i+1..part.next])?;
+            reply = vec_new();
+        } else {
+            if !contains(b"PTL", tag) { return None; }
+            repeat(&mut out, tag, part.next-i-1);
+        }
+        i = part.next;
+    }
+    if row != all.len() || phase != 0 || arena.len() != 0 || reply.len() != 0 { return None; }
+    finish(out)
+}
+
+fn exchanged(tags: &[u8], offset: usize, raw: &[u8], a: &Event, b: &Event) -> Option<()> uses alloc {
+    if a.start >= a.stop || b.start >= b.stop || b.stop > raw.len() || raw[b.stop-1] == 10 { return None; }
+    let n = a.stop-a.start;
+    let m = b.stop-b.start;
+    if offset > tags.len() || n > tags.len()-offset || m > tags.len()-offset-n { return None; }
+    let mut out = writer();
+    put(&mut out, &tags[0..offset]);
+    repeat(&mut out, b.tag, m);
+    repeat(&mut out, a.tag, n);
+    put(&mut out, &tags[offset+n+m..tags.len()]);
+    let swapped = finish(out)?;
+    if equal(&swapped, &tags) { return None; }
+    Some(())
+}
+
+fn read(raw: &[u8], i: usize) -> Option<Event> {
+    match decode(&raw, i) { Ok(e) => { Some(e) }, Err(_) => { None } }
+}
+
+fn order(raw: &[u8], tags: &[u8], controls: bool) -> Option<bool> uses alloc {
+    let mut out = writer();
+    let mut count = 0usize;
+    let mut unfinished = 0usize;
+    let mut pos = 0usize;
+    let mut last = 0usize;
+    let mut offset = 0usize;
+    let mut any = false;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let e = read(&raw, pos)?;
+        if e.start > e.stop || e.stop > raw.len() || e.stop <= pos { return None; }
+        if contains(b"pstb", e.op) {
+            if controls && any {
+                let prev = read(&raw, last)?;
+                if prev.start >= prev.stop || prev.stop > pos || offset > prev.start { return None; }
+                if prev.tag != e.tag {
+                    exchanged(&tags, offset, &raw, &prev, &e)?;
+                    if count > pos || unfinished > pos { return None; }
+                    if raw[prev.stop-1] != 10 { unfinished += 1; }
+                    count += 1;
+                }
+                offset += prev.stop-prev.start;
+            }
+            repeat(&mut out, e.tag, e.stop-e.start);
+            last = pos;
+            any = true;
+        }
+        pos = e.stop;
+    }
+    let actual = finish(out)?;
+    if !equal(&tags, &actual) { return Some(false); }
+    if controls && (count != 1177 || unfinished != 121) { return None; }
+    Some(true)
+}
+
+fn insert(source: &[u8], anchor: &[u8], hook: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&source, &hook, 0) < source.len() { return None; }
+    let mut buf = writer();
+    put(&mut buf, &hook);
+    put(&mut buf, &anchor);
+    let marked = finish(buf)?;
+    let text = replace_unique(&source, &anchor, &marked)?;
+    let erased = replace_unique(&text, &marked, &anchor)?;
+    if !equal(&source, &erased) { return None; }
+    Some(text)
+}
+
+fn install(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lib = insert(&source, b"static FILE *output_open(", b"#include \"local_submission_observe.c\"\n")?;
+    let probe = insert(&lib, b"    const unsigned char *bytes = data;",
+        b"    save_submission(file, 'o', out->tag, data, count);\n")?;
+    let stop = insert(&probe, b"static void output_finish(void)",
+        b"#undef fopen\n#undef fclose\n#undef vfprintf\n#undef fputs\n#undef fputc\n#undef fwrite\n")?;
+    insert(&stop, b"    OUTPUT_CHECK(fclose(journal) == 0);", b"    readback_finish();\n")
+}
+
+fn edit(mode: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let site = b"    output_record(file, text, (size_t)n);";
+    if equal(&mode, b"split") {
+        return replace_unique(&text, &site,
+            b"    output_record(file, text, 1);\n    output_record(file, text+1, (size_t)n-1);");
+    }
+    if equal(&mode, b"extra") {
+        return replace_unique(&text, &site,
+            b"    output_record(file, text, (size_t)n);\n    output_record(file, text, 0);");
+    }
+    if equal(&mode, b"delayed") {
+        return replace_unique(&text, &site,
+            b"    if (file != stdout) {\n        output_record(file, text, (size_t)n);\n        output_record(stdout, \"a1\", 2);\n    }");
+    }
+    None
+}
+
+fn delayed_caller(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let inputs = b"#ifdef CAPTURE_PAYLOADS\n        record_inputs(key.f0, insert, value);\n#endif\n";
+    let after = b"        request = bucket_id = 0;\n";
+    let lookup = find(&text, b"        lookup_end(", 0);
+    if find(&text, &inputs, 0) >= lookup || lookup >= find(&text, &after, 0) { return None; }
+    let without = replace_unique(&text, &inputs, b"")?;
+    insert(&without, &after, &inputs)
+}
+
+fn verdict(raw: &[u8], f: &Files) -> u8 uses alloc {
+    let mut report = writer();
+    let tested = check(&raw, &f, &mut report);
+    match tested {
+        Ok(_) => { 0 },
+        Err(code) => { code },
+    }
+}
+
+fn reject(raw: &[u8], f: &Files, start: usize, stop: usize, replacement: &[u8], reason: u8)
+    -> Option<()> uses alloc
+{
+    if start > stop || stop > raw.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &raw[0..start]);
+    put(&mut out, &replacement);
+    put(&mut out, &raw[stop..raw.len()]);
+    let altered = finish(out)?;
+    if equal(&altered, &raw) || verdict(&altered, &f) != reason { return None; }
+    Some(())
+}
+
+fn binary(raw: &[u8], f: &Files) -> Option<()> uses alloc {
+    if raw.len() < 5 || verdict(&raw, &f) != 0 { return None; }
+    let mut saved = writer();
+    let mut forged = writer();
+    let mut found = false;
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let e = read(&raw, pos)?;
+        if e.start > e.stop || e.stop > raw.len() || e.stop <= pos { return None; }
+        let mut header = [e.op, e.fd, e.tag, 0u8, 0u8];
+        let n = e.stop-e.start;
+        if n > 4096 { return None; }
+        let stored = store16(&mut header, 3, n as u16);
+        if !stored { return None; }
+        put(&mut saved, &header);
+        put(&mut saved, &raw[e.start..e.stop]);
+        put(&mut forged, &header);
+        let first = equal(&raw[e.start..e.stop], b"a1");
+        if first { put(&mut forged, b"a2"); }
+        else { put(&mut forged, &raw[e.start..e.stop]); }
+        if !found && e.op == 111 {
+            if !first || raw.len()-pos < 5 { return None; }
+            reject(&raw, &f, e.start, e.stop, b"a2", 10)?;
+            reject(&raw, &f, pos+2, pos+3, b"A", 10)?;
+            let stderr = [2u8];
+            reject(&raw, &f, pos+1, pos+2, &stderr, 10)?;
+            reject(&raw, &f, pos, e.stop, b"", 10)?;
+            reject(&raw, &f, last, pos, b"", 8)?;
+            found = true;
+        }
+        last = pos;
+        pos = e.stop;
+    }
+    let original = finish(saved)?;
+    let changed = finish(forged)?;
+    if !found || !equal(&original, &raw) || last > raw.len() { return None; }
+    reject(&raw, &f, raw.len()-1, raw.len(), b"", 1)?;
+    reject(&raw, &f, raw.len()-5, raw.len(), b"", 11)?;
+    reject(&raw, &f, raw.len(), raw.len(), &raw[0..5], 5)?;
+    reject(&raw, &f, 0, 0, &raw[0..5], 4)?;
+    reject(&raw, &f, 0, 1, b"a", 5)?;
+    reject(&raw, &f, raw.len(), raw.len(), &raw[last..raw.len()], 6)?;
+    // Both observer and readback describe the same forged bytes.
+    reject(&raw, &f, 0, raw.len(), &changed, 12)
+}
+
+fn run(mode: &[u8]) -> Option<u8> uses alloc, fs, env, io {
+    let raw = input(2)?;
+    if equal(&mode, b"install") {
+        let text = install(&raw)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&mode, b"caller") {
+        let text = delayed_caller(&raw)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&mode, b"split") || equal(&mode, b"extra") || equal(&mode, b"delayed") {
+        let text = edit(&mode, &raw)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&mode, b"binary") {
+        let f = files()?;
+        binary(&raw, &f)?;
+        return Some(0);
+    }
+    if equal(&mode, b"schedule") {
+        let a = input(3)?;
+        let b = input(4)?;
+        let rows = compact(&a)?;
+        let owners = compact(&b)?;
+        let tags = schedule(&raw, &rows, &owners)?;
+        print_bytes(&tags);
+        return Some(0);
+    }
+    let crossings = equal(&mode, b"crossings");
+    if crossings || equal(&mode, b"order") || equal(&mode, b"destinations") {
+        let tags = input(3)?;
+        let ok = if equal(&mode, b"destinations") { equal(&raw, &tags) }
+            else { order(&raw, &tags, crossings)? };
+        if !ok { diagnostic(14); return Some(1); }
+        return Some(0);
+    }
+    let mut buf = writer();
+    let status = if equal(&mode, b"check") {
+        let f = files()?;
+        check(&raw, &f, &mut buf)
+    } else if equal(&mode, b"entries") {
+        entries(&raw, &mut buf)
+    } else { return None; };
+    match status {
+        Ok(_) => { let data = finish(buf)?; print_bytes(&data); Some(0) },
+        Err(code) => { diagnostic(code); Some(1) },
+    }
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 32 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(status) => { status },
+        None => { diagnostic(15); 1 },
+    }
+}

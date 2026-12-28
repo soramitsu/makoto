@@ -127,7 +127,7 @@ def main():
         files["RegisterBodyControls"], changed, rejected, same = register_body_controls.render(
             project, parts, bodies)
     print(f"Rechecking {len(files)} modules in {out}", flush=True)
-    reports = trajectory.kernel.replay(files, out/"lean", lean, 1, stack=131072)
+    reports = trajectory.replay(files, out/"lean", lean, 1, stack=131072, progress=None)
     for name, log in reports.items():
         (out/"lean"/(name+".log")).write_text(log)
     verify(reports["RegisterBodyChecked"], THEOREMS)
@@ -153,7 +153,7 @@ def main():
         "stubs_sha256": source.STUBS,
         "adapter_sha256": context,
         "sections_sha256": {k: sha256(v.encode()).hexdigest() for k, v in parts.items()},
-        "files_sha256": sha256(trajectory.kernel.canonical(files)).hexdigest(),
+        "files_sha256": sha256(trajectory.canonical(files)).hexdigest(),
         "modules": len(files), "theorems": THEOREMS,
         "cells": {k: len(v) for k, v in owned.items()},
         "controls": {"rejected": rejected, "semantic": changed, "renamed": same},

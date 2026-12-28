@@ -218,9 +218,29 @@ def matrix(rows, weights):
     return case, f"(!({seq(wire)} : Wire).isEmpty && limbCheck {seq(wire)} {len(rows[0])-1})"
 
 
+# A direct closure with 64 projected variables and the constant column
+# takes 4577 guarded Core steps. This limit only applies to the Lean
+# audit evaluator. Production replay and proof search set their own bounds.
+MATRIX_PATH_FUEL = 8192
+
+
 def matrix_observation(case, ids):
     args = [words(case["cells"]), words(case["weights"]), f"(.word {natural(case['columns'])})"]
-    return f"observe actual 4096 {ids['contradiction']} {seq(args)} none"
+    return f"observe actual {MATRIX_PATH_FUEL} {ids['contradiction']} {seq(args)} none"
+
+
+def direct_width_control(ids):
+    # Exercise the row produced by lower.rs when every branch closes and
+    # all MAX_VARS columns survive. This is an execution regression only.
+    result = []
+    for width in (62, 64):
+        row = [-1] + [0] * width
+        call, _ = matrix([row], [1])
+        result.append(f"""#eval show IO Unit from do
+  unless decide ({matrix_observation(call, ids)} = some (.flag true, none)) do
+    throw (IO.userError "direct closure failed at {width} projected variables")
+""")
+    return "\n".join(result)
 
 
 def proof(case, observed, ids, model=None):
@@ -284,6 +304,8 @@ def control_paths(ids):
          "[.words cells, .words [], .word cols]", "none", ".flag false, none"),
         ("zeroCols", "(cells : List Nat) (a b : Nat)", 160, check,
          "[.words cells, .words [a,b], .word 0]", "none", ".flag false, none"),
+        ("oversizedColumnCount", "(cells : List Nat) (w : Nat)", 160, check,
+         "[.words cells, .words [w], .word 65537]", "none", ".flag false, none"),
         ("badSize", "(a b w : Nat)", 160, check,
          "[.words [a,b], .words [w], .word 1]", "none", ".flag false, none"),
         ("zeroWeight", "(a b c : Nat)", 180, check,
@@ -294,6 +316,9 @@ def control_paths(ids):
          "[.words ds, .word j, .word 0]", "(some 0)", ".flag true, some (.words ds)"),
         ("pastEnd", "(ds : List Nat) (v : Nat)", 90, at,
          "[.words ds, .word 7, .word (v+1)]", "(some 0)", ".flag false, some (.words ds)"),
+        ("oversizedDigit", "(a b c d e f : Nat)", 64, at,
+         "[.words [4294967296,a,b,c,d,e,f], .word 0, .word 1]", "(some 0)",
+         ".flag false, some (.words [4294967296,a,b,c,d,e,f])"),
         ("zeroProduct", "(ds : List Nat)", 320, product,
          "[.words ds, .word 0, .word 0, .word 2]", "(some 0)", ".flag true, some (.words ds)"),
         ("highest", "(a b c d e f g h i j k l : Nat)", 160, gt,
@@ -314,11 +339,11 @@ def comparison_proof(function):
     return f"""
 theorem exactComparator : actual {function} = some Comparison.compiled := by rfl
 theorem comparatorAll (x y : Comparison.Digits) (extra : Nat) :
-    observe actual (extra+93) {function} [.words x.words, .words y.words] none =
+    observe actual (extra+107) {function} [.words x.words, .words y.words] none =
       some (.flag (greater x.words.reverse y.words.reverse), none) :=
   Comparison.all_digits actual {function} exactComparator x y extra
 theorem comparatorOrder (x y : Comparison.Digits) (extra : Nat) (nx : Normal x.words) (ny : Normal y.words) :
-    observe actual (extra+93) {function} [.words x.words, .words y.words] none =
+    observe actual (extra+107) {function} [.words x.words, .words y.words] none =
       some (.flag (eval y.words < eval x.words), none) :=
   Comparison.word_order actual {function} exactComparator x y extra nx ny
 run_cmd checkNativeProofAxioms `exactComparator
@@ -331,13 +356,13 @@ def addition_proof(function):
     return f"""
 theorem exactAdder : actual {function} = some Addition.compiled := by rfl
 theorem adderAll (x : Comparison.Digits) (k v extra : Nat) (fit : v < 2^64) :
-    observe actual (extra+20*(7-k)+10) {function} [.words (Addition.normalized x), .word k, .word v] (some 0) =
+    observe actual (extra+24*(7-k)+10) {function} [.words (Addition.normalized x), .word k, .word v] (some 0) =
       some (.flag ((Addition.model (7-k) x k v).1 = 0),
         some (.words (Addition.normalized (Addition.model (7-k) x k v).2))) :=
   Addition.all_digits actual {function} exactAdder x k v extra fit
 theorem adderValue (x : Comparison.Digits) (k v extra : Nat) (nx : Normal x.words) (fit : v < 2^64) (within : k ≤ 7) :
     let total := eval x.words + base^k*v
-    ∃ out, observe actual (extra+20*(7-k)+10) {function} [.words x.words, .word k, .word v] (some 0) =
+    ∃ out, observe actual (extra+24*(7-k)+10) {function} [.words x.words, .word k, .word v] (some 0) =
       some (.flag (total < base^7), some (.words out)) ∧ Normal out ∧ eval out = total % base^7 :=
   Addition.observed_value actual {function} exactAdder x k v extra nx fit within
 run_cmd checkNativeProofAxioms `exactAdder
@@ -459,7 +484,7 @@ open NativeProof NativeProof.Limbs NativeProof.CoreExec
 set_option maxRecDepth 65536
 set_option maxHeartbeats 4000000
 """
-    text = [intro, decl]
+    text = [intro, decl, direct_width_control(ids)]
     for i, a in enumerate(assertions):
         text += [f"theorem case{i} : {a} := by decide +kernel", f"run_cmd checkNativeProofAxioms `case{i}"]
     (where / "Observed.lean").write_text("\n".join(text))

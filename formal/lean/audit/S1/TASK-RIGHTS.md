@@ -7,13 +7,19 @@ compiler.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
+python3 -B formal/lean/audit/S1/check.py --task-rights --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
-The command checks 25 modules in a new directory, including 11 new proof
-modules and two generated modules. It replays every module with
-`leanchecker` and checks transitive assumptions for 72 conclusions.
+The [Makoto generator](render/src/worker.mkt) checks the original and edited
+Core identities, declaration bytes and worker inventory against the
+[fixture](render/fixtures/Worker.json). The [host](production.py) supplies
+the Rust observations and independent Core trees and invokes the compiler
+and verifier with the worker package's allocation and thread capabilities.
+
+The command checks 28 modules in a new directory, including two generated
+fixture modules and the assumption audit. It replays every module with
+`leanchecker` and checks transitive assumptions for 88 conclusions.
 Omitting `--kamotsu` skips native releases. The Rust observer, source
 controls and Lean checks still run.
 
@@ -64,6 +70,23 @@ Other controls reject duplicate worker ownership, a repeated join right,
 an exclusive cell alias with a different tag or kind, and consumption
 through a shared cell permission. Two shared accesses can coexist.
 
+## Bounded termination
+
+[TaskBudget](TaskBudget.lean) sums a natural-number allowance over
+the live slots of the task table. A finished worker carries zero
+remaining cost. At each dispatch, check that all possible continuations
+cost less than the current stack. Spawning must cover the sum of the
+parent and worker allowances on success. Allocation failure must
+decrease the cost of the parent alone. Joining erases a finished slot.
+No other task can increase its allowance when the dispatcher steps.
+
+[TaskTermination](TaskTermination.lean) combines the strict decrease
+with safety and progress. The result requires a next transition at each
+running state, checks every such transition recursively, and requires
+the root postcondition on exit. It excludes any fault and gives an
+upper bound on the number of scheduler transitions without a fairness
+hypothesis. An unavailable selection makes no transition.
+
 ## Compiler fixture
 
 The [source](task/main.mkt) spawns a capture-free closure, joins the
@@ -83,6 +106,14 @@ administrative lets and the closure call into a
 The interpreted parent can return exactly 0 or 7. Entry discards that
 number in the original source.
 
+[The worker bound](TaskWorkerBound.lean) counts instructions and
+pending continuations. It reserves two steps while the caller can still
+spawn the literal worker. The projection must exist, and every maximal
+execution of the projected parent returns within 11 scheduler steps.
+The same bound holds when the fallback changes to 4. This count
+applies to the projected procedures, which collapse the closure call
+and administrative operations.
+
 The native release has **one worker postcondition**. The emitted join
 intrinsic promises only True. The stronger result of the interpreted
 parent uses the proof of the worker body and the compatible driver.
@@ -97,6 +128,47 @@ the projection and leaves the native obligation open. Changing the
 fallback to 4 preserves the worker goal and changes the exact
 interpreted outcomes to 4 and 7.
 
+## Direct execution of the closure
+
+Run the [scheduled Gate check](real_goals.md#scheduled-calls-of-decoded-core)
+first. It and the atomic audit supply checked dependencies. Use the
+same frozen checkout and a new work directory. The
+[service planner](real_goals.md#shared-service-replay-driver) generates
+the four worker sources and checks their Core identities against the
+reviewed digests. Cargo builds the observer offline.
+
+```sh
+sh formal/lean/audit/S1/service.sh task_fork --work /tmp/s1-task-fork \
+  --tasks /tmp/s1-host-tasks/proof --atomic /tmp/s1-echo-atomic/proof
+```
+
+[The launch reader](TaskExtract.lean) follows the parent from the entry,
+checks the result conversion, join declaration and both branches and
+retains the actual closure index. [The second driver](HostTaskFork.lean)
+uses this index to start the indexed call engine. The worker has no
+arguments and returns a u64. The request gives the child a separate
+budget. The proof checks all allocation choices. A limit, invalid
+operation, unhandled host instruction or value outside the selected
+predicate fails the [entry check](HostTaskLaunch.lean).
+
+[The outcome proof](HostTaskOutcomes.lean) removes permission to use
+the fallback once a task exists. Every granted spawn can finish and
+each join returns an allowed worker value. A refusal yields the decoded
+fallback. With a singleton worker predicate the reachable results are
+exactly those two alternatives. [The comparison](HostTaskAgreement.lean)
+checks the same bytes with both interpreters, proves equal result sets
+and establishes a bound of the child's fuel plus seven transitions
+for the direct driver. The parent is still a projection of the two
+switches. This proves no lockstep simulation of their temporary slots.
+
+The replay audited 206 declarations. It compiled four inputs and
+checked six passing combinations of fuel, depth and step budgets and
+18 negative controls. Fuel three, depth two and three steps suffice
+for the released closure, its nested call and both returns. The false
+worker postcondition control executes to eight. The direct check for
+seven and the combined proof both refuse it. The fallback change to
+four preserves the worker value. Detachment is outside the reader.
+
 ## Scope
 
 The transfer rules constrain permissions across stacks. They permit
@@ -104,8 +176,8 @@ losing a handle. They do not track intrastack alias multiplicity,
 handles returned through a worker payload, or handles recovered from
 a shared cell. Lock calls run atomically under the existing total
 callee assumptions. A host reply models a returning operation. The
-proof does not guarantee an external event, a cancellation, fairness
-or termination. Production handle analysis for arbitrary validated
+base progress proof does not guarantee an external event, cancellation
+or fairness. Termination requires the additional decreasing allowance. Production handle analysis for arbitrary validated
 Core, preservation of every intermediate closure and temporary step,
 and correspondence to the interpreter and native scheduler remain
 open. The compiler observer, byte transport, native proof translation

@@ -21,10 +21,10 @@ private theorem order (a b : Nat) : a = b ∨ (∃ d, a = later b d) ∨ (∃ d,
     · exact Or.inr (Or.inl ⟨a-b-1, by unfold later; omega⟩)
 
 private def passed (s : Scratch) (first : Bool) : Scratch :=
-  if first then writes s [(64,.flag true),(65,.flag true),(67,.flag false),(66,.flag false),
-    (69,.flag false),(70,.flag false),(68,.flag false)]
-  else writes s [(64,.flag true),(65,.flag false),(66,.flag false),
-    (69,.flag true),(71,.flag false),(70,.flag false),(68,.flag false)]
+  if first then writes s [(71,.flag true),(72,.flag true),(74,.flag false),(73,.flag false),
+    (76,.flag false),(77,.flag false),(75,.flag false)]
+  else writes s [(71,.flag true),(72,.flag false),(73,.flag false),
+    (76,.flag true),(78,.flag false),(77,.flag false),(75,.flag false)]
 
 section
 attribute [local cbv_opaque] later
@@ -94,34 +94,34 @@ theorem short_accepts (p : Nat → Option Fn) (aid gid fuel c a b : Nat) (m : Ma
 private theorem selectWide (p : Nat → Option Fn) (fuel aid gid col : Nat) (pos neg : List Nat)
     (a b : Nat) (s : Scratch) (tail : List Stmt) :
     result p (fuel+2) (frame col pos neg a b true s) (checkColumn aid gid ++ tail) =
-    result p fuel (frame col pos neg a b true (writes s [(64,.flag false)])) (Matrix.wideCheck aid gid ++ tail) := by cbv
+    result p fuel (frame col pos neg a b true (writes s [(71,.flag false)])) (Matrix.wideCheck aid gid ++ tail) := by cbv
 
 private theorem addPositive (p : Nat → Option Fn) (fuel aid gid col : Nat) (pos neg out : List Nat)
     (a b : Nat) (ok : Bool) (s : Scratch) (tail : List Stmt)
     (child : observe p (fuel+1) aid [.words pos,.word 0,.word a] (some 0) = some (.flag ok,some (.words out))) :
     result p (fuel+2) (frame col pos neg a b true s) (Matrix.wideCheck aid gid ++ tail) =
-    result p fuel (frame col out neg a b true (writes s [(72,.flag ok),(73,.flag ok)]))
+    result p fuel (frame col out neg a b true (writes s [(79,.flag ok),(80,.flag ok)]))
       (Matrix.negativeCall aid :: (Matrix.bothAdded gid ++ tail)) := by
   unfold result
   rw [show Matrix.wideCheck aid gid ++ tail =
-    Matrix.positiveCall aid :: .letv 73 (.use (.copy 72)) :: Matrix.negativeCall aid :: (Matrix.bothAdded gid ++ tail) by rfl]
+    Matrix.positiveCall aid :: .letv 80 (.use (.copy 79)) :: Matrix.negativeCall aid :: (Matrix.bothAdded gid ++ tail) by rfl]
   unfold Matrix.positiveCall
-  rw [Product.invokeAt p (fuel+1) aid 72 18 _ _ _ _ _ _ _ _ _ (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) child]
+  rw [Product.invokeAt p (fuel+1) aid 79 20 _ _ _ _ _ _ _ _ _ (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) child]
   cbv
 
 private theorem addNegative (p : Nat → Option Fn) (fuel aid gid col : Nat) (pos neg out : List Nat)
     (a b : Nat) (ok : Bool) (s : Scratch) (tail : List Stmt)
     (child : observe p fuel aid [.words neg,.word 0,.word b] (some 0) = some (.flag ok,some (.words out))) :
     result p (fuel+1) (frame col pos neg a b true s) (Matrix.negativeCall aid :: (Matrix.bothAdded gid ++ tail)) =
-    result p fuel (frame col pos out a b true (writes s [(74,.flag ok)])) (Matrix.bothAdded gid ++ tail) := by
+    result p fuel (frame col pos out a b true (writes s [(81,.flag ok)])) (Matrix.bothAdded gid ++ tail) := by
   unfold result Matrix.negativeCall
-  rw [Product.invokeAt p fuel aid 74 19 _ _ _ _ _ _ _ _ _ (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) child]
+  rw [Product.invokeAt p fuel aid 81 21 _ _ _ _ _ _ _ _ _ (by cbv) (by cbv) (by cbv) (by cbv) (by cbv) child]
   cbv
 
 private def flags (s : Scratch) (pos neg : Bool) :=
-  writes (writes s [(72,.flag pos),(73,.flag pos)]) [(74,.flag neg)]
+  writes (writes s [(79,.flag pos),(80,.flag pos)]) [(81,.flag neg)]
 private def bothOK (s : Scratch) :=
-  writes (flags s true true) [(75,.flag true),(76,.flag false),(78,.flag false),(77,.flag false)]
+  writes (flags s true true) [(82,.flag true),(83,.flag false),(85,.flag false),(84,.flag false)]
 
 private theorem checkMerges (p : Nat → Option Fn) (fuel gid col : Nat) (pos neg : List Nat) (a b : Nat)
     (positive negative : Bool) (s : Scratch) (tail : List Stmt) :
@@ -133,38 +133,38 @@ private theorem checkMerges (p : Nat → Option Fn) (fuel gid col : Nat) (pos ne
 private theorem compareZero (p : Nat → Option Fn) (fuel gid : Nat) (pos neg : List Nat) (a b : Nat)
     (s : Scratch) (tail : List Stmt) :
     result p (fuel+2) (frame 0 pos neg a b true s) (Matrix.compareWide gid ++ tail) =
-    result p fuel (frame 0 pos neg a b true (writes s [(79,.flag true)])) (Matrix.compareConst gid ++ tail) := by cbv
+    result p fuel (frame 0 pos neg a b true (writes s [(86,.flag true)])) (Matrix.compareConst gid ++ tail) := by cbv
 
 private theorem compareLater (p : Nat → Option Fn) (fuel gid col : Nat) (pos neg : List Nat) (a b : Nat)
     (s : Scratch) (tail : List Stmt) :
     result p (fuel+2) (frame (col+1) pos neg a b true s) (Matrix.compareWide gid ++ tail) =
-    result p fuel (frame (col+1) pos neg a b true (writes s [(79,.flag false)])) (Matrix.compareVar ++ tail) := by cbv
+    result p fuel (frame (col+1) pos neg a b true (writes s [(86,.flag false)])) (Matrix.compareVar ++ tail) := by cbv
 
 private theorem ordered (p : Nat → Option Fn) (fuel gid : Nat) (pos neg : List Nat) (a b : Nat)
     (s : Scratch) (tail : List Stmt) (ok : Bool)
     (child : observe p (fuel+3) gid [.words neg,.words pos] none = some (.flag ok,none)) :
     result p (fuel+4) (frame 0 pos neg a b true s) (Matrix.compareConst gid ++ tail) =
-    if ok then result p (fuel+1) (frame 0 pos neg a b true (writes s [(80,.flag true),(81,.flag false)])) tail
+    if ok then result p (fuel+1) (frame 0 pos neg a b true (writes s [(87,.flag true),(88,.flag false)])) tail
     else some (.flag false) := by
   unfold result
-  rw [show Matrix.compareConst gid ++ tail = Matrix.orderCall gid :: .letv 81 (.neg (.copy 80)) ::
-    .branch (.copy 81) [.ret (.const (.flag false))] [] :: tail by rfl]
+  rw [show Matrix.compareConst gid ++ tail = Matrix.orderCall gid :: .letv 88 (.neg (.copy 87)) ::
+    .branch (.copy 88) [.ret (.const (.flag false))] [] :: tail by rfl]
   unfold Matrix.orderCall
-  rw [Product.invokeRead p (fuel+3) gid 80 19 18 _ _ _ _ _ (by cbv) (by cbv) (by cbv) child]
+  rw [Product.invokeRead p (fuel+3) gid 87 21 20 _ _ _ _ _ (by cbv) (by cbv) (by cbv) child]
   cases ok <;> cbv
 
 private theorem varGuard (p : Nat → Option Fn) (fuel col : Nat) (pos neg : List Nat) (a b : Nat)
     (s : Scratch) (tail : List Stmt) :
     result p (fuel+1) (frame col pos neg a b true s) (Matrix.compareVar ++ tail) =
-    result p fuel (frame col pos neg a b true (writes s [(82,.flag (Val.words neg != Val.words pos))]))
-      (.branch (.copy 82) [.ret (.const (.flag false))] [] :: tail) := by cbv
+    result p fuel (frame col pos neg a b true (writes s [(89,.flag (Val.words neg != Val.words pos))]))
+      (.branch (.copy 89) [.ret (.const (.flag false))] [] :: tail) := by cbv
 
 private theorem varBranch (p : Nat → Option Fn) (fuel col : Nat) (pos neg : List Nat) (a b : Nat)
     (s : Scratch) (tail : List Stmt) (different : Bool) :
-    result p (fuel+2) (frame col pos neg a b true (writes s [(82,.flag different)]))
-      (.branch (.copy 82) [.ret (.const (.flag false))] [] :: tail) =
+    result p (fuel+2) (frame col pos neg a b true (writes s [(89,.flag different)]))
+      (.branch (.copy 89) [.ret (.const (.flag false))] [] :: tail) =
     if different then some (.flag false)
-    else result p (fuel+1) (frame col pos neg a b true (writes s [(82,.flag false)])) tail := by
+    else result p (fuel+1) (frame col pos neg a b true (writes s [(89,.flag false)])) tail := by
   cases different <;> cbv
 
 
@@ -179,17 +179,17 @@ private theorem merged_value (x : Digits) (v : Nat) (ok : (Addition.model 7 x 0 
     Addition.conservation 7 x 0 v (by decide)
 
 private theorem passZero (m : MatrixWire.Input) (r : Nat) (s : Scratch) (pos neg : List Nat) (a b : Nat) :
-    frame 0 pos neg a b true (writes (writes (bothOK (writes (MatrixRead.inputs m r s) [(64,.flag false)])) [(79,.flag true)])
-      [(80,.flag true),(81,.flag false)]) =
-    frame 0 pos neg a b true (MatrixRead.inputs m r (writes (writes (bothOK (writes s [(64,.flag false)])) [(79,.flag true)])
-      [(80,.flag true),(81,.flag false)])) := by
+    frame 0 pos neg a b true (writes (writes (bothOK (writes (MatrixRead.inputs m r s) [(71,.flag false)])) [(86,.flag true)])
+      [(87,.flag true),(88,.flag false)]) =
+    frame 0 pos neg a b true (MatrixRead.inputs m r (writes (writes (bothOK (writes s [(71,.flag false)])) [(86,.flag true)])
+      [(87,.flag true),(88,.flag false)])) := by
   cbv
 
 private theorem passLater (m : MatrixWire.Input) (r : Nat) (s : Scratch) (c : Nat) (pos neg : List Nat) (a b : Nat) :
-    frame (c+1) pos neg a b true (writes (writes (bothOK (writes (MatrixRead.inputs m r s) [(64,.flag false)])) [(79,.flag false)])
-      [(82,.flag false)]) =
-    frame (c+1) pos neg a b true (MatrixRead.inputs m r (writes (writes (bothOK (writes s [(64,.flag false)])) [(79,.flag false)])
-      [(82,.flag false)])) := by
+    frame (c+1) pos neg a b true (writes (writes (bothOK (writes (MatrixRead.inputs m r s) [(71,.flag false)])) [(86,.flag false)])
+      [(89,.flag false)]) =
+    frame (c+1) pos neg a b true (MatrixRead.inputs m r (writes (writes (bothOK (writes s [(71,.flag false)])) [(86,.flag false)])
+      [(89,.flag false)])) := by
   cbv
 
 /-- Acceptance after a wide column requires both final carries to fit.
@@ -207,12 +207,12 @@ theorem wide_accepts (p : Nat → Option Fn) (aid gid col extra a b : Nat)
   let n := Addition.model 7 neg 0 b
   unfold MatrixRead.frame at accept
   rw [selectWide p (extra+198)] at accept
-  have ap := Addition.all_digits p aid adder pos 0 a (extra+47) sa
+  have ap := Addition.all_digits p aid adder pos 0 a (extra+19) sa
   rw [addPositive p (extra+196) aid gid col _ _ _ a b _ _ tail ap] at accept
-  have an := Addition.all_digits p aid adder neg 0 b (extra+45) sb
+  have an := Addition.all_digits p aid adder neg 0 b (extra+17) sb
   rw [addNegative p (extra+195) aid gid col _ _ _ a b _ _ tail an] at accept
   change result p (extra+195) (frame col (Addition.normalized mergedPos.2) (Addition.normalized n.2) a b true
-    (flags (writes (MatrixRead.inputs m r s) [(64,.flag false)]) (decide (mergedPos.1=0)) (decide (n.1=0)))) (Matrix.bothAdded gid ++ tail) = _ at accept
+    (flags (writes (MatrixRead.inputs m r s) [(71,.flag false)]) (decide (mergedPos.1=0)) (decide (n.1=0)))) (Matrix.bothAdded gid ++ tail) = _ at accept
   rw [checkMerges p (extra+188)] at accept
   by_cases pm : mergedPos.1=0 <;> by_cases nm : n.1=0
   all_goals simp only [pm, nm, decide_true, decide_false, Bool.true_and, Bool.false_and,
@@ -224,7 +224,7 @@ theorem wide_accepts (p : Nat → Option Fn) (aid gid col extra a b : Nat)
   cases col with
   | zero =>
     rw [compareZero p (extra+187)] at accept
-    have child := Comparison.word_order p gid cmp (boundedDigits n.2) (boundedDigits mergedPos.2) (extra+93)
+    have child := Comparison.word_order p gid cmp (boundedDigits n.2) (boundedDigits mergedPos.2) (extra+79)
       (Addition.normal n.2) (Addition.normal mergedPos.2)
     change observe p (extra+186) gid [.words (Addition.normalized n.2),.words (Addition.normalized mergedPos.2)] none =
       some (.flag (Limbs.eval (Addition.normalized mergedPos.2) < Limbs.eval (Addition.normalized n.2)),none) at child

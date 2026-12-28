@@ -88,7 +88,7 @@ def generate(root, prev, out, objdump=None, *, saved=None):
     expect("adapter", audit.check_adapter(image, prev), meta["grouped"]["adapter"])
     report = {"manifest_sha256": mixes.digest(primary / "manifest.json"), "core": core,
               "machine": machine, "call": call, "source": verify.inventory(out)}
-    audit.compare_batches.check_driver(primary, report, prev)
+    verify.check_driver(primary, report, prev)
     expect("entry from driver", report["wrapper"]["target"], call["batch"])
     expect("same ranges", report["driver"]["calls"], meta["grouped"]["driver"]["calls"])
     return report

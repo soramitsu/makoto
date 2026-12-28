@@ -1,0 +1,152 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+
+struct Sites {
+    first: usize,
+    second: usize,
+    count: usize,
+}
+
+fn visit(doc: &[u8], block: usize, found: &mut Sites, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let statements = array_offsets(&doc,block)?;
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let statement = statements[i];
+        let kind = field(&doc,statement,b"kind");
+        if kind >= doc.len() { return None; }
+        let head = field(&doc,kind,b"While");
+        if head < doc.len() {
+            if found.count == 0 { found.first = statement; found.count = 1; }
+            else if found.count == 1 { found.second = statement; found.count = 2; }
+            else { return None; }
+            let body = field(&doc,head,b"body");
+            let seen = visit(&doc,body,&mut found,fuel-1)?;
+        } else {
+            let branch = field(&doc,kind,b"If");
+            if branch < doc.len() {
+                let left = visit(&doc,field(&doc,branch,b"then_block"),&mut found,fuel-1)?;
+                let right = visit(&doc,field(&doc,branch,b"else_block"),&mut found,fuel-1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+// Splice one original JSON value, keeping all other bytes, field order
+// and source spans intact. The Lean VM decodes every candidate again.
+fn change(doc: &[u8], pos: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    replace_span(&doc,pos,stop,&replacement)
+}
+
+fn edit(doc: &[u8], statement: usize, second: bool, variant: usize) -> Option<Vec<u8>> uses alloc {
+    let head = field(&doc,field(&doc,statement,b"kind"),b"While");
+    let inv = field(&doc,head,b"invariants");
+    let ranks = field(&doc,head,b"decreases");
+    let first = item(&doc,inv,0);
+    let rank = item(&doc,ranks,0);
+    if first >= doc.len() || rank >= doc.len() { return None; }
+    if variant == 0 { return change(&doc,inv,b"[]"); }
+    if variant == 1 {
+        let stop = end(&doc,first);
+        let last = end(&doc,inv);
+        if stop <= first || stop > doc.len() || last <= inv || last > doc.len() { return None; }
+        let mut out = writer();
+        put(&mut out,b",");
+        put(&mut out,&doc[first..stop]);
+        let more = finish(out)?;
+        return replace_span(&doc,last-1,last-1,&more);
+    }
+    if variant == 2 { return change(&doc,field(&doc,first,b"origin"),b"\"Intrinsic\""); }
+    if variant == 3 {
+        let prop = field(&doc,first,b"prop");
+        let equation = field(&doc,field(&doc,prop,b"kind"),b"Binary");
+        let sum = field(&doc,item(&doc,equation,1),b"kind");
+        let operator = item(&doc,field(&doc,sum,b"Binary"),0);
+        return change(&doc,operator,b"\"Sub\"");
+    }
+    if variant == 4 { return change(&doc,ranks,b"[]"); }
+    if variant == 5 {
+        let lift = field(&doc,field(&doc,rank,b"kind"),b"Lift");
+        let local = field(&doc,field(&doc,lift,b"kind"),b"Local");
+        if second { return change(&doc,local,b"2"); }
+        return change(&doc,local,b"0");
+    }
+    if variant == 6 { return change(&doc,field(&doc,rank,b"ty"),b"{\"Int\":\"U8\"}"); }
+    None
+}
+
+fn label(out: &mut Writer, index: usize) uses alloc {
+    if index == 0 { put(&mut out,b"missing"); }
+    else if index == 1 { put(&mut out,b"extra"); }
+    else if index == 2 { put(&mut out,b"origin"); }
+    else if index == 3 { put(&mut out,b"bad_sum"); }
+    else if index == 4 { put(&mut out,b"no_rank"); }
+    else if index == 5 { put(&mut out,b"bad_rank"); }
+    else { put(&mut out,b"rank_type"); }
+}
+
+fn emit(out: &mut Writer, seen: &mut Pool, data: &[u8]) -> Option<()> uses alloc {
+    let before = size(&seen);
+    let key = intern(&mut seen,&data)?;
+    if key != before { return None; }
+    let quoted = encode(&data)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+pub fn edits(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    if !equal(&doc,&raw) || find(&doc,b"\\",0) < doc.len() { return None; }
+    let function = item(&doc,field(&doc,0,b"fns"),9);
+    let mut found = Sites { first: 0, second: 0, count: 0 };
+    let search = visit(&doc,field(&doc,function,b"body"),&mut found,128)?;
+    if found.count != 2 { return None; }
+    let mut seen = pool();
+    let original = intern(&mut seen,&doc)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    for i in 0usize..2 {
+        let statement = if i == 0 { found.first } else { found.second };
+        for j in 0usize..7 {
+            let changed = edit(&doc,statement,i == 1,j)?;
+            put(&mut out,b"\"");
+            number(&mut out,i as u64);
+            put(&mut out,b"-");
+            label(&mut out,j);
+            put(&mut out,b"\":");
+            let ok = emit(&mut out,&mut seen,&changed)?;
+            put(&mut out,b",");
+        }
+    }
+    let start = field(&doc,found.first,b"site");
+    let stop = end(&doc,start);
+    if stop <= start || stop > doc.len() { return None; }
+    let duplicate = change(&doc,field(&doc,found.second,b"site"),&doc[start..stop])?;
+    put(&mut out,b"\"duplicate-site\":");
+    let ok = emit(&mut out,&mut seen,&duplicate)?;
+    put(&mut out,b"}");
+    finish(out)
+}

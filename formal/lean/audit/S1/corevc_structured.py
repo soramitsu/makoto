@@ -13,7 +13,6 @@ import corevc_automatic as auto
 import corevc_identity as identity
 import corevc_mixed as mixed
 import corevc_native as base
-import corevc_native_short as short
 import corevc_verified as verified
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +52,7 @@ def receipts(folder, out):
         require(common == kernel, "unequal arithmetic kernels")
         text = base.unit(i, t, goal, payload, parsed, matrices, stop_first=False, joins=True)
         (out / f"CoreVCNativeGoal{i}.lean").write_text(text)
-        short.split(out, i)
+        base.split(out, i)
         (out / f"CoreVCStructuredStep{i}.lean").write_text(f"""import CoreVCNativeGoal{i}
 import CoreVCMixedReceipt
 namespace {base.NS}.Example.Verified

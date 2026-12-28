@@ -1,0 +1,322 @@
+// Evaluate interval trees with mathematical integers before asking the C
+// executable to narrow them. All archived outputs have a fixed byte order.
+use std::bigint::max;
+use std::bigint::min;
+use std::integer::insert_sorted;
+use std::signed_decimal::parse_integer;
+use std::signed_decimal::format_integer;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+use std::source_text::unique;
+
+struct Interval {
+    lo: BigInt,
+    hi: BigInt,
+}
+
+fn bounds(op: &[u8], x: &Interval, y: &Interval) -> Option<Interval> {
+    let a = x.lo;
+    let b = x.hi;
+    let c = y.lo;
+    let d = y.hi;
+    if equal(&op, b"add") { return Some(Interval { lo: a+c, hi: b+d }); }
+    if equal(&op, b"sub") { return Some(Interval { lo: a-d, hi: b-c }); }
+    if equal(&op, b"mul") {
+        let ac = a*c;
+        let ad = a*d;
+        let bc = b*c;
+        let bd = b*d;
+        return Some(Interval { lo: min(min(ac,ad),min(bc,bd)), hi: max(max(ac,ad),max(bc,bd)) });
+    }
+    if equal(&op, b"quo") {
+        if a < 0 || c <= 0 || d <= 0 { return None; }
+        return Some(Interval { lo: a/d, hi: b/c });
+    }
+    if equal(&op, b"rem") {
+        if c <= 0 { return None; }
+        return Some(Interval { lo: 0, hi: d-1 });
+    }
+    if equal(&op, b"least") { return Some(Interval { lo: min(a,c), hi: min(b,d) }); }
+    if equal(&op, b"most") { return Some(Interval { lo: max(a,c), hi: max(b,d) }); }
+    if equal(&op, b"below") { return Some(Interval { lo: a, hi: min(b,d-1) }); }
+    if equal(&op, b"either") { return Some(Interval { lo: min(a,c), hi: max(b,d) }); }
+    if equal(&op, b"ascending") { return Some(Interval { lo: a, hi: d }); }
+    if equal(&op, b"descending") { return Some(Interval { lo: c, hi: b }); }
+    if equal(&op, b"magnitude") { return Some(Interval { lo: 0, hi: max(-a,b) }); }
+    None
+}
+
+fn literal(d: &[u8], pos: usize) -> Option<BigInt> {
+    let stop = end(&d, pos);
+    if pos >= stop || stop > d.len() { return None; }
+    parse_integer(&d[pos..stop])
+}
+
+fn decimal(out: &mut Writer, n: BigInt) -> Option<()> uses alloc {
+    let digits = format_integer(n)?;
+    put(&mut out, &digits);
+    Some(())
+}
+
+fn expression(out: &mut Writer, d: &[u8], p: usize, lean: bool, fuel: usize)
+    -> Option<Interval> uses alloc decreases fuel
+{
+    if fuel == 0 || count(&d, p)? != 3 { return None; }
+    let op = string(&d, item(&d, p, 0))?;
+    let left = item(&d, p, 1);
+    let right = item(&d, p, 2);
+    if equal(&op, b"leaf") {
+        let a = literal(&d, left)?;
+        let b = literal(&d, right)?;
+        if a > b { return None; }
+        if lean {
+            put(&mut out, b"(.leaf (");
+            decimal(&mut out, a)?;
+            put(&mut out, b",");
+            decimal(&mut out, b)?;
+            put(&mut out, b"))");
+        }
+        return Some(Interval { lo: a, hi: b });
+    }
+    if lean {
+        put(&mut out, b"(.node .");
+        put(&mut out, &op);
+        put(&mut out, b" ");
+    }
+    let x = expression(&mut out, &d, left, lean, fuel-1)?;
+    if lean { put(&mut out, b" "); }
+    let y = expression(&mut out, &d, right, lean, fuel-1)?;
+    if lean { put(&mut out, b")"); }
+    let interval = bounds(&op, &x, &y)?;
+    if interval.lo > interval.hi { return None; }
+    Some(interval)
+}
+
+fn batch(out: &mut Writer, start: usize) uses alloc {
+    put(&mut out, b"batch");
+    number(&mut out, start as u64);
+}
+
+fn render(d: &[u8], pre: &[u8], post: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, 0)?;
+    let mut out = writer();
+    let mut names = writer();
+    let mut lemmas = writer();
+    put(&mut out, &pre);
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i%24 == 0 {
+            if i != 0 { put(&mut names, b","); put(&mut lemmas, b","); }
+            batch(&mut names, i);
+            batch(&mut lemmas, i);
+            put(&mut lemmas, b"_ok");
+            put(&mut out, b"def ");
+            batch(&mut out, i);
+            put(&mut out, b" : List Expr := [");
+        } else {
+            put(&mut out, b",\n  ");
+        }
+        let interval = expression(&mut out, &d, rows[i], true, 256)?;
+        if i%24 == 23 || i+1 == rows.len() {
+            put(&mut out, b"]\ntheorem ");
+            batch(&mut out, i/24*24);
+            put(&mut out, b"_ok : ");
+            batch(&mut out, i/24*24);
+            put(&mut out, b".all fits = true := by decide +kernel\n");
+        }
+    }
+    let groups = finish(names)?;
+    let checks = finish(lemmas)?;
+    put(&mut out, b"def batches := [");
+    put(&mut out, &groups);
+    put(&mut out, b"]\ntheorem checked : batches.all (\xc2\xb7.all fits) = true := by\n");
+    put(&mut out, b"  simp only [batches,List.all_cons,List.all_nil,Bool.and_true,\n    ");
+    put(&mut out, &checks);
+    put(&mut out, b"]\n");
+    put(&mut out, &post);
+    finish(out)
+}
+
+fn fits(n: BigInt) -> bool {
+    n >= -9223372036854775808 && n < 9223372036854775808
+}
+
+fn add(values: &mut Vec<BigInt>, n: BigInt) -> Option<()> uses alloc {
+    let ok = insert_sorted(&mut values, n);
+    if !ok { return None; }
+    Some(())
+}
+
+fn neighbors(values: &mut Vec<BigInt>, n: BigInt) -> Option<()> uses alloc {
+    add(&mut values, n-1)?;
+    add(&mut values, n)?;
+    add(&mut values, n+1)
+}
+
+struct Trials {
+    endpoints: usize,
+    normal: usize,
+    outside: usize,
+    input: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+fn generate(d: &[u8]) -> Option<Trials> uses alloc {
+    let mut unused = writer();
+    let mut ends: Vec<BigInt> = vec_new();
+    let rows = array_offsets(&d, 0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let x = expression(&mut unused, &d, rows[i], false, 256)?;
+        if !fits(x.lo) || !fits(x.hi) { return None; }
+        add(&mut ends, x.lo)?;
+        add(&mut ends, x.hi)?;
+    }
+    let mut values: Vec<BigInt> = vec_new();
+    for i in 0usize..ends.len() {
+        if i >= ends.len() { return None; }
+        neighbors(&mut values, ends[i])?;
+    }
+    let mut power: BigInt = 1;
+    for i in 0usize..65 {
+        neighbors(&mut values, power)?;
+        neighbors(&mut values, -power)?;
+        power = power * 2;
+    }
+    let mut input = writer();
+    let mut expected = writer();
+    let mut normal = 0usize;
+    let mut outside = 0usize;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let n = values[i];
+        let digits = format_integer(n)?;
+        put(&mut input, &digits);
+        put(&mut input, b"\n");
+        if fits(n) {
+            put(&mut expected, b"ok ");
+            put(&mut expected, &digits);
+            put(&mut expected, b"\n");
+            if normal == usize::MAX { return None; }
+            normal += 1;
+        } else {
+            put(&mut expected, b"outside\n");
+            if outside == usize::MAX { return None; }
+            outside += 1;
+        }
+    }
+    Some(Trials { endpoints: ends.len(), normal: normal, outside: outside,
+                  input: finish(input)?, expected: finish(expected)? })
+}
+
+fn check_library(code: &[u8], header: &[u8], conversion: &[u8]) -> Option<()> {
+    if conversion.len() == 0 || !unique(&code, &conversion) { return None; }
+    if find(&header, b"typedef int64_t mach_int;", 0) >= header.len() { return None; }
+    if find(&header, b"typedef mpz_t sail_int;", 0) >= header.len() { return None; }
+    Some(())
+}
+
+fn pack(t: &Trials) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    number(&mut out, t.input.len() as u64);
+    put(&mut out, b",");
+    number(&mut out, t.endpoints as u64);
+    put(&mut out, b",");
+    number(&mut out, t.normal as u64);
+    put(&mut out, b",");
+    number(&mut out, t.outside as u64);
+    put(&mut out, b"]\n");
+    put(&mut out, &t.input);
+    put(&mut out, &t.expected);
+    finish(out)
+}
+
+fn identity(out: &mut Writer, ids: &[u8], index: usize) -> Option<()> uses alloc {
+    let text = string(&ids, item(&ids, 0, index))?;
+    if text.len() != 64 { return None; }
+    for i in 0usize..text.len() {
+        if i >= text.len() { return None; }
+        let c = text[i];
+        if (c < 48 || c > 57) && (c < 97 || c > 102) { return None; }
+    }
+    put(&mut out, &text);
+    Some(())
+}
+
+fn report(t: &Trials, ids: &[u8], driver: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&ids, 0)? != 4 { return None; }
+    let mut out = writer();
+    let input = hex(&t.input);
+    let results = hex(&t.expected);
+    let trial = hex(&driver);
+    put(&mut out, b"{\"arm\":\"");
+    identity(&mut out, &ids, 0)?;
+    put(&mut out, b"\",\"endpoints\":");
+    number(&mut out, t.endpoints as u64);
+    put(&mut out, b",\"exe\":\"");
+    identity(&mut out, &ids, 1)?;
+    put(&mut out, b"\",\"files\":{\"inputs.txt\":\"");
+    put(&mut out, &input);
+    put(&mut out, b"\",\"results.txt\":\"");
+    put(&mut out, &results);
+    put(&mut out, b"\",\"trial.c\":\"");
+    put(&mut out, &trial);
+    put(&mut out, b"\"},\"library\":\"");
+    identity(&mut out, &ids, 2)?;
+    put(&mut out, b"\",\"normal\":");
+    number(&mut out, t.normal as u64);
+    put(&mut out, b",\"outside\":");
+    number(&mut out, t.outside as u64);
+    put(&mut out, b",\"parent\":\"");
+    identity(&mut out, &ids, 3)?;
+    put(&mut out, b"\"}\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(2, 16*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode, b"lean") {
+        let pre = read_argument(3, 65536)?;
+        let post = read_argument(4, 65536)?;
+        return render(&d, &pre, &post);
+    }
+    if equal(&mode, b"check") {
+        let code = read_argument(3, 16*1024*1024)?;
+        let header = read_argument(4, 16*1024*1024)?;
+        let template = read_argument(5, 65536)?;
+        check_library(&code, &header, &template)?;
+    } else if !equal(&mode, b"trials") && !equal(&mode, b"report") { return None; }
+    let trials = generate(&d)?;
+    if equal(&mode, b"report") {
+        let file = read_argument(3, 65536)?;
+        let ids = compact(&file)?;
+        let driver = read_argument(4, 65536)?;
+        return report(&trials, &ids, &driver);
+    }
+    pack(&trials)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid conversion, interval or identity\n"); 1 },
+    }
+}

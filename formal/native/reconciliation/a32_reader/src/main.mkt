@@ -1,0 +1,1008 @@
+// Symbolically run the two helpers or execution fragments independently.
+// Each path owns its environment and ordered effects. Terms are interned
+// as compact JSON arrays whose IDs are shared by all paths of one run.
+mod bounds;
+use bounds::bounds;
+use bounds::Interval;
+use std::integer_literal::unsigned;
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_string::encode_ascii;
+use std::signed_decimal::format_integer;
+use std::signed_decimal::parse_integer;
+use std::unicode::words;
+
+struct State {
+    names: Pool,
+    terms: Pool,
+    narrow: Writer,
+    first: bool,
+    visits: usize,
+    c: bool,
+    helper: bool,
+    output: Vec<u8>,
+}
+
+struct Frame {
+    values: Vec<usize>,
+    effects: Vec<usize>,
+    written: bool,
+    raised: bool,
+}
+
+fn machine(c: bool, helper: bool) -> Option<State> uses alloc {
+    let mut terms = pool();
+    // 0 is declared but undefined. 1 is absent from this path.
+    let zero = intern(&mut terms,b"null")?;
+    let absent = intern(&mut terms,b"")?;
+    if zero != 0 || absent != 1 { return None; }
+    Some(State { names: pool(), terms: terms, narrow: writer(), first: true, visits: 0,
+                 c: c, helper: helper, output: vec_new() })
+}
+
+fn frame() -> Frame uses alloc {
+    Frame { values: vec_new(), effects: vec_new(), written: false, raised: false }
+}
+
+fn push(v: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+// Terms are compact JSON byte strings interned by structural identity.
+// ID zero is the uninitialized sentinel. It cannot be read as a term.
+fn node(m: &mut State, key: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let op = encode_ascii(&key)?;
+    put(&mut out,&op);
+    for i in 0usize..args.len() {
+        let x = entry(&m.terms,args[i])?;
+        put(&mut out,b",");
+        put(&mut out,&x);
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    intern(&mut m.terms,&raw)
+}
+
+fn is(m: &State, id: usize, text: &[u8]) -> bool {
+    match locate(&m.terms,&text) {
+        Some(i) => i == id,
+        None => false,
+    }
+}
+
+fn part(m: &mut State, id: usize, i: usize) -> Option<usize> uses alloc {
+    let raw = entry(&m.terms,id)?;
+    let pos = item(&raw,0,i);
+    let end = end(&raw,pos);
+    if pos >= end || end > raw.len() { return None; }
+    intern(&mut m.terms,&raw[pos..end])
+}
+
+fn temporary(key: &[u8]) -> bool {
+    if !starts_with(&key,b"zghz3") || key.len() <= 5 { return false; }
+    for i in 5usize..key.len() {
+        if key[i] < 48 || key[i] > 57 { return false; }
+    }
+    true
+}
+
+fn pair(m: &mut State, a: usize, b: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    let x = entry(&m.terms,a)?;
+    let y = entry(&m.terms,b)?;
+    put(&mut out,b"[");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    intern(&mut m.terms,&text)
+}
+
+fn fork(env: &Frame) -> Option<Frame> uses alloc {
+    let mut child = frame();
+    for i in 0usize..env.values.len() { push(&mut child.values,env.values[i])?; }
+    for i in 0usize..env.effects.len() { push(&mut child.effects,env.effects[i])?; }
+    child.written = env.written;
+    child.raised = env.raised;
+    Some(child)
+}
+
+fn bind(m: &mut State, env: &mut Frame, key: &[u8], id: usize) -> Option<()> uses alloc {
+    let i = intern(&mut m.names,&key)?;
+    // Another branch may have introduced new names since this fork.
+    let start = env.values.len();
+    if start < i { for j in start..i { push(&mut env.values,1)?; } }
+    if i == env.values.len() { return push(&mut env.values,id); }
+    if i >= env.values.len() { return None; }
+    env.values[i] = id;
+    Some(())
+}
+
+fn lookup(m: &State, env: &Frame, key: &[u8]) -> Option<usize> {
+    let i = locate(&m.names,&key)?;
+    if i >= env.values.len() || env.values[i] == 1 { return None; }
+    Some(env.values[i])
+}
+
+fn tag(m: &State, id: usize, op: &[u8]) -> bool uses alloc {
+    let raw = match entry(&m.terms,id) { Some(x) => x, None => { return false; }, };
+    match string(&raw,item(&raw,0,0)) {
+        Some(x) => equal(&x,&op),
+        None => false,
+    }
+}
+
+fn integer(m: &State, id: usize) -> Option<BigInt> uses alloc {
+    let term = entry(&m.terms,id)?;
+    parse_integer(&term)
+}
+
+fn constant(m: &mut State, k: BigInt) -> Option<usize> uses alloc {
+    let term = format_integer(k)?;
+    intern(&mut m.terms,&term)
+}
+
+fn interval(m: &State, id: usize) -> Option<Interval> uses alloc {
+    let term = entry(&m.terms,id)?;
+    bounds(&term)
+}
+
+fn check_width(m: &State, id: usize, n: u32, exact: bool) -> Option<()> uses alloc {
+    if n > 64 { return None; }
+    let range = interval(&m,id)?;
+    let one: BigInt = 1;
+    let max = (one << n)-1;
+    if range.lo < 0 || range.lo > range.hi || range.hi > max { return None; }
+    if exact && (range.lo != 0 || range.hi != max) { return None; }
+    Some(())
+}
+
+fn cut(m: &mut State, value: usize, hi: BigInt, lo: BigInt) -> Option<usize> uses alloc {
+    if lo < 0 || lo > hi || hi >= 64 { return None; }
+    let start = constant(&mut m,lo)?;
+    let width = constant(&mut m,hi+1-lo)?;
+    let args = [start,width,value];
+    node(&mut m,b"slice",&args)
+}
+
+fn pack(m: &mut State, a: usize, b: usize, width: BigInt) -> Option<usize> uses alloc {
+    if width != 1 && width != 32 { return None; }
+    let n = width as u32;
+    if n > 64 { return None; }
+    check_width(&m,a,64-n,false)?;
+    check_width(&m,b,n,false)?;
+    let id = constant(&mut m,width)?;
+    let args = [id,a,b];
+    node(&mut m,b"pack",&args)
+}
+
+fn event(m: &mut State, env: &mut Frame, k: &[u8], args: &[usize]) -> Option<()> uses alloc {
+    if m.helper { return None; }
+    let id = node(&mut m,&k,&args)?;
+    push(&mut env.effects,id)
+}
+
+fn flag(m: &mut State, env: &mut Frame, bit: u8, value: usize) -> Option<()> uses alloc {
+    check_width(&m,value,1,false)?;
+    let index = constant(&mut m,bit as BigInt)?;
+    let args = [index,value];
+    env.written = true;
+    event(&mut m,&mut env,b"flag",&args)
+}
+
+fn update(m: &mut State, env: &mut Frame, key: &[u8], second: bool, value: usize)
+    -> Option<()> uses alloc
+{
+    let base = lookup(&m,&env,&key)?;
+    let mut a = 0usize;
+    let mut b = 0usize;
+    if base != 0 {
+        a = part(&mut m,base,0)?;
+        b = part(&mut m,base,1)?;
+    }
+    if second { b = value; } else { a = value; }
+    let tuple = pair(&mut m,a,b)?;
+    bind(&mut m,&mut env,&key,tuple)
+}
+
+fn store(m: &mut State, env: &mut Frame, key: &[u8], value: usize) -> Option<()> uses alloc {
+    if starts_with(&key,b"wireTuple") {
+        if key.len() <= 9 { return None; }
+        return update(&mut m,&mut env,&key[9..key.len()],false,value);
+    }
+    let dot = find(&key,b".ztup",0);
+    if dot < key.len() {
+        if key.len()-dot != 6 || key[dot+5] < 48 || key[dot+5] > 49 { return None; }
+        return update(&mut m,&mut env,&key[0..dot],key[dot+5] == 49,value);
+    }
+    if starts_with(&key,b"PSTATE.") || starts_with(&key,b"zPSTATE.") {
+        let mut i = find(&key,b".",0);
+        if i >= key.len() { return None; }
+        i += 1;
+        if i < key.len() && key[i] == 122 { i += 1; }
+        if i >= key.len() || key.len()-i != 1 { return None; }
+        let f = find(b"NZCV",&key[i..key.len()],0);
+        if f >= 4 { return None; }
+        return flag(&mut m,&mut env,(3usize-f) as u8,value);
+    }
+    if m.c && !temporary(&key) {
+        let known = lookup(&m,&env,&key)?;
+    }
+    bind(&mut m,&mut env,&key,value)
+}
+
+fn variable(m: &mut State, env: &mut Frame, key: &[u8]) -> Option<usize> uses alloc {
+    if equal(&key,b"undefined") { return Some(0); }
+    if equal(&key,b"PSTATE.C") || equal(&key,b"zPSTATE.zC") {
+        if env.written || m.helper { return None; }
+        let get = intern(&mut m.terms,b"[\"getC\"]")?;
+        push(&mut env.effects,get)?;
+        return intern(&mut m.terms,b"[\"carry\"]");
+    }
+    if equal(&key,b"UNIT") { return intern(&mut m.terms,b"[]"); }
+    if equal(&key,b"true") || equal(&key,b"false") { return intern(&mut m.terms,&key); }
+    if equal(&key,b"UINT64_MAX") { return intern(&mut m.terms,b"18446744073709551615"); }
+    if equal(&key,b"have_exception") {
+        if !env.raised { return None; }
+        return intern(&mut m.terms,b"[\"pending\"]");
+    }
+    if starts_with(&key,b"SRType_") || starts_with(&key,b"zSRType_") {
+        let prefix = if starts_with(&key,b"z") { 8usize } else { 7usize };
+        if prefix >= key.len() { return None; }
+        let k = copy(&key[prefix..key.len()])?;
+        if equal(&k,b"LSL") { return constant(&mut m,0); }
+        if equal(&k,b"LSR") { return constant(&mut m,1); }
+        if equal(&k,b"ASR") { return constant(&mut m,2); }
+        if equal(&k,b"ROR") { return constant(&mut m,3); }
+        if equal(&k,b"RRX") { return constant(&mut m,4); }
+        return None;
+    }
+    let dot = find(&key,b".ztup",0);
+    if dot > key.len() { return None; }
+    let mut id = lookup(&m,&env,&key[0..dot])?;
+    if dot < key.len() {
+        if key.len()-dot != 6 || key[dot+5] < 48 || key[dot+5] > 49 { return None; }
+        id = part(&mut m,id,(key[dot+5]-48) as usize)?;
+    }
+    if id == 0 { return None; }
+    Some(id)
+}
+
+// Shift-and-mask is a slice only when all selected low bits are set.
+fn mask_width(mask: BigInt) -> Option<BigInt> {
+    let one: BigInt = 1;
+    for n in 1u32..65u32 {
+        if mask == (one << n)-1 { return Some(n as BigInt); }
+    }
+    None
+}
+
+fn binary(m: &mut State, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let args = [a,b];
+    if equal(&op,b"pair") { return pair(&mut m,a,b); }
+    if equal(&op,b"==") || equal(&op,b"eq_int") { return node(&mut m,b"equal",&args); }
+    if equal(&op,b"*") || equal(&op,b"mult_int") { return node(&mut m,b"mul",&args); }
+    if equal(&op,b"+") || equal(&op,b"add_int") { return node(&mut m,b"plus",&args); }
+    if equal(&op,b"-") || equal(&op,b"sub_int") {
+        let x = integer(&m,a)?;
+        let y = integer(&m,b)?;
+        return constant(&mut m,x-y);
+    }
+    if equal(&op,b"@") {
+        let n: BigInt = if m.helper { 1 } else { 32 };
+        return pack(&mut m,a,b,n);
+    }
+    if equal(&op,b"<<") || equal(&op,b">>") {
+        let n = integer(&m,b)?;
+        if n < 0 || n >= 64 { return None; }
+        return node(&mut m,&op,&args);
+    }
+    if equal(&op,b"|") && tag(&m,a,b"<<") {
+        let x = part(&mut m,a,1)?;
+        let bits = part(&mut m,a,2)?;
+        let n = integer(&m,bits)?;
+        return pack(&mut m,x,b,n);
+    }
+    if equal(&op,b"&") && tag(&m,b,b">>") {
+        let mask = integer(&m,a)?;
+        let width = mask_width(mask)?;
+        let x = part(&mut m,b,1)?;
+        let start = part(&mut m,b,2)?;
+        let lo = integer(&m,start)?;
+        return cut(&mut m,x,lo+width-1,lo);
+    }
+    if equal(&op,b"&") && is(&m,b,b"4294967295") && tag(&m,a,b"wireNot") {
+        let x = part(&mut m,a,1)?;
+        let fields = [x];
+        check_width(&m,x,32,false)?;
+        return node(&mut m,b"inv",&fields);
+    }
+    if equal(&op,b"&") || equal(&op,b"|") || equal(&op,b"wireXor") || equal(&op,b"EOR") {
+        check_width(&m,a,32,false)?;
+        check_width(&m,b,32,false)?;
+        if equal(&op,b"&") { return node(&mut m,b"band",&args); }
+        if equal(&op,b"|") { return node(&mut m,b"bor",&args); }
+        return node(&mut m,b"xor",&args);
+    }
+    None
+}
+
+fn conversion(m: &mut State, k: &[u8], a: &[usize]) -> Option<usize> uses alloc {
+    if equal(&k,b"CONVERT_OF:sail_int:mach_int") || equal(&k,b"CONVERT_OF:mach_int:sail_int") {
+        if a.len() != 1 { return None; }
+        let x = interval(&m,a[0])?;
+        if x.lo < -9223372036854775808 || x.lo > x.hi || x.hi >= 9223372036854775808 { return None; }
+        let lo = format_integer(x.lo)?;
+        let hi = format_integer(x.hi)?;
+        if !m.first { put(&mut m.narrow,b","); }
+        m.first = false;
+        put(&mut m.narrow,b"[");
+        put(&mut m.narrow,&lo);
+        put(&mut m.narrow,b",");
+        put(&mut m.narrow,&hi);
+        put(&mut m.narrow,b"]");
+        return Some(a[0]);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:fbits") {
+        if a.len() != 3 || !is(&m,a[2],b"true") { return None; }
+        let width = integer(&m,a[1])?;
+        if width != 1 && width != 8 && width != 32 && width != 64 { return None; }
+        check_width(&m,a[0],width as u32,true)?;
+        return Some(a[0]);
+    }
+    if equal(&k,b"CONVERT_OF:fbits:lbits") {
+        if a.len() != 2 || !is(&m,a[1],b"true") { return None; }
+        check_width(&m,a[0],64,false)?;
+        return Some(a[0]);
+    }
+    None
+}
+
+fn request(m: &mut State, env: &mut Frame, k: &[u8], a: &[usize]) -> Option<usize> uses alloc {
+    if equal(&k,b"Shift") || equal(&k,b"Shift_C") || equal(&k,b"zShift") || equal(&k,b"zShift_C") {
+        if a.len() != 4 { return None; }
+        check_width(&m,a[0],32,false)?;
+        check_width(&m,a[1],3,false)?;
+        check_width(&m,a[2],8,false)?;
+        check_width(&m,a[3],1,false)?;
+        event(&mut m,&mut env,b"request",&a)?;
+        let z = node(&mut m,b"shift",&a)?;
+        if !ends_with(&k,b"_C") { return Some(z); }
+        let c = node(&mut m,b"shiftC",&a)?;
+        return pair(&mut m,z,c);
+    }
+    if equal(&k,b"AddWithCarry") || equal(&k,b"zAddWithCarry") {
+        if a.len() != 3 { return None; }
+        check_width(&m,a[0],32,false)?;
+        check_width(&m,a[1],32,false)?;
+        check_width(&m,a[2],1,false)?;
+        event(&mut m,&mut env,b"sum",&a)?;
+        let z = node(&mut m,b"adc",&a)?;
+        let flags = node(&mut m,b"nzcv",&a)?;
+        return pair(&mut m,z,flags);
+    }
+    if equal(&k,b"R_read") || equal(&k,b"zR_read") {
+        if env.written || a.len() != 1 { return None; }
+        check_width(&m,a[0],4,false)?;
+        event(&mut m,&mut env,b"get",&a)?;
+        return node(&mut m,b"reg",&a);
+    }
+    if equal(&k,b"R_set") || equal(&k,b"zR_set") {
+        if a.len() != 2 { return None; }
+        check_width(&m,a[0],4,false)?;
+        check_width(&m,a[1],32,false)?;
+        event(&mut m,&mut env,b"put",&a)?;
+    } else if equal(&k,b"ALUWritePC") || equal(&k,b"zALUWritePC")
+        || equal(&k,b"ALUExceptionReturn") || equal(&k,b"zALUExceptionReturn") {
+        if a.len() != 1 { return None; }
+        check_width(&m,a[0],32,false)?;
+        env.raised = ends_with(&k,b"Return");
+        if env.raised { event(&mut m,&mut env,b"exception",&a)?; }
+        else { event(&mut m,&mut env,b"pc",&a)?; }
+    } else { return None; }
+    env.written = true;
+    intern(&mut m.terms,b"[]")
+}
+
+fn call(m: &mut State, env: &mut Frame, k: &[u8], a: &[usize]) -> Option<usize> uses alloc {
+    if a.len() == 0 { return None; }
+    let x = a[0];
+    if equal(&k,b"INT64_C") || equal(&k,b"UINT64_C") {
+        if a.len() != 1 { return None; }
+        let n = integer(&m,x)?;
+        if n < 0 || n >= 18446744073709551616 || (equal(&k,b"INT64_C") && n >= 9223372036854775808) { return None; }
+        return Some(x);
+    }
+    if starts_with(&k,b"CONVERT_OF:") { return conversion(&mut m,&k,&a); }
+    if equal(&k,b"safe_rshift") {
+        if a.len() != 2 || !is(&m,x,b"18446744073709551615") { return None; }
+        let n = integer(&m,a[1])?;
+        if n < 0 || n >= 64 { return None; }
+        let mask: BigInt = 18446744073709551615;
+        return constant(&mut m,mask >> (n as u32));
+    }
+    if equal(&k,b"update_fbits") {
+        if a.len() != 3 || !is(&m,x,b"0") || !is(&m,a[1],b"0") { return None; }
+        check_width(&m,a[2],1,false)?;
+        return Some(a[2]);
+    }
+    if equal(&k,b"wireNot") || equal(&k,b"not_vec") {
+        if a.len() != 1 { return None; }
+        if equal(&k,b"wireNot") { return node(&mut m,&k,&a); }
+        check_width(&m,x,32,false)?;
+        return node(&mut m,b"inv",&a);
+    }
+    if equal(&k,b"wireXor") || equal(&k,b"EOR") || equal(&k,b"add_int")
+        || equal(&k,b"mult_int") || equal(&k,b"eq_int") || equal(&k,b"sub_int") {
+        if a.len() != 2 { return None; }
+        return binary(&mut m,&k,x,a[1]);
+    }
+    if equal(&k,b"IsZeroBit") || equal(&k,b"zIsZeroBit") || equal(&k,b"IsZero") || equal(&k,b"zIsZero") {
+        if a.len() != 1 { return None; }
+        return node(&mut m,b"zero",&a);
+    }
+    if equal(&k,b"SInt") || equal(&k,b"sail_signed") {
+        if a.len() != 1 { return None; }
+        let n = if tag(&m,x,b"pack") { 64u32 } else { 32u32 };
+        check_width(&m,x,n,true)?;
+        let width = constant(&mut m,n as BigInt)?;
+        let args = [width,x];
+        return node(&mut m,b"signed",&args);
+    }
+    if equal(&k,b"UInt") || equal(&k,b"sail_unsigned") {
+        if a.len() != 1 { return None; }
+        check_width(&m,x,64,false)?;
+        return Some(x);
+    }
+    if equal(&k,b"zinteger_subrange") {
+        if a.len() != 3 { return None; }
+        let hi = integer(&m,a[1])?;
+        let lo = integer(&m,a[2])?;
+        return cut(&mut m,x,hi,lo);
+    }
+    if equal(&k,b"zinteger_access") || equal(&k,b"bitvector_access") {
+        if a.len() != 2 { return None; }
+        let n = integer(&m,a[1])?;
+        return cut(&mut m,x,n,n);
+    }
+    if equal(&k,b"length_lbits") {
+        if a.len() != 1 { return None; }
+        check_width(&m,x,32,true)?;
+        return constant(&mut m,32);
+    }
+    if m.helper && equal(&k,b"zeros") {
+        if a.len() != 1 || !is(&m,x,b"32") { return None; }
+        return constant(&mut m,0);
+    }
+    if m.helper && equal(&k,b"eq_bits") {
+        if a.len() != 2 || !is(&m,a[1],b"0") { return None; }
+        let arg = [x];
+        return node(&mut m,b"zero",&arg);
+    }
+    request(&mut m,&mut env,&k,&a)
+}
+
+fn expression(m: &mut State, env: &mut Frame, doc: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"var") {
+        let key = string(&doc,row[1])?;
+        return variable(&mut m,&mut env,&key);
+    }
+    if equal(&op,b"lit") {
+        let text = string(&doc,row[1])?;
+        let n = unsigned(&text)?;
+        return constant(&mut m,n);
+    }
+    if row.len() < 3 { return None; }
+    if !equal(&op,b"call") {
+        let a = expression(&mut m,&mut env,&doc,row[1],depth-1)?;
+        let b = expression(&mut m,&mut env,&doc,row[2],depth-1)?;
+        if equal(&op,b"slice") {
+            if row.len() != 4 { return None; }
+            let c = expression(&mut m,&mut env,&doc,row[3],depth-1)?;
+            let hi = integer(&m,b)?;
+            let lo = integer(&m,c)?;
+            return cut(&mut m,a,hi,lo);
+        }
+        if row.len() != 3 { return None; }
+        return binary(&mut m,&op,a,b);
+    }
+    if row.len() != 3 { return None; }
+    let k = string(&doc,row[1])?;
+    let args = array_offsets(&doc,row[2])?;
+    let mut dst: Vec<u8> = vec_new();
+    let mut values: Vec<usize> = vec_new();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i == 0 && is_value(&doc,item(&doc,args[i],0),b"\"ref\"") {
+            dst = string(&doc,item(&doc,args[i],1))?;
+            if dst.len() == 0 { return None; }
+        } else {
+            let v = expression(&mut m,&mut env,&doc,args[i],depth-1)?;
+            push(&mut values,v)?;
+        }
+    }
+    let mut value = 0usize;
+    if starts_with(&k,b"CREATE:") || starts_with(&k,b"RECREATE:") || starts_with(&k,b"KILL:") {
+        if dst.len() == 0 || values.len() != 0 { return None; }
+    } else if starts_with(&k,b"COPY:") {
+        if dst.len() == 0 || values.len() != 1 { return None; }
+        value = values[0];
+    } else { value = call(&mut m,&mut env,&k,&values)?; }
+    if dst.len() == 0 { return Some(value); }
+    store(&mut m,&mut env,&dst,value)?;
+    intern(&mut m.terms,b"[]")
+}
+
+fn branch(m: &mut State, cond: usize, yes: usize, no: usize) -> Option<usize> uses alloc {
+    let args = [cond,yes,no];
+    node(&mut m,b"branch",&args)
+}
+
+fn terminal(m: &mut State, env: &Frame) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"finish\",[");
+    let mut last = 0usize;
+    for i in 0usize..env.effects.len() {
+        if i >= env.effects.len() { return None; }
+        last = env.effects[i];
+        let t = entry(&m.terms,last)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&t);
+    }
+    put(&mut out,b"]]");
+    let raw = finish(out)?;
+    let done = intern(&mut m.terms,&raw)?;
+    if m.c || !env.raised { return Some(done); }
+    // Source exception returns are terminal. Preserve the generated
+    // pending-exception test even though both continuations finish.
+    if !tag(&m,last,b"exception") { return None; }
+    let pending = intern(&mut m.terms,b"[\"pending\"]")?;
+    branch(&mut m,pending,done,done)
+}
+
+fn disjoint(m: &mut State, cond: usize) -> Option<bool> uses alloc {
+    let term = entry(&m.terms,cond)?;
+    if count(&term,0)? == 0 { return None; }
+    if !tag(&m,cond,b"equal") { return Some(false); }
+    let a = part(&mut m,cond,1)?;
+    let b = part(&mut m,cond,2)?;
+    let x = interval(&m,a)?;
+    let y = interval(&m,b)?;
+    Some(x.hi < y.lo || y.hi < x.lo)
+}
+
+fn location(doc: &[u8], pos: usize) -> Option<usize> {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    let k = parse_u64(&doc[pos..stop])?;
+    if k > (usize::MAX as u64) { return None; }
+    Some(k as usize)
+}
+
+fn follow(m: &mut State, parent: Frame, doc: &[u8], ins: &[usize], start: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 || start > ins.len() { return None; }
+    let mut env = parent;
+    let mut pc = start;
+    // Forward targets give a finite fuel bound even on malformed input.
+    for step in start..ins.len() {
+        if pc >= ins.len() { break; }
+        if m.visits == usize::MAX { return None; }
+        m.visits += 1;
+        let row = array_offsets(&doc,ins[pc])?;
+        pc += 1;
+        if row.len() < 2 { return None; }
+        let op = string(&doc,row[0])?;
+        let p = row[1];
+        if equal(&op,b"declare") {
+            let key = string(&doc,p)?;
+            bind(&mut m,&mut env,&key,0)?;
+        } else if equal(&op,b"assign") {
+            if row.len() < 3 { return None; }
+            let key = string(&doc,p)?;
+            let rhs = row[2];
+            // The adder uses conditional expressions to define flag bits.
+            // Fork the environment before evaluating either right-hand side.
+            if m.helper && !m.c && is_value(&doc,item(&doc,rhs,0),b"\"if\"") {
+                if count(&doc,rhs)? != 4 { return None; }
+                let cond = expression(&mut m,&mut env,&doc,item(&doc,rhs,1),128)?;
+                let mut yes = fork(&env)?;
+                let a = expression(&mut m,&mut yes,&doc,item(&doc,rhs,2),128)?;
+                store(&mut m,&mut yes,&key,a)?;
+                let left = follow(&mut m,yes,&doc,&ins,pc,depth-1)?;
+                let b = expression(&mut m,&mut env,&doc,item(&doc,rhs,3),128)?;
+                store(&mut m,&mut env,&key,b)?;
+                let right = follow(&mut m,env,&doc,&ins,pc,depth-1)?;
+                return branch(&mut m,cond,left,right);
+            }
+            let value = expression(&mut m,&mut env,&doc,rhs,128)?;
+            store(&mut m,&mut env,&key,value)?;
+        } else if equal(&op,b"tuple") {
+            if row.len() != 4 || count(&doc,row[3])? != 0 { return None; }
+            let ns = array_offsets(&doc,p)?;
+            let value = expression(&mut m,&mut env,&doc,row[2],128)?;
+            let raw = entry(&m.terms,value)?;
+            if count(&raw,0)? != ns.len() { return None; }
+            for j in 0usize..ns.len() {
+                if j >= ns.len() { return None; }
+                let key = string(&doc,ns[j])?;
+                let v = part(&mut m,value,j)?;
+                store(&mut m,&mut env,&key,v)?;
+            }
+        } else if equal(&op,b"flags") {
+            let value = expression(&mut m,&mut env,&doc,p,128)?;
+            for j in 0u8..4u8 {
+                let bit = 3u8-j;
+                let v = cut(&mut m,value,bit as BigInt,bit as BigInt)?;
+                flag(&mut m,&mut env,bit,v)?;
+            }
+        } else if equal(&op,b"eval") {
+            let v = expression(&mut m,&mut env,&doc,p,128)?;
+            if !is(&m,v,b"[]") && !is(&m,v,b"0") { return None; }
+        } else if equal(&op,b"jump") {
+            let next = location(&doc,p)?;
+            if next < pc || next > ins.len() { return None; }
+            pc = next;
+        } else if equal(&op,b"test") {
+            if row.len() != 3 { return None; }
+            let next = location(&doc,row[2])?;
+            if next < pc || next > ins.len() { return None; }
+            let cond = expression(&mut m,&mut env,&doc,p,128)?;
+            // An equality with disjoint ranges cannot take the true arm,
+            // e.g. d == 15 with d restricted by the signature to 0..7.
+            let skip = disjoint(&mut m,cond)?;
+            if skip { pc = next; }
+            else {
+                let yes = fork(&env)?;
+                let left = follow(&mut m,yes,&doc,&ins,pc,depth-1)?;
+                let right = follow(&mut m,env,&doc,&ins,next,depth-1)?;
+                return branch(&mut m,cond,left,right);
+            }
+        } else if equal(&op,b"return") {
+            let v = expression(&mut m,&mut env,&doc,p,128)?;
+            if m.helper { return Some(v); }
+            if !m.c || !is(&m,v,b"[]") { return None; }
+            return terminal(&mut m,&env);
+        } else { return None; }
+    }
+    if pc != ins.len() { return None; }
+    if m.helper {
+        if !m.c || m.output.len() == 0 { return None; }
+        let key = copy(&m.output)?;
+        return variable(&mut m,&mut env,&key);
+    }
+    if m.c { return None; }
+    terminal(&mut m,&env)
+}
+
+fn argument(m: &mut State, i: usize, limit: u64) -> Option<usize> uses alloc {
+    let j = constant(&mut m,i as BigInt)?;
+    let max = constant(&mut m,limit as BigInt)?;
+    let args = [j,max];
+    node(&mut m,b"arg",&args)
+}
+
+fn domain(name: &[u8]) -> Option<u64> {
+    if equal(&name,b"shift_n") { return Some(255); }
+    if equal(&name,b"shift_t") { return Some(4); }
+    if equal(&name,b"setflags") || equal(&name,b"carry") { return Some(1); }
+    if equal(&name,b"imm32") { return Some(4294967295); }
+    if equal(&name,b"a") || equal(&name,b"n") || equal(&name,b"m") || equal(&name,b"s")
+        || equal(&name,b"d") || equal(&name,b"dHi") || equal(&name,b"dLo") { return Some(15); }
+    None
+}
+
+fn finite_limit(doc: &[u8], pos: usize) -> Option<u64> uses alloc {
+    let ns = array_offsets(&doc,pos)?;
+    if ns.len() != 8 && ns.len() != 16 { return None; }
+    for i in 0usize..ns.len() {
+        if i >= ns.len() || location(&doc,ns[i])? != i { return None; }
+    }
+    if ns.len() == 8 { return Some(7); }
+    Some(15)
+}
+
+fn project(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = array_offsets(&doc,0)?;
+    if row.len() != 4 { return None; }
+    let key = string(&doc,row[0])?;
+    let sig = index(&doc,row[1])?;
+    let params = get(&sig,b"parameters")?;
+    let finite = index(&doc,get(&sig,b"finite")?)?;
+    let descriptors = array_offsets(&doc,params)?;
+    let source = array_offsets(&doc,row[2])?;
+    let generated = array_offsets(&doc,row[3])?;
+    if key.len() == 0 || generated.len() != 3 || !is_value(&doc,generated[0],b"\"unit\"") { return None; }
+    let args = array_offsets(&doc,generated[1])?;
+    let compiled = array_offsets(&doc,generated[2])?;
+    if args.len() != descriptors.len() { return None; }
+    let mut sail = machine(false,false)?;
+    let mut c = machine(true,false)?;
+    let mut left = frame();
+    let mut right = frame();
+    let mut out = writer();
+    put(&mut out,b"{\"target\":");
+    put_json(&mut out,&doc,row[0])?;
+    put(&mut out,b",\"parameters\":");
+    put_json(&mut out,&doc,params)?;
+    put(&mut out,b",\"limits\":[");
+    let mut registers = 0usize;
+    for i in 0usize..args.len() {
+        if i >= args.len() || i >= descriptors.len() { return None; }
+        let p = array_offsets(&doc,descriptors[i])?;
+        let q = array_offsets(&doc,args[i])?;
+        if p.len() != 4 || q.len() != 2 || !same(&doc,p[3],q[0]) || !same(&doc,p[1],q[1]) { return None; }
+        let name = string(&doc,p[0])?;
+        let cname = string(&doc,p[1])?;
+        let mut limit = domain(&name)?;
+        if limit == 15 {
+            if registers == usize::MAX { return None; }
+            registers += 1;
+            limit = finite_limit(&doc,get(&finite,&name)?)?;
+        }
+        let a = argument(&mut sail,i,limit)?;
+        let b = argument(&mut c,i,limit)?;
+        bind(&mut sail,&mut left,&name,a)?;
+        bind(&mut c,&mut right,&cname,b)?;
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,limit);
+    }
+    if finite.keys.len() != registers || left.values.len() != args.len() || right.values.len() != args.len() { return None; }
+    let x = follow(&mut sail,left,&doc,&source,0,128)?;
+    let y = follow(&mut c,right,&doc,&compiled,0,128)?;
+    let a = entry(&sail.terms,x)?;
+    let b = entry(&c.terms,y)?;
+    if !equal(&a,&b) { return None; }
+    put(&mut out,b"],\"source\":");
+    put(&mut out,&a);
+    put(&mut out,b",\"generated\":");
+    put(&mut out,&b);
+    put(&mut out,b",\"source_steps\":");
+    number(&mut out,sail.visits as u64);
+    put(&mut out,b",\"c_steps\":");
+    number(&mut out,c.visits as u64);
+    put(&mut out,b",\"conversions\":[");
+    let conversions = take(&mut c.narrow)?;
+    put(&mut out,&conversions);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// The shared helper grammar has no ^ token. Only rewrite this exact
+// parenthesized operation on two z-prefixed generated names. A nested
+// expression must never be reassociated by this preparation.
+fn xor_at(raw: &[u8], i: usize, out: &mut Writer) -> Option<usize> uses alloc {
+    if i >= raw.len() || raw.len()-i < 9 || raw[i+1] != 122 { return None; }
+    let a = identifier(&raw,i+1)?;
+    if a.start != i+1 || a.end <= a.start || a.end-a.start < 2 || a.end > raw.len()
+        || raw.len()-a.end < 6 || !starts_with(&raw[a.end..raw.len()],b" ^ z") { return None; }
+    let b = identifier(&raw,a.end+3)?;
+    if b.start != a.end+3 || b.end <= b.start || b.end-b.start < 2
+        || b.end >= raw.len() || raw[b.end] != 41 { return None; }
+    put(&mut out,b"wireXor(");
+    put(&mut out,&raw[a.start..a.end]);
+    put(&mut out,b",");
+    put(&mut out,&raw[b.start..b.end]);
+    put(&mut out,b")");
+    Some(b.end+1)
+}
+
+fn prepare(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&raw,b"wireXor",0) < raw.len() { return None; }
+    let mut out = writer();
+    let mut cursor = 0usize;
+    for i in 0usize..raw.len() {
+        if i >= raw.len() { return None; }
+        if i >= cursor && raw[i] == 40 {
+            put(&mut out,&raw[cursor..i]);
+            cursor = i;
+            let stop = xor_at(&raw,i,&mut out);
+            match stop {
+                Some(j) => { cursor = j; },
+                None => (),
+            }
+        }
+    }
+    if cursor > raw.len() { return None; }
+    put(&mut out,&raw[cursor..raw.len()]);
+    finish(out)
+}
+
+
+// Independently build the arithmetic specification. All eight leaves are
+// required, including combinations impossible for concrete inputs.
+fn overflow(m: &mut State, z: usize, head: usize, cond: usize) -> Option<usize> uses alloc {
+    let zero = constant(&mut m,0)?;
+    let one = constant(&mut m,1)?;
+    let clear = pack(&mut m,head,zero,1)?;
+    let set = pack(&mut m,head,one,1)?;
+    let a = pair(&mut m,z,clear)?;
+    let b = pair(&mut m,z,set)?;
+    branch(&mut m,cond,a,b)
+}
+
+fn carry_test(m: &mut State, z: usize, head: usize, c: usize, v: usize) -> Option<usize> uses alloc {
+    let zero = constant(&mut m,0)?;
+    let one = constant(&mut m,1)?;
+    let clear = pack(&mut m,head,zero,1)?;
+    let set = pack(&mut m,head,one,1)?;
+    let a = overflow(&mut m,z,clear,v)?;
+    let b = overflow(&mut m,z,set,v)?;
+    branch(&mut m,c,a,b)
+}
+
+fn signed_word(m: &mut State, x: usize) -> Option<usize> uses alloc {
+    let word = constant(&mut m,32)?;
+    let args = [word,x];
+    node(&mut m,b"signed",&args)
+}
+
+fn total(m: &mut State, x: usize, y: usize, ci: usize) -> Option<usize> uses alloc {
+    let args = [x,y];
+    let sum = node(&mut m,b"plus",&args)?;
+    let fields = [sum,ci];
+    node(&mut m,b"plus",&fields)
+}
+
+fn expected(m: &mut State, x: usize, y: usize, ci: usize) -> Option<usize> uses alloc {
+    let u = total(&mut m,x,y,ci)?;
+    let sx = signed_word(&mut m,x)?;
+    let sy = signed_word(&mut m,y)?;
+    let s = total(&mut m,sx,sy,ci)?;
+    let z = cut(&mut m,u,31,0)?;
+    let n = cut(&mut m,z,31,31)?;
+    let sz = signed_word(&mut m,z)?;
+    let cf = [z,u];
+    let vf = [sz,s];
+    let zf = [z];
+    let c = node(&mut m,b"equal",&cf)?;
+    let v = node(&mut m,b"equal",&vf)?;
+    let q = node(&mut m,b"zero",&zf)?;
+    let zero = constant(&mut m,0)?;
+    let one = constant(&mut m,1)?;
+    let set = pack(&mut m,n,one,1)?;
+    let clear = pack(&mut m,n,zero,1)?;
+    let a = carry_test(&mut m,z,set,c,v)?;
+    let b = carry_test(&mut m,z,clear,c,v)?;
+    branch(&mut m,q,a,b)
+}
+
+fn helper(doc: &[u8], params: usize, code: usize, c: bool, pointer: bool, mode: u8)
+    -> Option<Vec<u8>> uses alloc
+{
+    let args = array_offsets(&doc,params)?;
+    let ins = array_offsets(&doc,code)?;
+    let mut m = machine(c,true)?;
+    let mut env = frame();
+    let first = if pointer { 1usize } else { 0usize };
+    let count = if mode == 2 { 3usize } else { 1usize };
+    if args.len() != first+count || args.len() == 0 { return None; }
+    if pointer {
+        let kind = string(&doc,item(&doc,args[0],0))?;
+        if !ends_with(&kind,b"*") { return None; }
+        let name = string(&doc,item(&doc,args[0],1))?;
+        bind(&mut m,&mut env,&name,0)?;
+        m.output = name;
+    }
+    let x = argument(&mut m,0,4294967295)?;
+    let y = argument(&mut m,1,4294967295)?;
+    let ci = argument(&mut m,2,1)?;
+    let values = [x,y,ci];
+    if first > args.len() { return None; }
+    for i in first..args.len() {
+        if i < first || i-first >= 3 || i >= args.len() { return None; }
+        let mut pos = args[i];
+        if c { pos = item(&doc,pos,1); }
+        let name = string(&doc,pos)?;
+        bind(&mut m,&mut env,&name,values[i-first])?;
+    }
+    if !c {
+        let n = constant(&mut m,32)?;
+        bind(&mut m,&mut env,b"N",n)?;
+    }
+    let got = follow(&mut m,env,&doc,&ins,0,128)?;
+    let mut want = 0usize;
+    if mode == 2 { want = expected(&mut m,x,y,ci)?; }
+    else {
+        let args = [x];
+        want = node(&mut m,b"zero",&args)?;
+        if mode == 1 {
+            let one = constant(&mut m,1)?;
+            let zero = constant(&mut m,0)?;
+            want = branch(&mut m,want,one,zero)?;
+        }
+    }
+    if got != want { return None; }
+    entry(&m.terms,got)
+}
+
+fn c_helper(doc: &[u8], pos: usize, mode: u8) -> Option<Vec<u8>> uses alloc {
+    let body = array_offsets(&doc,pos)?;
+    if body.len() != 3 { return None; }
+    let pointer = is_value(&doc,body[0],b"\"void\"");
+    helper(&doc,body[1],body[2],true,pointer,mode)
+}
+
+fn arithmetic(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = array_offsets(&doc,0)?;
+    if row.len() != 7 { return None; }
+    let zero = string(&doc,row[0])?;
+    let bit = string(&doc,row[1])?;
+    let spelling = words(&bit)?;
+    if !equal(&zero,b"function IsZero(x) = (x == sail_zeros('n))")
+        || !equal(&spelling,b"function IsZeroBit x = { return(if IsZero(x) then 0b1 else 0b0) }") { return None; }
+    let test = c_helper(&doc,row[4],0)?;
+    let zbit = c_helper(&doc,row[5],1)?;
+    let a = helper(&doc,row[2],row[3],false,false,2)?;
+    let b = c_helper(&doc,row[6],2)?;
+    if !equal(&a,&b) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(2,16777216)?;
+    if equal(&mode,b"prepare") { return prepare(&raw); }
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    if equal(&mode,b"arithmetic") { return arithmetic(&doc); }
+    if equal(&mode,b"project") { return project(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid A32 signature, expression or trace\n"); 1 },
+    }
+}

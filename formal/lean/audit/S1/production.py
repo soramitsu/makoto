@@ -10,10 +10,6 @@ import subprocess
 import sys
 import tempfile
 
-import chain_cases
-import flow_terms
-import projection_terms
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(HERE.parent / "NativeProof"))
@@ -55,6 +51,8 @@ def render_package(kamotsu):
 
 
 def renderer(kamotsu):
+    if driver := os.environ.get("S1_RENDER_DRIVER"):
+        return Path(driver)
     return Path(render_package(kamotsu).name) / "target/debug/s1_render"
 
 
@@ -88,6 +86,165 @@ def render_edit(work, kamotsu, source, before, after, count=1):
     return render_run(work, kamotsu, mode, source, before, after)
 
 
+def render_terms(mode, data, *, projection, signed=False, kamotsu=None, **extra):
+    packet = dict(mode=mode, data=data, signed=signed, projection=projection, **extra)
+    with tempfile.TemporaryDirectory(prefix="s1-terms-") as tmp:
+        path = Path(tmp) / "terms.json"
+        path.write_bytes(canonical(packet))
+        try:
+            return subprocess.check_output([renderer(kamotsu), "--terms", path]).decode()
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"invalid S1 {mode} terms") from exc
+
+
+class Quoter:
+    """Keep a case's native sharing table across the source edits."""
+
+    def __init__(self, *, signed=False, kamotsu=None):
+        self.signed = signed
+        self.kamotsu = kamotsu
+        self.labels = []
+        self.chunks = []
+
+    def rows(self, info):
+        result = json.loads(render_terms("chain", info, labels=self.labels, projection=True,
+                                         signed=self.signed, kamotsu=self.kamotsu))
+        self.labels.extend(result["labels"])
+        if result["declarations"]:
+            self.chunks.append(result["declarations"])
+        return result["rows"]
+
+    def declarations(self):
+        return "\n".join(self.chunks)
+
+
+FAMILIES = ("Array", "Cross", "Multi", "Chain", "Forest", "Grid", "Nest", "Weighted",
+            "Interleave", "Dispatch", "Blend", "DualMix", "SplitMix", "FrameLoop",
+            "SignedTree", "WideMix", "MultiFrame", "ScatterMix", "Woven")
+
+
+@lru_cache(maxsize=1)
+def observed_inputs(kamotsu):
+    # Both the planner and the observer consume precisely the same batch.
+    env = dict(os.environ)
+    if kamotsu is not None:
+        env["KAMOTSU"] = str(kamotsu)
+    here = HERE
+    data = subprocess.check_output([here / "inputs/run.sh"], env=env)
+    batch = json.loads(data)
+    if tuple(row["family"] for row in batch) != FAMILIES:
+        raise ValueError("unexpected S1 fixture order")
+    plan = subprocess.check_output([here / "case_plan.sh"], input=data, env=env)
+    for row in batch:
+        for _, pair, _, _, edits in row["cases"]:
+            pair[0] = pair[0].encode()
+            for edit in edits:
+                edit[1] = edit[1].encode()
+    return dict(zip(FAMILIES, batch, strict=True)), dict(zip(FAMILIES, json.loads(plan), strict=True))
+
+
+def families(kamotsu):
+    return observed_inputs(kamotsu)[0]
+
+
+def plans(kamotsu=None):
+    return observed_inputs(kamotsu)[1]
+
+
+@lru_cache(maxsize=1)
+def decoder(kamotsu):
+    directory = tempfile.TemporaryDirectory(prefix="s1-decoder-")
+    build = HERE / "inputs/controls/build.sh"
+    subprocess.run([build, directory.name, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
+                   check=True)
+    return directory
+
+
+def decode_controls(kamotsu, family, case, raw):
+    package = decoder(kamotsu)
+    driver = Path(package.name) / "target/debug/s1_controls"
+    rules = HERE / "inputs/controls/rules" / (family + case + ".json")
+    # Use the bytes whose identity was checked, even if the observer reuses its workspace.
+    with tempfile.TemporaryDirectory(prefix="s1-observation-") as folder:
+        core = Path(folder) / "core.json"
+        core.write_bytes(raw)
+        changes = json.loads(subprocess.check_output([driver, core, rules]))
+    declarations = "".join(f"\nprivate def {name} : J := {tree(value)}" for name, value in changes)
+    return declarations + rules.with_suffix(".lean.in").read_text(encoding="utf-8")
+
+
+def generate_family(name, directory, exe, work, controls, kamotsu):
+    """Bind each case and its source edits to observations before native quotation."""
+    family = families(kamotsu)[name]
+    spec = (HERE / "flow/main.spec.mkt").read_bytes()
+    templates = {path.name.split(".")[0]: path.read_text(encoding="utf-8")
+                 for path in (RENDER / "templates/chain").glob("*.lean.in")}
+    templates["OptionByte"] = (RENDER / "templates/OptionByte.lean.in").read_text(encoding="utf-8")
+    decoded = {case for case, kind in family.get("controls", ()) if kind == "decode_controls"}
+    sizes = [edit[6] for *_, edits in family["cases"] for edit in edits]
+    options = dict(templates=templates, family=name, roots=plans(kamotsu)[name]["roots"],
+                   sizes=sizes, controls=controls, byte=family.get("byte", 0),
+                   byte_roots=family.get("byte_roots"), guarded=family.get("guarded", []),
+                   arrays=family.get("arrays", []))
+    for case, (src, shape), count, digest, edits in family["cases"]:
+        raw, info = observe(exe, work, src, spec, aggregate=True, flow_count=count)
+        if info["core"] != "sha256:" + digest:
+            raise ValueError(f"unexpected {case} Core identity")
+        if kamotsu is not None:
+            verify_release(kamotsu, raw, info, sources=(src, spec), alloc=True)
+        print(f"Observed {info['core']} with {len(raw)} bytes and {count} {case} goals", flush=True)
+        extra = decode_controls(kamotsu, name, case, raw) if controls and case in decoded else ""
+        observations = [dict(shape=shape, raw=raw.decode(), tree=tree(json.loads(raw)), info=info)]
+        if controls:
+            for edit, candidate, changed, changes, failed, *sample in edits:
+                altered, goals = observe(exe, work, candidate, spec, aggregate=True, flow_count=count)
+                compare_rows(work, kamotsu, info, goals, changes)
+                if kamotsu is not None:
+                    ids = (failed,) if isinstance(failed, str) else tuple(failed)
+                    verify_release(kamotsu, altered, goals, sources=(candidate, spec),
+                                   open_ids=ids, alloc=True)
+                observations.append(dict(edit=edit, failed=failed, sample=sample,
+                                         shape=changed, raw=altered.decode(),
+                                         tree=tree(json.loads(altered)), info=goals))
+        # Preserve the declared order of explicit byte-array overrides.
+        packet = dict(options, case=case, decoded=extra, observations=observations)
+        text = render_run(work, kamotsu, "--chain", json.dumps(packet, ensure_ascii=False))
+        (directory / f"Observed{name}{case}.lean").write_bytes(text)
+
+
+class TermPrinter:
+    """Pass raw Ukehi terms to the checked flow and projection printers."""
+
+    def __init__(self, projection):
+        self.projection = projection
+        self.compiler = None
+
+    def row(self, goal, *, signed=False, kamotsu=None):
+        return render_terms("row", goal, projection=self.projection, signed=signed, kamotsu=kamotsu or self.compiler)
+
+    def inventory(self, info, *, signed=False, kamotsu=None):
+        return render_terms("inventory", info, projection=self.projection, signed=signed, kamotsu=kamotsu or self.compiler)
+
+    def term(self, t, width, *, signed=False):
+        return render_terms("term", t, width=width, projection=self.projection, signed=signed,
+                            kamotsu=self.compiler)
+
+    # Other CoreVC assemblers quote literal strings and lists outside the inventory.
+    @staticmethod
+    def quote(s):
+        if not isinstance(s, str) or any(c != "\n" and not c.isprintable() for c in s):
+            raise ValueError("invalid control-flow string")
+        return json.dumps(s, ensure_ascii=False)
+
+    @staticmethod
+    def items(xs):
+        return "[" + ", ".join(xs) + "]"
+
+
+flow_terms = TermPrinter(False)
+projection_terms = TermPrinter(True)
+
+
 def render_observation(work, kamotsu, raw, info, request, flow, failed=None):
     terms = flow_terms if flow else projection_terms
     probe = ""
@@ -96,13 +253,12 @@ def render_observation(work, kamotsu, raw, info, request, flow, failed=None):
         goal = info["goals"][index]
         request.update(index=index, failed=failed, observed=goal["id"], binders=goal["binders"])
         request.setdefault("row", index + 1)
-        probe = flow_terms.goal(goal) if flow else projection_terms.row(goal)
+        probe = terms.row(goal, kamotsu=kamotsu)
     if "selected" in request:
-        request["hyps"] = [[flow_terms.term(h, len(g["binders"])) for h in g["hyps"]]
-                           for g in info["goals"]]
+        request["hyps"] = json.loads(render_terms("hyps", info, projection=False, kamotsu=kamotsu))
     shape = request.pop("shape", "")
     return render_run(work, kamotsu, RENDER / "templates", json.dumps(request, ensure_ascii=False),
-                      raw, tree(json.loads(raw)), terms.inventory(info), probe, shape)
+                      raw, tree(json.loads(raw)), terms.inventory(info, kamotsu=kamotsu), probe, shape)
 
 
 def check_source(tool, src, error=None):
@@ -245,6 +401,47 @@ def render_heap(directory, exe, work, controls, kamotsu):
     (directory / "HeapCalls.lean").write_bytes(proof)
 
 
+def worker_inputs(work, release, kamotsu):
+    """Observe all four programs. Makoto checks the edits and proof inputs."""
+    source = (HERE / "task/main.mkt").read_bytes()
+    exe = observer(work, HERE / "production.rs", release, extra_crates=("makoto_core", "serde_json"))
+    fixture = flow_fixture("Worker")
+    templates = {p.name.removesuffix(".lean.in"): p.read_text(encoding="utf-8")
+                 for p in (RENDER / "templates/worker").glob("*.lean.in")}
+
+    def worker(mode, raw=b"", syntax="", declarations=b"", **options):
+        packet = dict(mode=mode, fixture=fixture, **options)
+        if mode == "proof":
+            packet["templates"] = templates
+        return render_run(work, kamotsu, "--worker", canonical(packet), raw, syntax, declarations)
+
+    plan = json.loads(worker("plan"))
+    baseline = None
+    parts = []
+    for i, case in enumerate([None, *plan["edits"]]):
+        candidate = worker("edit", source, index=i) if case else source
+        (work / "main.mkt").write_bytes(candidate)
+        (work / "main.spec.mkt").write_bytes(b"")
+        subprocess.run([exe, work, work, "--aggregate"], check=True)
+        definitions = (work / "definitions.txt").read_bytes()
+        raw = (work / "core.json").read_bytes()
+        info = json.loads((work / "inventory.json").read_bytes())
+        program = json.loads(raw)
+        if canonical(program) != raw:
+            raise ValueError("noncanonical worker Core")
+        text = worker("proof", raw, tree(program), definitions, info=info, index=i, original=baseline)
+        goal, = info["goals"]
+        verified_statements(definitions.decode(), [(goal["id"], goal["digest"], goal["statement"])])
+        if not case:
+            baseline = info
+            print(f"Observed {len(raw)} bytes, {info['core']}, one rules-2 worker postcondition.", flush=True)
+        if kamotsu and (not case or case["name"] == "Wrong"):
+            verify_release(kamotsu, raw, info, sources=(candidate, b""), definitions=definitions.decode(),
+                           worker=True, open_ids=[goal["id"]] if case else [])
+        parts.append(text)
+    return plan, (("TaskFixture", parts[0]), ("TaskVariants", b"".join(parts[1:])))
+
+
 def standalone_heap(directory, release, kamotsu):
     with tempfile.TemporaryDirectory(prefix="heap-core-") as tmp:
         work = Path(tmp)
@@ -255,7 +452,7 @@ def standalone_heap(directory, release, kamotsu):
 def render_family(family, directory, exe, work, controls, kamotsu):
     """Feed real observer output to the same renderer for good and changed programs."""
     generated = family in ("Array", "Cross", "Multi")
-    data = chain_cases.families(kamotsu)[family] if generated else flow_fixture(family)
+    data = families(kamotsu)[family] if generated else flow_fixture(family)
     flow = not generated and not data.get("projection", False)
     spec = (HERE / "flow/main.spec.mkt").read_bytes()
     if family == "Extended":
@@ -330,7 +527,7 @@ def render_signed(family, directory, exe, work, controls, kamotsu):
     scale = family == "SignedScale"
     flags = dict(flow=scale, aggregate=not scale, flow_count=data["goals"])
     for case, args, digest, edits in data["cases"]:
-        quoter = chain_cases.Quoter(signed=True) if family == "DualSlice" else None
+        quoter = Quoter(signed=True, kamotsu=kamotsu) if family == "DualSlice" else None
 
         def emit(action, *parts, **fields):
             request = dict(family=family, case=case, action=action, **fields)
@@ -340,7 +537,7 @@ def render_signed(family, directory, exe, work, controls, kamotsu):
             if quoter:
                 terms = quoter.rows(info)
             else:
-                terms = (flow_terms if scale else projection_terms).inventory(info, signed=True)
+                terms = (flow_terms if scale else projection_terms).inventory(info, signed=True, kamotsu=kamotsu)
             return emit("observation", raw, tree(json.loads(raw)), terms, **fields)
 
         src = emit("source", args=args)
@@ -351,7 +548,7 @@ def render_signed(family, directory, exe, work, controls, kamotsu):
             verify_release(kamotsu, raw, info, sources=(src, spec))
         chunks = [evidence(raw, info, args=args)]
         if controls and case == "Mixed":
-            chunks.append(chain_cases.decode_controls(kamotsu, family, case, raw).encode())
+            chunks.append(decode_controls(kamotsu, family, case, raw).encode())
         for edit, params, changes, failures in edits if controls else []:
             candidate = emit("source", args=params)
             altered, goals = observe(exe, work, candidate, spec, **flags)
@@ -361,7 +558,7 @@ def render_signed(family, directory, exe, work, controls, kamotsu):
             for row, expected, values in failures:
                 g = goals["goals"][row-1]
                 ids.append(g["id"])
-                probe = flow_terms.goal(g, signed=True) if scale else projection_terms.row(g, signed=True)
+                probe = (flow_terms if scale else projection_terms).row(g, signed=True, kamotsu=kamotsu)
                 chunks.append(emit("probe", b"", b"", b"", probe, row=row, args=params, values=values,
                                    failed=g["id"], expected=expected))
             if kamotsu is not None:
@@ -400,7 +597,7 @@ def observe(exe, work, implementation, specification, *, scalar=False, flow=Fals
 
 
 def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_ids=(),
-                   definitions=DEFINITIONS, alloc=False):
+                   definitions=DEFINITIONS, alloc=False, worker=False):
     """Check cold native builds and verifier results, or a control's expected open goals."""
     tool = kamotsu.resolve(strict=True)
     goals = info["goals"]
@@ -428,7 +625,10 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
         for mode in ("ordinary", "locked"):
             pkg = work / mode
             shutil.copytree(HERE / "fixture", pkg, ignore=shutil.ignore_patterns("target", "Kamotsu.lock"))
-            if alloc:
+            if worker:
+                with (pkg / "Kamotsu.toml").open("ab") as manifest:
+                    manifest.write(b"\nthread = true\nalloc = true\n")
+            elif alloc:
                 with (pkg / "Kamotsu.toml").open("ab") as manifest:
                     manifest.write(b"\nalloc = true\n")
             if sources is not None:
@@ -451,7 +651,10 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
                         or any(r["kind"] == "release" for r in records)
                         or (pkg / "target/release").exists()):
                     raise ValueError("release did not fail for the expected open obligations")
-                print(f"Native release refused with open goals {missing}", flush=True)
+                if worker:
+                    print("False worker postcondition refused by the native release gate.", flush=True)
+                else:
+                    print(f"Native release refused with open goals {missing}", flush=True)
                 return
             built = only(records, "release")
             directory, binary, cert = release_files(pkg, "arith", built)
@@ -469,9 +672,11 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
                 raise ValueError(f"{mode} release differs from the observed obligations")
             check_receipts(ofuda, source, lambda key: (cert.with_suffix(".evidence") / key).read_bytes())
             policy = work / "alloc.toml"
-            if alloc:
+            if worker:
+                policy.write_bytes(b'[capabilities]\nallow = ["alloc", "thread"]\n')
+            elif alloc:
                 policy.write_bytes(b'[capabilities]\nallow = ["alloc"]\n')
-            verify_args = ["--policy", policy] if alloc else []
+            verify_args = ["--policy", policy] if alloc or worker else []
             verified = only(run(pkg, "verify", cert, binary, "--unreviewed", *verify_args), "verify")
             if (verified["outcome"] != "accepted" or verified["reviewed"] is not False
                     or not (verified["ofuda"] == built["ofuda"] == tagged("ofuda", cert.read_bytes()))
@@ -482,143 +687,44 @@ def verify_release(kamotsu: Path, raw: bytes, info: dict, *, sources=None, open_
             if baseline is not None and current != baseline:
                 raise ValueError("locked rebuild changed the release bytes or lock")
             baseline = current
-    print(f"Verified native {PROFILE_4} release, {count} receipts and identical locked rebuild", flush=True)
+    if worker:
+        print("Verified worker receipt, native release and identical locked rebuild.", flush=True)
+    else:
+        print(f"Verified native {PROFILE_4} release, {count} receipts and identical locked rebuild", flush=True)
 
 
-def quote(text):
-    if any(c != "\n" and not c.isprintable() for c in text):
-        raise ValueError("unsupported control character")
-    return json.dumps(text, ensure_ascii=False)
+def arithmetic(work, kamotsu, mode, **packet):
+    if "cases" in packet:
+        packet["templates"] = {p.name.split(".")[0]: p.read_text(encoding="utf-8")
+                               for p in (RENDER / "templates/arithmetic").glob("*.lean.in")}
+    data = canonical(dict(mode=mode, **packet))
+    return render_run(work, kamotsu, "--arithmetic", data)
 
 
-def terms(xs, render):
-    return "[" + ", ".join(map(render, xs)) + "]"
+def arithmetic_case(raw, info):
+    return dict(raw=raw.decode(), info=info, tree=tree(json.loads(raw)))
 
 
-def term(t, scalar=False):
-    match t:
-        case ["var", v] if type(v) is int and 0 <= v and (scalar or v < 3):
-            return f"(.var {v})"
-        case ["int", n] if re.fullmatch(r"0|[1-9][0-9]*", n):
-            return f"(.int {n})"
-        case ["not", premise]:
-            return f"(.neg {term(premise, scalar)})"
-        case [op, a, b] if scalar and op in ("add", "sub", "mul"):
-            return f"(.arith .{op} {term(a, True)} {term(b, True)})"
-        case [op, a, b] if op in ("add", "le", "eq", "and"):
-            name = "both" if op == "and" else op
-            return f"(.{name} {term(a, scalar)} {term(b, scalar)})"
-        case _:
-            raise ValueError("unsupported term")
-
-
-def inventory(info, *, scalar=False):
-    def render(t):
-        return term(t, scalar)
-
-    def goal(g):
-        return ("⟨" + ", ".join([quote(g["id"]), quote(g["class"]), terms(g["binders"], quote),
-                                 terms(g["hyps"], render), render(g["claim"])]) + "⟩")
-    names = terms(info["goals"], goal)
-    texts = terms((g["statement"] for g in info["goals"]), quote)
-    return f"⟨{info['rules']}, {names}, {texts}⟩"
-
-
-def observation(raw, info, left, right, limit):
-    examples = "\n".join(f"example : {g['statement']} := by decide +kernel" for g in info["goals"][2:])
-    return f"""
-private def witness : J := {tree(json.loads(raw))}
-def raw : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-private def model : Program := ⟨{str(bool(left)).lower()}, {str(bool(right)).lower()}, {limit}, by decide⟩
-def inventory : Inventory := {inventory(info)}
-
-private theorem encoded : CoreBytes.encode 64 witness = some raw := by decide +kernel
-private theorem parsed : decode witness = some model := by core_refl
-private theorem expected : inventory = reconstruct model := by core_refl
-private theorem projected : CoreBytes.Projected raw decode model := ⟨64, witness, encoded, parsed⟩
-
-theorem admitted : ∃ p, CoreBytes.Projected raw decode p := ⟨model, projected⟩
-
-theorem observed_obligations (p : Program) (h : CoreBytes.Projected raw decode p) :
-    inventory = reconstruct p ∧ (Valid inventory.goals ↔ AllGoals p) := by
-  cases h.unique projected
-  exact ⟨expected, check expected⟩
-
-{examples}
-"""
-
-
-def accepted(info):
-    overflow, post = (g["statement"] for g in info["goals"][:2])
-    return f"""
-private theorem overflow : {overflow} := by intros; omega
-
-private theorem post : {post} := by intros; omega
-
-theorem observed_valid : Valid inventory.goals :=
-  (check expected).mpr
-    ⟨fun x y ⟨hx,hy,pre⟩ => overflow x y hx hy pre,
-      fun x y t ⟨hx,hy,pre⟩ eq fit => post x y t hx hy pre eq fit⟩
-
-theorem observed (p : Program) (h : CoreBytes.Projected raw decode p) : AllGoals p :=
-  (observed_obligations p h).2.mp observed_valid
-"""
-
-
-def rejected(info, wrong_operand):
-    overflow, post = (g["statement"] for g in info["goals"][:2])
-    y = 0 if wrong_operand else 1
-    result = f"""
-private theorem overflow_false : ¬ ({overflow}) := by
-  intro ok
-  have bad := ok 4294967295 {y} (by decide) (by decide) (by decide)
-  omega
-
-theorem invalid (p : Program) (h : CoreBytes.Projected raw decode p) : ¬ AllGoals p := by
-  cases h.unique projected
-  intro goals
-  exact overflow_false (fun x y hx hy pre => goals.1 x y ⟨hx,hy,pre⟩)
-
-theorem invalid_obligations : ¬ Valid inventory.goals :=
-  fun h => invalid model projected ((check expected).mp h)
-"""
-    if wrong_operand:
-        result += f"""
--- A witness against the postcondition even when addition fits.
-example : ¬ ({post}) := by
-  intro ok
-  have bad := ok 1 0 2 (by decide) (by decide) (by decide) (by decide) (by decide)
-  omega
-"""
-    return result
-
-
-def changes(raw):
-    extra = json.loads(raw)
-    extra["fns"].append(extra["fns"][5])
-    spec = json.loads(raw)
-    eq = spec["fns"][5]["ensures"][0]["prop"]["kind"]["Binary"]
-    eq[0] = "Le"
-    return f"""
--- Changing one coordinate while preserving the rest must fail even before
--- the statement proofs are considered.
-example : {{inventory with rules := 1}} ≠ reconstruct model := by decide +kernel
-example : {{inventory with goals := inventory.goals.drop 1}} ≠ reconstruct model := by decide +kernel
-example : {{inventory with goals := inventory.goals ++ inventory.goals.take 1}} ≠ reconstruct model :=
-  by decide +kernel
-example : {{inventory with goals := inventory.goals.reverse}} ≠ reconstruct model := by decide +kernel
-example : {{inventory with statements := inventory.statements.reverse}} ≠ reconstruct model :=
-  by decide +kernel
-example : {{inventory with goals := inventory.goals.map (fun g => {{g with hyps := g.hyps.drop 1}})}}
-    ≠ reconstruct model := by decide +kernel
-example : {{inventory with goals := inventory.goals.map (fun g => {{g with binders := g.binders.reverse}})}}
-    ≠ reconstruct model := by decide +kernel
-
--- The schema is closed. An unaccounted function or clause cannot
--- silently become an additional premise of the theorem.
-example : decode ({tree(extra)}) = none := by core_refl
-example : decode ({tree(spec)}) = none := by core_refl
-"""
+def addition_table(exe, work, directory, controls, kamotsu, raw, info, src, spec):
+    cases = [arithmetic_case(raw, info)]
+    trees = {}
+    if controls:
+        for mode in ("extra", "altered"):
+            changed = arithmetic(work, kamotsu, mode, raw=raw.decode())
+            trees[mode] = tree(json.loads(changed))
+        expected = ("main::add#s0.overflow.1", "main::add#s1.postcondition.1")
+        for replacement, bound, opens in ((b"y + x", b"4294967295", 0),
+                                          (b"x + x", b"4294967295", 2),
+                                          (b"x + y", b"4294967296", 1)):
+            candidate = render_edit(work, kamotsu, src, b"x + y", replacement)
+            contract = render_edit(work, kamotsu, spec, b"4294967295", bound)
+            altered, goals = observe(exe, work, candidate, contract)
+            if kamotsu is not None:
+                verify_release(kamotsu, altered, goals, sources=(candidate, contract),
+                               open_ids=expected[:opens])
+            cases.append(arithmetic_case(altered, goals))
+    text = arithmetic(work, kamotsu, "addition", cases=cases, **trees)
+    (directory / "Observed.lean").write_bytes(text)
 
 
 def scalar_table(exe, work, directory, controls, kamotsu):
@@ -627,55 +733,16 @@ def scalar_table(exe, work, directory, controls, kamotsu):
     raw, info = observe(exe, work, src, spec, scalar=True)
     if kamotsu is not None:
         verify_release(kamotsu, raw, info, sources=(src, spec))
-    text = f"""import ScalarTable
-namespace Makoto.S1.Straight
-open NativeProof.CoreJson Windows
-set_option maxRecDepth 50000
-set_option maxHeartbeats 100000000
-
-private def witness : J := {tree(json.loads(raw))}
-def bytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-def inventory : Inventory := {inventory(info, scalar=True)}
-
-private theorem encoded : CoreBytes.encode 64 witness = some bytes := by decide +kernel
-private theorem recovered : (Schema.decode witness).bind recover = some inventory := by core_refl
-
-theorem observed_valid : Valid inventory.goals := by
-  unfold inventory
-  repeat
-    refine valid_cons ?_ ?_
-    · simp [Holds,Fact.holds,Expr.val,Op.apply] <;> intros
-      all_goals first | omega | exact ⟨by apply Int.mul_nonneg <;> omega, by omega⟩
-  simp [Valid]
-
-theorem observed_table :
-    (∃ p, CoreBytes.Projected bytes Schema.decode p ∧ Accepted p inventory) ∧
-    ∀ p, CoreBytes.Projected bytes Schema.decode p → Correct p :=
-  from_bytes encoded recovered observed_valid
-"""
+    cases = [arithmetic_case(raw, info)]
     if controls:
-        candidate = src.replace(b"a + b + c", b"a + b + b")
+        candidate = render_edit(work, kamotsu, src, b"a + b + c", b"a + b + b")
         altered, goals = observe(exe, work, candidate, spec, scalar=True)
         if kamotsu is not None:
             verify_release(kamotsu, altered, goals, sources=(candidate, spec),
                            open_ids=("main::combine#s1.overflow.1", "main::combine#s2.postcondition.1"))
-        text += f"""
-private def changed : J := {tree(json.loads(altered))}
-private def bad : Inventory := {inventory(goals, scalar=True)}
-private theorem reobserved : (Schema.decode changed).bind recover = some bad := by core_refl
-
-theorem changed_refused : (Schema.decode changed).bind recover ≠ some inventory := by
-  rw [reobserved]
-  decide +kernel
-
-theorem changed_false : ¬ Valid bad.goals := by
-  intro valid
-  let ρ : Env := fun i => if i = 1 ∨ i = 3 then 4294967295 else 0
-  have h := valid _ (List.mem_cons_of_mem _ List.mem_cons_self) ρ
-  simp [Holds,Fact.holds,Expr.val,Op.apply,ρ] at h
-"""
-    text += "\nend Makoto.S1.Straight\n"
-    (directory / "ScalarObserved.lean").write_bytes(text.encode("utf-8"))
+        cases.append(arithmetic_case(altered, goals))
+    text = arithmetic(work, kamotsu, "scalar", cases=cases)
+    (directory / "ScalarObserved.lean").write_bytes(text)
     print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} scalar goals", flush=True)
 
 
@@ -687,74 +754,34 @@ def flow_table(exe, work, directory, controls, kamotsu):
         raise ValueError("unexpected control flow Core identity")
     if kamotsu is not None:
         verify_release(kamotsu, raw, info, sources=(src, spec))
-    text = f"""import FlowExtended
-namespace Makoto.S1.Bridge
-open NativeProof.CoreJson Windows
-set_option maxRecDepth 50000
-set_option maxHeartbeats 100000000
-
-def config : Config := {{}}
-def flowBytes : CoreBytes.Bytes := ({len(raw)}, 0x{raw[::-1].hex()})
-private def witness : J := {tree(json.loads(raw))}
-def observed : Inventory := {flow_terms.inventory(info)}
-
-private theorem encoded : CoreBytes.encode 64 witness = some flowBytes := by decide +kernel
-private theorem recovered : decodeFlow witness = some (table config) := by core_refl
-private theorem exactTerms : emitted config = observed.goals := by core_refl
-private theorem printed : observed.wellFormed = true := by decide +kernel
-
-theorem observed_valid : Valid observed.goals := by
-  unfold observed
-  flow_valid
-
-theorem observed_checked : Checked flowBytes observed config :=
-  from_bytes encoded recovered (by simp [Config.safe,config,wf]) exactTerms printed observed_valid
-
-theorem observed_general :
-    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
-  Total.released observed_checked.source Total.default_allowed
-    observed_checked.matchesGoals observed_valid
-
-theorem observed_extended :
-    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
-  Extended.released observed_checked.source (by core_refl) ⟨by core_refl,printed⟩ observed_valid
-
-theorem observed_table :
-    ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
-      ∀ q, CoreBytes.Projected flowBytes Schema.decode q →
-        ∃ t, interpret q = some t ∧ t.length = q.fns.length ∧ Matches t observed ∧
-          Forward.AllGoals (program t) ∧ Correct (program t) :=
-  observed_checked.exact
-
-theorem observed_result {{ds : Table}} (read : CoreBytes.Projected flowBytes decodeFlow ds)
-    (x : Int) (lo : 0 ≤ x) (hi : x ≤ 100) :
-    let p := program ds
-    Terminates p (p.lookup 6).body (initial [x]) ∧
-    (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret 0) g ∧ g) ∧
-    ∀ v, (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret v) g) ↔ v = 0 :=
-  observed_checked.returns read x ⟨lo,by omega⟩ hi
-
-end Makoto.S1.Bridge
-"""
-    (directory / "FlowObserved.lean").write_bytes(text.encode("utf-8"))
+    text = arithmetic(work, kamotsu, "flow", cases=[arithmetic_case(raw, info)])
+    (directory / "FlowObserved.lean").write_bytes(text)
     if controls:
         render_flow(directory, exe, work, src, spec, kamotsu, info)
     print(f"Observed {info['core']} with {len(raw)} bytes and {len(info['goals'])} control flow goals",
           flush=True)
 
 
-def host_table(directory, work, controls, kamotsu):
+def host_table(directory, records, controls, kamotsu=None):
+    """Generate both Lean comparisons and return the status and write bounds for each host."""
     package = HERE / "inventory/hosts"
     with tempfile.TemporaryDirectory(prefix="s1-hosts-") as tmp:
         subprocess.run([package / "build.sh", tmp, kamotsu or os.environ.get("KAMOTSU", "kamotsu")],
                        check=True)
         command = [Path(tmp) / "target/debug/s1_hosts", package / "rules.json",
-                   work / "hosts.json", ROOT / "std/intrinsics.spec.mkt"]
-        output = subprocess.check_output(command + (["--controls"] if controls else []))
-    (directory / "HostTable.lean").write_bytes(output)
+                   records, ROOT / "std/intrinsics.spec.mkt"]
+        table = subprocess.check_output(command + (["--controls"] if controls else []))
+        observed = subprocess.check_output([*command, "--observed"])
+        rows = subprocess.check_output([*command, "--shapes"], text=True).splitlines()
+    shapes = {tag: (status, window) for tag, status, window in (row.split("\t") for row in rows)}
+    if list(shapes) != [row["variant"] for row in json.loads(records.read_bytes())]:
+        raise ValueError("unexpected host shape inventory")
+    (directory / "HostTable.lean").write_bytes(table)
+    (directory / "HostObserved.lean").write_bytes(observed)
     if controls:
         print("Checked 13 declaration and 7 Rust host controls, including 4 alternative Lean shapes", flush=True)
-    print("Observed 51 host signatures, effects, status bounds and write windows", flush=True)
+    print(f"Observed {len(shapes)} host signatures, effects, status bounds and write windows", flush=True)
+    return shapes
 
 
 def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=None):
@@ -766,49 +793,11 @@ def generate(directory, release=False, controls=False, *, root=ROOT, kamotsu=Non
         work = Path(temp)
         exe = observer(work, HERE / "production.rs", release, execution=True, root=root)
         raw, info = observe(exe, work, src, spec)
-        host_table(directory, work, controls, kamotsu)
+        host_table(directory, work / "hosts.json", controls, kamotsu)
         if kamotsu is not None:
             verify_release(kamotsu, raw, info)
         render_heap(directory, exe, work, controls, kamotsu)
-        text = """import Production
-import Schema
-namespace Makoto.S1.Production
-open NativeProof.CoreJson Windows
-set_option maxRecDepth 50000
-set_option maxHeartbeats 100000000
-set_option linter.unusedVariables false
-"""
-        text += observation(raw, info, 0, 1, 4294967295) + accepted(info)
-        text += """
-theorem typed : ∃ p, CoreBytes.Projected raw Schema.decode p ∧
-    ∀ q, CoreBytes.Projected raw decode q → decode (Schema.encode p) = some q := by
-  have ok : (Schema.decode witness).isSome = true := by core_refl
-  obtain ⟨p,read⟩ := Option.isSome_iff_exists.mp ok
-  have source : CoreBytes.Projected raw Schema.decode p := ⟨64,witness,encoded,read⟩
-  exact ⟨p,source,fun _ => Schema.observe source⟩
-"""
-        if controls:
-            text += changes(raw)
-            for label, left, right, bound, open_count in (
-                    ("Commuted", 1, 0, 4294967295, 0),
-                    ("Repeated", 0, 0, 4294967295, 2),
-                    ("Weakened", 0, 1, 4294967296, 1)):
-                candidate = src.replace(b"x + y", f"{'xy'[left]} + {'xy'[right]}".encode())
-                contract = spec.replace(b"4294967295", str(bound).encode())
-                altered, goals = observe(exe, work, candidate, contract)
-                if kamotsu is not None:
-                    expected = ("main::add#s0.overflow.1", "main::add#s1.postcondition.1")
-                    verify_release(kamotsu, altered, goals, sources=(candidate, contract),
-                                   open_ids=expected[:open_count])
-                text += f"\nnamespace {label}\n" + observation(altered, goals, left, right, bound)
-                text += accepted(goals) if label == "Commuted" else rejected(goals, label == "Repeated")
-                text += f"""
-example : inventory ≠ Makoto.S1.Production.inventory := by decide +kernel
-example : CoreBytes.encode 64 witness ≠ some Makoto.S1.Production.raw := by decide +kernel
-end {label}
-"""
-        text += "\nend Makoto.S1.Production\n"
-        (directory / "Observed.lean").write_bytes(text.encode("utf-8"))
+        addition_table(exe, work, directory, controls, kamotsu, raw, info, src, spec)
         scalar_table(exe, work, directory, controls, kamotsu)
         flow_table(exe, work, directory, controls, kamotsu)
         render_accumulator(directory, exe, work, controls, kamotsu)
@@ -822,23 +811,23 @@ end {label}
         render_family("Array", directory, exe, work, controls, kamotsu)
         render_family("Cross", directory, exe, work, controls, kamotsu)
         render_family("Multi", directory, exe, work, controls, kamotsu)
-        chain_cases.generate(directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Forest", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Grid", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Nest", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Weighted", directory, exe, work, controls, kamotsu)
+        generate_family("Chain", directory, exe, work, controls, kamotsu)
+        generate_family("Forest", directory, exe, work, controls, kamotsu)
+        generate_family("Grid", directory, exe, work, controls, kamotsu)
+        generate_family("Nest", directory, exe, work, controls, kamotsu)
+        generate_family("Weighted", directory, exe, work, controls, kamotsu)
         render_signed("SignedScale", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Interleave", directory, exe, work, controls, kamotsu)
+        generate_family("Interleave", directory, exe, work, controls, kamotsu)
         render_signed("SignedSlice", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Dispatch", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Blend", directory, exe, work, controls, kamotsu)
+        generate_family("Dispatch", directory, exe, work, controls, kamotsu)
+        generate_family("Blend", directory, exe, work, controls, kamotsu)
         render_signed("DualSlice", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("DualMix", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("SplitMix", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("FrameLoop", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("MultiFrame", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("SignedTree", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("WideMix", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("ScatterMix", directory, exe, work, controls, kamotsu)
-        chain_cases.generate_family("Woven", directory, exe, work, controls, kamotsu)
+        generate_family("DualMix", directory, exe, work, controls, kamotsu)
+        generate_family("SplitMix", directory, exe, work, controls, kamotsu)
+        generate_family("FrameLoop", directory, exe, work, controls, kamotsu)
+        generate_family("MultiFrame", directory, exe, work, controls, kamotsu)
+        generate_family("SignedTree", directory, exe, work, controls, kamotsu)
+        generate_family("WideMix", directory, exe, work, controls, kamotsu)
+        generate_family("ScatterMix", directory, exe, work, controls, kamotsu)
+        generate_family("Woven", directory, exe, work, controls, kamotsu)
     print(f"Observed {info['core']} and {len(info['goals'])} ordered rules-2 statements", flush=True)

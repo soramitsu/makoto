@@ -1,0 +1,437 @@
+// Generate candidates for the million-row retail execution theorem.
+// Lean checks the row sums, frame equalities and joins. The host checks
+// the complete source bundle before invoking the kernel.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::little_endian::load64;
+use std::template::render;
+
+struct Node {
+    term: Vec<u8>,
+    evidence: Vec<u8>,
+    sums: [u128;7],
+}
+
+struct Tree {
+    out: Writer,
+    line: usize,
+}
+
+struct Schedule {
+    calls: [usize;16],
+    sizes: [usize;16],
+    totals: [[u128;7];16],
+}
+
+fn arg(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn push(nodes: &mut Vec<Node>, value: Node) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut nodes,1);
+    if !room { return None; }
+    vec_push(&mut nodes,value);
+    Some(())
+}
+
+fn name(label: &[u8], i: usize, pad: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&label);
+    if pad && i < 10 { put(&mut out,b"0"); }
+    number(&mut out,i as u64);
+    finish(out)
+}
+
+fn subname(call: usize, group: usize, page: bool) -> Option<Vec<u8>> uses alloc {
+    let prefix = if page { name(b"Call",call,true)? } else { name(b"Interval",call,true)? };
+    let suffix = if page { name(b"Page",group,true)? } else { name(b"Part",group,true)? };
+    concat(&prefix,&suffix)
+}
+
+fn edge(i: usize) -> Option<Vec<u8>> uses alloc {
+    let prefix = name(b"Call",i,true)?;
+    concat(&prefix,b"Edges")
+}
+
+fn initial(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"start"); }
+    let prev = edge(i-1)?;
+    let state = concat(b"(point ",&prev)?;
+    concat(&state,b".done)")
+}
+
+fn dependency(out: &mut Writer, module: &[u8]) uses alloc {
+    put(&mut out,b"import ");
+    put(&mut out,&module);
+    put(&mut out,b"\n");
+}
+
+fn header(out: &mut Writer, module: &[u8]) uses alloc {
+    put(&mut out,b"\nnamespace NiuePay.Trajectory.");
+    put(&mut out,&module);
+    put(&mut out,b"\nset_option maxRecDepth 250000\nset_option maxHeartbeats 200000000\nset_option autoImplicit false\n");
+}
+
+// Frame each result as a module name, LF, complete source and NUL.
+fn publish(all: &mut Writer, module: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let code = take(&mut out)?;
+    if find(&code,b"\0",0) != code.len() { return None; }
+    put(&mut all,&module);
+    put(&mut all,b"\n");
+    put(&mut all,&code);
+    put(&mut all,b"end NiuePay.Trajectory.");
+    put(&mut all,&module);
+    put(&mut all,b"\n\0");
+    Some(())
+}
+
+fn literal(t: &[u128;7]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\xe2\x9f\xa8");
+    for i in 0usize..7 {
+        if i != 0 { put(&mut out,b","); }
+        number128(&mut out,t[i]);
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    finish(out)
+}
+
+fn accumulate(previous: u128, amount: u64) -> Option<u128> {
+    if previous > u128::MAX - (amount as u128) { return None; }
+    Some(previous+(amount as u128))
+}
+
+// One byte per kind followed by six little-endian 64-bit columns
+// and one byte per flag. Each sum is below 1,000,000 * 2^64.
+fn totals(boot: &[u8], first: usize, n: usize) -> Option<[u128;7]> {
+    if boot.len() != 50542768 || n > 256 || first > 1000000-n { return None; }
+    let mut t = [0u128;7];
+    for i in first..first+n {
+        if i >= 1000000 { return None; }
+        let kind = boot[542768+i];
+        let p = 1542768+8*i;
+        if kind == 0 {
+            t[0] = accumulate(t[0],1)?;
+            t[1] = accumulate(t[1],load64(&boot,p))?;
+            t[2] = accumulate(t[2],load64(&boot,p+8000000))?;
+            t[3] = accumulate(t[3],load64(&boot,p+16000000))?;
+        }
+        if kind == 1 {
+            t[4] = accumulate(t[4],1)?;
+            t[5] = accumulate(t[5],load64(&boot,p+24000000))?;
+            t[6] = accumulate(t[6],load64(&boot,p+8000000))?;
+        }
+    }
+    Some(t)
+}
+
+fn plus(a: &[u128;7], b: &[u128;7]) -> Option<[u128;7]> {
+    let mut t = [0u128;7];
+    for i in 0usize..7 {
+        if a[i] > u128::MAX - b[i] { return None; }
+        t[i] = a[i]+b[i];
+    }
+    Some(t)
+}
+
+// Emit post-order, splitting odd intervals at the lower midpoint.
+// Identifiers count the preceding lines, including leaf declarations.
+fn tree(lines: &mut Tree, nodes: &[Node], depth: usize) -> Option<Node> uses alloc decreases depth {
+    if nodes.len() == 0 || depth == 0 { return None; }
+    if nodes.len() == 1 {
+        return Some(Node { term: copy(&nodes[0].term)?, evidence: copy(&nodes[0].evidence)?, sums: nodes[0].sums });
+    }
+    let mid = nodes.len()/2;
+    let left = tree(&mut lines,&nodes[0..mid],depth-1)?;
+    let right = tree(&mut lines,&nodes[mid..nodes.len()],depth-1)?;
+    let combined = plus(&left.sums,&right.sums)?;
+    let value = literal(&combined)?;
+    let term = name(b"seg",lines.line,false)?;
+    let witness = name(b"ok",lines.line,false)?;
+    put(&mut lines.out,b"def ");
+    put(&mut lines.out,&term);
+    put(&mut lines.out,b" := merge ");
+    put(&mut lines.out,&left.term);
+    put(&mut lines.out,b" ");
+    put(&mut lines.out,&right.term);
+    put(&mut lines.out,b"\ntheorem ");
+    put(&mut lines.out,&witness);
+    put(&mut lines.out,b" : Checked ");
+    put(&mut lines.out,&term);
+    put(&mut lines.out,b" ");
+    put(&mut lines.out,&value);
+    put(&mut lines.out,b" := combine ");
+    put(&mut lines.out,&left.evidence);
+    put(&mut lines.out,b" ");
+    put(&mut lines.out,&right.evidence);
+    put(&mut lines.out,b" rfl rfl\n");
+    if lines.line > usize::MAX-2 { return None; }
+    lines.line += 2;
+    Some(Node { term: term, evidence: witness, sums: combined })
+}
+
+fn leaf(out: &mut Writer, boot: &[u8], call: usize, i: usize) -> Option<Node> uses alloc {
+    if call >= 16 || i >= 256 { return None; }
+    let page = subname(call,i/8,true)?;
+    let j = (i%8) as u64;
+    let term = name(b"item",i,false)?;
+    let witness = name(b"proof",i,false)?;
+    let sums = totals(&boot,call*65535+i*256,256)?;
+    let value = literal(&sums)?;
+    put(&mut out,b"def ");
+    put(&mut out,&term);
+    put(&mut out,b" := leaf ");
+    put(&mut out,&page);
+    put(&mut out,b".data");
+    number(&mut out,j);
+    put(&mut out,b" ");
+    put(&mut out,&page);
+    put(&mut out,b".state");
+    number(&mut out,j);
+    put(&mut out,b" ");
+    put(&mut out,&page);
+    put(&mut out,b".state");
+    number(&mut out,j+1);
+    put(&mut out,b"\ntheorem ");
+    put(&mut out,&witness);
+    put(&mut out,b" : Checked ");
+    put(&mut out,&term);
+    put(&mut out,b" ");
+    put(&mut out,&value);
+    put(&mut out,b" :=\n  checkedLeaf ");
+    put(&mut out,&page);
+    put(&mut out,b".check");
+    number(&mut out,j);
+    put(&mut out,b" (by decide +kernel) (by decide +kernel)\n");
+    Some(Node { term: term, evidence: witness, sums: sums })
+}
+
+fn interval(all: &mut Writer, boot: &[u8], call: usize, first: usize, end: usize) -> Option<Node> uses alloc {
+    if first >= end || end > 256 || end-first > 32 { return None; }
+    let module = subname(call,first/32,false)?;
+    let mut lines = Tree { out: writer(), line: (end-first)*3 };
+    dependency(&mut lines.out,b"TrajectoryJoin");
+    for i in first/8..(end+7)/8 {
+        let page = subname(call,i,true)?;
+        dependency(&mut lines.out,&page);
+    }
+    header(&mut lines.out,&module);
+    let mut nodes: Vec<Node> = vec_new();
+    for i in first..end {
+        let row = leaf(&mut lines.out,&boot,call,i)?;
+        push(&mut nodes,row)?;
+    }
+    let root = tree(&mut lines,&nodes,6)?;
+    let value = literal(&root.sums)?;
+    put(&mut lines.out,b"def sectionRows := ");
+    put(&mut lines.out,&root.term);
+    put(&mut lines.out,b"\ntheorem checked : Checked sectionRows ");
+    put(&mut lines.out,&value);
+    put(&mut lines.out,b" := ");
+    put(&mut lines.out,&root.evidence);
+    put(&mut lines.out,b"\n#print axioms checked\n");
+    publish(&mut all,&module,&mut lines.out)?;
+    Some(Node { term: concat(&module,b".sectionRows")?, evidence: concat(&module,b".checked")?, sums: root.sums })
+}
+
+fn section(all: &mut Writer, boot: &[u8], plan: &mut Schedule, call: usize, template: &[u8]) -> Option<()> uses alloc {
+    if call >= 16 { return None; }
+    let size = if call == 15 { 16975usize } else { 65535usize };
+    let count = size/256;
+    let tail = size%256;
+    let edges = edge(call)?;
+    let mut lines = Tree { out: writer(), line: 1 };
+    dependency(&mut lines.out,&edges);
+    let mut nodes: Vec<Node> = vec_new();
+    for i in 0usize..(count+31)/32 {
+        if i >= 8 { return None; }
+        let label = subname(call,i,false)?;
+        dependency(&mut lines.out,&label);
+        let first = 32*i;
+        let end = if first+32 < count { first+32 } else { count };
+        let sub = interval(&mut all,&boot,call,first,end)?;
+        push(&mut nodes,sub)?;
+    }
+    let module = name(b"Section",call,true)?;
+    header(&mut lines.out,&module);
+    put(&mut lines.out,b"open ");
+    put(&mut lines.out,&edges);
+    put(&mut lines.out,b"\n");
+    let root = tree(&mut lines,&nodes,4)?;
+    let small = totals(&boot,call*65535+count*256,tail)?;
+    let total = plus(&root.sums,&small)?;
+    if small[4] > 255 { return None; }
+    let duration = 274+5121*count+29*tail+8*(small[4] as usize);
+    plan.sizes[call] = duration;
+    plan.totals[call] = total;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(&root.term)?)?;
+    arg(&mut args,literal(&total)?)?;
+    arg(&mut args,literal(&small)?)?;
+    arg(&mut args,copy(&root.evidence)?)?;
+    arg(&mut args,digits(duration as u64)?)?;
+    let text = render(&template,&args)?;
+    put(&mut lines.out,b"\n");
+    put(&mut lines.out,&text);
+    publish(&mut all,&module,&mut lines.out)
+}
+
+fn bridge(all: &mut Writer, plan: &Schedule, i: usize, index: usize) -> Option<()> uses alloc {
+    if i > 16 { return None; }
+    let module = name(b"Bridge",i,true)?;
+    let mut out = writer();
+    dependency(&mut out,b"TrajectoryBridges");
+    if i != 0 {
+        let prev = edge(i-1)?;
+        dependency(&mut out,&prev);
+    }
+    let next = edge(i)?;
+    if i < 16 { dependency(&mut out,&next); }
+    header(&mut out,&module);
+    let begin = initial(i)?;
+    if i == 16 {
+        put(&mut out,b"def finishState := run outside 34 ");
+        number(&mut out,index as u64);
+        put(&mut out,b" ");
+        put(&mut out,&begin);
+        put(&mut out,b"\n\ntheorem publish :\n    finishState.map (fun s => (s.1.pc,s.2)) = some (0x340000000,SegmentRetail.output) := by\n  decide +kernel\n#print axioms publish\n");
+    } else {
+        put(&mut out,b"theorem across :\n    run outside ");
+        number(&mut out,plan.calls[i] as u64);
+        put(&mut out,b" ");
+        number(&mut out,index as u64);
+        put(&mut out,b" ");
+        put(&mut out,&begin);
+        put(&mut out,b" = some (point ");
+        put(&mut out,&next);
+        put(&mut out,b".entry) := by\n  decide +kernel\n#print axioms across\n");
+    }
+    publish(&mut all,&module,&mut out)
+}
+
+fn chain(input: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..15 {
+        if input { put(&mut out,b"joinRows ("); } else { put(&mut out,b"Trip.join ("); }
+    }
+    for i in 0usize..16 {
+        if i != 0 { put(&mut out,b") "); }
+        if input { put(&mut out,b"rows"); } else { put(&mut out,b"call"); }
+        number(&mut out,i as u64);
+    }
+    finish(out)
+}
+
+fn theorem(plan: &Schedule, i: usize, index: usize, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i >= 16 || index > 20069945 || plan.sizes[i] > 20068507 || plan.calls[i] > 96 { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(i as u64)?)?;
+    arg(&mut args,name(b"Section",i,true)?)?;
+    arg(&mut args,edge(i)?)?;
+    arg(&mut args,digits((i*65535) as u64)?)?;
+    let hi = if i == 15 { 1000000usize } else { (i+1)*65535 };
+    arg(&mut args,digits(hi as u64)?)?;
+    arg(&mut args,literal(&plan.totals[i])?)?;
+    arg(&mut args,digits(plan.sizes[i] as u64)?)?;
+    arg(&mut args,digits((plan.calls[i]+plan.sizes[i]) as u64)?)?;
+    arg(&mut args,digits(index as u64)?)?;
+    arg(&mut args,initial(i)?)?;
+    arg(&mut args,name(b"",i,true)?)?;
+    arg(&mut args,digits((index+plan.calls[i]) as u64)?)?;
+    render(&template,&args)
+}
+
+fn closed(all: &mut Writer, plan: &Schedule, call: &[u8], last: &[u8]) -> Option<()> uses alloc {
+    let mut out = writer();
+    dependency(&mut out,b"TrajectoryControls");
+    dependency(&mut out,b"TrajectoryTrip");
+    dependency(&mut out,b"TrajectoryMachine");
+    for i in 0usize..16 {
+        let s = name(b"Section",i,true)?;
+        dependency(&mut out,&s);
+    }
+    for i in 0usize..17 {
+        let b = name(b"Bridge",i,true)?;
+        dependency(&mut out,&b);
+    }
+    header(&mut out,b"RetailTrajectory");
+    put(&mut out,b"def table : Image := fun i =>\n");
+    for i in 0usize..15 {
+        put(&mut out,b"  if i < ");
+        number(&mut out,((i+1)*65535) as u64);
+        put(&mut out,b" then ");
+        let s = name(b"Section",i,true)?;
+        put(&mut out,&s);
+        put(&mut out,b".whole.table i else\n");
+    }
+    put(&mut out,b"  Section15.whole.table i\n");
+    let mut index = 0usize;
+    let mut elapsed = 0usize;
+    for i in 0usize..16 {
+        bridge(&mut all,&plan,i,index)?;
+        let body = theorem(&plan,i,index,&call)?;
+        put(&mut out,b"\n");
+        put(&mut out,&body);
+        if index > 20069945 || elapsed > 20068507 || plan.calls[i] > 96 || plan.sizes[i] > 20068507 {
+            return None;
+        }
+        index += plan.calls[i]+plan.sizes[i];
+        elapsed += plan.sizes[i];
+    }
+    if elapsed != 20068507 || index != 20069945 { return None; }
+    bridge(&mut all,&plan,16,index)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,chain(true)?)?;
+    arg(&mut args,chain(false)?)?;
+    let text = render(&last,&args)?;
+    put(&mut out,b"\n");
+    put(&mut out,&text);
+    publish(&mut all,b"RetailTrajectory",&mut out)
+}
+
+fn joins(boot: &[u8], part: &[u8], call: &[u8], last: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if boot.len() != 50542768 { return None; }
+    let mut plan = Schedule {
+        calls: [96,88,88,89,89,90,90,89,89,90,90,90,90,90,90,90],
+        sizes: [0usize;16], totals: [[0u128;7];16],
+    };
+    let mut out = writer();
+    for i in 0usize..16 {
+        section(&mut out,&boot,&mut plan,i,&part)?;
+    }
+    closed(&mut out,&plan,&call,&last)?;
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if !equal(&mode,b"joins") { return None; }
+    let boot = read_argument(2,50542768)?;
+    let part = read_argument(3,65536)?;
+    let call = read_argument(4,65536)?;
+    let last = read_argument(5,65536)?;
+    joins(&boot,&part,&call,&last)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid trajectory input or incomplete vector schedule\n"); 1 },
+    }
+}

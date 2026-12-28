@@ -119,7 +119,7 @@ def proofs(root, previous, current):
     for name in ("run", "carry", "pay-run", "room-run", "grouped-run"):
         expect(name + " adapter", proof["adapter"], audit.check_adapter(root / name / "measure", folder))
     driver = {}
-    prior.compare_batches.check_driver(run, driver, folder)
+    verify.check_driver(run, driver, folder)
     for k, v in driver.items():
         expect("grouped " + k, proof[k], v)
     expect("same ranges", proof["driver"]["calls"], report["capacity"]["driver"]["calls"])

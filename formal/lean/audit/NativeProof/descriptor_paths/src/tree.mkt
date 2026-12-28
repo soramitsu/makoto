@@ -1,0 +1,97 @@
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+// The root uses edge 0. Each instruction owns two outgoing edges. For
+// a straight-line statement the first edge is the only successor.
+// Edge values 0 and 1 denote a missing arm and a completed trace.
+struct Prefix {
+    edges: [usize;1024], count: usize,
+    start: [usize;512], end: [usize;512], split: [bool;512],
+}
+
+fn insert(t: &mut Prefix, d: &[u8], edge: usize, p: usize, q: usize) -> Option<usize> {
+    if edge >= 1024 || p >= q || q > d.len() || q-p < 2 { return None; }
+    let dir = d[p];
+    if dir != 48 && dir != 49 && dir != 50 { return None; }
+    let mut node = t.edges[edge];
+    if node == 1 || node >= 512 { return None; }
+    if node == 0 {
+        node = t.count;
+        if node < 2 || node >= 512 { return None; }
+        t.count = node+1;
+        t.edges[edge] = node;
+        t.start[node] = p+1;
+        t.end[node] = q;
+        t.split[node] = dir != 50;
+    } else {
+        let start = t.start[node];
+        let stop = t.end[node];
+        if start >= stop || stop > d.len() || t.split[node] != (dir != 50) ||
+           !equal(&d[start..stop],&d[p+1..q]) { return None; }
+    }
+    if node >= 512 { return None; }
+    if dir == 48 { return Some(node*2+1); }
+    Some(node*2)
+}
+
+fn pad(out: &mut Writer, level: usize) uses alloc {
+    put(&mut out,b"\n");
+    for i in 0usize..level { put(&mut out,b"  "); }
+}
+
+fn render(t: &Prefix, text: &[u8], edge: usize, level: usize, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if edge >= 1024 || level >= 128 || fuel == 0 { return None; }
+    let node = t.edges[edge];
+    if node == 0 { put(&mut out,b".blocked"); return Some(()); }
+    if node == 1 { put(&mut out,b".finish"); return Some(()); }
+    if node >= 512 { return None; }
+    let start = t.start[node];
+    let stop = t.end[node];
+    if start >= stop || stop > text.len() { return None; }
+    put(&mut out,b"(.");
+    put(&mut out,&text[start..stop]);
+    pad(&mut out,level+1);
+    if t.split[node] {
+        render(&t,&text,node*2,level+1,&mut out,fuel-1)?;
+        pad(&mut out,level+1);
+        render(&t,&text,node*2+1,level+1,&mut out,fuel-1)?;
+    } else { render(&t,&text,node*2,level,&mut out,fuel-1)?; }
+    put(&mut out,b")");
+    Some(())
+}
+
+pub fn tree(traces: &[u8]) -> Option<Vec<u8>> {
+    if traces.len() == 0 { return None; }
+    let mut t = Prefix { edges:[0usize;1024], count:2, start:[0usize;512],
+                         end:[0usize;512], split:[false;512] };
+    let mut p = 0usize;
+    let mut edge = 0usize;
+    let mut seen = 0usize;
+    while p < traces.len()
+        invariant p <= traces.len()
+        decreases traces.len()-p
+    {
+        let line = separated(&traces,p,10)?;
+        if line.end < p || line.end >= traces.len() || line.next <= p || line.next > traces.len() {
+            return None;
+        }
+        if p == line.end {
+            if edge == 0 || edge >= 1024 || t.edges[edge] != 0 || seen >= 5 { return None; }
+            t.edges[edge] = 1;
+            seen += 1;
+            edge = 0;
+        } else { edge = insert(&mut t,&traces,edge,p,line.end)?; }
+        p = line.next;
+    }
+    if seen != 5 || edge != 0 { return None; }
+    let mut w = writer();
+    render(&t,&traces,0,0,&mut w,128)?;
+    finish(w)
+}

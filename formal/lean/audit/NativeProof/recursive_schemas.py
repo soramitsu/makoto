@@ -15,6 +15,7 @@ linked recognizer's own admission conditions need separate qualification.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -101,7 +102,7 @@ WALK = [
     "letguard=self.walk(c,depth)?;",
     ("_witnessEnter", {"": False, WITNESS: True}),
     "self.scoped(guard,",
-    # The two scope polarities are lifted by recursive_descent.py.
+    # The two scope polarities are lifted by lowering.sh recursive_descent.
     ("_trueScope", {"true": None, "false": None}),
     ",a,depth)?;self.scoped(guard,",
     ("_falseScope", {"true": None, "false": None}),
@@ -178,7 +179,7 @@ ASSUME = re.compile(
               "Symbol::Not(a)=>self.assume(a,!truth,depth+1)?,Symbol::Bin(Op::And,a,b)iftruth=>{"
               "self.assume(a,true,depth+1)?;self.assume(b,true,depth+1)?;}Symbol::Bin(op,a,b)=>{"
               "let(op,l,r)=match(op,truth){")
-    # The comparison arms are lifted by recursive_descent.py.
+    # The comparison arms are lifted by lowering.sh recursive_descent.
     + r"(?:\(Op::\w+,(?:true|false)\)\|\(Op::\w+,(?:true|false)\)=>\(Op::\w+,[ab],[ab]\),)+"
     + re.escape("_=>returnOk(()),};ifself.facts.len()>=") + r"(\d+)"
     + re.escape("{returnErr(LIMIT);}self.facts.push((op,l,r));}_=>{}}Ok(())}")
@@ -348,9 +349,9 @@ def run_mutations(repo, lean, lean_path):
     sources = {DESCENT: (repo / DESCENT).read_text(), COUNTDOWN: (repo / COUNTDOWN).read_text()}
     countdown = sources[COUNTDOWN]
     if LINKED_MODULE in compact(countdown):
-        from countdown_projection import LINKED_DISPATCH_MUTATIONS
-
-        for old, new in LINKED_DISPATCH_MUTATIONS:
+        controls = json.loads((HERE / "runner" / "linked.json").read_text())
+        for rule in controls:
+            old, new = rule["original"], rule["changed"]
             if countdown.count(old) != 1:
                 raise ValueError(f"missing unique dispatch mutation site: {old!r}")
             try:
@@ -360,7 +361,7 @@ def run_mutations(repo, lean, lean_path):
                     raise
             else:
                 raise ValueError(f"unexpected accepted dispatch mutation: {new!r}")
-        print(f"Rejected {len(LINKED_DISPATCH_MUTATIONS)} changed linked dispatches.")
+        print(f"Rejected {len(controls)} changed linked dispatches.")
     deps = [HERE, *[Path(p) / "audit/NativeProof" for p in lean_path.split(os.pathsep) if p]]
     for case in [None, *CASES]:
         changed = dict(sources)

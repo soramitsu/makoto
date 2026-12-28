@@ -1,0 +1,27 @@
+import Lean
+import LoanNestedPackage
+open Lean
+set_option maxHeartbeats 200000000 in
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let forbidden := #[EXCLUDED]
+  let needed := #[REQUIRED]
+  let mut found : NameSet := {}
+  let mut queue := [ROOT]
+  let mut n := 0
+  for _ in [:1000000] do
+    let head :: rest := queue | break
+    queue := rest
+    if found.contains head then continue
+    let some entry := env.find? head | throwError "absent declaration {head}"
+    found := found.insert head
+    n := n + 1
+    for item in entry.getUsedConstantsAsSet do
+      unless found.contains item do queue := item :: queue
+  unless queue.isEmpty do throwError "dependency budget exhausted"
+  for target in forbidden do
+    unless env.contains target do throwError "missing control {target}"
+    if found.contains target then throwError "forbidden alternative {target}"
+  for target in needed do
+    unless found.contains target do throwError "missing dependency {target}"
+  logInfo m!"Visited {n} declarations. Required {needed.size}, excluded {forbidden.size}."

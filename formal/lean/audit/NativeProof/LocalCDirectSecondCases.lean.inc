@@ -2,7 +2,7 @@ import LocalCDirectSecond
 import LocalCDirectReuseCases
 
 /-!
-The fifteen second commands from local_c_second_live.py following
+The fifteen second commands from second_replay/cases.json following
 each first refusal. The supported load orders are independent of
 the inputs and buffering policy.
 -/

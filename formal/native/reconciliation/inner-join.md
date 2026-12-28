@@ -9,7 +9,7 @@ trees. The gate is present in 1,022 decoders and 1,078 sites.
 [InnerJoinIndex.lean](InnerJoinIndex.lean) proves by induction that the
 global label at `offset + i` gives exactly the originating decoder,
 local ordinal, execution target and outer condition flag. The
-[generated proof](inner_join.py) checks contiguity to site 11,235,
+[generated proof](decoder_join/src/main.mkt) checks contiguity to site 11,235,
 all gate flags against `OrderedSites.rows`, and the full list of
 multi-call rows against `InnerLengths.inventory`. All indices start
 at zero. `headers.json` contains decoder, execution target, offset,
@@ -38,7 +38,7 @@ exceptional scalar shapes. The proof uses different observations
 only to establish inequality with those shapes. Agreement of
 samples never serves as evidence of universal equality.
 
-[The classifier](inner_plain.py) produces `verdicts.json` in
+[The classifier](site_tables/README.md) produces `verdicts.json` in
 `OperandCorpus.programs` order. Each pair gives the result with
 and without an outer condition, in `false` then `true` flag order.
 Lean checks the complete mapped list by reduction. Of 4,817 programs,
@@ -68,6 +68,9 @@ The claims stop at the arguments of the execution call.
 
 ## Reproduction
 
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
 From this directory, use Python 3.12 and Lean 4.30.0. Set `base`
 to the qualification archive directory, `lengths` to the verified
 selector output, `leanbin` to the Lean binary directory, and `join`
@@ -79,10 +82,10 @@ packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 root="$base/qualification-retry-20261221"
 operands="$base/qualification-operands-20261221"
-python3.12 -OBS inner_join.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-join --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --lengths "$lengths" \
   --out "$join" --lean-bin "$leanbin"
-python3.12 -OBS inner_plain.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-plain --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --join "$join" \
   --out "$plain" --lean-bin "$leanbin"
 ```

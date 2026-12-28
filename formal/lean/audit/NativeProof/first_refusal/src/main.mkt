@@ -1,0 +1,532 @@
+mod fixture;
+use fixture::generate;
+// Reconstruct first-refusal records from the input bytes and the two
+// process-specific payload addresses. The synthetic traces are independent
+// literal fixtures and do not supply any of the live predictions.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::file_args::read_argument;
+use std::decimal::parse_u64;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::store64;
+use std::little_endian::load16;
+use std::little_endian::store16;
+use std::source_text::replace_span;
+use std::sha256::hex;
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    read_argument(i, 1024 * 1024)
+}
+
+fn copy(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn token(out: &mut Writer, x: u64) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, x);
+}
+
+struct Case {
+    command: Vec<u8>,
+    lengths: [u64;2],
+    ids: [u64;2],
+    addresses: [u64;2],
+    count: u64,
+    slot: u64,
+}
+
+fn make(data: &[u8], offset: usize) -> Option<Case> uses alloc {
+    let args = array_offsets(&data, offset)?;
+    if args.len() != 2 { return None; }
+    let mut out = writer();
+    put(&mut out, b"1\n1 1");
+    let mut lengths = [0u64;2];
+    let mut ids = [0u64;2];
+    let mut count = 0u64;
+    let mut slot = 0u64;
+    for i in 0usize..2usize {
+        if i >= args.len() { return None; }
+        let bytes = array_offsets(&data, args[i])?;
+        if bytes.len() > 8 || count > 1 { return None; }
+        lengths[i] = bytes.len() as u64;
+        token(&mut out, bytes.len() as u64);
+        if bytes.len() > 0 { count += 1; ids[i] = count; }
+        for j in 0usize..bytes.len() {
+            if j >= bytes.len() { return None; }
+            let x = unsigned(&data, bytes[j])?;
+            if slot >= 4 || x > 255 { return None; }
+            token(&mut out, x);
+            if i == 0 { slot = (3*slot+x)%4; }
+        }
+    }
+    put(&mut out, b"\n");
+    Some(Case { command: finish(out)?, lengths: lengths, ids: ids, addresses: [0u64;2], count: count, slot: slot })
+}
+
+fn commands(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = array_offsets(&data, 0)?;
+    if cases.len() != 5 { return None; }
+    let mut out = writer();
+    for i in 0usize..5usize {
+        if i >= cases.len() { return None; }
+        let c = make(&data, cases[i])?;
+        put(&mut out, &c.command);
+    }
+    finish(out)
+}
+
+fn select(data: &[u8], cmd: &[u8]) -> Option<Case> uses alloc {
+    let cases = array_offsets(&data, 0)?;
+    if cases.len() != 5 { return None; }
+    for i in 0usize..5usize {
+        if i >= cases.len() { return None; }
+        let c = make(&data, cases[i])?;
+        if equal(&cmd, &c.command) { return Some(c); }
+    }
+    None
+}
+
+fn owner(c: &Case) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"key\":");
+    number(&mut out, c.ids[0]);
+    put(&mut out, b",\"value\":");
+    number(&mut out, c.ids[1]);
+    put(&mut out, b",\"request\":48,\"grant\":0,\"error\":true,\"previous\":null,\"inside\":[");
+    if c.ids[0] > 0 { number(&mut out, c.ids[0]); }
+    if c.ids[1] > 0 {
+        if c.ids[0] > 0 { put(&mut out, b","); }
+        number(&mut out, c.ids[1]);
+    }
+    put(&mut out, b"],\"caller\":[],\"retired\":[],\"buckets\":[[],[],[],[]],\"storage\":[0,0,0,0]}\n");
+    finish(out)
+}
+
+fn event(c: &Case, i: usize, drop: bool) -> Option<Vec<u8>> uses alloc {
+    if i >= 2 { return None; }
+    let mut out = writer();
+    if drop { put(&mut out, b"F"); } else { put(&mut out, b"A"); }
+    token(&mut out, c.ids[i]);
+    token(&mut out, c.addresses[i]);
+    token(&mut out, c.lengths[i]);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn field(data: &[u8], index: usize) -> Option<u64> {
+    let mut i = 0usize;
+    for j in 0usize..index {
+        let tok = word(&data, i)?;
+        i = tok.next;
+    }
+    let tok = word(&data, i)?;
+    if tok.start >= tok.end || tok.end > data.len() { return None; }
+    parse_u64(&data[tok.start..tok.end])
+}
+
+fn bind(c: &mut Case, raw: &[u8], expected: &[u8], cleanup: &[u8]) -> Option<()> uses alloc {
+    if expected.len() > raw.len() || !equal(&raw[0..expected.len()], &expected) { return None; }
+    let mut at = expected.len();
+    for pass in 0usize..2usize {
+        for i in 0usize..2usize {
+            if c.ids[i] != 0 {
+                let text = line(&raw, at)?;
+                if at >= text.end || text.end >= raw.len() || text.next > raw.len() { return None; }
+                if pass == 0 {
+                    let ptr = field(&raw[at..text.end], 2)?;
+                    let stop = ptr as u128 + c.lengths[i] as u128;
+                    if ptr == 0 || ptr%8 != 0 || stop > 18446744073709551616u128 { return None; }
+                    if i == 1 && ptr as u128 < c.addresses[0] as u128 + c.lengths[0] as u128 &&
+                       c.addresses[0] as u128 < stop { return None; }
+                    c.addresses[i] = ptr;
+                }
+                let want = event(&c, i, pass == 1)?;
+                if !equal(&raw[at..text.next], &want) { return None; }
+                at = text.next;
+            }
+        }
+    }
+    if at > raw.len() || !equal(&raw[at..raw.len()], &cleanup) { return None; }
+    Some(())
+}
+
+fn image(c: &Case, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= 2 { return None; }
+    let mut data = [0u8;24];
+    let p = store64(&mut data, 0, c.addresses[i]);
+    let n = store64(&mut data, 8, c.lengths[i]);
+    let cap = store64(&mut data, 16, c.lengths[i]);
+    if !p || !n || !cap { return None; }
+    let mut out = writer();
+    for k in 0usize..24usize { hexadecimal(&mut out, data[k] as u64, 2); }
+    finish(out)
+}
+
+fn marker(out: &mut Writer, tag: &[u8], tick: u64, site: u64) uses alloc {
+    put(&mut out, &tag);
+    put(&mut out, b" 1");
+    token(&mut out, tick);
+    token(&mut out, site);
+}
+
+fn sample(out: &mut Writer, tick: u64, site: u64, address: u64, bytes: &[u8]) uses alloc {
+    marker(&mut out, b"L", tick, site);
+    token(&mut out, address);
+    token(&mut out, (bytes.len()/2) as u64);
+    put(&mut out, b" ");
+    put(&mut out, &bytes);
+    put(&mut out, b"\n");
+}
+
+fn guard(out: &mut Writer, tick: u64, site: u64, flag: bool) uses alloc {
+    marker(&mut out, b"G", tick, site);
+    if flag { put(&mut out, b" 1\n"); } else { put(&mut out, b" 0\n"); }
+}
+
+fn empty_table(out: &mut Writer) uses alloc {
+    for i in 0usize..12usize { put(&mut out, b"0000000000000000"); }
+}
+
+fn suffix(c: &Case, table: u64, saved: u64, pair: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if saved == 0 || saved > 18446744073709551591 || c.count > 2 || c.slot >= 4 ||
+       table == 0 || table > 18446744073709551543 { return None; }
+    let mut out = writer();
+    let mut tick = c.count;
+    marker(&mut out, b"W", tick, 1);
+    token(&mut out, table+24*c.slot);
+    put(&mut out, b" 0 0\n");
+    sample(&mut out, tick, 8, saved, &pair);
+    guard(&mut out, tick, 4, true);
+    sample(&mut out, tick, 39, saved, &pair);
+    for i in 0usize..2usize {
+        let bytes = image(&c, i)?;
+        if i == 0 { sample(&mut out, tick, 40, saved, &bytes); }
+        sample(&mut out, tick, 41, saved+24*(i as u64), &bytes);
+        marker(&mut out, b"D", tick, 41);
+        token(&mut out, c.lengths[i]);
+        if c.lengths[i] > 0 {
+            put(&mut out, b" 0 1\n");
+            marker(&mut out, b"F", tick, 1);
+            token(&mut out, c.addresses[i]);
+            token(&mut out, c.lengths[i]);
+            put(&mut out, b" 1\n");
+            if tick >= 4 { return None; }
+            tick += 1;
+        } else { put(&mut out, b" 0 0\n"); }
+    }
+    if tick != 2*c.count { return None; }
+    for site in 5usize..10usize { guard(&mut out, tick, site as u64, site < 7); }
+    marker(&mut out, b"E", tick, table);
+    put(&mut out, b" ");
+    empty_table(&mut out);
+    put(&mut out, b"\n");
+    guard(&mut out, tick, 10, false);
+    guard(&mut out, tick, 11, false);
+    finish(out)
+}
+
+// Recover the two stack addresses only while the objects are live. Reprint
+// each marker to enforce canonical fields and the unchanged allocation clock.
+fn transfers(c: &Case, raw: &[u8]) -> Option<()> uses alloc {
+    let key = image(&c, 0)?;
+    let value = image(&c, 1)?;
+    let mut buf = writer();
+    put(&mut buf, &key);
+    put(&mut buf, &value);
+    let pair = finish(buf)?;
+    let mut table = 0u64;
+    let mut saved = 0u64;
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let span = line(&raw, pos)?;
+        if span.end <= pos || span.end >= raw.len() || raw[span.end] != 10 { return None; }
+        let end = span.end;
+        let tag = raw[pos];
+        if tag == 87 {
+            let expected = suffix(&c, table, saved, &pair)?;
+            if !equal(&raw[pos..raw.len()], &expected) { return None; }
+            return Some(());
+        }
+        let mut out = writer();
+        if tag == 85 || tag == 83 {
+            put(&mut out, &raw[pos..pos+1]);
+            put(&mut out, b" 1");
+            token(&mut out, c.count);
+            if tag == 85 {
+                if find(b"QHBE", &raw[end-1..end], 0) == 4 { return None; }
+                put(&mut out, b" ");
+                put(&mut out, &raw[end-1..end]);
+            }
+            put(&mut out, b"\n");
+        } else if tag == 66 {
+            if table != 0 { return None; }
+            table = field(&raw[pos..end], 3)?;
+            if table == 0 { return None; }
+            marker(&mut out, b"B", c.count, table);
+            put(&mut out, b" ");
+            empty_table(&mut out);
+            put(&mut out, b"\n");
+        } else if tag == 71 {
+            let site = field(&raw[pos..end], 3)?;
+            let bit = field(&raw[pos..end], 4)?;
+            if site == 0 || site > 11 || bit > 1 { return None; }
+            guard(&mut out, c.count, site, bit == 1);
+        } else if tag == 76 {
+            let site = field(&raw[pos..end], 3)?;
+            let address = field(&raw[pos..end], 4)?;
+            let wide = (site >= 5 && site <= 8) || (site >= 25 && site <= 30) || site == 34 || site == 39;
+            let n = if wide { 96usize } else { 48usize };
+            if site == 0 || site > 41 || address == 0 || n > end-pos { return None; }
+            for i in end-n..end {
+                let ch = raw[i];
+                if !(ch >= 48 && ch <= 57) && !(ch >= 97 && ch <= 102) { return None; }
+            }
+            if site == 7 {
+                if saved != 0 || !equal(&raw[end-n..end], &pair) { return None; }
+                saved = address;
+            }
+            sample(&mut out, c.count, site, address, &raw[end-n..end]);
+        } else { return None; }
+        let expected = finish(out)?;
+        if !equal(&expected, &raw[pos..end+1]) { return None; }
+        pos = end+1;
+    }
+    None
+}
+
+fn record(out: &mut Writer, op: u8, fd: u8, tag: u8, bytes: &[u8]) -> Option<()> uses alloc {
+    if bytes.len() > 4096 { return None; }
+    let mut header = [op,fd,tag,0u8,0u8];
+    let ok = store16(&mut header, 3, bytes.len() as u16);
+    if !ok { return None; }
+    put(&mut out, &header);
+    put(&mut out, &bytes);
+    Some(())
+}
+
+fn test_guard(out: &mut Writer, tick: u64, site: u64) -> Option<()> uses alloc {
+    let mut text = writer();
+    guard(&mut text, tick, site, false);
+    let g = finish(text)?;
+    record(&mut out, 97, 0, 84, b"")?;
+    record(&mut out, 0, 255, 84, &g)?;
+    record(&mut out, 99, 0, 84, b"")
+}
+
+// Supply independently predicted lines and interruption points to the
+// submission planner. The actual C JSON never supplies a recipe payload.
+fn requests(c: &Case, reply: &[u8], owners: &[u8], cleanup: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if c.count > 2 { return None; }
+    let tick = c.count*2;
+    let mut out = writer();
+    record(&mut out, 0, 2, 65, &owners)?;
+    record(&mut out, 2, 4, 65, &owners)?;
+    test_guard(&mut out, tick, 10)?;
+    record(&mut out, 0, 3, 82, &reply)?;
+    test_guard(&mut out, tick, 11)?;
+    record(&mut out, 3, 4, 82, &reply)?;
+    record(&mut out, 4, 255, 82, &reply)?;
+    record(&mut out, 4, 255, 65, &owners)?;
+    for pass in 0usize..2usize {
+        for i in 0usize..2usize {
+            if c.ids[i] != 0 {
+                let data = event(&c, i, pass == 1)?;
+                record(&mut out, 0, 255, 65, &data)?;
+            }
+        }
+    }
+    record(&mut out, 0, 255, 65, &cleanup)?;
+    finish(out)
+}
+
+fn next(raw: &[u8], i: usize) -> Option<usize> {
+    if i > raw.len() || raw.len()-i < 5 { return None; }
+    let n = load16(&raw, i+3) as usize;
+    if n > 4096 || n > raw.len()-i-5 { return None; }
+    Some(i+5+n)
+}
+
+// Only the lookup and private observer operations may intervene between
+// the two leading owner writes and the full expected release suffix.
+fn compare(plan: &[u8], raw: &[u8]) -> Option<usize> uses alloc {
+    let mut actual = writer();
+    let mut i = 0usize;
+    while i < raw.len()
+        decreases raw.len()-i
+    {
+        let stop = next(&raw, i)?;
+        if stop <= i || stop > raw.len() || stop-i < 5 { return None; }
+        if raw[i] != 111 { record(&mut actual, raw[i], 0, raw[i+2], &raw[i+5..stop])?; }
+        i = stop;
+    }
+    let data = finish(actual)?;
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    while pos < plan.len()
+        invariant total <= pos
+        decreases plan.len()-pos
+    {
+        let end = next(&plan, pos)?;
+        if end <= pos || end > plan.len() { return None; }
+        pos = end;
+        total += 1;
+    }
+    // Outside the snapshot there are 4 owner fragments, 8 operations at
+    // guards 10 and 11, 4 reply fragments and 7 calls for final cleanup.
+    if total != 68 && total != 71 && total != 74 { return None; }
+    if data.len() < plan.len() { return None; }
+    let cut = next(&plan, next(&plan, 0)?)?;
+    if cut > plan.len() || !equal(&plan[0..cut], &data[0..cut]) { return None; }
+    let suffix_at = data.len() - (plan.len()-cut);
+    if !equal(&plan[cut..plan.len()], &data[suffix_at..data.len()]) { return None; }
+    let mut j = cut;
+    while j < suffix_at
+        decreases suffix_at-j
+    {
+        let limit = next(&data, j)?;
+        if limit <= j || limit > suffix_at || limit > data.len() || limit-j < 5 { return None; }
+        if data[j+2] == 65 || data[j+2] == 82 { return None; }
+        j = limit;
+    }
+    Some(total-23)
+}
+
+fn arg(index: usize, expected: &[u8]) -> bool uses env {
+    let mut bytes = [0u8;48];
+    let n = os_arg(index, &mut bytes);
+    n > 0 && n <= 48 && equal(&bytes[0..n as usize], &expected)
+}
+
+fn run() -> Option<Vec<u8>> uses fs, env, alloc {
+    let data = input(2)?;
+    if arg(1, b"fixture") { return generate(&data); }
+    if arg(1, b"controls") { return controls(&data); }
+    if arg(1, b"summary") {
+        let other = input(3)?;
+        if data.len() != 5888 || !equal(&data, &other) { return None; }
+        let digest = hex(&data);
+        let mut buf = writer();
+        put(&mut buf, b"35 commands 5888 reply bytes ");
+        put(&mut buf, &digest);
+        put(&mut buf, b"\n");
+        return finish(buf);
+    }
+    if arg(1, b"compare") {
+        let raw = input(3)?;
+        let n = compare(&data, &raw)?;
+        let mut buf = writer();
+        number(&mut buf, n as u64);
+        put(&mut buf, b"\n");
+        return finish(buf);
+    }
+    let cases = compact(&data)?;
+    if arg(1, b"commands") { return commands(&cases); }
+    let observed = arg(1, b"observed");
+    if !observed && !arg(1, b"plain") && !arg(1, b"reverse") { return None; }
+    let cmd = input(3)?;
+    let mut c = select(&cases, &cmd)?;
+    let stdout = input(4)?;
+    let stderr = input(5)?;
+    let reply = b"{\"attempts\":1,\"requests\":[48],\"reply\":\"error\",\"previous\":null,\"buckets\":[[],[],[],[]],\"capacity\":[0,0,0,0]}\n";
+    let cleanup = b"{\"cleanup\":[],\"payload_cleanup\":[]}\n";
+    if !equal(&stdout, &reply) { return None; }
+    let owners = owner(&c)?;
+    bind(&mut c, &stderr, &owners, &cleanup)?;
+    if arg(1, b"reverse") {
+        if c.count != 2 { return None; }
+        let key = c.addresses[0];
+        c.addresses[0] = c.addresses[1];
+        c.addresses[1] = key;
+    }
+    if observed {
+        let log = input(6)?;
+        transfers(&c, &log)?;
+    }
+    requests(&c, &reply, &owners, &cleanup)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if arg(1, b"compare") { eprint_bytes(b"wrong first-refusal stdio calls\n"); }
+            else { eprint_bytes(b"invalid first-refusal capture or control\n"); }
+            1
+        },
+    }
+}
+// A literal fixture binds a table at 64 and a local pair at 4096.
+// Both one-byte arguments contain zero, but occupy distinct addresses.
+fn reject(c: &Case, raw: &[u8], start: usize, stop: usize, replacement: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_span(&raw, start, stop, &replacement)?;
+    if equal(&raw, &changed) { return None; }
+    match transfers(&c, &changed) {
+        Some(_) => { None },
+        None => { Some(()) },
+    }
+}
+
+fn controls(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let c = Case { command: vec_new(), lengths: [1u64,1u64], ids: [1u64,2u64],
+                   addresses: [8192u64,8200u64], count: 2, slot: 0 };
+    transfers(&c, &raw)?;
+    let mut i = 0usize;
+    let mut previous = 0usize;
+    let mut tests = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let r = line(&raw, pos)?;
+        if r.end <= pos || r.next <= r.end || r.next > raw.len() || i >= 21 { return None; }
+        if i >= 2 {
+            if tests > 171 { return None; }
+            reject(&c, &raw, pos, r.next, b"")?;
+            reject(&c, &raw, r.next, r.next, &raw[pos..r.next])?;
+            tests += 2;
+            let mut k = pos;
+            while k < r.end
+                decreases r.end-k
+            {
+                let part = word(&raw, k)?;
+                if part.start >= raw.len() || part.end > r.end || part.next <= k || tests > 171 { return None; }
+                let digit = if raw[part.start] == 48 { 49u8 } else { 48u8 };
+                let changed = [digit];
+                reject(&c, &raw, part.start, part.start+1, &changed)?;
+                tests += 1;
+                k = part.next;
+            }
+            if i > 2 {
+                if previous >= pos || tests > 171 { return None; }
+                let mut swapped = writer();
+                put(&mut swapped, &raw[pos..r.next]);
+                put(&mut swapped, &raw[previous..pos]);
+                let both = finish(swapped)?;
+                reject(&c, &raw, previous, r.next, &both)?;
+                tests += 1;
+            }
+        }
+        i += 1;
+        previous = pos;
+        pos = r.next;
+    }
+    if i != 21 || tests != 171 { return None; }
+    copy(b"first-refusal synthetic check 19 suffix rows, 171 edits rejected\n")
+}

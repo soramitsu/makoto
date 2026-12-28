@@ -107,7 +107,81 @@ fn main() {
 MKT
 
 group_test actix_web 173 aw_request h1_fields h1_bytes h1_target aw_route aw_response h1_writer h1_framing aw_config aw_date <<'MKT'
+
+use aw_request::RequestData;
+#[linear]
+pub struct Delivery { pub data: RequestData }
+
+fn make_request(bytes: &[u8]) -> Option<RequestData> uses alloc {
+    if bytes.len() != 59 { return None; }
+    let mut head: Vec<u8> = vec_new();
+    let space: bool = vec_try_reserve(&mut head, bytes.len());
+    if !space { return None; }
+    vec_extend_from_slice(&mut head, &bytes);
+    let mut fields: Vec<usize> = vec_new();
+    let room: bool = vec_try_reserve(&mut fields, 4);
+    if !room { return None; }
+    vec_push(&mut fields, 25);
+    vec_push(&mut fields, 37);
+    vec_push(&mut fields, 39);
+    vec_push(&mut fields, 55);
+    let mut path: Vec<u8> = vec_new();
+    let path_room: bool = vec_try_reserve(&mut path, 4);
+    if !path_room { return None; }
+    vec_extend_from_slice(&mut path, &bytes[4..8]);
+    Some(RequestData {
+        head: head, fields: fields, count: 1, method_s: 0, method_e: 3,
+        target_s: 4, target_e: 14, path_e: 8, minor: 1,
+        path: path, route: 0, caps: vec_new(), body: vec_new(),
+        framing: 0, declared: 0, body_read: true, keep_alive: true, origin: -1
+    })
+}
+fn deliver(bytes: &[u8]) -> Option<Delivery> uses alloc {
+    let packet: Option<RequestData> = make_request(&bytes);
+    match packet {
+        Some(d) => Some(Delivery { data: d }),
+        None => None,
+    }
+}
+#[derive(Copy)]
+struct Route { status: u16 }
+#[derive(Copy)]
+struct Counter { served: usize }
+fn process(route: &Route, count: &mut Counter, msg: Delivery, response: aw_response::Response, cfg: &aw_config::Settings) -> bool
+    uses alloc
+    ensures result ==> msg.data.count == 1 && count.served == old(count).served + 1
+{
+    let Delivery { data } = msg;
+    if route.status != response.status || cfg.max_fields == 0 { return false; }
+    assert response.body.len() == 2;
+    count.served = count.served + 1;
+    let mut span: [usize; 2] = [0usize; 2];
+    let k: i64 = data.query(b"id", &mut span);
+    assert k == 1 && span[0] == 12 && span[1] == 14;
+    let i: i64 = data.header(b"content-type", &mut span);
+    assert i == 0 && span[0] == 39 && span[1] == 55;
+    assert data.method_is(b"GET") && !data.is_head();
+    assert data.path_is(b"/who") && !data.path_is(b"/who/");
+    data.content_type_json()
+}
+fn check_delivery(bytes: &[u8], expected: bool) uses alloc {
+    let current: Option<Delivery> = deliver(&bytes);
+    match current {
+        Some(m) => {
+            let route: Route = Route { status: 200 };
+            let mut count: Counter = Counter { served: 0 };
+            let reply: aw_response::Response = aw_response::text(200, b"OK");
+            let settings = aw_config::defaults();
+            let accepted: bool = process(&route, &mut count, m, reply, &settings);
+            assert count.served == 1;
+            assert accepted && expected;
+        }
+        None => { assert !expected; }
+    }
+}
 fn main() uses alloc {
+    check_delivery(b"GET /who?id=17 HTTP/1.1\r\nContent-Type: application/json\r\n\r\n", true);
+    check_delivery(b"", false);
     let mut decoded: [u8; 4] = [0; 4];
     let written = aw_route::requote(b"/%61", 0, 4, &mut decoded);
     assert written == 2 && decoded[0] == 47 && decoded[1] == 97;

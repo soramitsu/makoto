@@ -1,0 +1,510 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::statistics::sort_u64;
+use std::little_endian::load32;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+
+struct Unit {
+    name: usize,
+    id: u64,
+    base: u64,
+    frame: u64,
+    fp: u64,
+    guard: u64,
+    save: u64,
+    branch: u64,
+    failure: u64,
+}
+
+// Store immediates can point below the base register. Keep the sign separate
+// until the address is checked, so an underflow never becomes a valid slot.
+struct Shape {
+    negative: bool,
+    offset: u64,
+    width: u64,
+}
+
+fn shape(w: u64) -> Option<Shape> {
+    let vector = (w & 0x4000000) != 0;
+    let op = (w >> 22) & 3;
+    let scale = (w >> 30) & 3;
+    if (w & 0x3a000000) == 0x28000000 && op%2 == 0 {
+        if ((w >> 23) & 3) != 2 || scale > 2 || !vector && scale == 1 { return None; }
+        let width = if scale == 0 { 4u64 } else if !vector || scale == 1 { 8u64 } else { 16u64 };
+        let raw = (w >> 15) & 127;
+        let magnitude = if raw < 64 { raw } else { 128-raw };
+        if magnitude > 64 || width > 16 { return None; }
+        return Some(Shape { negative: raw >= 64, offset: magnitude*width, width: 2*width });
+    }
+    let form = w & 0x3b000000;
+    if (form == 0x38000000 || form == 0x39000000) && (op == 0 || vector && op == 2) {
+        let width = if vector && op == 2 { 16u64 } else { 1u64 << (scale as u32) };
+        if width > 16 { return None; }
+        if form == 0x39000000 {
+            return Some(Shape { negative: false, offset: ((w >> 10) & 4095)*width, width: width });
+        }
+        if (w & 0x00200c00) != 0 { return None; }
+        let raw = (w >> 12) & 511;
+        let magnitude = if raw < 256 { raw } else { 512-raw };
+        return Some(Shape { negative: raw >= 256, offset: magnitude, width: width });
+    }
+    Some(Shape { negative: false, offset: 0, width: 0 })
+}
+
+fn address(pc: u64, raw: u64, bound: u64) -> Option<u64> {
+    if pc > 0x1ffffffff || bound > 0x4000000 || raw >= bound { return None; }
+    let next = pc+4*raw;
+    if raw < bound/2 { return Some(next); }
+    if next < 4*bound { return None; }
+    Some(next-4*bound)
+}
+
+fn at(base: u64, code: &Shape) -> Option<u64> {
+    if base > 0xffffffff || code.offset > 0xffffffff { return None; }
+    if !code.negative { return Some(base+code.offset); }
+    if code.offset > base { return None; }
+    Some(base-code.offset)
+}
+
+fn protect(u: &Unit, offset: u64, width: u64) -> bool {
+    if u.frame > 0xffffffff || offset > u.frame || width > u.frame-offset || u.guard > u.frame { return false; }
+    let slot = u.frame-u.guard;
+    width == 0 || offset >= slot+8 || offset+width <= slot
+}
+
+// Both keys and components fit in 32 bits. Numeric sorting therefore gives
+// the lexicographic order of the two coordinates of each proof record.
+fn add(data: &mut Vec<u64>, a: u64, b: u64) -> Option<bool> uses alloc {
+    if a > 0xffffffff || b > 0xffffffff { return None; }
+    let ok = vec_try_reserve(&mut data, 1);
+    if !ok { return None; }
+    vec_push(&mut data, (a << 32) | b);
+    Some(true)
+}
+
+struct PCs {
+    active: [bool;512],
+}
+
+struct Visits {
+    history: Vec<PCs>,
+    reached: [bool;512],
+    stores: Vec<u64>,
+}
+
+fn edge(p: &mut PCs, base: u64, pc: u64) -> Option<bool> {
+    if pc < base || (pc-base)%4 != 0 || (pc-base)/4 >= 512 { return Some(false); }
+    let i = ((pc-base)/4) as usize;
+    if i >= 512 { return None; }
+    p.active[i] = true;
+    Some(true)
+}
+
+fn advance(p: &mut PCs, base: u64, pc: u64, w: u64) -> Option<bool> {
+    if pc > 0x1ffffffff { return None; }
+    if w >> 26 == 5 {
+        edge(&mut p, base, address(pc, w & 0x3ffffff, 0x4000000)?)?;
+    } else {
+        edge(&mut p, base, pc+4)?;
+        if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+            edge(&mut p, base, address(pc, (w >> 5) & 0x7ffff, 0x80000)?)?;
+        } else if (w & 0x7e000000) == 0x36000000 {
+            edge(&mut p, base, address(pc, (w >> 5) & 0x3fff, 0x4000)?)?;
+        }
+    }
+    Some(true)
+}
+
+fn index(u: &Unit, pc: u64, body: &[u8]) -> Option<usize> {
+    if pc < u.base || (pc-u.base)%4 != 0 || pc-u.base >= body.len() as u64 { return None; }
+    Some(((pc-u.base)/4) as usize)
+}
+
+// A fork copies its parent's fetch index. Retain every possible matching
+// successor instead of assuming a particular PC for repeated instructions.
+fn replay(d: &[u8], body: &[u8], steps: usize, u: &Unit) -> Option<Visits> uses alloc {
+    let rows = array_offsets(&d, steps)?;
+    let mut visited = Visits { history: vec_new(), reached: [false;512], stores: vec_new() };
+    if body.len() > 2048 || u.base > 0xffffffff || u.frame > 0xffffffff || u.guard > u.frame { return None; }
+    let mut saved = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let a = array_offsets(&d, rows[i])?;
+        if a.len() != 4 { return None; }
+        let parent = unsigned(&d, a[0])? as usize;
+        let word = unsigned(&d, a[1])?;
+        let depth = unsigned(&d, a[2])?;
+        let base_reg = a[3];
+        let mut pcs = PCs { active: [false;512] };
+        if parent == 0 {
+            if i != 0 { return None; }
+            pcs.active[0] = true;
+        } else {
+            if parent > visited.history.len() { return None; }
+            let before = parent-1;
+            for j in 0usize..body.len()/4 {
+                if before >= visited.history.len() || j >= 512 { return None; }
+                if !visited.history[before].active[j] { continue; }
+                if u.base > 0xffffffff { return None; }
+                advance(&mut pcs, u.base, u.base+4*(j as u64), load32(&body, 4*j) as u64)?;
+            }
+        }
+        let mut found = false;
+        for j in 0usize..body.len()/4 {
+            if j >= 512 || u.base > 0xffffffff { return None; }
+            if !pcs.active[j] { continue; }
+            if load32(&body, 4*j) as u64 != word { pcs.active[j] = false; continue; }
+            found = true;
+            visited.reached[j] = true;
+            let pc = u.base+4*(j as u64);
+            if pc < u.save || pc > u.branch { continue; }
+            let shape = shape(word)?;
+            if shape.width == 0 { continue; }
+            let base = unsigned(&d, base_reg)?;
+            if depth != u.frame || ((word >> 5) & 31) == 31 && base != 0 { return None; }
+            let offset = at(base, &shape)?;
+            if pc == u.save {
+                if u.guard > u.frame || offset != u.frame-u.guard || shape.width != 8 { return None; }
+                saved = true;
+            } else {
+                if !protect(&u, offset, shape.width) { return None; }
+                add(&mut visited.stores, j as u64, base)?;
+            }
+        }
+        if !found { return None; }
+        let ok = vec_try_reserve(&mut visited.history, 1);
+        if !ok { return None; }
+        vec_push(&mut visited.history, pcs);
+    }
+    let branch = index(&u, u.branch, &body)?;
+    let failure = index(&u, u.failure, &body)?;
+    if !saved || branch >= 512 || failure >= 512 ||
+       !visited.reached[branch] || visited.reached[failure] { return None; }
+    sort_u64(&mut visited.stores);
+    Some(visited)
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool> uses alloc {
+    let stop = end(&d, p);
+    if p >= stop || stop > d.len() || d[p] != 34 { return None; }
+    put(&mut out, &d[p..stop]);
+    Some(true)
+}
+
+fn n(out: &mut Writer, label: &[u8], value: u64) uses alloc {
+    put(&mut out, &label);
+    number(&mut out, value);
+}
+
+fn displacement(out: &mut Writer, s: &Shape) uses alloc {
+    if s.negative { put(&mut out, b"-"); }
+    number(&mut out, s.offset);
+}
+
+fn stores(out: &mut Writer, source: &mut Writer, effects: &mut Vec<u64>, u: &Unit,
+          raw: &[u8], keys: &[u64]) -> Option<bool> uses alloc {
+    let mut prior = u64::MAX;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let key = keys[i];
+        if prior == key { continue; }
+        prior = key;
+        let j = (key >> 32) as usize;
+        let base = key & 0xffffffff;
+        if j >= raw.len()/4 || j >= 512 || u.base > 0xffffffff { return None; }
+        let w = load32(&raw, j*4) as u64;
+        let reg = (w >> 5) & 31;
+        let s = shape(w)?;
+        let offset = at(base, &s)?;
+        if offset > u.frame { return None; }
+        add(&mut effects, u.frame-offset, s.width)?;
+        if i != 0 { put(&mut out, b","); }
+        n(&mut out, b"{\"pc\":", u.base+4*(j as u64));
+        n(&mut out, b",\"word\":", w);
+        n(&mut out, b",\"base_reg\":", reg);
+        n(&mut out, b",\"base_above_sp\":", base);
+        put(&mut out, b",\"displacement\":");
+        displacement(&mut out, &s);
+        n(&mut out, b",\"above_sp\":", offset);
+        n(&mut out, b",\"width\":", s.width);
+        put(&mut out, b"}");
+        n(&mut source, b"example : decodeStore ", w);
+        n(&mut source, b" = some (", reg);
+        put(&mut source, b",");
+        displacement(&mut source, &s);
+        n(&mut source, b",", s.width);
+        put(&mut source, b") := by decide +kernel\n");
+    }
+    Some(true)
+}
+
+struct Trial {
+    setup: usize,
+    original: u64,
+    changed: u64,
+    pc: u64,
+    dest: u64,
+    start: u64,
+    width: u64,
+    fp: u64,
+    guard: u64,
+    frame: u64,
+    matched: bool,
+}
+
+fn changed(d: &[u8], p: usize, u: &Unit, raw: &[u8]) -> Option<Trial> uses alloc {
+    let a = array_offsets(&d, p)?;
+    if a.len() != 6 { return None; }
+    let setup = unsigned(&d, a[0])? as usize;
+    let altered = unsigned(&d, a[1])?;
+    let pc = unsigned(&d, a[2])?;
+    let dest = unsigned(&d, a[3])?;
+    let start = unsigned(&d, a[4])?;
+    let width = unsigned(&d, a[5])?;
+    let call = index(&u, pc, &raw)?;
+    if setup >= call || setup >= 512 || call >= 512 { return None; }
+    let original = load32(&raw, 4*setup) as u64;
+    if (original & 0xffc003ff) != 0xd10003a8 || (altered & 0xffc003ff) != 0xd10003a8 ||
+       altered > 0xffffffff || u.fp > u.guard || u.guard > u.frame || width == 0 ||
+       ((altered >> 10) & 4095) != u.guard-u.fp || start != u.frame-u.guard ||
+       width > u.frame-start || protect(&u, start, width) { return None; }
+    Some(Trial { setup: setup, original: original, changed: altered, pc: pc, dest: dest, start: start,
+                 width: width, fp: u.fp, guard: u.guard, frame: u.frame, matched: false })
+}
+
+fn calls(out: &mut Writer, source: &mut Writer, effects: &mut Vec<u64>, u: &Unit,
+         raw: &[u8], d: &[u8], rows: usize, visited: &Visits, trial: &mut Trial)
+    -> Option<bool> uses alloc
+{
+    let calls = array_offsets(&d, rows)?;
+    let mut prior = 0u64;
+    let mut linked = [false;512];
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let a = array_offsets(&d, calls[i])?;
+        if a.len() != 5 { return None; }
+        let pc = unsigned(&d, a[0])?;
+        let dest = unsigned(&d, a[1])?;
+        let callee = a[2];
+        let paths = array_offsets(&d, a[3])?;
+        let loans = array_offsets(&d, a[4])?;
+        let j = index(&u, pc, &raw)?;
+        if pc <= prior || pc <= u.save || pc >= u.branch || j >= 512 || paths.len() == 0 { return None; }
+        prior = pc;
+        let word = load32(&raw, 4*j) as u64;
+        let disp = word & 0x3ffffff;
+        if word >> 26 != 37 || address(pc, disp, 0x4000000)? != dest { return None; }
+        linked[j] = true;
+        for k in 0usize..paths.len() {
+            if k >= paths.len() { return None; }
+            let path = array_offsets(&d, paths[k])?;
+            if path.len() != 2 || unsigned(&d, path[1])? != u.frame { return None; }
+            let step = unsigned(&d, path[0])? as usize;
+            if step == 0 || step > visited.history.len() || j >= 512 ||
+               !visited.history[step-1].active[j] { return None; }
+        }
+        add(&mut effects, u.frame, 0)?;
+        if i != 0 { put(&mut out, b","); }
+        n(&mut out, b"{\"pc\":", pc);
+        n(&mut out, b",\"target\":", dest);
+        put(&mut out, b",\"callee\":");
+        token(&mut out, &d, callee)?;
+        put(&mut out, b",\"writable\":[");
+        for k in 0usize..loans.len() {
+            if k >= loans.len() { return None; }
+            let loan = array_offsets(&d, loans[k])?;
+            if loan.len() != 3 { return None; }
+            let off = unsigned(&d, loan[1])?;
+            let width = unsigned(&d, loan[2])?;
+            if !protect(&u, off, width) || off > u.frame { return None; }
+            add(&mut effects, u.frame-off, width)?;
+            if pc == trial.pc && dest == trial.dest && is_value(&d, loan[0], b"\"X8 indirect result\"") {
+                if trial.fp > u.frame || width != trial.width ||
+                   ((trial.original >> 10) & 4095) > u.frame-trial.fp ||
+                   off != u.frame-trial.fp-((trial.original >> 10) & 4095) { return None; }
+                trial.matched = true;
+            }
+            if k != 0 { put(&mut out, b","); }
+            put(&mut out, b"{\"kind\":");
+            token(&mut out, &d, loan[0])?;
+            n(&mut out, b",\"above_sp\":", off);
+            n(&mut out, b",\"width\":", width);
+            put(&mut out, b"}");
+        }
+        put(&mut out, b"]}");
+        n(&mut source, b"example : (", word);
+        n(&mut source, b" : Nat) = 37*2^26 + ", disp);
+        put(&mut source, b" := by decide +kernel\n");
+    }
+    put(&mut out, b"],\"unreached_store_or_call_pcs\":[");
+    let mut comma = false;
+    for j in 0usize..raw.len()/4 {
+        if j >= 512 || u.base > 0xffffffff { return None; }
+        let pc = u.base+4*(j as u64);
+        if pc < u.save || pc > u.branch { continue; }
+        let w = load32(&raw, j*4) as u64;
+        if visited.reached[j] {
+            if w >> 26 == 37 && !linked[j] { return None; }
+        } else {
+            let s = shape(w)?;
+            if w >> 26 != 37 && s.width == 0 { continue; }
+            if comma { put(&mut out, b","); }
+            comma = true;
+            number(&mut out, pc);
+        }
+    }
+    put(&mut out, b"]}");
+    Some(true)
+}
+
+fn conclude(out: &mut Writer, u: &Unit, effects: &mut [u64]) -> Option<bool> uses alloc {
+    sort_u64(&mut effects);
+    n(&mut out, b"def allowed", u.id);
+    put(&mut out, b" : List Range := [");
+    let mut prior = u64::MAX;
+    for i in 0usize..effects.len() {
+        if i >= effects.len() { return None; }
+        let key = effects[i];
+        if key == prior { continue; }
+        prior = key;
+        if i != 0 { put(&mut out, b","); }
+        n(&mut out, b"⟨", key >> 32);
+        n(&mut out, b",", key & 0xffffffff);
+        put(&mut out, b"⟩");
+    }
+    n(&mut out, b"]\ntheorem separated", u.id);
+    n(&mut out, b" : (allowed", u.id);
+    n(&mut out, b").all (fun r => fits ", u.frame);
+    n(&mut out, b" r && misses ", u.guard);
+    n(&mut out, b" r) = true := by decide +kernel\ntheorem preserves", u.id);
+    n(&mut out, b" (sp : Nat) (valid : ", u.frame);
+    n(&mut out, b" ≤ sp) (before after : Mem)\n    (trace : Walk sp ", u.frame);
+    n(&mut out, b" allowed", u.id);
+    n(&mut out, b" before after) :\n    ∀ i, i < 8 → after (sp-", u.guard);
+    n(&mut out, b"+i) = before (sp-", u.guard);
+    n(&mut out, b"+i) :=\n  walk_intact valid (by decide +kernel) separated", u.id);
+    put(&mut out, b" trace\n");
+    Some(true)
+}
+
+fn controls(out: &mut Writer, source: &mut Writer, u: &Unit, t: &Trial) -> Option<bool> uses alloc {
+    if !t.matched || t.setup >= 512 || u.base > 0xffffffff || t.frame > 0xffffffff ||
+       t.start > t.frame || t.width > t.frame-t.start { return None; }
+    n(&mut out, b"{\"pc\":", u.base+4*(t.setup as u64));
+    n(&mut out, b",\"call\":", t.pc);
+    n(&mut out, b",\"target\":", t.dest);
+    n(&mut out, b",\"original\":", t.original);
+    n(&mut out, b",\"mutated\":", t.changed);
+    n(&mut out, b",\"fp_below_entry_sp\":", t.fp);
+    n(&mut out, b",\"guard_below_entry_sp\":", t.guard);
+    n(&mut out, b",\"result_bytes\":", t.width);
+    put(&mut out, b",\"reason\":\"X8 indirect result at 0x");
+    hexadecimal(&mut out, t.pc, 1);
+    n(&mut out, b" writes [", t.start);
+    n(&mut out, b",", t.start+t.width);
+    n(&mut out, b") across guard [", t.start);
+    n(&mut out, b",", t.start+8);
+    put(&mut out, b")\"}");
+    for i in 0usize..2 {
+        if i == 0 { n(&mut source, b"theorem originalIndirectSlot : (indirectX8 ", t.original); }
+        else { n(&mut source, b"theorem mutatedIndirectSlot : (indirectX8 ", t.changed); }
+        n(&mut source, b" ", t.fp);
+        n(&mut source, b" ", t.width);
+        n(&mut source, b").map (misses ", t.guard);
+        if i == 0 { put(&mut source, b") = some true := by decide +kernel\n"); }
+        else { put(&mut source, b") = some false := by decide +kernel\n"); }
+    }
+    Some(true)
+}
+
+fn one(out: &mut Writer, source: &mut Writer, control: &mut Writer, tests: &mut Writer,
+       d: &[u8], row: &[usize], raw: &[u8]) -> Option<bool> uses alloc {
+    if row.len() != 14 || raw.len() == 0 || raw.len()%4 != 0 { return None; }
+    let save = unsigned(&d, row[7])?;
+    if save > 0xffffffff { return None; }
+    let u = Unit { name: row[0], id: unsigned(&d, row[1])?, base: unsigned(&d, row[2])?,
+                   frame: unsigned(&d, row[4])?, fp: unsigned(&d, row[5])?, guard: unsigned(&d, row[6])?,
+                   save: save+12, branch: unsigned(&d, row[8])?, failure: unsigned(&d, row[9])? };
+    if u.guard < 8 || u.guard > u.frame || u.save <= u.base || u.save >= u.branch ||
+       u.base%4 != 0 || u.save%4 != 0 || u.fp > u.frame { return None; }
+    let v = replay(&d, &raw, row[10], &u)?;
+    let claim = string(&d, row[12])?;
+    put(&mut source, &claim);
+    put(&mut source, b"\n");
+    put(&mut out, b"{\"name\":");
+    token(&mut out, &d, u.name)?;
+    n(&mut out, b",\"start\":", u.base);
+    n(&mut out, b",\"depth\":", u.frame);
+    n(&mut out, b",\"guard_below_entry_sp\":", u.guard);
+    put(&mut out, b",\"reachable_stores\":[");
+    let mut effects: Vec<u64> = vec_new();
+    stores(&mut out, &mut source, &mut effects, &u, &raw, &v.stores)?;
+    put(&mut out, b"],\"reachable_calls\":[");
+    let sample = is_value(&d, u.name, b"\"literal::literal_spelling_and_invalid_text\"");
+    if !sample && !is_value(&d, row[13], b"null") { return None; }
+    let mut trial = if sample { changed(&d, row[13], &u, &raw)? } else {
+        Trial { setup: 0, original: 0, changed: 0, pc: 0, dest: 0, start: 0, width: 0,
+                fp: 0, guard: 0, frame: 0, matched: false }
+    };
+    calls(&mut out, &mut source, &mut effects, &u, &raw, &d, row[11], &v, &mut trial)?;
+    conclude(&mut source, &u, &mut effects)?;
+    if sample { controls(&mut control, &mut tests, &u, &trial)?; }
+    Some(sample)
+}
+
+pub fn check(d: &[u8], body: &[u8], guards: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&d, 0)?;
+    if rows.len() != 8 || guards.len() == 0 || model.len() == 0 { return None; }
+    let mut out = writer();
+    let mut source = writer();
+    let mut control = writer();
+    let mut tests = writer();
+    put(&mut source, b"import Lean\nimport Std.Tactic\nset_option maxRecDepth 65536\nset_option maxHeartbeats 2000000\n");
+    put(&mut source, b"set_option linter.unusedVariables false\n");
+    put(&mut source, &guards);
+    put(&mut source, b"\n");
+    put(&mut source, &model);
+    put(&mut source, b"\nopen Norito.Release.GuardWrites Norito.Release.UnitGuards\n");
+    put(&mut out, b"[{\"entries\":[");
+    let mut lo = 0usize;
+    let mut seen = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&d, rows[i])?;
+        if row.len() != 14 { return None; }
+        let hi = unsigned(&d, row[3])? as usize;
+        if hi <= lo || hi > body.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        let sample = one(&mut out, &mut source, &mut control, &mut tests, &d, &row, &body[lo..hi])?;
+        if sample {
+            if seen { return None; }
+            seen = true;
+        }
+        lo = hi;
+    }
+    if lo != body.len() || !seen { return None; }
+    let trial = finish(control)?;
+    let examples = finish(tests)?;
+    put(&mut source, &examples);
+    let text = finish(source)?;
+    let escaped = encode(&text)?;
+    put(&mut out, b"],\"mutation\":");
+    put(&mut out, &trial);
+    put(&mut out, b",\"assumptions\":[\"valid private Darwin frame and stable process guard\",");
+    put(&mut out, b"\"certified callees confine caller-visible writes to their mutable loans, private cache records and hidden return storage\",");
+    put(&mut out, b"\"the closed Core-to-AArch64 symbolic evaluator and ABI layout model\"]},");
+    put(&mut out, &escaped);
+    put(&mut out, b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

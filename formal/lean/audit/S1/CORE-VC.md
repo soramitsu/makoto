@@ -40,8 +40,13 @@ python3 -OB formal/lean/audit/S1/core_vc.py --release --controls --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc.json
 ```
 
+The [Makoto statement bridge](render/README.md#corevc-statement-proofs)
+quotes the inventory and individual rows, checks the reviewed literal
+types and renders the proof modules. Set `S1_RENDER_DRIVER` to
+its absolute path to reuse a build. Otherwise the host builds it using
+`--kamotsu`, `KAMOTSU` or the `kamotsu` on the tool path.
 Omitting `--kamotsu` still runs the production Core and goal observer and
-the independent Lean proofs. It skips native builds, receipt identity
+the independent Lean proofs. It skips fixture releases, receipt identity
 checks and verifier replay. Omitting `--controls` skips the three edited
 programs. The optional report records the audited names, observer Core
 digests, original obligation IDs and expected open goal for each edit.
@@ -90,7 +95,7 @@ the serialized Core tree. There are two independent proofs of all eight obligati
 
 * `Sample.all_valid` proves the raw goals by considering every declared
   Boolean value and solving the resulting integer inequalities.
-* [The statement bridge](core_vc_statements.py) pins the eight reviewed
+* [The statement bridge](render/src/bridge.mkt) pins the eight reviewed
   statement strings before their use as Lean types. `statement_bytes`
   checks the complete ordered text line by line, retaining every delimiter.
   `literal0` through `literal7` prove those types directly. Each
@@ -136,10 +141,10 @@ conclusion and permits only `propext`, `Quot.sound` and `Classical.choice`.
 
 ## Every integer width
 
-Run the [supplementary check](core_vc_widths.py) separately.
+Run the [supplementary check](core_vc.py) separately.
 
 ```sh
-python3 -OB formal/lean/audit/S1/core_vc_widths.py --release --jobs 2 \
+python3 -OB formal/lean/audit/S1/core_vc.py --widths --release --jobs 2 \
   --kamotsu target/release/kamotsu --report /tmp/core-vc-widths.json
 ```
 

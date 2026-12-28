@@ -85,7 +85,7 @@ theorem sound_with_budget (p : Nat → Option Fn) (id aid pid gid : Nat)
     (entry : p id=some (Matrix.compiled aid pid gid))
     (adder : p aid=some Addition.compiled) (product : p pid=some (Product.compiled aid))
     (cmp : p gid=some Comparison.compiled) (m : Input) (xs : List Int) (width : xs.length+1=columns m)
-    (fuel : Nat) (budget : columns m * allowance m + 23 ≤ fuel)
+    (fuel : Nat) (budget : columns m * allowance m + 27 ≤ fuel)
     (ok : observe p fuel id [.words (cells m),.words (multipliers m),.word (columns m)] none =
       some (.flag true,none)) :
     ¬ (∀ r ∈ decoded (full m), 0 ≤ value r.2 xs) := by
@@ -93,8 +93,8 @@ theorem sound_with_budget (p : Nat → Option Fn) (id aid pid gid : Nat)
   obtain ⟨v,live,returned⟩ := Option.map_eq_some_iff.mp ok
   have value : v = .flag true := congrArg Prod.fst returned
   rw [value] at live
-  rw [show fuel=fuel-19+19 by omega, MatrixEntry.accepted_input p _ m, MatrixLoops.initial_frame] at live
-  have all := columns_valid p aid pid gid product adder cmp m 0 (columns m) (fuel-19) (by omega) (by omega) _ live
+  rw [show fuel=fuel-23+23 by omega, MatrixEntry.accepted_input p _ m, MatrixLoops.initial_frame] at live
+  have all := columns_valid p aid pid gid product adder cmp m 0 (columns m) (fuel-23) (by omega) (by omega) _ live
   apply MatrixWire.from_columns _ _ width
   · exact all 0 (by omega) m.colsPositive
   · intro c hc small
@@ -109,7 +109,7 @@ theorem sound (p : Nat → Option Fn) (id aid pid gid : Nat)
     (cmp : p gid=some Comparison.compiled) (m : Input) (xs : List Int) (width : xs.length+1=columns m)
     (fuel : Nat) (ok : observe p fuel id [.words (cells m),.words (multipliers m),.word (columns m)] none =
       some (.flag true,none)) : ¬ (∀ r ∈ decoded (full m), 0 ≤ value r.2 xs) := by
-  let budget := columns m*allowance m+23
+  let budget := columns m*allowance m+27
   exact sound_with_budget p id aid pid gid entry adder product cmp m xs width (fuel+budget)
     (by dsimp [budget]; omega) (extend_observe p fuel budget id _ _ _ ok)
 

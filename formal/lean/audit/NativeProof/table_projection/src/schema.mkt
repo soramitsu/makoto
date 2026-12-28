@@ -1,0 +1,548 @@
+// Bind functions by name and heap intrinsics by operation and signature.
+// All numeric identities in the model
+// come from the linked Core, never from a particular compiler numbering.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::decimal::digits;
+use std::json::member;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::replace_all;
+
+// Compare the selected metadata fields structurally. Inputs are sorted,
+// so encoded comparison distinguishes integer indices from Booleans.
+fn matches(d: &[u8], p: usize, expected: &[u8], shape: usize) -> bool {
+    if p >= d.len() || d[p] != 123 || shape >= expected.len() || expected[shape] != 123 { return false; }
+    let mut i = shape+1;
+    while i < expected.len()
+        decreases expected.len()-i
+    {
+        let m = match member(&expected,i) { Some(row) => row, None => { return false; } };
+        if m.key >= m.value || m.value-m.key < 4 || m.value >= expected.len() || m.next <= i || m.next >= expected.len() {
+            return false;
+        }
+        let actual = field(&d,p,&expected[m.key+1..m.value-2]);
+        if !same_encoded(&d,actual,&expected,m.value) { return false; }
+        if expected[m.next] == 125 { return true; }
+        i = m.next;
+    }
+    false
+}
+
+fn signature(d: &[u8], p: usize, e: &[u8], at: usize, method: usize) -> Option<bool> uses alloc {
+    if !matches(&d,p,&e,item(&e,at,0)) { return Some(false); }
+    let slots = array_offsets(&d,field(&d,p,b"locals"))?;
+    let types = array_offsets(&e,item(&e,at,1))?;
+    let all = method < 7 || method >= 15;
+    if slots.len() < types.len() || (all && slots.len() != types.len()) { return Some(false); }
+    for i in 0usize..types.len() {
+        if i >= slots.len() || i >= types.len() || !matches(&d,slots[i],&e,types[i]) { return Some(false); }
+    }
+    let body = field(&d,p,b"body");
+    if method >= 13 { return Some(is_value(&d,body,b"null")); }
+    Some(body < d.len() && d[body] == 91 && count(&d,body)? != 0)
+}
+
+pub fn signed_function(d: &[u8], expected: &[u8], method: usize) -> bool {
+    if method >= 19 || d.len() == 0 { return false; }
+    match signature(&d,0,&expected,0,method) { Some(v) => v, None => false }
+}
+
+fn local(d: &[u8], f: usize, i: usize) -> usize {
+    field(&d,item(&d,field(&d,f,b"locals"),i),b"ty")
+}
+
+fn nominal(d: &[u8], p: usize, kind: &[u8]) -> Option<usize> {
+    let n = unsigned(&d,field(&d,p,&kind))?;
+    if n > 4294967295 { return None; }
+    Some(n as usize)
+}
+
+fn type_at(d: &[u8], index: usize, kind: &[u8]) -> usize {
+    field(&d,item(&d,field(&d,0,b"types"),index),&kind)
+}
+
+fn bind(model: &[u8], name: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let first = concat(b"@",&name)?;
+    let marker = concat(&first,b"@")?;
+    let value = digits(index as u64)?;
+    replace_all(&model,&marker,&value)
+}
+
+fn types(d: &[u8], value: usize, find: usize, push: usize, key_fn: usize, get: usize) -> Option<[usize;8]> {
+    // try_get_clone, find, append_entry, string::try_from, and get.
+    let table = nominal(&d,local(&d,value,0),b"Struct")?;
+    let key = nominal(&d,local(&d,value,1),b"Struct")?;
+    let entry = nominal(&d,field(&d,local(&d,find,0),b"Vec"),b"Struct")?;
+    let reply = nominal(&d,field(&d,value,b"ret"),b"Enum")?;
+    let unit = nominal(&d,field(&d,push,b"ret"),b"Enum")?;
+    let key_result = nominal(&d,field(&d,key_fn,b"ret"),b"Enum")?;
+    let payloads = field(&d,type_at(&d,reply,b"Enum"),b"payloads");
+    let error = nominal(&d,item(&d,item(&d,payloads,1),0),b"Struct")?;
+    let store = nominal(&d,local(&d,get,0),b"Refined")?;
+    Some([table,key,entry,error,reply,unit,key_result,store])
+}
+
+fn type_matches(d: &[u8], index: usize, i: usize, model: &[u8], shape: usize) -> Option<bool> {
+    if i < 4 { return Some(matches(&d,type_at(&d,index,b"Struct"),&model,shape)); }
+    if i < 7 { return Some(matches(&d,type_at(&d,index,b"Enum"),&model,shape)); }
+    let store = type_at(&d,index,b"Refine");
+    let base = nominal(&d,field(&d,store,b"base"),b"Struct")?;
+    let fields = field(&d,type_at(&d,base,b"Struct"),b"fields");
+    Some(matches(&d,item(&d,fields,0),&model,shape))
+}
+
+fn same_field(d: &[u8], p: usize, e: &[u8], expected: usize, key: &[u8]) -> bool {
+    same_encoded(&d,field(&d,p,&key),&e,field(&e,expected,&key))
+}
+
+// Heap operations are overloaded. An additional declaration with the
+// same argument and return types makes the call target ambiguous, even
+// when its name or local flags differ. Check flags on the unique target.
+fn interface(d: &[u8], p: usize, e: &[u8], at: usize) -> Option<bool> {
+    if !same_field(&d,p,&e,item(&e,at,0),b"intrinsic") { return Some(false); }
+    parameters(&d,p,&e,at)
+}
+
+fn parameters(d: &[u8], p: usize, e: &[u8], at: usize) -> Option<bool> {
+    let expected = item(&e,at,0);
+    if !same_field(&d,p,&e,expected,b"params")
+        || !same_field(&d,p,&e,expected,b"ret") || !same_field(&d,p,&e,expected,b"effects") { return Some(false); }
+    let slots = field(&d,p,b"locals");
+    let types = item(&e,at,1);
+    let n = count(&e,field(&e,expected,b"params"))?;
+    for i in 0usize..n {
+        let ty = field(&d,item(&d,slots,i),b"ty");
+        if !same_encoded(&d,ty,&e,field(&e,item(&e,types,i),b"ty")) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn resolve(model: &[u8], names: &[u8], bindings: &[usize], indices: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut resolved = copy(&model)?;
+    for i in 0usize..indices.len() {
+        if i >= indices.len() || i >= bindings.len() { return None; }
+        let key = string(&names,item(&names,bindings[i],0))?;
+        resolved = bind(&resolved,&key,indices[i])?;
+    }
+    compact(&resolved)
+}
+
+pub fn inventory(program: &[u8], functions: &[u8], model: &[u8], strict: bool) -> Option<Vec<u8>> {
+    if program.len() == 0 || functions.len() == 0 || model.len() == 0 { return None; }
+    let names = compact(&functions)?;
+    let bindings = array_offsets(&names,0)?;
+    if bindings.len() != 19 { return None; }
+    let fns = array_offsets(&program,field(&program,0,b"fns"))?;
+    let mut indices = [0usize;19];
+    let mut positions = [0usize;19];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let name = field(&program,fns[i],b"name");
+        let space = field(&program,name,b"module");
+        let item_name = field(&program,name,b"name");
+        for j in 0usize..19 {
+            if j >= 13 && (!strict || j < 17) { continue; }
+            if j >= bindings.len() { return None; }
+            let p = bindings[j];
+            if same_encoded(&program,space,&names,item(&names,p,1))
+                && same_encoded(&program,item_name,&names,item(&names,p,2)) {
+                if positions[j] != 0 || i >= fns.len() { return None; }
+                indices[j] = i;
+                positions[j] = fns[i];
+            }
+        }
+    }
+    let aliases = b"[\"table\",\"keyType\",\"entry\",\"error\",\"reply\",\"unit\",\"keyResult\",\"storeType\"]";
+    let refs = types(&program,positions[12],positions[9],positions[2],positions[11],positions[10])?;
+    let mut resolved = copy(&model)?;
+    for i in 0usize..8 {
+        let key = string(&aliases,item(&aliases,0,i))?;
+        resolved = bind(&resolved,&key,refs[i])?;
+    }
+    // The signatures depend only on the nominal types. Look up all six
+    // operations before substituting their numbers in executable bodies.
+    let typed = resolve(&resolved,&names,&bindings,&indices)?;
+    let specs = field(&typed,0,b"signatures");
+    for i in 13usize..19 {
+        let shape = item(&typed,specs,i);
+        let mut found = false;
+        for k in 0usize..fns.len() {
+            if k >= fns.len() { return None; }
+            let candidate = fns[k];
+            if is_value(&program,field(&program,candidate,b"body"),b"null") && interface(&program,candidate,&typed,shape)? {
+                if found || (strict && i >= 17 && positions[i] != candidate) { return None; }
+                found = true;
+                positions[i] = candidate;
+                indices[i] = k;
+            }
+        }
+        if !found { return None; }
+    }
+    let expected = resolve(&resolved,&names,&bindings,&indices)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..19 {
+        if positions[i] == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,indices[i] as u64);
+    }
+    for i in 0usize..8 {
+        put(&mut out,b",");
+        number(&mut out,refs[i] as u64);
+    }
+    let facts = field(&expected,0,b"types");
+    let signatures = field(&expected,0,b"signatures");
+    if count(&expected,facts)? != 8 || count(&expected,signatures)? != 19 || count(&expected,field(&expected,0,b"bodies"))? != 8 {
+        return None;
+    }
+    for i in 0usize..8 {
+        if !type_matches(&program,refs[i],i,&expected,item(&expected,facts,i))? { return None; }
+    }
+    put(&mut out,b"],");
+    put(&mut out,&expected);
+    put(&mut out,b",[");
+    for i in 0usize..19 {
+        let desc = item(&expected,signatures,i);
+        if strict || (i >= 7 && i < 13) {
+            if !signature(&program,positions[i],&expected,desc,i)? { return None; }
+        } else if i < 7 && !interface(&program,positions[i],&expected,desc)? { return None; }
+        if i < 8 {
+            if i > 0 { put(&mut out,b","); }
+            put_json(&mut out,&program,positions[i])?;
+        }
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn history_types(d: &[u8], pos: &[usize;26]) -> Option<[usize;14]> {
+    let base = types(&d,pos[12],pos[14],pos[3],pos[1],pos[11])?;
+    let store = type_at(&d,base[7],b"Refine");
+    let record = nominal(&d,field(&d,store,b"base"),b"Struct")?;
+    let fields = field(&d,type_at(&d,record,b"Struct"),b"fields");
+    let stack = field(&d,item(&d,fields,1),b"ty");
+    let node = nominal(&d,field(&d,field(&d,stack,b"Option"),b"Box"),b"Refined")?;
+    let refined = type_at(&d,node,b"Refine");
+    let raw = nominal(&d,field(&d,refined,b"base"),b"Struct")?;
+    let flag = nominal(&d,field(&d,pos[8],b"ret"),b"Enum")?;
+    let depth = nominal(&d,field(&d,pos[5],b"ret"),b"Enum")?;
+    let data = nominal(&d,field(&d,pos[4],b"ret"),b"Enum")?;
+    Some([base[0],base[1],base[2],base[3],base[4],base[5],base[6],base[7],record,node,raw,flag,depth,data])
+}
+
+fn declaration(d: &[u8], row: usize, i: usize) -> usize {
+    if i < 4 || i == 8 || i == 10 { return field(&d,row,b"Struct"); }
+    if i == 7 || i == 9 { return field(&d,row,b"Refine"); }
+    field(&d,row,b"Enum")
+}
+
+fn layouts(d: &[u8], e: &[u8], ids: &[usize;14], fresh: bool) -> Option<()> uses alloc {
+    let facts = field(&e,0,b"types");
+    let decls = array_offsets(&d,field(&d,0,b"types"))?;
+    if count(&e,facts)? != 14 { return None; }
+    for i in 0usize..14 {
+        let index = ids[i];
+        if index >= decls.len() { return None; }
+        let shape = item(&e,facts,i);
+        let actual = declaration(&d,decls[index],i);
+        if !matches(&d,actual,&e,shape) { return None; }
+        // Resolve each of Result<(),_>, Result<bool,_>, Result<u64,_>
+        // and Result<Vec<u8>,_> uniquely by constructors and payloads.
+        if i == 5 || i >= 11 {
+            for j in 0usize..decls.len() {
+                if j >= decls.len() { return None; }
+                if j != index && matches(&d,field(&d,decls[j],b"Enum"),&e,shape) { return None; }
+            }
+        }
+    }
+    if !fresh { return Some(()); }
+    let records = field(&e,0,b"records");
+    let slots = [0usize,1,2,8,7,9];
+    for k in 0usize..6 {
+        let i = slots[k];
+        if i >= 14 || ids[i] >= decls.len() { return None; }
+        let expected = item(&e,records,k);
+        let actual = declaration(&d,decls[ids[i]],i);
+        if !matches(&d,actual,&e,expected) { return None; }
+        if i == 1 || i == 8 {
+            let origin = field(&d,actual,b"origin");
+            if origin < d.len() && !is_value(&d,origin,b"null") { return None; }
+        }
+        for j in 0usize..decls.len() {
+            if j >= decls.len() { return None; }
+            let candidate = declaration(&d,decls[j],i);
+            if j != ids[i] && same_field(&d,candidate,&e,expected,b"name") { return None; }
+        }
+    }
+    Some(())
+}
+
+// The history model relies on the read signatures and on the identities
+// of the three table calls. Their executable paths have separate checks.
+pub fn history(program: &[u8], functions: &[u8], model: &[u8], fresh: bool, edits: bool) -> Option<Vec<u8>> {
+    if program.len() == 0 || functions.len() == 0 || model.len() == 0 { return None; }
+    let names = compact(&functions)?;
+    let bindings = array_offsets(&names,0)?;
+    let fns = array_offsets(&program,field(&program,0,b"fns"))?;
+    if bindings.len() != 26 { return None; }
+    let mut positions = [0usize;26];
+    let mut indices = [0usize;26];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let name = field(&program,fns[i],b"name");
+        let space = field(&program,name,b"module");
+        let fn_name = field(&program,name,b"name");
+        for j in 0usize..26 {
+            if j >= 18 && !(fresh && j == 25) && !(edits && j < 20) { continue; }
+            if j >= bindings.len() { return None; }
+            let p = bindings[j];
+            if same_encoded(&program,space,&names,item(&names,p,1))
+                && same_encoded(&program,fn_name,&names,item(&names,p,2)) {
+                if positions[j] != 0 || i >= fns.len() { return None; }
+                indices[j] = i;
+                positions[j] = fns[i];
+            }
+        }
+    }
+    let aliases = b"[\"table\",\"keyType\",\"entry\",\"error\",\"reply\",\"unit\",\"keyResult\",\"storeType\",\"rawStore\",\"node\",\"rawNode\",\"flag\",\"depthResult\",\"data\"]";
+    let refs = history_types(&program,&positions)?;
+    let mut resolved = copy(&model)?;
+    for i in 0usize..14 {
+        let key = string(&aliases,item(&aliases,0,i))?;
+        resolved = bind(&resolved,&key,refs[i])?;
+    }
+    let typed = resolve(&resolved,&names,&bindings,&indices)?;
+    layouts(&program,&typed,&refs,fresh)?;
+    let sigs = field(&typed,0,b"signatures");
+    if count(&typed,sigs)? != 25 || count(&typed,field(&typed,0,b"bodies"))? != 11 { return None; }
+    for i in 18usize..25 {
+        if edits && i < 20 { continue; }
+        let shape = item(&typed,sigs,i);
+        for k in 0usize..fns.len() {
+            if k >= fns.len() { return None; }
+            let p = fns[k];
+            if is_value(&program,field(&program,p,b"body"),b"null") && interface(&program,p,&typed,shape)? {
+                if positions[i] != 0 { return None; }
+                positions[i] = p;
+                indices[i] = k;
+            }
+        }
+    }
+    if fresh {
+        let constructors = [25usize,15,0];
+        let declared = field(&typed,0,b"fresh");
+        for j in 0usize..3 {
+            let i = constructors[j];
+            let method = if j == 0 { 15usize } else { 0usize };
+            if i >= 26 || positions[i] == 0 || !signature(&program,positions[i],&typed,item(&typed,declared,j),method)? {
+                return None;
+            }
+        }
+    }
+    // The first eleven methods have complete local layouts. The last
+    // four readers have parameter layouts only, with extra temporaries.
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..26 {
+        if positions[i] == 0 && i != 25 { return None; }
+        // The edit reader checks the public bodies independently,
+        // deriving mutable and proof slots from their actual uses.
+        if i < 15 && !(edits && (i == 7 || i == 8)) {
+            let method = if i < 11 { 0usize } else { 8usize };
+            if !signature(&program,positions[i],&typed,item(&typed,sigs,i),method)? { return None; }
+        }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,indices[i] as u64);
+    }
+    for i in 0usize..14 {
+        put(&mut out,b",");
+        number(&mut out,refs[i] as u64);
+    }
+    let expected = resolve(&resolved,&names,&bindings,&indices)?;
+    put(&mut out,b"],");
+    put(&mut out,&expected);
+    put(&mut out,b",[");
+    for i in 0usize..11 {
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&program,positions[i])?;
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// The edit interpreter erases nominal indices and maps both MemReplace
+// instances to one Lean instruction. Resolve and check their identities,
+// as well as the exact record names, before that erasure.
+fn operation_names(d: &[u8], ids: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    let layouts = field(&model,0,b"operationNames");
+    let types = array_offsets(&d,field(&d,0,b"types"))?;
+    if count(&model,layouts)? != 14 { return None; }
+    for i in 0usize..14 {
+        let index = unsigned(&ids,item(&ids,0,26+i))? as usize;
+        if index >= types.len() { return None; }
+        let expected = item(&model,layouts,i);
+        let actual = declaration(&d,types[index],i);
+        if !matches(&d,actual,&model,expected) { return None; }
+        if i == 1 || i == 3 || i == 8 || i == 10 {
+            let origin = field(&d,actual,b"origin");
+            if origin < d.len() && !is_value(&d,origin,b"null") { return None; }
+        }
+        for j in 0usize..types.len() {
+            if j >= types.len() { return None; }
+            let candidate = declaration(&d,types[j],i);
+            if j != index && same_field(&d,candidate,&model,expected,b"name") { return None; }
+        }
+    }
+    Some(())
+}
+
+pub fn operation_targets(d: &[u8], ids: &[u8], model: &[u8], edits: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 || ids.len() == 0 || model.len() == 0 { return None; }
+    if edits { operation_names(&d,&ids,&model)?; }
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let signatures = field(&model,0,b"signatures");
+    let mut box_fn = 0usize;
+    for i in 0usize..21 {
+        if i == 0 || i == 3 || i == 11 || i == 13 || i == 14 { continue; }
+        let index = unsigned(&ids,item(&ids,0,i))? as usize;
+        if index >= fns.len() { return None; }
+        let f = fns[index];
+        let shape = item(&model,signatures,i);
+        let body = field(&d,f,b"body");
+        if edits && (i == 7 || i == 8) {
+            // The projector checks the parameter modes and types, so
+            // malformed controls follow exactly the same error path.
+            let expected = item(&model,shape,0);
+            if !same_field(&d,f,&model,expected,b"intrinsic")
+                || !same_field(&d,f,&model,expected,b"ret")
+                || !same_field(&d,f,&model,expected,b"effects") { return None; }
+        } else if edits && i == 18 {
+            if !parameters(&d,f,&model,shape)? { return None; }
+        } else if !interface(&d,f,&model,shape)? { return None; }
+        if i < 18 {
+            if body >= d.len() || d[body] != 91 || count(&d,body)? == 0 { return None; }
+        } else if !is_value(&d,body,b"null") { return None; }
+        // Only the two public edit projections require qualified heap
+        // names. Undo distinguishes the swaps by type, not spelling.
+        if i == 18 { box_fn = f; }
+        if !edits || i == 2 || i == 9 || i == 10 || i == 20 { continue; }
+        let public_flag = i != 4 && i != 5 && i != 6;
+        if !is_value(&d,field(&d,f,b"test"),b"false") { return None; }
+        let visibility = field(&d,f,b"public");
+        if public_flag {
+            if !is_value(&d,visibility,b"true") { return None; }
+        } else if !is_value(&d,visibility,b"false") { return None; }
+        let params = count(&d,field(&d,f,b"params"))?;
+        let locals = field(&d,f,b"locals");
+        for k in 0usize..params {
+            let slot = item(&d,locals,k);
+            if !is_value(&d,field(&d,slot,b"mutable"),b"false")
+                || !is_value(&d,field(&d,slot,b"ghost"),b"false") { return None; }
+        }
+    }
+    let mut out = writer();
+    put_json(&mut out,&d,box_fn)?;
+    finish(out)
+}
+
+// The get projection is also used before the remaining history checks.
+// Resolve just its three functions, two search calls and vector helpers.
+// Search additionally requires byte_len, byte_at and equal.
+pub fn reads(program: &[u8], functions: &[u8], model: &[u8], search: bool) -> Option<Vec<u8>> {
+    if program.len() == 0 || functions.len() == 0 || model.len() == 0 { return None; }
+    let names = compact(&functions)?;
+    let bindings = array_offsets(&names,0)?;
+    let fns = array_offsets(&program,field(&program,0,b"fns"))?;
+    if bindings.len() != 11 { return None; }
+    let mut positions = [0usize;11];
+    let mut indices = [0usize;11];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let name = field(&program,fns[i],b"name");
+        let space = field(&program,name,b"module");
+        let fn_name = field(&program,name,b"name");
+        for j in 0usize..11 {
+            if !search && (j == 3 || j == 4 || j == 6) { continue; }
+            if search && j >= 8 { continue; }
+            if j >= bindings.len() { return None; }
+            let p = bindings[j];
+            if same_encoded(&program,space,&names,item(&names,p,1))
+                && same_encoded(&program,fn_name,&names,item(&names,p,2)) {
+                if positions[j] != 0 || i >= fns.len() { return None; }
+                indices[j] = i;
+                positions[j] = fns[i];
+            }
+        }
+    }
+    let d = local(&program,positions[2],0);
+    let store = nominal(&program,d,b"Refined")?;
+    let refined = type_at(&program,store,b"Refine");
+    let raw = nominal(&program,field(&program,refined,b"base"),b"Struct")?;
+    let table = nominal(&program,local(&program,positions[1],0),b"Struct")?;
+    let key = nominal(&program,local(&program,positions[1],1),b"Struct")?;
+    let entry = nominal(&program,field(&program,local(&program,positions[7],0),b"Vec"),b"Struct")?;
+    let reply = nominal(&program,field(&program,positions[2],b"ret"),b"Enum")?;
+    let key_result = nominal(&program,field(&program,positions[0],b"ret"),b"Enum")?;
+    let payloads = field(&program,type_at(&program,reply,b"Enum"),b"payloads");
+    let error = nominal(&program,item(&program,item(&program,payloads,1),0),b"Struct")?;
+    let refs = [table,key,entry,error,reply,key_result,store,raw];
+    let aliases = b"[\"table\",\"keyType\",\"entry\",\"error\",\"reply\",\"keyResult\",\"storeType\",\"rawStore\"]";
+    let mut resolved = copy(&model)?;
+    for i in 0usize..8 {
+        let alias = string(&aliases,item(&aliases,0,i))?;
+        resolved = bind(&resolved,&alias,refs[i])?;
+    }
+    let expected = resolve(&resolved,&names,&bindings,&indices)?;
+    let shapes = field(&expected,0,b"types");
+    let sigs = field(&expected,0,b"signatures");
+    if count(&expected,shapes)? != 8 || count(&expected,sigs)? != 11 { return None; }
+    for i in 0usize..8 {
+        let id = refs[i];
+        let actual = if i < 4 { type_at(&program,id,b"Struct") }
+                     else if i < 6 { type_at(&program,id,b"Enum") }
+                     else if i == 6 { type_at(&program,id,b"Refine") }
+                     else { item(&program,field(&program,type_at(&program,id,b"Struct"),b"fields"),0) };
+        if !matches(&program,actual,&expected,item(&expected,shapes,i)) { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..11 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,indices[i] as u64);
+        if !search && (i == 3 || i == 4 || i == 6) { continue; }
+        if search && i >= 8 { continue; }
+        let method = if i >= 8 { 13usize } else { 8usize };
+        if positions[i] == 0 || !signature(&program,positions[i],&expected,item(&expected,sigs,i),method)? {
+            return None;
+        }
+    }
+    for i in 0usize..8 {
+        put(&mut out,b",");
+        number(&mut out,refs[i] as u64);
+    }
+    put(&mut out,b"],");
+    put_json(&mut out,&expected,field(&expected,0,b"bodies"))?;
+    put(&mut out,b",[");
+    let start = if search { 3usize } else { 0usize };
+    let stop = if search { 8usize } else { 3usize };
+    for i in start..stop {
+        if i >= 11 { return None; }
+        if i > start { put(&mut out,b","); }
+        put_json(&mut out,&program,field(&program,positions[i],b"body"))?;
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}

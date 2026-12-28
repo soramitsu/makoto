@@ -1,0 +1,252 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+struct Output {
+    sites: Writer,
+    trace: Writer,
+    row: u64,
+    tick: u64,
+    hashes: u64,
+    candidates: [u64;3],
+}
+
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+fn value(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn comma(w: &mut Writer, n: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,n);
+}
+
+fn begin(out: &mut Output, tag: &[u8]) uses alloc {
+    put(&mut out.sites,b"[\"");
+    put(&mut out.sites,&tag);
+    put(&mut out.sites,b"\"");
+    comma(&mut out.sites,out.row);
+    comma(&mut out.sites,out.tick);
+}
+
+fn query(out: &mut Output, d: &[u8], locals: usize, q: usize, key: usize)
+    -> Option<usize> uses alloc {
+    let bytes = array_offsets(&d,key)?;
+    if bytes.len() > 8 { return None; }
+    // Insert passes a copy. The address comes from the caller's first
+    // local sample and the payload comes from the generated search.
+    let addr = value(&d,item(&d,locals,0),3)?;
+    let ptr = value(&d,q,1)?;
+    let size = value(&d,q,2)?;
+    let cap = value(&d,q,3)?;
+    if size != (bytes.len() as u64) || size != cap || ptr > 18446744073709551607 { return None; }
+    begin(&mut out,b"Q");
+    comma(&mut out.sites,addr);
+    comma(&mut out.sites,ptr);
+    comma(&mut out.sites,size);
+    comma(&mut out.sites,cap);
+    put(&mut out.sites,b"],");
+    put(&mut out.trace,b"[[");
+    let mut slot = 0u64;
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() || i >= 8 || slot >= 4 || out.hashes > 280 { return None; }
+        let byte = unsigned(&d,bytes[i])?;
+        if byte > 255 { return None; }
+        slot = (3*slot+byte)%4;
+        out.hashes += 1;
+        begin(&mut out,b"H");
+        comma(&mut out.sites,i as u64);
+        if ptr > 18446744073709551607 { return None; }
+        comma(&mut out.sites,ptr+(i as u64));
+        comma(&mut out.sites,byte);
+        comma(&mut out.sites,slot);
+        put(&mut out.sites,b"],");
+        if i > 0 { put(&mut out.trace,b","); }
+        put(&mut out.trace,b"[");
+        number(&mut out.trace,byte);
+        comma(&mut out.trace,slot);
+        put(&mut out.trace,b"]");
+    }
+    put(&mut out.trace,b"],[");
+    Some(slot as usize)
+}
+
+fn candidate(out: &mut Output, d: &[u8], probe: usize, index: usize, stored: usize,
+             key: usize, query_ptr: u64) -> Option<bool> uses alloc {
+    let at = value(&d,probe,3)?;
+    let addr = value(&d,probe,4)?;
+    let ptr = value(&d,probe,5)?;
+    let size = value(&d,probe,6)?;
+    let limit = value(&d,probe,7)?;
+    let bytes = array_offsets(&d,stored)?;
+    let width = count(&d,key)?;
+    if at != (index as u64) || size != (bytes.len() as u64) || bytes.len() > 8 { return None; }
+    begin(&mut out,b"K");
+    comma(&mut out.sites,at);
+    comma(&mut out.sites,addr);
+    comma(&mut out.sites,ptr);
+    comma(&mut out.sites,size);
+    comma(&mut out.sites,limit);
+    for k in 0usize..bytes.len() {
+        if k >= bytes.len() { return None; }
+        let byte = unsigned(&d,bytes[k])?;
+        if byte > 255 { return None; }
+        comma(&mut out.sites,byte);
+    }
+    put(&mut out.sites,b"],");
+    let stop = end(&d,stored);
+    if stored >= stop || stop > d.len() { return None; }
+    let same = is_value(&d,key,&d[stored..stop]);
+    let mut code = 0u64;
+    if size != 0 && size == (width as u64) {
+        // The stored operand is first even when both byte strings match.
+        code = if same { 2u64 } else { 1u64 };
+        begin(&mut out,b"C");
+        comma(&mut out.sites,ptr);
+        comma(&mut out.sites,query_ptr);
+        comma(&mut out.sites,size);
+        comma(&mut out.sites,code);
+        put(&mut out.sites,b"],");
+    }
+    let k = code as usize;
+    if k >= 3 || out.candidates[k] >= 280 { return None; }
+    out.candidates[k] += 1;
+    if index != 0 { put(&mut out.trace,b","); }
+    put(&mut out.trace,b"[");
+    number(&mut out.trace,at);
+    put(&mut out.trace,b",");
+    put(&mut out.trace,&d[stored..stop]);
+    comma(&mut out.trace,code);
+    put(&mut out.trace,b"]");
+    Some(same)
+}
+
+fn exit_fields(w: &mut Writer, slot: u64, len: u64, cap: u64, at: u64, hit: bool,
+               grows: bool, next: u64) uses alloc {
+    comma(&mut w,slot);
+    comma(&mut w,len);
+    comma(&mut w,cap);
+    comma(&mut w,at);
+    comma(&mut w,bit(hit));
+    comma(&mut w,bit(grows));
+    comma(&mut w,next);
+    put(&mut w,b"]");
+}
+
+struct Frame {
+    row: usize, previous: usize, locals: usize, query: usize,
+    bucket: usize, table: usize, probes: usize, selected: usize, guards: usize,
+}
+
+fn lookup(out: &mut Output, d: &[u8], f: &Frame) -> Option<()> uses alloc {
+    let key = field(&d,f.row,b"key");
+    let ptr = value(&d,f.query,1)?;
+    let slot = query(&mut out,&d,f.locals,f.query,key)?;
+    let addr = value(&d,f.bucket,0)?;
+    let data = value(&d,f.bucket,1)?;
+    let len = value(&d,f.bucket,2)?;
+    let cap = value(&d,f.bucket,3)?;
+    let table = unsigned(&d,f.table)?;
+    if slot >= 4 || table > 18446744073709551543 || addr != table+24*(slot as u64) ||
+       len > cap || cap > 8 { return None; }
+    begin(&mut out,b"B");
+    comma(&mut out.sites,addr);
+    comma(&mut out.sites,data);
+    comma(&mut out.sites,len);
+    comma(&mut out.sites,cap);
+    put(&mut out.sites,b"],");
+    let mut chain = 0usize;
+    if out.row == 1 {
+        if len != 0 { return None; }
+    } else {
+        chain = item(&d,field(&d,f.previous,b"buckets"),slot);
+        let n = count(&d,chain)?;
+        if n != (len as usize) { return None; }
+    }
+    let probes = array_offsets(&d,f.probes)?;
+    let mut hit = false;
+    let mut at = 0usize;
+    for i in 0usize..(len as usize) {
+        if i >= probes.len() || i >= 8 { return None; }
+        let stored = item(&d,item(&d,chain,i),0);
+        hit = candidate(&mut out,&d,probes[i],i,stored,key,ptr)?;
+        if hit {
+            if probes.len() != i+1 { return None; }
+            at = i;
+            break;
+        }
+        at = i+1;
+    }
+    if hit {
+        let index = unsigned(&d,f.selected)?;
+        if index != (at as u64) { return None; }
+    } else if probes.len() != at || !is_value(&d,f.selected,b"null") { return None; }
+    let decisions = array_offsets(&d,f.guards)?;
+    if decisions.len() == 0 { return None; }
+    let last = decisions[decisions.len()-1];
+    if hit {
+        if !is_value(&d,last,b"[11,1]") { return None; }
+    } else if !is_value(&d,last,b"[11,0]") { return None; }
+    let grows = is_value(&d,field(&d,f.row,b"op"),b"\"insert\"") && !hit && len == cap;
+    if cap > 8 { return None; }
+    let next = if grows { if cap == 0 { 1u64 } else { 2*cap } } else { cap };
+    begin(&mut out,b"E");
+    exit_fields(&mut out.sites,slot as u64,len,cap,at as u64,hit,grows,next);
+    put(&mut out.trace,b"]");
+    exit_fields(&mut out.trace,slot as u64,len,cap,at as u64,hit,grows,next);
+    Some(())
+}
+
+fn offsets(d: &[u8], i: usize) -> Option<Vec<usize>> uses alloc {
+    let v = array_offsets(&d,item(&d,0,i))?;
+    if v.len() != 35 { return None; }
+    Some(v)
+}
+
+pub fn plan(record: &[u8], coverage: bool) -> Option<Plan> {
+    if record.len() == 0 { return None; }
+    let rows = offsets(&record,0)?;
+    let headers = offsets(&record,1)?;
+    let locals = offsets(&record,2)?;
+    let queries = offsets(&record,3)?;
+    let searches = offsets(&record,4)?;
+    let tables = offsets(&record,5)?;
+    let probes = offsets(&record,6)?;
+    let selected = offsets(&record,7)?;
+    let guards = offsets(&record,8)?;
+    let mut out = Output { sites:writer(), trace:writer(), row:0, tick:0, hashes:0, candidates:[0u64;3] };
+    put(&mut out.sites,b"[");
+    put(&mut out.trace,b"[");
+    let mut previous = 0usize;
+    for i in 0usize..35usize {
+        if i >= rows.len() || i >= headers.len() || i >= locals.len() || i >= queries.len() ||
+           i >= searches.len() || i >= tables.len() || i >= probes.len() || i >= selected.len() ||
+           i >= guards.len() { return None; }
+        if i != 0 { put(&mut out.sites,b","); put(&mut out.trace,b","); }
+        out.row = (i as u64)+1;
+        out.tick = value(&record,headers[i],1)?;
+        let frame = Frame { row:rows[i], previous:previous, locals:locals[i], query:queries[i],
+                            bucket:searches[i], table:tables[i], probes:probes[i], selected:selected[i],
+                            guards:guards[i] };
+        lookup(&mut out,&record,&frame)?;
+        previous = rows[i];
+    }
+    if coverage && (out.hashes != 46 || out.candidates[0] != 18 ||
+                    out.candidates[1] != 24 || out.candidates[2] != 14) { return None; }
+    put(&mut out.sites,b"]");
+    put(&mut out.trace,b"]");
+    let sites = take(&mut out.sites)?;
+    let trace = take(&mut out.trace)?;
+    Some(Plan { sites:sites, trace:trace })
+}

@@ -36,6 +36,40 @@ pub fn closing(s: &[u8], start: usize) -> usize {
     return balanced(&s, start, 128);
 }
 
+// A destructuring pattern or projection is outside a direct assignment.
+// Reject an exclusive argument even when it occurs in a nested call.
+pub fn shared_call(s: &[u8], open: usize, stop: usize) -> bool {
+    if stop >= s.len() || open >= stop || !at(&s, open, b"(") || !at(&s, stop, b")") { return false; }
+    let mut p = next(&s, open);
+    while p < stop
+        decreases stop - p
+    {
+        if at(&s, p, b"mut") { return false; }
+        let step = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return p == stop;
+}
+
+// Only a top-level separator terminates an assertion. In particular,
+// a repeat count in a nested literal can follow an inner semicolon.
+pub fn assertion_end(s: &[u8], first: usize, limit: usize) -> usize {
+    let mut p = first;
+    while p < limit && p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") || at(&s, p, b"by") { return p; }
+        let mut last = p;
+        if opener(&s, p) { last = closing(&s, p); }
+        if last >= limit || last >= s.len() { return s.len(); }
+        let step = next(&s, last);
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return s.len();
+}
+
 // These scans run after valid_source on a complete input. An identifier,
 // number or operator cannot contain a delimiter, quote or comment opener.
 // Only comments and literals can hide a delimiter. Consume them with

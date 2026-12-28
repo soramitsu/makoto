@@ -1,0 +1,144 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn accepted() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"ok\n");
+    finish(out)
+}
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize) -> bool {
+    let stop = end(&a,i);
+    if stop <= i || stop > a.len() { return false; }
+    is_value(&b,j,&a[i..stop])
+}
+
+pub fn check_inputs(current: &[u8], borrower: &[u8]) -> Option<()> {
+    if current.len() == 0 || borrower.len() == 0 { return None; }
+    let doc = compact(&current)?;
+    let original = compact(&borrower)?;
+    let all = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    let prefix = array_offsets(&original,field(&original,0,b"goals"))?;
+    if all.len() != 24 || prefix.len() != 16 { return None; }
+    for i in 0usize..16 {
+        if i >= all.len() || i >= prefix.len() { return None; }
+        if !same(&doc,all[i],&original,prefix[i]) { return None; }
+    }
+    Some(())
+}
+
+fn allowed(name: &[u8]) -> bool {
+    equal(&name,b"propext") || equal(&name,b"Quot.sound") || equal(&name,b"Classical.choice")
+}
+
+fn summary(line: &[u8]) -> bool {
+    let suffix = b"does not depend on any axioms";
+    if line.len() >= suffix.len() && equal(&line[line.len()-suffix.len()..line.len()],&suffix) { return true; }
+    if line.len() == 0 || line[line.len()-1] != 93 { return false; }
+    let open = find(&line,b"[",0);
+    if open >= line.len() || find(&line,b"depends on axioms",0) >= open { return false; }
+    let mut start = open+1;
+    for i in 0usize..line.len() {
+        if i >= start && (line[i] == 44 || i == line.len()-1) {
+            if !allowed(&line[start..i]) { return false; }
+            if i == line.len()-1 { return true; }
+            if i+1 >= line.len() || line[i+1] != 32 { return false; }
+            start = i+2;
+        }
+    }
+    false
+}
+
+pub fn check_claims(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let lines = array_offsets(&doc,0)?;
+    if lines.len() != 6 { return None; }
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&doc,lines[i])?;
+        if !summary(&line) { return None; }
+    }
+    accepted()
+}
+
+pub fn changed(template: &[u8]) -> Option<Vec<u8>> {
+    if template.len() == 0 { return None; }
+    let mut out = writer();
+    let mut digits = writer();
+    let indices = [0u64,15,16,23];
+    put(&mut out,b"[");
+    for i in 0usize..4 {
+        let index = indices[i];
+        number(&mut digits,index);
+        let label = take(&mut digits)?;
+        let source = replace_unique(&template,b"@index@",&label)?;
+        let text = encode(&source)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        if index > 23 { return None; }
+        number(&mut out,index+1);
+        put(&mut out,b",");
+        put(&mut out,&text);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+pub fn check_counter(raw: &[u8], wanted: &[u8], observed: &[u8], archive: bool) -> Option<Vec<u8>> {
+    if wanted.len() == 0 || observed.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    if archive {
+        let pinned = string(&plan,field(&plan,0,b"pin"))?;
+        let digest = hex(&observed);
+        if !equal(&pinned,&digest) { return None; }
+    }
+    let original = compact(&wanted)?;
+    let doc = compact(&observed)?;
+    if !same(&original,field(&original,0,b"inputs"),&doc,field(&doc,0,b"inputs")) { return None; }
+    let diff = field(&plan,0,b"main") < plan.len();
+    let grouped = field(&plan,0,b"grouped") < plan.len();
+    let logs = if diff && !grouped { field(&doc,0,b"reports") } else { field(&doc,0,b"logs") };
+    let audit = if grouped { field(&doc,0,b"assumptions") }
+        else if diff { field(&doc,0,b"axioms") } else { field(&doc,0,b"checks") };
+    if count(&doc,audit)? != 1 { return None; }
+    let msg = string(&doc,item(&doc,audit,0))?;
+    if find(&msg,b"Audited ",0) != 0 { return None; }
+    let modules = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    if modules.len() != count(&doc,logs)? { return None; }
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let key = string(&plan,modules[i])?;
+        if field(&doc,logs,&key) >= doc.len() { return None; }
+    }
+    if grouped {
+        let deps = field(&doc,0,b"dependencies");
+        if !diff || count(&doc,deps)? != 1 { return None; }
+        let line = string(&doc,item(&doc,deps,0))?;
+        if find(&line,b"Verified ",0) != 0 { return None; }
+    }
+    if diff {
+        if !same(&original,field(&original,0,b"comparison"),&doc,field(&doc,0,b"comparison")) { return None; }
+        if unsigned(&doc,field(&doc,0,b"mutations"))? != 9
+            || unsigned(&original,field(&original,0,b"mutations"))? != 9 { return None; }
+    } else if !is_value(&doc,field(&doc,0,b"refused"),b"[1,16,17,24]") { return None; }
+    accepted()
+}

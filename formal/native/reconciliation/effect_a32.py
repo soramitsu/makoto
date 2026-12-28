@@ -7,13 +7,8 @@ import re
 from tempfile import TemporaryDirectory
 
 import effect_a32_helpers as helpers
-import effect_a32_lean as lean
-import effect_a32_reader as reader
-import effect_a32_runtime as runtime
-import effect_a32_trials as trials
-import execution_sites as sites
+import feature_trials as runtime
 import inner_effects
-import inner_join
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 
@@ -38,11 +33,18 @@ def targets(sigs,decls,model,spans):
         check(decl.file==FILE and decl.pattern=="("+", ".join(p[0] for p in sig["parameters"])+")",
               "different formal layout "+k)
         s,c = decl.body,model[spans[k]].decode()
-        r = reader.project(k,s,c,sig)
+        r = helpers.project(k,s,c,sig)
         r.update(sailBody=digest(s.encode()),cBody=digest(c.encode()))
         rows.append(r)
         examples.append((k,s,c,sig))
     return rows,examples
+
+
+def wire_module(mode,shifts,*data):
+    name = "EffectA32Rows" if mode=="program" else "IntegratedBank"
+    template = proof.HERE/"wire_tables"/(name+".lean.in")
+    return proof.run_checker("reconciliation/wire_tables",[mode],
+                             [proof.serialized(shifts),template.read_bytes(),*data]).decode()
 
 
 def bindings(rows,table,parent,abi_calls):
@@ -86,7 +88,7 @@ def boundaries(files,model,spans):
              "LookUpRIndex","ConstrainUnpredictable")
     s = {k:source(k) for k in names}
     c = {k:body(k) for k in (*names,"__UNKNOWN_Constraint","undefined_Constraint")}
-    check("enum SRType = {"+", ".join("SRType_"+x for x in reader.KINDS)+"}" in text,
+    check("enum SRType = {"+", ".join("SRType_"+x for x in helpers.KINDS)+"}" in text,
           "source shift order")
     check("function __UNKNOWN_Constraint () = undefined" in text and
           "function __UNKNOWN_boolean() : unit -> bool = undefined" in text and
@@ -116,9 +118,9 @@ def boundaries(files,model,spans):
 
 def load(a):
     _,parent = dims.pinned(a.root/"execution-operands",base.REPORT)
-    _,site = dims.pinned(a.operands/"sites",sites.REPORT)
+    _,site = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
     _,ops = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    _,join = dims.pinned(a.inner/"join",inner_join.REPORT)
+    _,join = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
     _,previous = dims.pinned(a.inner/"effects",inner_effects.REPORT)
     check(all(join[k]==v for k,v in site.items() if k.endswith(".lean") or
               k in ("labels.json","sites.json")) and all(parent[k]==site[k] for k in
@@ -127,7 +129,7 @@ def load(a):
     pins = abi.source.pin.arm(tree,"new")[0]["inputs"]
     files = {k:read(tree/k,12<<20,p).decode() for k,p in pins}
     decls,_ = abi.source_syntax(files)
-    check(abi.dec.MODEL==trials.native.MODEL,"wrong C model")
+    check(abi.dec.MODEL==runtime.MODEL,"wrong C model")
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
     sigs = json.loads(ops["signatures.json"])
@@ -141,7 +143,7 @@ def load(a):
     source = {k[:-5]:v.decode() for k,v in join.items() if k.endswith(".lean")}
     for k in MODULES:
         source[k] = (proof.HERE/(k+".lean")).read_text()
-    return source,rows,calls,examples,bodies,bounds,trials.harness(model,rows)
+    return source,rows,calls,examples,bodies,bounds,trial_harness(model,rows)
 
 
 def controls(examples,bodies,lib):
@@ -157,20 +159,20 @@ def controls(examples,bodies,lib):
         check(a in s and a!=b,"absent control "+a)
         return s.replace(a,b,1)
     for k,s,c,sig in examples:
-        reject("Sail flag",reader.project,k,edit(s,"PSTATE.N","PSTATE.V"),c,sig)
-        reject("C flag",reader.project,k,s,edit(c,"zPSTATE.zN =","zPSTATE.zV ="),sig)
+        reject("Sail flag",helpers.project,k,edit(s,"PSTATE.N","PSTATE.V"),c,sig)
+        reject("C flag",helpers.project,k,s,edit(c,"zPSTATE.zN =","zPSTATE.zV ="),sig)
         if "zALUExceptionReturn(" in c:
-            reject("C trap",reader.project,k,s,edit(c,"if (have_exception)","if (zsetflags)"),sig)
-            reject("C transfer",reader.project,k,s,edit(c,"zALUWritePC(","zALUExceptionReturn("),sig)
+            reject("C trap",helpers.project,k,s,edit(c,"if (have_exception)","if (zsetflags)"),sig)
+            reject("C transfer",helpers.project,k,s,edit(c,"zALUWritePC(","zALUExceptionReturn("),sig)
         if "zR_set(" in c:
-            reject("register write",reader.project,k,s,edit(c,"zR_set(","zR_set_changed("),sig)
+            reject("register write",helpers.project,k,s,edit(c,"zR_set(","zR_set_changed("),sig)
         if "zAddWithCarry(" in c:
-            reject("mask index",reader.project,k,s,
+            reject("mask index",helpers.project,k,s,
                    edit(c,">> INT64_C(3)",">> INT64_C(2)"),sig)
         if "mult_int(" in c:
-            reject("multiply",reader.project,k,s,edit(c,"mult_int(","add_int("),sig)
+            reject("multiply",helpers.project,k,s,edit(c,"mult_int(","add_int("),sig)
         if "UINT64_C(32) , true" in c:
-            reject("conversion",reader.project,k,s,edit(c,"UINT64_C(32) , true","UINT64_C(64) , true"),sig)
+            reject("conversion",helpers.project,k,s,edit(c,"UINT64_C(32) , true","UINT64_C(64) , true"),sig)
     sail,c = bodies
     for k,x,y in (("ASR_C","arith_shiftr(","shiftr("),("LSR_C","shiftr(","shiftl("),
                   ("RRX_C","zBit(zcarry_in)","zBit(UINT64_C(0))")):
@@ -182,14 +184,34 @@ def controls(examples,bodies,lib):
            {**c,"AddWithCarry":edit(c["AddWithCarry"],"sail_signed(","sail_unsigned(")})
     reject("wrong carry",helpers.arithmetic,
            {**sail,"AddWithCarry":edit(sail["AddWithCarry"],"UInt(carry_in)","UInt(x)")},c)
-    reject("runtime",runtime.repair,lib["sail.c"]+b" ")
+    reject("runtime",runtime.shift_runtime,"repair",lib["sail.c"]+b" ")
     return counts
+
+
+def trial(mode,*values):
+    return proof.run_checker("reconciliation/a32_trials",[mode],values)
+
+
+def trial_harness(model,rows):
+    directory = proof.HERE/"a32_trials"
+    return trial("harness",proof.serialized(rows),model,runtime.reset.abi(model).encode(),
+                 (directory/"Headers.c.in").read_bytes(),(directory/"Main.c.in").read_bytes())
+
+
+def trial_cases(rows,mode):
+    # The linked executable receives only the request stream. Keep the
+    # independent answers and their byte offsets in the checking process.
+    header,body = trial(mode,proof.serialized(rows)).split(b"\n",1)
+    counts,details = json.loads(header)
+    size = 108*len(details)
+    check(size<len(body),"incomplete A32 request or answer stream")
+    return body[:size],body[size:],counts,details
 
 
 def native_checks(a,driver,rows,library,programs):
     data,groups = {},{}
     for patched,name in ((False,"baseline"),(True,"clamped")):
-        inputs,expected,counts,details = trials.cases(rows,patched)
+        inputs,expected,counts,details = trial_cases(rows,name)
         check(counts==({"normal":77680,"pc":448,"blocked":28} if patched else
               {"normal":70319,"pc":448,"blocked":28,"regression":1,"excluded":7360}),
               "different native domain")
@@ -197,9 +219,10 @@ def native_checks(a,driver,rows,library,programs):
         if a.archive:
             raw = read(a.archive/key,16<<20)
         else:
-            raw,programs[name] = runtime.run(library,a.object,a.gmp.resolve(),
-                                a.clang.resolve(),driver,inputs,patched)
-        trials.compare(raw,expected,details)
+            raw,programs[name] = runtime.link(library,a.object,a.gmp.resolve(),
+                                a.clang.resolve(),driver,inputs,repaired=patched)
+        verdict = trial("compare",proof.serialized(details),raw,expected)
+        check(verdict==b"ok","A32 native disagreement")
         data[key] = raw
         groups[name] = dict(counts=counts,inputs=digest(inputs),bytes=len(raw))
     return data,groups
@@ -218,8 +241,9 @@ def main():
     files,rows,calls,examples,bodies,bounds,driver = load(a)
     addition = helpers.arithmetic(*bodies)
     shifts = helpers.shifts(*bodies)
-    files["EffectA32Rows"] = lean.program(rows,calls,shifts)
-    library,patch = runtime.runtime(a.packet)
+    files["EffectA32Rows"] = wire_module("program",shifts,proof.serialized(rows),proof.serialized(calls))
+    library = runtime.library(a.packet)
+    patch = runtime.shift_runtime("patch",library["sail.c"])
     changes = controls(examples,bodies,library)
     check(sum(changes.values())==357,"different mutation coverage")
     if a.archive:
@@ -237,8 +261,8 @@ def main():
                  "rows.json":proof.serialized(rows),"calls.json":proof.serialized(calls),
                  "addition.json":proof.serialized(addition),"wires.json":proof.serialized(shifts),
                  "trial.c":driver,"arith-shiftr.patch":patch})
-    report = dict(model=abi.dec.MODEL,object=trials.native.OBJECT,signatures=abi.REPORT,
-                  operands=base.REPORT,sites=sites.REPORT,join=inner_join.REPORT,
+    report = dict(model=abi.dec.MODEL,object=runtime.OBJECT,signatures=abi.REPORT,
+                  operands=base.REPORT,sites=proof.SITE_REPORT,join=proof.JOIN_REPORT,
                   earlier=inner_effects.REPORT,file=FILE,targets=len(rows),excluded=VMRS,
                   calls=len(calls),programs=len({r[4] for r in calls}),arguments=675,
                   methods=Counter("adc" if "AddWithCarry(" in s else
@@ -246,8 +270,8 @@ def main():
                   source_steps=sum(r["source_steps"] for r in rows),
                   c_steps=sum(r["c_steps"] for r in rows),
                   machine_conversions=sum(len(r["conversions"]) for r in rows),
-                  native=native,executables=programs,runtime=trials.native.reset.NEW_RUNTIME,
-                  corrected=runtime.FIXED,controls=changes,normal_shifts=1025,rejected_rrx=255,
+                  native=native,executables=programs,runtime=runtime.reset.NEW_RUNTIME,
+                  corrected=runtime.SHIFT_FIXED,controls=changes,normal_shifts=1025,rejected_rrx=255,
                   helpers=[{k:digest(v.encode()) for k,v in side.items()} for side in bodies],
                   boundary=bounds,modules=len(files),audited=audited,logs=logs,
                   files={k:digest(v) for k,v in data.items()})

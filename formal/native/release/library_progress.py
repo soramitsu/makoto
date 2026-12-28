@@ -16,37 +16,19 @@ from release import (
     acyclic_progress,
     acyclic_progress_domains,
     array_read_progress,
-    array_write_progress,
-    encoder_array_progress,
-    bulk_progress,
     compose_sha_final_domains,
-    containers,
     control_bounds,
-    copy_progress,
-    crc16_progress,
+    link_slot_memory,
     crc64_progress,
-    empty_progress,
-    encoder_seal_progress,
     failure_flow,
-    failure_guard_contracts,
-    field_progress,
-    field_wrapper_progress,
+    fields,
     frame_seal_progress,
-    linked_guards,
-    link_register,
-    link_pairs,
-    call_frames,
     physical_returns,
     literal_format_progress,
     literal_fixture_progress,
-    frame_open_progress,
-    frame_fixture_progress,
-    literal_parse_progress,
     finalize_progress,
-    fixture_domains,
     guard_package,
-    header_progress,
-    progress,
+    link_slot_memory_header,
     scalar_progress,
     sha512_final_progress,
     sha_closed_progress,
@@ -55,10 +37,8 @@ from release import (
     sha_stream_bounds,
     streaming_header,
     streaming_range,
-    text_assign_progress,
     text_fixture_progress,
-    utf8_progress_complete,
-    utf8_words_progress,
+    utf8_progress,
     writer_progress,
     writer_progress_guards,
 )
@@ -217,50 +197,52 @@ def run(imagefile, corefile, out, scalar_replay=None):
         with ThreadPoolExecutor(max_workers=2) as jobs:
             work = {
                 "array_read": jobs.submit(array_read_progress.run, image, core, stage / "array-read"),
-                "array_write": jobs.submit(array_write_progress.run, image, core, stage / "array-write"),
-                "field": jobs.submit(field_progress.run, image, core, stage / "field"),
-                "empty": jobs.submit(empty_progress.run, image, core, stage / "empty"),
-                "bulk": jobs.submit(bulk_progress.run, image, core, stage / "bulk"),
-                "copies": jobs.submit(copy_progress.run, image, core, stage / "copies"),
+                "array_write": jobs.submit(array_read_progress.run_writer, image, core, stage / "array-write"),
+                "field": jobs.submit(fields.progress, image, core, stage / "field"),
+                "empty": jobs.submit(control_bounds.empty_progress, image, core, stage / "empty"),
+                "bulk": jobs.submit(control_bounds.bulk_progress, image, core, stage / "bulk"),
+                "copies": jobs.submit(link_slot_memory.copy_progress, image, core, stage / "copies"),
                 "scalars": jobs.submit(scalar_progress.run, image, core, stage / "scalars", scalar_replay),
                 "sha": jobs.submit(sha_stream_bounds.run, image, core, stage / "sha"),
                 "crc64": jobs.submit(crc64_progress.run, imagefile, corefile, stage / "crc64"),
                 "bounds": jobs.submit(control_bounds.prove, image, core, stage / "bounds"),
-                "widths": jobs.submit(progress.run, image, core, stage / "widths"),
-                "crc16": jobs.submit(crc16_progress.run, image, core, stage / "crc16"),
-                "utf8": jobs.submit(utf8_progress_complete.run, image, core, stage / "utf8"),
+                "widths": jobs.submit(control_bounds.width_progress, image, core, stage / "widths"),
+                "crc16": jobs.submit(crc64_progress.prefix_progress, image, core, stage / "crc16"),
+                "utf8": jobs.submit(utf8_progress.run_complete, image, core, stage / "utf8"),
             }
             checked = {key: job.result() for key, job in work.items()}
-        checked["encoder_array"] = encoder_array_progress.run(image, core, stage / "encoder-array", stage / "array-write")
-        checked["utf8_words"] = utf8_words_progress.run(image, core, stage / "utf8-words", stage / "utf8")
+        checked["encoder_array"] = array_read_progress.run_encoder(image, core, stage / "encoder-array", stage / "array-write")
+        checked["utf8_words"] = utf8_progress.run_words(image, core, stage / "utf8-words", stage / "utf8")
         checked["literal_format"] = literal_format_progress.generate(
             image, core, stage / "literal-format", stage / "utf8", stage / "crc16", stage / "bounds"
         )
-        checked["header"] = header_progress.run(image, core, stage / "header", stage / "bounds")
+        checked["header"] = link_slot_memory_header.progress(image, core, stage / "header", stage / "bounds")
         checked["frame_seal"] = frame_seal_progress.run(
             image, core, stage / "frame-seal", stage / "header", stage / "bounds", stage / "crc64"
         )
         checked["frame_write"] = frame_seal_progress.run(
             image, core, stage / "frame-write", stage / "header", stage / "bounds", stage / "crc64", name="write_frame"
         )
-        checked["frame_open"] = frame_open_progress.run(image, core, stage / "frame-open", stage / "bounds", stage / "crc64")
-        checked["frame_fixtures"] = frame_fixture_progress.run(
+        checked["frame_open"] = frame_seal_progress.open_frame(image, core, stage / "frame-open", stage / "bounds", stage / "crc64")
+        checked["frame_fixtures"] = frame_seal_progress.fixtures(
             image, core, stage / "frame-fixtures", stage / "frame-write", stage / "header", stage / "bounds", stage / "crc64"
         )
-        checked["literal_parse"] = literal_parse_progress.run(
+        checked["literal_parse"] = literal_format_progress.parse(
             image, core, stage / "literal-parse", stage / "utf8", stage / "crc16", stage / "bounds"
         )
-        checked["encoder_seal"] = encoder_seal_progress.run(
+        checked["encoder_seal"] = frame_seal_progress.encoder_seal(
             image, core, stage / "encoder-seal", stage / "frame-seal", stage / "header", stage / "bounds", stage / "crc64"
         )
-        checked["field_wrapper"] = field_wrapper_progress.run(image, core, stage / "field-wrapper", stage / "field")
-        checked["text_assign"] = text_assign_progress.run(image, core, stage / "text-assign", stage / "utf8", stage / "bounds")
+        checked["field_wrapper"] = fields.encoder_progress(image, core, stage / "field-wrapper", stage / "field")
+        checked["text_assign"] = link_slot_memory.assign_progress(image, core, stage / "text-assign", stage / "utf8", stage / "bounds")
         if any(f["name"] == {"module":"frame","name":"extend_crc_range"} for f in core["fns"]):
             checked["streaming_range"] = streaming_range.run(image, core, stage / "streaming-range")
             checked["streaming_header"] = streaming_header.run(image, core, stage / "streaming-header", stage / "bounds")
         readers = stage / "containers" / "reader-domains"
-        containers.run(image, core, stage / "containers", {"simdutf8::valid_utf8"})
-        fixture_domains.run(image, core, stage / "fixtures")
+        from release.normal_effects import check_containers
+        check_containers(image, core, stage / "containers", {"simdutf8::valid_utf8"})
+        from release.composition import check_closed_calls
+        check_closed_calls(image, core, stage / "fixtures")
         utf8 = stage / "utf8"
         prefix = stage / "scalars" / "payload-get_prefix"
         domains = stage / "reader-progress-domains"
@@ -323,8 +305,8 @@ def run(imagefile, corefile, out, scalar_replay=None):
         linked_dir = stage / "linked-guards"
         control = stage / "bounds"
         flow = failure_flow.run(image, flow_dir, control, proofs)
-        linked = linked_guards.run(flow_dir, proofs, control, linked_dir)
-        typed = failure_guard_contracts.run(flow_dir, linked_dir, proofs, control, stage / "typed-guard-contracts")
+        linked = failure_flow.linked_guards(flow_dir, proofs, control, linked_dir)
+        typed = failure_flow.guard_contracts(flow_dir, linked_dir, proofs, control, stage / "typed-guard-contracts")
         require(flow["entries"] == len(image.starts) and len(typed["entries"]) == linked["guarded_entries"],
                 "failure exclusion omitted a linked entry or protected body")
         report["failure_exclusion"] = {
@@ -333,9 +315,9 @@ def run(imagefile, corefile, out, scalar_replay=None):
             "flow": "failure-flow/failure-flow.json", "linked_words": "linked-guards/linked-guards.json",
             "typed_contracts": "typed-guard-contracts/failure-guard-contracts.json",
         }
-        registers = link_register.run(image, stage / "return-address")
-        pairs = link_pairs.run(image, stage / "link-pairs")
-        frames = call_frames.run(image, stage / "return-address", stage / "linked-returns")
+        registers = physical_returns.links(image, stage / "return-address")
+        pairs = physical_returns.pairs(image, stage / "link-pairs")
+        frames = physical_returns.frames(image, stage / "return-address", stage / "linked-returns")
         physical = physical_returns.run(image, stage / "return-address", stage / "link-pairs",
                                         stage / "linked-returns", proofs / "update", stage / "physical-returns")
         require(all(r["image_sha256"] == report["image_sha256"] for r in (registers, pairs, frames, physical))

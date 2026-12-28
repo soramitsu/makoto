@@ -67,7 +67,7 @@ def snapshot(directory, problem):
 
 
 def certify(problem, directory, cadical, timeout):
-    from core_lrat import replay
+    from core_binding import replay
     # The native checker reopens files by name. Do not give it paths in
     # the archive, even after checking the archive's CNF and metadata.
     with TemporaryDirectory(prefix="isa-rup-") as scratch:

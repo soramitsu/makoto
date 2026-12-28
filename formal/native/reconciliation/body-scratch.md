@@ -11,7 +11,8 @@ compares the branch count for each distinct execution request.
 Use the Python environment and source paths in the
 [adder audit](carry-body.md#reproduction), with `bundle` set to the
 directory containing the authenticated `trajectory.json`. Run from
-the repository root and choose a new output file.
+the repository root with Kamotsu built from this checkout on `PATH`
+or selected via `KAMOTSU`. Choose a new output file.
 
 ```sh
 d=formal/native/reconciliation
@@ -44,11 +45,14 @@ respective functions and lifetime code. Eight further global names are
 shadowed by local access-descriptor or FPCR structs. The reader checks
 their declared types and scopes separately.
 
-The [decoder](decode_paths.py) and [execution](execute_bodies.py) readers
+The [decoder](decode_programs/src/paths.mkt) and [execution](execute_bodies.py) readers
 choose the branches. The scratch audit associates each parsed C
 statement with its managed reads, output writes, lifetime actions and
-nested calls. It applies those actions whenever a reader fetches the
-statement, including on loop iterations. Every invocation starts with
+nested calls. It applies them in the order of the decoder’s statement
+trace or each execution reader fetch, including on loop iterations.
+For a changed decoder the diagnostic trace includes the failing access.
+The scratch audit checks that access, then rejects any incomplete trace.
+Every invocation starts with
 the prior scratch values unavailable. The first write to a global
 requires a reset. Any read requires a value written since the latest
 reset or a managed argument borrowed for the duration of the call.

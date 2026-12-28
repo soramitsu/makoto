@@ -1,10 +1,11 @@
 """Observe generated execution bodies at their actual helper boundaries."""
 from collections import Counter
+import json
 from pathlib import Path
 import re
 
 from open_operands import check
-from concrete_widths import argument_width
+from operand_proofs import run_checker, serialized
 
 
 def walk(x):
@@ -95,18 +96,31 @@ class Schema:
             self.defs[key] = "\n".join([f"static void dump_{key}({t} v) {{",*body,"}"])
         return "dump_"+key+"("+x+");"
 
-    def wrapper(self,k,header):
+    @staticmethod
+    def signature(k,header):
         args = header.split("(",1)[1][:-1].split(", ")
         types,ids = zip(*(a.rsplit(" ",1) for a in args))
         ret = header.split(" "+k+"(")[0]
         n = int(ret=="void")
         check(n==int(ids[0].startswith("*")),header)
+        return ret,n,types,ids
+
+    def wrappers(self,keys,headers):
+        # Exclude output pointers when numbering fixed-width inputs.
+        plans = [self.signature(k,headers[k]) for k in keys]
+        calls = [[k,types[n:]] for k,(_,n,types,_) in zip(keys,plans,strict=True)]
+        widths = json.loads(run_checker("reconciliation/concrete_abi",["widths"],
+            [serialized([calls,self.vals,self.widths]),self.source.encode()]))
+        return [self.wrapper(k,headers[k],plan,ws)
+                for k,plan,ws in zip(keys,plans,widths,strict=True)]
+
+    def wrapper(self,k,header,plan,widths):
+        ret,n,types,ids = plan
         result = types[0] if n else ret
         args = ",".join(i.lstrip("*") for i in ids)
         lines = [header.replace(" "+k+"("," trace_"+k+"(")+" {",
                  'observe();',emit("call "+name(k)+" "+str(len(ids)-n))]
-        for j,(typ,i) in enumerate(zip(types[n:],ids[n:])):
-            w = argument_width(self,k,j) if typ in ("uint64_t","fbits") else None
+        for typ,i,w in zip(types[n:],ids[n:],widths,strict=True):
             lines.append(self.show(typ,i,w))
         lines.append(("" if n else ret+" answer = ")+k+"("+args+");")
         width = None
@@ -166,7 +180,7 @@ def parameters(key,sig,schema):
 def observer(schema,programs,sigs,headers,bodies):
     helpers = {e[2] for p in programs.values() for e in walk(p) if e[0]=="call"}
     helpers -= {"assert","zError_Undefined","zError_Unpredictable"}
-    wrappers = [schema.wrapper(k,headers[k]) for k in sorted(helpers)]
+    wrappers = schema.wrappers(sorted(helpers),headers)
     observe = schema.observe(programs)
     cases,both = [],[]
     counts = Counter()

@@ -15,6 +15,11 @@ fn tail(dst: &mut [u8], start: usize) -> usize {
     n
 }
 fn length(a: &[u8]) -> usize { a.len() }
+fn last_byte(buf: &[u8; 4]) -> u8 { buf[3] }
+fn choose(flag: bool) -> u8 {
+    let text = if flag { b"A\x42CD" } else { b"wxyz" };
+    last_byte(&text)
+}
 fn with_size(a: &mut [u8], n: usize) {}
 fn with_shared(a: &mut [u8], b: &[u8]) {}
 fn with_both(a: &mut [u8], b: &mut [u8]) {}
@@ -24,6 +29,7 @@ cat >> "$tmp/valid" <<'MKT'
 fn main() {
     let mut data = [1u8; 3];
     let mut more = [2u8; 4];
+    assert choose(true) == 68 && choose(false) == 122;
     let n = tail(&mut data, 1);
     assert n == 2 && data[0] == 1 && data[1] == 42 && data[2] == 1;
     let z = tail(&mut data, 3);
@@ -57,6 +63,10 @@ with_size(&mut a[0..length(&a)], 0);
 with_size(&mut a[0..a.len() - 1], 0);
 with_size(&mut a[0..a.len(1)], 0);
 let x = [1u8; 2]; with_size(&mut x[0..x.len()], 0);
+let x = if true { b"abcd" } else { b"xyz" }; let n = last_byte(&x);
+let x = if false { b"abcde" } else { b"wxyz" }; let n = last_byte(&x);
+let x = if true { b"abc" } else { b"xyz" }; let n = last_byte(&x);
+let x = if false { b"abcd" } else { b"wxyz" }[0..2]; let n = last_byte(&x);
 CASES
 done
-echo 'Own-length slice bounds and 13 refusals passed in both modes.'
+echo 'Slice bounds, equal-width conditional literals and 17 refusals passed in both modes.'

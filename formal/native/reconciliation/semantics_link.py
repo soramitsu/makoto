@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 
 import dispatch_audit as audit
 import execution_dimensions as dims
-import integrated_lookup
 import operand_proofs as proof
 import semantics_decode as decode
 import semantics_flow as flow
@@ -199,7 +198,7 @@ def project(folder,exits):
 def parents(folder,integrated):
     d,dm = dims.pinned(folder/"decode",decode.REPORT)
     f,fm = dims.pinned(folder/"flow",flow.REPORT)
-    check(d["integrated"]==integrated_lookup.REPORT and f["parent"]==ir.REPORT and
+    check(d["integrated"]==proof.STAGES["policy"]["report"] and f["parent"]==ir.REPORT and
           f["table"]==ir.FLOW,"mismatched parents")
     exits = read(integrated/"lookup/ExitIndex.lean",16<<20,d["parents"]["ExitIndex"]).decode()
     files = {k[:-5]:v.decode() for data in (dm,fm) for k,v in data.items()

@@ -1,0 +1,161 @@
+// Keccak-p[1600] round constants and rotation offsets in x + 5*y order.
+const RC: [u64; 24] = [
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+];
+const ROTATION: [u32; 25] = [
+    0,
+    1,
+    62,
+    28,
+    27,
+    36,
+    44,
+    6,
+    55,
+    20,
+    3,
+    10,
+    43,
+    25,
+    39,
+    41,
+    45,
+    15,
+    21,
+    8,
+    18,
+    2,
+    61,
+    56,
+    14,
+];
+
+spec fn rotated(word: u64, n: u32) -> u64
+    requires n < 64
+{
+    if n == 0 { word } else { (word <<% n) | (word >> (64u32 -% n)) }
+}
+
+// The first n column parities of the input lanes.
+spec fn columns(s: [u64; 25], n: int) -> [u64; 5]
+    requires 0 <= n <= 5
+    decreases n
+{
+    if n == 0 {
+        [0u64; 5]
+    } else {
+        let x = n - 1;
+        columns(s, x).update(x, s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20])
+    }
+}
+
+// Theta, rho and pi take (x, y) to (y, 2*x + 3*y mod 5).
+spec fn relocated(s: [u64; 25], c: [u64; 5], n: int) -> [u64; 25]
+    requires 0 <= n <= 25
+    decreases n
+{
+    if n == 0 {
+        [0u64; 25]
+    } else {
+        let i = n - 1;
+        let x = i % 5;
+        let y = i / 5;
+        let delta = c[(x + 4) % 5] ^ rotated(c[(x + 1) % 5], 1);
+        let dest = y + 5 * ((2 * x + 3 * y) % 5);
+        relocated(s, c, i).update(dest, rotated(s[i] ^ delta, ROTATION[i]) as% u64)
+    }
+}
+
+// Chi replaces each lane using two neighbors from the same unmodified row.
+spec fn changed(s: [u64; 25], b: [u64; 25], n: int) -> [u64; 25]
+    requires 0 <= n <= 25
+    decreases n
+{
+    if n == 0 {
+        s
+    } else {
+        let i = n - 1;
+        let row = (i / 5) * 5;
+        let lane = b[i] ^ ((!b[row + (i + 1) % 5]) & b[row + (i + 2) % 5]);
+        changed(s, b, i).update(i, lane)
+    }
+}
+
+// Iota changes lane zero and preserves the other 24 lanes.
+spec fn step(s: [u64; 25], rc: u64) -> [u64; 25] {
+    let b = relocated(s, columns(s, 5), 25);
+    let a = changed(s, b, 25);
+    [
+        a[0] ^ rc,
+        a[1] as% u64, a[2] as% u64, a[3] as% u64, a[4] as% u64,
+        a[5] as% u64, a[6] as% u64, a[7] as% u64, a[8] as% u64,
+        a[9] as% u64, a[10] as% u64, a[11] as% u64, a[12] as% u64,
+        a[13] as% u64, a[14] as% u64, a[15] as% u64, a[16] as% u64,
+        a[17] as% u64, a[18] as% u64, a[19] as% u64, a[20] as% u64,
+        a[21] as% u64, a[22] as% u64, a[23] as% u64, a[24] as% u64,
+    ]
+}
+
+/// Keccak-p[1600]: n consecutive rounds, starting at round index first and ending
+/// before first + n. permuted(s, 0, 24) is Keccak-f[1600].
+pub spec fn permuted(s: [u64; 25], first: int, n: int) -> [u64; 25]
+    requires 0 <= first && 0 <= n && first + n <= 24
+    decreases n
+{
+    if n == 0 {
+        s
+    } else {
+        step(permuted(s, first, n - 1), RC[first + n - 1])
+    }
+}
+
+/// Apply the final rounds of Keccak-f[1600] to 25 lanes in x + 5*y order.
+pub fn p1600(state: &mut [u64; 25], rounds: usize) -> bool
+    ensures result == (rounds <= 24)
+    ensures (!result || rounds == 0) ==> state == old(state)
+    ensures result ==> state == permuted(old(state), 24 - rounds, rounds as int);
+
+/// Apply all 24 rounds.
+pub fn f1600(state: &mut [u64; 25])
+    ensures state == permuted(old(state), 0, 24);
+
+example p1600([7u64; 25] => [7u64; 25], 0) == true;
+example p1600([7u64; 25] => [7u64; 25], 25) != true;
+
+const ZERO_IMAGE: [u64; 25] = [
+    0xf1258f7940e1dde7, 0x84d5ccf933c0478a, 0xd598261ea65aa9ee,
+    0xbd1547306f80494d, 0x8b284e056253d057, 0xff97a42d7f8e6fd4,
+    0x90fee5a0a44647c4, 0x8c5bda0cd6192e76, 0xad30a6f71b19059c,
+    0x30935ab7d08ffc64, 0xeb5aa93f2317d635, 0xa9a6e6260d712103,
+    0x81a57c16dbcf555f, 0x43b831cd0347c826, 0x01f22f1a11a5569f,
+    0x05e5635a21d9ae61, 0x64befef28cc970f2, 0x613670957bc46611,
+    0xb87c5a554fd00ecb, 0x8c3ee88a1ccf32c8, 0x940c7922ae3a2614,
+    0x1841f924a2c509e4, 0x16f53526e70465c2, 0x75f644e97f30a13b,
+    0xeaf1ff7b5ceca249,
+];
+
+example f1600([0u64; 25] => ZERO_IMAGE);
+example f1600([0u64; 25] => ZERO_IMAGE.update(24, 0)) != ();

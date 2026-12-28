@@ -1,0 +1,413 @@
+/// Incremental SHA-256 state. Initialize with new before supplying message bytes.
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    bytes: u64,
+}
+
+// FIPS 180-4 initial hash values and round constants.
+const INITIAL: [u32; 8] = [
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
+];
+const ROUND: [u32; 64] = [
+    0x428a2f98,
+    0x71374491,
+    0xb5c0fbcf,
+    0xe9b5dba5,
+    0x3956c25b,
+    0x59f111f1,
+    0x923f82a4,
+    0xab1c5ed5,
+    0xd807aa98,
+    0x12835b01,
+    0x243185be,
+    0x550c7dc3,
+    0x72be5d74,
+    0x80deb1fe,
+    0x9bdc06a7,
+    0xc19bf174,
+    0xe49b69c1,
+    0xefbe4786,
+    0x0fc19dc6,
+    0x240ca1cc,
+    0x2de92c6f,
+    0x4a7484aa,
+    0x5cb0a9dc,
+    0x76f988da,
+    0x983e5152,
+    0xa831c66d,
+    0xb00327c8,
+    0xbf597fc7,
+    0xc6e00bf3,
+    0xd5a79147,
+    0x06ca6351,
+    0x14292967,
+    0x27b70a85,
+    0x2e1b2138,
+    0x4d2c6dfc,
+    0x53380d13,
+    0x650a7354,
+    0x766a0abb,
+    0x81c2c92e,
+    0x92722c85,
+    0xa2bfe8a1,
+    0xa81a664b,
+    0xc24b8b70,
+    0xc76c51a3,
+    0xd192e819,
+    0xd6990624,
+    0xf40e3585,
+    0x106aa070,
+    0x19a4c116,
+    0x1e376c08,
+    0x2748774c,
+    0x34b0bcb5,
+    0x391c0cb3,
+    0x4ed8aa4a,
+    0x5b9cca4f,
+    0x682e6ff3,
+    0x748f82ee,
+    0x78a5636f,
+    0x84c87814,
+    0x8cc70208,
+    0x90befffa,
+    0xa4506ceb,
+    0xbef9a3f7,
+    0xc67178f2,
+];
+const H256_224: [u32; 8] = [
+    0xc1059ed8,
+    0x367cd507,
+    0x3070dd17,
+    0xf70e5939,
+    0xffc00b31,
+    0x68581511,
+    0x64f98fa7,
+    0xbefa4fa4,
+];
+
+spec fn rotr(x: u32, bits: u32) -> u32
+    requires 0 < bits < 32
+{
+    (x >> bits) | (x <<% (32u32 -% bits))
+}
+
+// Parse the block as sixteen big-endian words and expand the message schedule.
+spec fn load_words(block: [u8; 64], n: int) -> [u32; 64]
+    requires 0 <= n <= 16
+    decreases n
+{
+    if n == 0 {
+        [0u32; 64]
+    } else {
+        let words = load_words(block, n - 1);
+        let at = 4 * (n - 1);
+        words.update(
+            n - 1,
+            ((block[at] as u32) << 24)
+                | ((block[at + 1] as u32) << 16)
+                | ((block[at + 2] as u32) << 8)
+                | (block[at + 3] as u32)
+        )
+    }
+}
+
+spec fn expand(block: [u8; 64], n: int) -> [u32; 64]
+    requires 16 <= n <= 64
+    decreases n
+{
+    if n == 16 {
+        load_words(block, 16)
+    } else {
+        let words = expand(block, n - 1);
+        let i = n - 1;
+        let x = words[i - 15];
+        let y = words[i - 2];
+        let s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+        let s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
+        words.update(i, words[i - 16] +% s0 +% words[i - 7] +% s1)
+    }
+}
+
+// Working variables after the first n rounds, in a through h order.
+spec fn rounds(initial: [u32; 8], words: [u32; 64], n: int) -> [u32; 8]
+    requires 0 <= n <= 64
+    decreases n
+{
+    if n == 0 {
+        initial
+    } else {
+        let v = rounds(initial, words, n - 1);
+        let a = v[0];
+        let b = v[1];
+        let c = v[2];
+        let d = v[3];
+        let e = v[4];
+        let f = v[5];
+        let g = v[6];
+        let h = v[7];
+        let choose = (e & f) ^ ((!e) & g);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let sum1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let sum0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let t1 = h +% sum1 +% choose +% ROUND[n - 1] +% words[n - 1];
+        let t2 = sum0 +% majority;
+        [t1 +% t2, a, b, c, d +% t1, e, f, g]
+    }
+}
+
+spec fn compressed(initial: [u32; 8], block: [u8; 64]) -> [u32; 8] {
+    let v = rounds(initial, expand(block, 64), 64);
+    [
+        initial[0] +% v[0],
+        initial[1] +% v[1],
+        initial[2] +% v[2],
+        initial[3] +% v[3],
+        initial[4] +% v[4],
+        initial[5] +% v[5],
+        initial[6] +% v[6],
+        initial[7] +% v[7],
+    ]
+}
+
+const EMPTY: Sha256 = Sha256 { state: INITIAL, block: [0u8; 64], bytes: 0 };
+
+/// Initial SHA-256 state for specification clients.
+pub spec fn initial() -> Sha256 {
+    EMPTY
+}
+
+spec fn initial224() -> Sha256 {
+    Sha256 { state: H256_224, block: [0u8; 64], bytes: 0 }
+}
+
+// Absorb n bytes while keeping the entry count. Compress each full block,
+// retaining the partial block for the next update.
+spec fn absorb(ctx: Sha256, data: Seq<u8>, n: int) -> Sha256
+    requires 0 <= n <= data.len()
+    decreases n
+{
+    if n == 0 {
+        ctx
+    } else {
+        let prev = absorb(ctx, data, n - 1);
+        let used = (ctx.bytes + n - 1) % 64;
+        let block = prev.block.update(used, data[n - 1]);
+        let state = if used == 63 { compressed(prev.state, block) } else { prev.state };
+        Sha256 { state: state, block: block, bytes: ctx.bytes }
+    }
+}
+
+/// State after appending a message fragment, counting bytes modulo 2^64.
+pub spec fn appended(ctx: Sha256, data: Seq<u8>) -> Sha256 {
+    let next = absorb(ctx, data, data.len());
+    Sha256 { state: next.state, block: next.block, bytes: ctx.bytes +% (data.len() as% u64) }
+}
+
+spec fn zeroed(block: [u8; 64], start: int, end: int) -> [u8; 64]
+    requires 0 <= start <= end <= 64
+    decreases end - start
+{
+    if end == start { block } else { zeroed(block, start, end - 1).update(end - 1, 0) }
+}
+
+spec fn with_length(block: [u8; 64], low: u64, n: int) -> [u8; 64]
+    requires 0 <= n <= 8
+    decreases n
+{
+    if n == 0 {
+        block
+    } else {
+        let prev = with_length(block, low, n - 1);
+        let shift = ((n - 1) * 8) as u32;
+        prev.update(64 - n, (low >> shift) as% u8)
+    }
+}
+
+// Append the one bit, zero padding and big-endian bit length. A second
+// block is necessary exactly when the length field would overlap the marker.
+spec fn final_words(ctx: Sha256) -> [u32; 8] {
+    let used = ctx.bytes % 64;
+    let marked = ctx.block.update(used, 0x80);
+    let padded = zeroed(marked, used + 1, 64);
+    let state = if used >= 56 { compressed(ctx.state, padded) } else { ctx.state };
+    let block = if used >= 56 { [0u8; 64] } else { padded };
+    compressed(state, with_length(block, ctx.bytes *% 8, 8))
+}
+
+spec fn output_byte(words: [u32; 8], i: int) -> u8
+    requires 0 <= i < 32
+{
+    (words[i / 4] >> (((3 - i % 4) * 8) as u32)) as% u8
+}
+
+spec fn encoded(words: [u32; 8], n: int) -> [u8; 32]
+    requires 0 <= n <= 32
+    decreases n
+{
+    if n == 0 { [0u8; 32] } else { encoded(words, n - 1).update(n - 1, output_byte(words, n - 1)) }
+}
+
+/// Big-endian SHA-256 digest of the current prefix.
+pub spec fn finished(ctx: Sha256) -> [u8; 32] {
+    encoded(final_words(ctx), 32)
+}
+
+/// Initialize a SHA-256 message.
+pub fn new() -> Sha256
+    ensures result == initial();
+
+/// Compress one complete FIPS 180-4 message block into the supplied state.
+pub fn compress(state: &mut [u32; 8], block: &[u8; 64])
+    ensures state == compressed(old(state), block);
+
+/// Append message bytes. SHA-256 supports messages shorter than 2^64 bits.
+pub fn update(ctx: &mut Sha256, data: &[u8])
+    ensures ctx == appended(old(ctx), data);
+
+/// Finalize the current prefix without consuming the state.
+pub fn finalize(ctx: &Sha256) -> [u8; 32]
+    ensures result == finished(ctx);
+
+/// Hash one complete message.
+pub fn digest(data: &[u8]) -> [u8; 32]
+    ensures result == finished(appended(initial(), data));
+
+/// SHA-224 uses a distinct initialization vector and a 28-byte output.
+pub fn digest224(data: &[u8]) -> [u8; 28]
+    ensures result == finished(appended(initial224(), data)).subrange(0, 28);
+
+example new() == initial();
+example new() != initial224();
+// A single padded empty message block produces the SHA-256 digest of the empty input.
+example compress(
+    INITIAL => [
+        0xe3b0c442, 0x98fc1c14, 0x9afbf4c8, 0x996fb924,
+        0x27ae41e4, 0x649b934c, 0xa495991b, 0x7852b855,
+    ],
+    [0u8; 64].update(0, 0x80),
+);
+example compress(
+    INITIAL => [
+        0xe3b0c443, 0x98fc1c14, 0x9afbf4c8, 0x996fb924,
+        0x27ae41e4, 0x649b934c, 0xa495991b, 0x7852b855,
+    ],
+    [0u8; 64].update(0, 0x80),
+) != ();
+example update(
+    EMPTY => Sha256 {
+        state: INITIAL,
+        block: [0u8; 64].update(0, 97).update(1, 98).update(2, 99),
+        bytes: 3,
+    },
+    b"abc",
+);
+example update(EMPTY => initial(), b"abc") != ();
+example finalize(EMPTY) == [
+    0xe3,
+    0xb0,
+    0xc4,
+    0x42,
+    0x98,
+    0xfc,
+    0x1c,
+    0x14,
+    0x9a,
+    0xfb,
+    0xf4,
+    0xc8,
+    0x99,
+    0x6f,
+    0xb9,
+    0x24,
+    0x27,
+    0xae,
+    0x41,
+    0xe4,
+    0x64,
+    0x9b,
+    0x93,
+    0x4c,
+    0xa4,
+    0x95,
+    0x99,
+    0x1b,
+    0x78,
+    0x52,
+    0xb8,
+    0x55,
+];
+example finalize(EMPTY) != [0u8; 32];
+example digest(b"abc") == [
+    0xba,
+    0x78,
+    0x16,
+    0xbf,
+    0x8f,
+    0x01,
+    0xcf,
+    0xea,
+    0x41,
+    0x41,
+    0x40,
+    0xde,
+    0x5d,
+    0xae,
+    0x22,
+    0x23,
+    0xb0,
+    0x03,
+    0x61,
+    0xa3,
+    0x96,
+    0x17,
+    0x7a,
+    0x9c,
+    0xb4,
+    0x10,
+    0xff,
+    0x61,
+    0xf2,
+    0x00,
+    0x15,
+    0xad,
+];
+example digest(b"abc") != [0u8; 32];
+example digest224(b"abc") == [
+    0x23,
+    0x09,
+    0x7d,
+    0x22,
+    0x34,
+    0x05,
+    0xd8,
+    0x22,
+    0x86,
+    0x42,
+    0xa4,
+    0x77,
+    0xbd,
+    0xa2,
+    0x55,
+    0xb3,
+    0x2a,
+    0xad,
+    0xbc,
+    0xe4,
+    0xbd,
+    0xa0,
+    0xb3,
+    0xf7,
+    0xe3,
+    0x6c,
+    0x9d,
+    0xa7,
+];
+example digest224(b"abc") != [0u8; 28];

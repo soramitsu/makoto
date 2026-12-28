@@ -18,7 +18,7 @@ import mixes
 import paired_stats
 import room_chain
 import room_controls
-import timing
+from run import check_timing
 import verify
 
 require = mixes.require
@@ -51,7 +51,7 @@ def primary(base):
         require(mixes.digest(base / "package" / name) == digest, "different release source " + name)
     fixture = replace(ORIGINAL, image=mixes.digest(base / "measure"))
     mixes.check_inputs(base, fixture)
-    timing.check(base, grouped_runs.load(base))
+    check_timing(base, grouped_runs.load(base))
     return fixture
 
 
@@ -138,7 +138,7 @@ def replay(base, slices, chain, fixture, seen):
             info = grouped_runs.load(folder)
             require(info["image"] == mixes.digest(chain / "measure") and info["thread_cpu"] is True,
                     "different timing executable")
-            timing.check(folder, info)
+            check_timing(folder, info)
         blocks = paired_stats.read_blocks(folder / "trials.csv", 120, seen=seen)
         for name, block in blocks.items():
             label = folder.name if name == "chain" else name

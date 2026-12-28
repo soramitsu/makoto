@@ -736,7 +736,8 @@ The embedded checker still represents a magnitude in two 64-bit words. The trans
 expresses literals above `2^126` in magnitude as `q · K + r`, with a shared fresh integer
 `K`, hypotheses `2^120 ≤ K` and `K ≤ 2^120`, and `0 ≤ r < 2^120`. It requires
 `|q| ≤ 512`. This covers the bound `2^128 − 1` and its integer negation step. The
-checker and its audited Core digest are unchanged. Out-of-range arithmetic or an
+translation itself requires no change to the checker or its audited Core digest.
+Out-of-range arithmetic or an
 exhausted proof budget leaves a goal open.
 
 The executable types `BigInt` and `BigUint` use the `Int` carrier. Only
@@ -869,7 +870,8 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   has at most 64 columns and 224 rows, and all coefficient arithmetic is
   checked. When the whole goal exceeds a limit, the translation applies to
   the 32, then 20, then 12 premises closest to the claim. The kernel checks the
-  weights of the complete matrix, and its audited Core is unchanged.
+  weights of the complete matrix. This translation requires no change to its
+  audited Core.
 
   Soundness follows from one assignment. Take a counterexample to the
   original goal, give each `cᵢ` its literal and each `q` its quotient. Every

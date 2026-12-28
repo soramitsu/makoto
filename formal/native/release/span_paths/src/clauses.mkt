@@ -1,0 +1,71 @@
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json::end;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn operand(d: &[u8], node: usize, op: &[u8]) -> Option<usize> {
+    let kind = field(&d, node, b"kind");
+    if count(&d, kind)? != 1 { return None; }
+    let child = field(&d, kind, &op);
+    if child >= d.len() { return None; }
+    Some(child)
+}
+
+fn binary(d: &[u8], node: usize) -> Option<usize> {
+    let b = operand(&d, node, b"Binary")?;
+    if count(&d, b)? != 3 { return None; }
+    Some(b)
+}
+
+fn layout(d: &[u8], capacity: usize, bytes: bool) -> Option<usize> {
+    let size = binary(&d, item(&d, capacity, 1))?;
+    let call = operand(&d, item(&d, size, 2), b"Call")?;
+    let args = item(&d, call, 1);
+    let cmp = binary(&d, item(&d, args, 0))?;
+    let variant = operand(&d, item(&d, cmp, 2), b"Variant")?;
+    if count(&d, variant)? != 2 { return None; }
+    let p = item(&d, variant, 1);
+    if bytes {
+        if !is_value(&d, p, b"2") { return None; }
+    } else if !is_value(&d, p, b"0") { return None; }
+    Some(p)
+}
+
+pub fn changed(d: &[u8]) -> Option<Vec<u8>> {
+    let name = field(&d, 0, b"name");
+    let span = is_value(&d, name, b"\"put_span\"");
+    let text = is_value(&d, name, b"\"write\"");
+    let bytes = is_value(&d, name, b"\"write_bytes\"");
+    if !span && !text && !bytes && !is_value(&d, name, b"\"write_field\"") { return None; }
+    let posts = field(&d, 0, b"ensures");
+    if count(&d, posts)? != 1 { return None; }
+    let prop = field(&d, item(&d, posts, 0), b"prop");
+    let cases = operand(&d, prop, b"Match")?;
+    let arms = item(&d, cases, 1);
+    if count(&d, cases)? != 2 || count(&d, arms)? != 2 { return None; }
+    let none = item(&d, arms, 1);
+    if !is_value(&d, field(&d, none, b"pattern"), b"\"None\"") { return None; }
+    let fail = binary(&d, field(&d, none, b"body"))?;
+    let check = binary(&d, item(&d, fail, 2))?;
+    let index = if text {
+        item(&d, binary(&d, item(&d, check, 2))?, 0)
+    } else if span {
+        item(&d, check, 0)
+    } else { layout(&d, check, bytes)? };
+    if (span || text) && !is_value(&d, index, b"\"Gt\"") { return None; }
+    let next = end(&d, index);
+    let limit = end(&d, posts);
+    if index <= posts || index >= next || next >= limit || limit > d.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &d[posts..index]);
+    if span || text { put(&mut out, b"\"Le\""); }
+    else { put(&mut out, b"1"); }
+    put(&mut out, &d[next..limit]);
+    let updated = finish(out)?;
+    if updated.len() == 0 { return None; }
+    Some(updated)
+}
