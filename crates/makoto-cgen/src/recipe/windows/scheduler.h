@@ -93,7 +93,7 @@ static void dispose(task *t) {
     if (t->thread) CloseHandle(t->thread);
     if (t->permit) CloseHandle(t->permit);
     if (t->cancel) CloseHandle(t->cancel);
-    if (t->drop) t->drop(t->result);
+    if (t->drop && t->size) t->drop(t->result);
     free(t->result);
     free(t);
 }
@@ -136,14 +136,17 @@ uint64_t mk_rt_spawn(void (*entry)(void *, void *), void *block, uint64_t size) 
     if (!id) dispose(t);
     return id;
 }
-static task *owned_task(uint64_t id) {
+// A pending join reserves the result. The task can still cancel itself
+// while its joiner waits. Only join and detach consume the handle.
+static task *spawned_task(uint64_t id) {
     task *t = lookup_task(id);
-    if (!t || t == &root_task || t == current() || t->detached || t->joined) exit(1);
+    if (!t || t == &root_task || t->detached) exit(1);
     return t;
 }
 void mk_rt_join(uint64_t id, void *ret) {
     internal_lock(&tasks_lock);
-    task *t = owned_task(id);
+    task *t = spawned_task(id);
+    if (t == current() || t->joined) exit(1);
     t->joined = true;
     mk_rt_unlock(&tasks_lock);
     leave_worker();
@@ -152,12 +155,13 @@ void mk_rt_join(uint64_t id, void *ret) {
     internal_lock(&tasks_lock);
     remove_task(t);
     mk_rt_unlock(&tasks_lock);
-    if (t->size) memcpy(ret, t->result, t->size);
+    if (ret && t->size) memcpy(ret, t->result, t->size);
     dispose(t);
 }
 void mk_rt_detach(uint64_t id, void (*drop)(void *)) {
     internal_lock(&tasks_lock);
-    task *t = owned_task(id);
+    task *t = spawned_task(id);
+    if (t->joined) exit(1);
     t->drop = drop;
     t->detached = true;
     bool reclaim = t->done;
@@ -167,7 +171,7 @@ void mk_rt_detach(uint64_t id, void (*drop)(void *)) {
 }
 void mk_rt_cancel(uint64_t id) {
     internal_lock(&tasks_lock);
-    task *t = owned_task(id);
+    task *t = spawned_task(id);
     if (!SetEvent(t->cancel)) exit(1);
     // Best effort. The driver may already have committed the operation,
     // or there may be no pending IRP. Keep cancellation sticky either way.

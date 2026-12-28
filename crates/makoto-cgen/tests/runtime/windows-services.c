@@ -9,6 +9,34 @@ static void child(void *p, void *ret) {
     *(int64_t *)ret = p ? result : result == -125 ? mk_os_sleep_ms(1) : -1;
 }
 
+static void cancel_self(void *p, void *ret) {
+    (void)p;
+    mk_rt_cancel(mk_rt_current());
+    int64_t *result = ret;
+    result[0] = mk_rt_park((uint64_t)mk_os_steady_ms() + 1000);
+    result[1] = mk_os_sleep_ms(1);
+}
+
+static unsigned detached;
+static void release_self(void *ret) {
+    __atomic_store_n(&detached, *(uint64_t *)ret == 42 ? 1 : 2, __ATOMIC_RELEASE);
+}
+static void detach_self(void *p, void *ret) {
+    (void)p;
+    mk_rt_detach(mk_rt_current(), release_self);
+    *(uint64_t *)ret = 42;
+}
+static void unexpected_drop(void *ret) {
+    (void)ret;
+    exit(1);
+}
+static void detach_empty(void *p, void *ret) {
+    (void)p;
+    (void)ret;
+    mk_rt_detach(mk_rt_current(), unexpected_drop);
+    __atomic_store_n(&detached, 3, __ATOMIC_RELEASE);
+}
+
 static mk_lock shared;
 static unsigned phase;
 static void hold_lock(void *p, void *ret) {
@@ -37,6 +65,29 @@ static int task_test(void) {
     mk_rt_join(t, &value);
     CHECK(value == -125);
     mk_rt_unpark(t);
+    // The only worker stays with the parent until join releases its permit.
+    // Cancellation by the child must still work while that join is pending.
+    int64_t cancelled[2] = {0, 0};
+    t = mk_rt_spawn(cancel_self, NULL, sizeof cancelled);
+    CHECK(t);
+    mk_rt_join(t, cancelled);
+    CHECK(cancelled[0] == -125 && cancelled[1] == -125);
+    t = mk_rt_spawn(detach_self, NULL, sizeof(uint64_t));
+    CHECK(t);
+    int64_t until = mk_os_steady_ms() + 10000;
+    while (!__atomic_load_n(&detached, __ATOMIC_ACQUIRE) && mk_os_steady_ms() < until)
+        mk_rt_yield();
+    CHECK(__atomic_load_n(&detached, __ATOMIC_ACQUIRE) == 1);
+    t = mk_rt_spawn(detach_empty, NULL, 0);
+    CHECK(t);
+    until = mk_os_steady_ms() + 10000;
+    while (__atomic_load_n(&detached, __ATOMIC_ACQUIRE) == 1 && mk_os_steady_ms() < until)
+        mk_rt_yield();
+    CHECK(__atomic_load_n(&detached, __ATOMIC_ACQUIRE) == 3);
+    t = mk_rt_spawn(child, &value, sizeof value);
+    CHECK(t);
+    mk_rt_unpark(t);
+    mk_rt_join(t, NULL);
     CHECK(mk_rt_park(0) == -110);
     mk_rt_unpark(mk_rt_current());
     mk_rt_unpark(mk_rt_current());
