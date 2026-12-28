@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import echo_composition as echo
+import echo_dispatch
 import host_task_owners as owners
 
 
@@ -50,6 +51,19 @@ class ReplayInputs(unittest.TestCase):
             self.assertEqual(before, echo.inputs(args))
             syntax.write_bytes(b"changed")
             self.assertNotEqual(before, echo.inputs(args))
+
+    def test_dispatch_requires_the_same_worker_and_setup_core(self):
+        args = SimpleNamespace(workers=self.root / "workers", setup=self.root / "setup")
+        for parent in (args.workers, args.setup):
+            parent.mkdir()
+            (parent / "echo.json").write_bytes(b"core")
+        echo_dispatch.check_parents(args, b"core")
+        for name in ("workers", "setup"):
+            core = getattr(args, name) / "echo.json"
+            core.write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, f"changed Echo {name} input"):
+                echo_dispatch.check_parents(args, b"core")
+            core.write_bytes(b"core")
 
     def run_probes(self, changed=None):
         def execute(tree, command):

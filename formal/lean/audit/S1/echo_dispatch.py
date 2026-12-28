@@ -9,7 +9,7 @@ import echo_setup
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellDispatch", "HostCellFuel", "HostCellLifetimeProbe"]
+ROOTS = ["HostCellTurns", "HostCellAllowance", "HostCellLifetimeProbe"]
 PENDING = [
     "HostCellOrdinary",
     "HostCellApproach",
@@ -30,6 +30,8 @@ PENDING = [
     "HostCellLifetimeProbe",
     "HostCellFuel",
     "HostCellDispatch",
+    "HostCellTurns",
+    "HostCellAllowance",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
@@ -42,8 +44,9 @@ TARGETS = {
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
     "Arrived.scheduler Arrived.locate scheduled dispatchChild Scheduled.runChild",
     ACCEPT + ".Post": "traced checked Path.close Path.detached splitAtLimit routed keepsRight returnRights "
-    "disjoint parts fromSpawn matched",
-    ACCEPT + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary",
+    "disjoint parts fromSpawn matched site55 noCounter FromSpawn.dispatch resumeCommutes parentTurn bothOrders",
+    ACCEPT + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary "
+    "toPath continuation original allowance scheduledAllowance",
 }
 CONTROLS = {
     "HostCellLifetimeProbe": ["echo: 9 denied wrapper runs, 0 residual references, 8 controls"],
@@ -56,7 +59,12 @@ CONTROLS = {
     ],
     "HostCellDispatchProbe": [
         "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2",
-        "Echo dispatch rejected 8 parent edits, 6 child edits and 3 absent task selections.",
+        "Echo parent paused at 64 in both orders on grant and alone on refusal.",
+        "Echo dispatch rejected 13 parent edits, 12 child edits, 8 reply edits, 2 malformed requests and 3 absent task selections.",
+    ],
+    "HostCellAllowanceProbe": [
+        "Echo parent allowance: grant=3+5 total=77,82 denial=2+3 total=76,79 ticks=64,66",
+        "Echo parent refused 20 short allowances and 4 short tick limits.",
     ],
     "HostCellReturnProbe": [
         "Echo post-spawn: start=62 limit=64 grant=59 refusal=58 extended=66 detached=32 close=61 controls=13"
@@ -74,6 +82,14 @@ def sources(args, packet):
     return machine.closure(known, ROOTS)
 
 
+def check_parents(args, expected):
+    for parent in ("workers", "setup"):
+        real.require(
+            (getattr(args, parent) / "echo.json").read_bytes() == expected,
+            f"changed Echo {parent} input",
+        )
+
+
 def check(args):
     args.inputs = args.questions / "inputs"
     tree = args.work.resolve()
@@ -82,10 +98,7 @@ def check(args):
     probes = composition.control_sources(CONTROLS)
     core = tree / "echo.json"
     core.write_bytes(snapshot[0][0])
-    real.require(
-        (args.setup / "echo.json").read_bytes() == snapshot[0][0],
-        "setup input changed",
-    )
+    check_parents(args, snapshot[0][0])
     source = sources(args, snapshot)
     prior = {n: s for n, s in source.items() if n not in PENDING}
     machine.load_dependencies(
@@ -101,10 +114,7 @@ def check(args):
         composition.inputs(args) == snapshot and core.read_bytes() == snapshot[0][0],
         "changed Echo inputs",
     )
-    real.require(
-        (args.setup / "echo.json").read_bytes() == snapshot[0][0],
-        "changed setup input",
-    )
+    check_parents(args, snapshot[0][0])
 
 
 if __name__ == "__main__":

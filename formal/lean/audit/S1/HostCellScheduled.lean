@@ -18,11 +18,13 @@ def materialize (p : Schema.Program) (source : Start) (a : HostSpawn.Request) :
   let some (.shared (.mutex m)) := a.entry 1 | none
   let some (.shared (.atomic n)) := a.entry 2 | none
   let [mu,atom] := a.copies | none
-  guard (a.tag == 14 && a.dst == 35 && m == cells.mutexId && n == cells.counterId &&
-    HostSpawn.same mu cells.mu && HostSpawn.same atom cells.atom)
+  guard ((a.residual a.dst).isNone && (a.entry 4).isNone && a.tag == 14 && a.dst == 35 &&
+    m == cells.mutexId && n == cells.counterId && HostSpawn.same mu cells.mu &&
+    HostSpawn.same atom cells.atom)
   Child.spawn p root.budget source cells x y
 
 def locateAt (p : Schema.Program) (o : Heap.Oracle) (q : Start) : Option (Start × Start) := do
+  guard (launchCheck q && q.data.next == 2 && (q.aux 21).isNone && (q.aux 27).isNone)
   let (next,a) ← prepare p o q
   let child ← materialize p next a
   return (next,child)
@@ -31,11 +33,34 @@ def inspect (p : Schema.Program) : Option (Chain × Start × Start × Start × S
   let (s,header,q) ← Accept.verify p
   guard (starts p (s.success grant) && Goal.EchoStart.verify p)
   let z ← checkPath p q
+  guard (z.ctrl.live.fid == 10)
   let child ← Child.spawn p root.budget z cells 1 0
   return (s,header,q,z,child)
 
 variable {p : Schema.Program} {s : Chain} {o : Heap.Oracle} {header launch z child : Start}
   {f : Func} {out : Goal.Out}
+
+private theorem atLaunch (a : Arrived p s header launch o) : launchCheck launch = true := by
+  have loopCheck : atLoop launch 10 57 = true := by
+    obtain ⟨code,l,outer,stack,site⟩ := a.atCopy.stack
+    simp [atLoop,a.atCopy.fid,a.atCopy.alone,a.atCopy.clear,a.atCopy.fresh,a.atCopy.ticks,
+      a.atCopy.active,a.atCopy.bottom,a.atCopy.views,a.atCopy.back,stack,site]
+  have polling : poll launch 1 = true := by
+    have owner : ∀ v ∈ (store launch).locals, v.owners.isEmpty = true := by
+      intro v mem
+      obtain ⟨i,slot⟩ := List.mem_iff_getElem?.mp mem
+      rw [a.poll.owners i v slot]
+      rfl
+    simp only [poll,Bool.and_eq_true,beq_iff_eq,List.all_eq_true,decide_eq_true_eq,
+      List.isEmpty_iff]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨a.late.1,fun v mem => List.isEmpty_iff.mp (owner v mem)⟩,
+      a.poll.tickets⟩,a.poll.limit⟩,a.poll.listener⟩,a.poll.parent⟩,a.poll.count⟩,
+      a.poll.openSlot⟩,a.late.2⟩
+  have copy : sharedCopy launch = true := by
+    obtain ⟨_,_,_,_,stack,fetch,code⟩ := a.copy
+    simp [sharedCopy,stack,fetch,code]
+  simp only [launchCheck,Bool.and_eq_true,beq_iff_eq,List.all_eq_true]
+  exact ⟨⟨⟨⟨⟨⟨loopCheck,polling⟩,a.after⟩,a.accepted⟩,a.socket⟩,copy⟩,a.holes⟩
 
 theorem Arrived.locate [Goal.Meaning] (a : Arrived p s header launch o)
     (check : EchoParent.Launch.inspect p = some (f,out))
@@ -43,7 +68,9 @@ theorem Arrived.locate [Goal.Meaning] (a : Arrived p s header launch o)
     (newChild : Child.spawn p root.budget z cells 1 0 = some child) :
     locateAt p o launch = some (z,child) := by
   have made : materialize p z request54 = some child := newChild
-  simp [locateAt,a.prepared check path,made]
+  have first : launch.aux 21 = none := by rw [a.frame]; rfl
+  have second : launch.aux 27 = none := by rw [a.frame]; rfl
+  simp [locateAt,atLaunch a,a.cursor,first,second,a.prepared check path,made,guard]
 
 structure Scheduled (p : Schema.Program) (o : Heap.Oracle) (s : Chain)
     (header launch z child : Start) : Prop where
@@ -52,6 +79,7 @@ structure Scheduled (p : Schema.Program) (o : Heap.Oracle) (s : Chain)
   checked : Visits p root.budget launch EchoShared.launch z
   worker : Child.spawn p root.budget z cells 1 0 = some child
   control : z.ctrl.ticks = 62
+  callerId : z.ctrl.live.fid = 10
   selected : ∀ yes, let r := resultPool (incoming s o launch) z child yes
     let j := if yes then some 2 else none
     Tasks.Reachable (combined p o (rest p (locateAt p o))) (.running s.firstPool) (.running r) ∧
@@ -68,7 +96,7 @@ theorem scheduled [Goal.Meaning] (ok : inspect p = some (s,header,launch,z,child
     Scheduled p o s header launch z child := by
   simp only [inspect,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.mk.injEq,Prod.exists,Bool.and_eq_true] at ok
-  obtain ⟨s,h,q,replay,_,⟨go,_⟩,_,path,_,newChild,rfl,rfl,rfl,rfl,rfl⟩ := ok
+  obtain ⟨s,h,q,replay,_,⟨go,_⟩,_,path,_,parent,_,newChild,rfl,rfl,rfl,rfl,rfl⟩ := ok
   have a := reached replay o one two
   have done := a.locate check path newChild
   have received := replay
@@ -77,7 +105,7 @@ theorem scheduled [Goal.Meaning] (ok : inspect p = some (s,header,launch,z,child
   obtain ⟨_,rfl,_,trace,_,eq⟩ := received
   rw [eq] at trace
   obtain ⟨visit,cost,_⟩ := resumed path a.separate none
-  refine ⟨a,done,visit,newChild,cost.trans (congrArg (· + 5) a.atCopy.ticks),fun yes => ?_⟩
+  refine ⟨a,done,visit,newChild,cost.trans (congrArg (· + 5) a.atCopy.ticks),beq_iff_eq.mp parent,fun yes => ?_⟩
   obtain ⟨hit,cells,first,second,number⟩ := a.scheduler trace go done yes
   obtain ⟨disjoint,_,data,dst,frame⟩ := a.caller path (if yes then some 2 else none)
   exact ⟨hit,cells,first,second,number,disjoint,data,dst,frame⟩

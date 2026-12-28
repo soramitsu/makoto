@@ -12,11 +12,32 @@ set_option maxRecDepth 8192
 variable {p : Schema.Program} {s : Chain} {o : Heap.Oracle} {header launch z child : Start}
   {f : Func} {out : Goal.Out}
 
+private theorem accepted {c w : Start} (entered : Child.enter p root.budget c = some w) :
+    EchoClosure.check p = true := by
+  unfold Child.enter at entered
+  split at entered <;> try contradiction
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff] at entered
+  obtain ⟨_,_,ran⟩ := entered
+  split at ran <;> try contradiction
+  split at ran <;> try contradiction
+  simp only [Option.bind_eq_some_iff,Calls.guarded,Bool.and_eq_true] at ran
+  exact ran.choose_spec.1.2
+
 theorem dispatchChild {g : Func} {body : Goal.EchoStart.Body} {w : Start}
     (d : Child.Dispatch p g body z root.budget cells 1 0 child w)
     (entered : Child.enter p root.budget child = some w) :
     (combined p o (rest p (locateAt p o))).dispatch child = .next w := by
-  obtain ⟨_,_,_,_,_,_,atStart,_⟩ := d.controls
+  obtain ⟨h,args,u,v,slot,code,atStart,_⟩ := d.controls
+  have call : workerCall child = true := by
+    have checked := (Bool.and_eq_true_iff.mp (accepted entered)).1
+    unfold Closure.accepts at checked
+    rw [slot] at checked
+    cases f7 : p.fns[7]? with
+    | none => rw [f7] at checked; contradiction
+    | some g =>
+      rw [f7] at checked
+      simp [code,EchoClosure.callBody] at checked
+      simp [workerCall,atStart,Child.start,EchoClosure.caller,EchoClosure.callBody,checked.2]
   have hole8 : hole child 8 = false := by
     unfold hole store
     rw [d.caller]
@@ -27,7 +48,10 @@ theorem dispatchChild {g : Func} {body : Goal.EchoStart.Body} {w : Start}
     simp [Mutex.dispatch,empty,Mutex.wrap,d.held.1,Child.rights]
   have id : child.ctrl.live.fid = 14 := by rw [atStart]; rfl
   have cost : child.ctrl.ticks = 0 := by rw [atStart]; rfl
-  simp [combined,d.held.1,Child.rights,skip,rest,cost,id,entered]
+  have relay : workerTurn p child = some w := by
+    simp [workerTurn,call,d.held.1,Child.rights,entered,d.space,guard]
+    rfl
+  simp [combined,d.held.1,Child.rights,skip,rest,cost,id,relay]
 
 theorem Scheduled.runChild [Goal.Meaning] (h : Scheduled p o s header launch z child)
     (check : EchoParent.Launch.inspect p = some (f,out))

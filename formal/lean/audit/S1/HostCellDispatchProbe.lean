@@ -48,6 +48,20 @@ private def caller (r : Mutex.Table) (yes : Bool) : IO Unit := do
     let some (.optional none) := q.aux 35 | bad "missing denial"
     unless r.tasks.next == 2 && (r.tasks.read 2).isNone do bad "worker on denial"
 
+private def paused (m : Mutex.Machine) (r : Mutex.Table) (yes : Bool) : IO Unit := do
+  registry r
+  let q ← thread r 1 10
+  handles q 12 17
+  unless q.ctrl.ticks == 64 && place machine q.ctrl.live.stack == (if yes then 59 else 58) &&
+      (q.aux 35).isNone && (q.aux 36).isNone do bad "pause location"
+  if yes then
+    let some (.variant 4 0 [.task 2]) := q.aux 37 | bad "missing worker right"
+    unless (q.aux 38).isNone do bad "spurious denial"
+  else
+    let some (.record 3 []) := q.aux 38 | bad "missing denial record"
+    unless (q.aux 37).isNone && (r.tasks.read 2).isNone do bad "premature result"
+  if (Tasks.Selection.select m r 1 {}).isSome then bad "continued after step limit"
+
 private def write (q : Mutex.Start) (i : Nat) (v : Full.Value) : Mutex.Start :=
   let t := {(store q) with locals := (store q).locals.set i v}
   {q with data := HostBox.commit q.data ⟨t,q.data.next,q.data.stock⟩}
@@ -80,9 +94,18 @@ def main (files : List String) : IO Unit := do
     write q 31 (number 1 .U64), write q 35 (number 1 .U64), write q 27 Full.empty,
     {q with aux := setSlot q.aux 12 none}, {q with aux := setSlot q.aux 17 none},
     {q with aux := setSlot q.aux 34 (q.aux 17)}, {q with aux := setSlot q.aux 35 (some (.task 2))},
-    {q with ctrl := {q.ctrl with ticks := 60}}]
+    {q with ctrl := {q.ctrl with ticks := 60}},
+    {q with ctrl := {q.ctrl with ticks := 56}}, write q 27 (number (-1) .I64),
+    {q with data := {q.data with next := 3}},
+    {q with aux := setSlot q.aux 21 (q.aux 12)}, {q with aux := setSlot q.aux 27 (q.aux 17)}]
+  let some (z,req) := prepare p grant q | bad "no request"
+  let occupied := {req with residual := setSlot req.residual req.dst (some (.task 2))}
+  let extra := {req with entry := setSlot req.entry 4 (req.entry 3)}
+  if (materialize p z occupied).isSome || (materialize p z extra).isSome then
+    bad "accepted an occupied destination or a fifth argument"
   let denied ← step m before 1 false
   caller denied false
+  paused m (← step m denied 1) false
   if (Tasks.Selection.select m denied 2 {}).isSome then bad "worker after denial"
   let accepted ← step m before 1 true
   caller accepted true
@@ -93,11 +116,20 @@ def main (files : List String) : IO Unit := do
       c.ctrl.saved.isEmpty && c.data.host.calls.saved.isEmpty && c.data.host.calls.room == 2 &&
       (store c).locals == (Child.scalars 1 0).locals do bad "bad child frame"
   let calls := {c.data.host.calls with room := 0}
+  let oversized := {calls with room := 7}
+  let some f := p.fns[14]? | bad "no closure"
+  let some [⟨.Call none (.Fn 7) args [],0,a⟩,⟨.Return none,1,b⟩] := f.body | bad "wrong closure"
   let invalidChild ← refuse m accepted 2 14 [
+    {c with ctrl := Child.start (args ++ [Schema.Arg.Value (.Copy 3)]) a b},
     write c 1 (number 0 .U64), write c 2 (number 0 .U64),
     {c with aux := setSlot c.aux 1 none}, {c with aux := setSlot c.aux 2 none},
     {c with aux := setSlot c.aux 2 (some (.shared (.atomic 1)))},
-    {c with data := {c.data with host := {c.data.host with calls}}}]
+    {c with data := {c.data with host := {c.data.host with calls}}},
+    {c with aux := setSlot c.aux 1 (some (.shared (.mutex 99)))},
+    {c with aux := setSlot c.aux 2 (some (.shared (.atomic 99)))},
+    {c with aux := setSlot (setSlot c.aux 1 (some (.shared (.mutex 2)))) 2 (some (.shared (.atomic 1)))},
+    {c with data := {c.data with host := {c.data.host with calls := oversized}}},
+    {c with aux := setSlot c.aux 4 (c.aux 1)}]
   let served ← step m accepted 2
   caller served true
   let u ← thread served 2 14
@@ -109,5 +141,27 @@ def main (files : List String) : IO Unit := do
       u.data.host.calls.room == 1 && up.fid == 14 && frame.fid == 14 && win.pc == 1 &&
       up.store.locals == (Child.scalars 1 0).locals && (store u).locals == (EchoStart.entry 1 0).locals &&
       u.data.stock == q.data.stock do bad "handoff"
+  let post ← thread accepted 1 10
+  let invalidReply ← refuse m accepted 1 10 [
+    {post with aux := setSlot post.aux 35 none},
+    {post with aux := setSlot post.aux 35 (some (.optional (some (.task 3))))},
+    {post with aux := setSlot post.aux 35 (some (.optional (some (.num .u64 2))))},
+    {post with aux := setSlot post.aux 37 (some (.task 2))},
+    write post 38 (number 1 .U64),
+    {post with aux := setSlot post.aux 12 (some (.shared (.mutex 99)))},
+    {post with aux := setSlot post.aux 17 none},
+    {post with ctrl := {post.ctrl with live := {post.ctrl.live with fid := 11}}}]
+  let early ← step m accepted 1
+  paused m early true
+  let late ← step m served 1
+  let swapped ← step m early 2
+  for r in [late,swapped] do
+    paused m r true
+    let w ← thread r 2 14
+    handles w 1 2
+    unless w.ctrl.live.fid == 7 && w.ctrl.ticks == 1 &&
+        w.data.host.calls.live.fid == 7 && (store w).locals == (store u).locals &&
+        w.data.host.calls.room == 1 && r.tasks.next == 3 do bad "different order"
   IO.println "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2"
-  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits and 3 absent task selections."
+  IO.println "Echo parent paused at 64 in both orders on grant and alone on refusal."
+  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits, {invalidReply} reply edits, 2 malformed requests and 3 absent task selections."

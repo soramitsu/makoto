@@ -18,14 +18,6 @@ def validate (p : Schema.Program) (z : Start) (j : Task) : Option (Config × Con
   guard (EchoDetach.check p && room z)
   check p j z.ctrl
 
-/-- The step-limited parent has executed only the initial part of the
-    conversion. Its successor requires a separate larger budget. -/
-def initialPart (p : Schema.Program) (j : Task) (q : Start) : Option Start := do
-  guard (EchoDetach.check p && room q)
-  let c ← walk p root.budget j (before j) q.ctrl
-  let t ← firstFrame (working q j)
-  return ⟨c,q.data,t.slots⟩
-
 def extraPart (p : Schema.Program) (j : Task) (q : Start) : Option Start := do
   guard (EchoDetach.check p)
   let c ← walk p longer j (later j) q.ctrl

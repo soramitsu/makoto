@@ -2827,7 +2827,11 @@ arguments and both handles from this state. Refusal leaves the next
 task ID at 2. Grant creates task 2 and increments the next ID to 3.
 [Selecting that child](HostCellDispatch.lean) on the same scheduler moves
 both handles to function 7, saves the closure in function 14 and preserves
-the parent and its registered cells.
+the parent and its registered cells. The dispatcher checks the launch
+cursor, scalar slots, two registered IDs, worker depth and closure
+argument plan. [The two orders](HostCellTurns.lean) of the parent's
+reply conversion and the worker's first call produce the same pool.
+On refusal the caller reaches its limit with no child.
 
 [Raw control replay](HostCellFuel.lean) takes 31 prefix transitions,
 12 wrapper transitions, 26 ordinary transitions and five launch
@@ -2835,16 +2839,20 @@ transitions. A replay allowance of 64 stops at site 45, tick 53.
 The 74-transition replay reaches site 55, tick 62. The program's
 separate 64-tick budget stops the [parent continuation](HostCellReturnPath.lean)
 at site 59 on grant or site 58 on refusal. An explicit 66-tick comparison
-reaches the loop after detach or the pending close at site 61. These
-continuations use separate scheduler steps. A combined run with the
-child through shutdown is still open.
+reaches the loop after detach or the pending close at site 61.
+[The parent allowance proof](HostCellAllowance.lean) counts 77 parent
+transitions on grant and 76 on refusal at the original limit. The two
+extended paths use 82 and 79 respectively. Increasing replay fuel
+alone cannot change the exhausted step budget. The extra two ticks
+apply only to the separate continuation at that cursor. A combined
+run through worker completion and shutdown remains open.
 
 [The cleanup projection](HostCellLifetimeProbe.lean) accounts for each
 owner on both wrapper denials. Dropping the last reference retires the
 first granted wrapper when the second fails. This projection leaves
-the scheduler registry unchanged. Six probes check these boundaries,
+the scheduler registry unchanged. Seven probes check these boundaries,
 including nine denial runs, four scalar inputs, both spawn outcomes,
-17 dispatch controls and 18 short replays.
+38 dispatch controls, 38 short replays and four short tick limits.
 
 ## Package checks for boxes and vectors
 

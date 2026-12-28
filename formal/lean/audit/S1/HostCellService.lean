@@ -1,5 +1,5 @@
 import HostEchoChild
-import HostCellArguments
+import HostCellReturnFrame
 
 /-! Dispatch the ordinary segment only when setup has reached its
     continuation. The 26 steps are checked by the ordinary driver.
@@ -20,14 +20,62 @@ def ordinary (p : Schema.Program) (q : Start) : Option (Start × Start) := do
   guard (launchCheck launch)
   return (header,launch)
 
+namespace Post
+
+/-- The step-limited parent has executed only the initial part of the
+    conversion. Its successor requires a separate larger budget. -/
+def initialPart (p : Schema.Program) (j : Task) (q : Start) : Option Start := do
+  guard (EchoDetach.check p && room q)
+  let c ← walk p root.budget j (before j) q.ctrl
+  let t ← firstFrame (working q j)
+  return ⟨c,q.data,t.slots⟩
+
+/-- Read the optional task from the reply. The continuation receives no
+    grant bit from the scheduler or the verification input. -/
+def convert (p : Schema.Program) (q : Start) : Option Start := do
+  guard (q.ctrl.live.fid == 10)
+  let some (.shared (.mutex 1)) := q.aux 12 | none
+  let some (.shared (.atomic 2)) := q.aux 17 | none
+  let j ← match q.aux 35 with
+    | some (.optional none) => some none
+    | some (.optional (some (.task 2))) => some (some 2)
+    | _ => none
+  initialPart p j q
+
+end Post
+
+/-- The fetched closure must contain exactly the copy/move plan of the
+    checked declaration, followed by its unit return. -/
+def workerCall (q : Start) : Bool :=
+  match q.ctrl.live.stack with
+  | [.block ⟨[⟨.Call none (.Fn 7) args [],0,_⟩,⟨.Return none,1,_⟩],0⟩] =>
+    decide (args.mapM Closure.decode = some (Closure.plan EchoClosure.types))
+  | _ => false
+
+/-- This worker belongs to the two fresh cells registered before the first
+    accept. The four arguments exhaust the closure frame. The call consumes
+    one of the two remaining depth slots. -/
+def workerTurn (p : Schema.Program) (q : Start) : Option Start := do
+  let some (.shared (.mutex m)) := q.aux 1 | none
+  let some (.shared (.atomic a)) := q.aux 2 | none
+  guard (workerCall q && m == Worker.Joint.Single.cells.mutexId && a == Worker.Joint.Single.cells.counterId &&
+    (q.aux 4).isNone)
+  let next ← Child.enter p root.budget q
+  guard (next.data.host.calls.room == root.budget.depth - 2)
+  return next
+
 def rest (p : Schema.Program) (locate : Locate) (q : Start) : Act :=
   if q.ctrl.ticks == 38 then
     match ordinary p q with
     | some (_,t) => .next t
     | none => .fault .invalid
   else if q.ctrl.live.fid == 14 then
-    match Child.enter p root.budget q with
+    match workerTurn p q with
     | some next => .next next
+    | none => .fault .invalid
+  else if q.ctrl.ticks == 62 then
+    match Post.convert p q with
+    | some t => .next t
     | none => .fault .invalid
   else dispatch locate q
 

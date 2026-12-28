@@ -19761,16 +19761,20 @@ python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 405 theorem declarations and six executable probes. After two
+checked 508 theorem declarations and seven executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
 function 7 with both shared handles. The independent raw control replay
-needs 74 transitions to reach the spawn response at tick 62. Nine denied
-wrapper runs left zero references in the cleanup projection.
+needs 74 transitions to reach the spawn response at tick 62. On grant,
+both orders of the next parent and child turns reach the same pool.
+At the original tick limit the parent has used 77 transitions on grant
+or 76 on refusal. The dispatch probe rejected 38 edited inputs and
+invalid task selections. Nine denied wrapper runs left zero references
+in the cleanup projection.
 
 The ordinary driver still refuses at site 12. The first open steps
-include scheduling the parent continuation alongside the worker, freeing
-registry entries and lifting the single host path to arbitrary replies.
+include scheduling through worker completion and shutdown, freeing
+registry entries and lifting this host path to arbitrary replies.
 Echo remains outside the complete package count.
 
 ### Remaining source-soundness work
