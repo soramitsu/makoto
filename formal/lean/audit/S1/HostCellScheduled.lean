@@ -18,13 +18,13 @@ def materialize (p : Schema.Program) (source : Start) (a : HostSpawn.Request) :
   let some (.shared (.mutex m)) := a.entry 1 | none
   let some (.shared (.atomic n)) := a.entry 2 | none
   let [mu,atom] := a.copies | none
-  guard ((a.residual a.dst).isNone && (a.entry 4).isNone && a.tag == 14 && a.dst == 35 &&
+  guard ((a.residual a.dst).isNone && clearAfterArgs a.entry && a.tag == 14 && a.dst == 35 &&
     m == cells.mutexId && n == cells.counterId && HostSpawn.same mu cells.mu &&
     HostSpawn.same atom cells.atom)
   Child.spawn p root.budget source cells x y
 
 def locateAt (p : Schema.Program) (o : Heap.Oracle) (q : Start) : Option (Start × Start) := do
-  guard (launchCheck q && q.data.next == 2 && (q.aux 21).isNone && (q.aux 27).isNone)
+  guard (launchCheck q && q.data.next == 2 && parentClear q.aux)
   let (next,a) ← prepare p o q
   let child ← materialize p next a
   return (next,child)
@@ -68,9 +68,8 @@ theorem Arrived.locate [Goal.Meaning] (a : Arrived p s header launch o)
     (newChild : Child.spawn p root.budget z cells 1 0 = some child) :
     locateAt p o launch = some (z,child) := by
   have made : materialize p z request54 = some child := newChild
-  have first : launch.aux 21 = none := by rw [a.frame]; rfl
-  have second : launch.aux 27 = none := by rw [a.frame]; rfl
-  simp [locateAt,atLaunch a,a.cursor,first,second,a.prepared check path,made,guard]
+  have clean : parentClear launch.aux = true := by rw [a.frame]; rfl
+  simp [locateAt,atLaunch a,a.cursor,clean,a.prepared check path,made,guard]
 
 structure Scheduled (p : Schema.Program) (o : Heap.Oracle) (s : Chain)
     (header launch z child : Start) : Prop where

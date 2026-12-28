@@ -48,8 +48,9 @@ theorem dispatchChild {g : Func} {body : Goal.EchoStart.Body} {w : Start}
     simp [Mutex.dispatch,empty,Mutex.wrap,d.held.1,Child.rights]
   have id : child.ctrl.live.fid = 14 := by rw [atStart]; rfl
   have cost : child.ctrl.ticks = 0 := by rw [atStart]; rfl
+  have free : clearAfterArgs (Child.rights cells.mu cells.atom) = true := by rfl
   have relay : workerTurn p child = some w := by
-    simp [workerTurn,call,d.held.1,Child.rights,entered,d.space,guard]
+    simp [workerTurn,call,d.held.1,free,Child.rights,entered,d.space,guard]
     rfl
   simp [combined,d.held.1,Child.rights,skip,rest,cost,id,relay]
 

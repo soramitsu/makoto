@@ -50,7 +50,8 @@ theorem FromSpawn.dispatch {yes : Bool} (h : FromSpawn p o s r z (selected yes) 
   have read : convert p q = some (suspended z (selected yes) stop) := by
     have mu : q.aux 12 = some (.shared (.mutex 1)) := by rw [slots]; rfl
     have atom : q.aux 17 = some (.shared (.atomic 2)) := by rw [slots]; rfl
-    simp only [convert,mu,atom,parent]
+    have free : parentClear q.aux = true := by rw [slots]; rfl
+    simp only [convert,mu,atom,parent,free,Bool.and_true]
     cases yes <;> exact h.prefixRun
   change (combined p o (rest p (locateAt p o))).dispatch q = _
   simp only [combined,slots,counter]

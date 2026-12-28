@@ -20,6 +20,21 @@ def ordinary (p : Schema.Program) (q : Start) : Option (Start × Start) := do
   guard (launchCheck launch)
   return (header,launch)
 
+/-- Keep the worker handle positions and both copied scalar inputs
+    free in the parent's auxiliary frame at launch and reply. -/
+def parentClear (slots : S1.Frame) : Bool :=
+  [1,2,21,27].all (fun i => (slots i).isNone)
+
+/-- The child entry and closure have four arguments. Check every
+    surplus slot in the supported frame window before projecting it. -/
+def clearAfterArgs (slots : S1.Frame) : Bool :=
+  (List.range' 4 44).all (fun i => (slots i).isNone)
+
+theorem vacantAfterArgs {slots : S1.Frame} (ok : clearAfterArgs slots = true)
+    (i : Nat) (lo : 4 ≤ i) (hi : i < 48) : slots i = none := by
+  exact Option.isNone_iff_eq_none.mp (List.all_eq_true.mp ok i (by
+    rw [List.mem_range'_1]; exact ⟨lo,hi⟩))
+
 namespace Post
 
 /-- The step-limited parent has executed only the initial part of the
@@ -33,7 +48,7 @@ def initialPart (p : Schema.Program) (j : Task) (q : Start) : Option Start := do
 /-- Read the optional task from the reply. The continuation receives no
     grant bit from the scheduler or the verification input. -/
 def convert (p : Schema.Program) (q : Start) : Option Start := do
-  guard (q.ctrl.live.fid == 10)
+  guard (q.ctrl.live.fid == 10 && parentClear q.aux)
   let some (.shared (.mutex 1)) := q.aux 12 | none
   let some (.shared (.atomic 2)) := q.aux 17 | none
   let j ← match q.aux 35 with
@@ -59,10 +74,20 @@ def workerTurn (p : Schema.Program) (q : Start) : Option Start := do
   let some (.shared (.mutex m)) := q.aux 1 | none
   let some (.shared (.atomic a)) := q.aux 2 | none
   guard (workerCall q && m == Worker.Joint.Single.cells.mutexId && a == Worker.Joint.Single.cells.counterId &&
-    (q.aux 4).isNone)
+    clearAfterArgs q.aux)
   let next ← Child.enter p root.budget q
   guard (next.data.host.calls.room == root.budget.depth - 2)
   return next
+
+theorem workerClear {p : Schema.Program} {q w : Start}
+    (ok : workerTurn p q = some w) : q.aux 12 = none ∧ q.aux 17 = none := by
+  unfold workerTurn at ok
+  split at ok <;> try contradiction
+  split at ok <;> try contradiction
+  simp only [Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,Bool.and_eq_true] at ok
+  have clean := ok.choose_spec.1.2
+  exact ⟨vacantAfterArgs clean 12 (by decide) (by decide),
+    vacantAfterArgs clean 17 (by decide) (by decide)⟩
 
 def rest (p : Schema.Program) (locate : Locate) (q : Start) : Act :=
   if q.ctrl.ticks == 38 then

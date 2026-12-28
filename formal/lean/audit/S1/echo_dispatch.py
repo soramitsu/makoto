@@ -9,7 +9,7 @@ import echo_setup
 import real_goals as real
 
 machine = composition.machine
-ROOTS = ["HostCellTurns", "HostCellAllowance", "HostCellLifetimeProbe"]
+ROOTS = ["HostCellOwners", "HostCellAllowance", "HostCellLifetimeProbe"]
 PENDING = [
     "HostCellOrdinary",
     "HostCellApproach",
@@ -32,6 +32,8 @@ PENDING = [
     "HostCellDispatch",
     "HostCellTurns",
     "HostCellAllowance",
+    "HostCellAliases",
+    "HostCellOwners",
 ]
 STEP = "HostLive.StaticFlow.CellStep"
 ACCEPT = STEP + ".Mutex.Accept"
@@ -42,7 +44,9 @@ TARGETS = {
     STEP + ".Child": "ready snapshotRoot enterRoot handoff Dispatch.begin",
     ACCEPT: "separate traced Route.result partition polling position readCopy same reached Arrived.links "
     "visited resumed Arrived.delegate Arrived.branches Arrived.prepared Arrived.caller Arrived.ordinary "
-    "Arrived.scheduler Arrived.locate scheduled dispatchChild Scheduled.runChild",
+    "Arrived.scheduler vacantAfterArgs workerClear Arrived.locate scheduled dispatchChild Scheduled.runChild",
+    ACCEPT + ".Owners": "baseGood copies launchRefs replyRefs childRefs pauseRefs serviceRefs incomingCount "
+    "selectedOwners saved parentOwners bothAligned",
     ACCEPT + ".Post": "traced checked Path.close Path.detached splitAtLimit routed keepsRight returnRights "
     "disjoint parts fromSpawn matched site55 noCounter FromSpawn.dispatch resumeCommutes parentTurn bothOrders",
     ACCEPT + ".Fuel": "Path.append Path.charged Path.actual collected grouped setup visit prefixRun exactFuel Exact.boundary "
@@ -60,7 +64,11 @@ CONTROLS = {
     "HostCellDispatchProbe": [
         "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2",
         "Echo parent paused at 64 in both orders on grant and alone on refusal.",
-        "Echo dispatch rejected 13 parent edits, 12 child edits, 8 reply edits, 2 malformed requests and 3 absent task selections.",
+        "Echo dispatch rejected 15 parent edits, 55 child edits, 12 reply edits, 46 malformed requests and 3 absent task selections.",
+    ],
+    "HostCellOwnersProbe": [
+        "Echo owners: 9 pools, 2 orders, separate=1+1/2+2, combined=2/4",
+        "Detected 2 missing aliases, 2 extra aliases and 1 same-total substitution.",
     ],
     "HostCellAllowanceProbe": [
         "Echo parent allowance: grant=3+5 total=77,82 denial=2+3 total=76,79 ticks=64,66",

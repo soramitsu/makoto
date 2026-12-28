@@ -97,12 +97,17 @@ def main (files : List String) : IO Unit := do
     {q with ctrl := {q.ctrl with ticks := 60}},
     {q with ctrl := {q.ctrl with ticks := 56}}, write q 27 (number (-1) .I64),
     {q with data := {q.data with next := 3}},
+    {q with aux := setSlot q.aux 1 (q.aux 12)}, {q with aux := setSlot q.aux 2 (q.aux 17)},
     {q with aux := setSlot q.aux 21 (q.aux 12)}, {q with aux := setSlot q.aux 27 (q.aux 17)}]
   let some (z,req) := prepare p grant q | bad "no request"
   let occupied := {req with residual := setSlot req.residual req.dst (some (.task 2))}
   let extra := {req with entry := setSlot req.entry 4 (req.entry 3)}
   if (materialize p z occupied).isSome || (materialize p z extra).isSome then
     bad "accepted an occupied destination or a fifth argument"
+  let surplus := List.range' 4 44
+  for i in surplus do
+    let shadow := {req with entry := setSlot req.entry i (req.entry 1)}
+    if (materialize p z shadow).isSome then bad s!"surplus entry alias at {i}"
   let denied ← step m before 1 false
   caller denied false
   paused m (← step m denied 1) false
@@ -119,7 +124,10 @@ def main (files : List String) : IO Unit := do
   let oversized := {calls with room := 7}
   let some f := p.fns[14]? | bad "no closure"
   let some [⟨.Call none (.Fn 7) args [],0,a⟩,⟨.Return none,1,b⟩] := f.body | bad "wrong closure"
-  let invalidChild ← refuse m accepted 2 14 [
+  let aliases := surplus.map fun i => {c with aux := setSlot c.aux i (c.aux 1)}
+  for edit in aliases do
+    if (workerTurn p edit).isSome then bad "worker dropped a surplus alias"
+  let invalidChild ← refuse m accepted 2 14 ([
     {c with ctrl := Child.start (args ++ [Schema.Arg.Value (.Copy 3)]) a b},
     write c 1 (number 0 .U64), write c 2 (number 0 .U64),
     {c with aux := setSlot c.aux 1 none}, {c with aux := setSlot c.aux 2 none},
@@ -128,8 +136,7 @@ def main (files : List String) : IO Unit := do
     {c with aux := setSlot c.aux 1 (some (.shared (.mutex 99)))},
     {c with aux := setSlot c.aux 2 (some (.shared (.atomic 99)))},
     {c with aux := setSlot (setSlot c.aux 1 (some (.shared (.mutex 2)))) 2 (some (.shared (.atomic 1)))},
-    {c with data := {c.data with host := {c.data.host with calls := oversized}}},
-    {c with aux := setSlot c.aux 4 (c.aux 1)}]
+    {c with data := {c.data with host := {c.data.host with calls := oversized}}}] ++ aliases)
   let served ← step m accepted 2
   caller served true
   let u ← thread served 2 14
@@ -143,6 +150,10 @@ def main (files : List String) : IO Unit := do
       u.data.stock == q.data.stock do bad "handoff"
   let post ← thread accepted 1 10
   let invalidReply ← refuse m accepted 1 10 [
+    {post with aux := setSlot post.aux 1 (post.aux 12)},
+    {post with aux := setSlot post.aux 2 (post.aux 17)},
+    {post with aux := setSlot post.aux 21 (post.aux 12)},
+    {post with aux := setSlot post.aux 27 (post.aux 17)},
     {post with aux := setSlot post.aux 35 none},
     {post with aux := setSlot post.aux 35 (some (.optional (some (.task 3))))},
     {post with aux := setSlot post.aux 35 (some (.optional (some (.num .u64 2))))},
@@ -164,4 +175,4 @@ def main (files : List String) : IO Unit := do
         w.data.host.calls.room == 1 && r.tasks.next == 3 do bad "different order"
   IO.println "Echo dispatch: parent=10 ticks=28,38,57,62 denied=none granted=2 worker=14->7 tick=1 cells=1,2"
   IO.println "Echo parent paused at 64 in both orders on grant and alone on refusal."
-  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits, {invalidReply} reply edits, 2 malformed requests and 3 absent task selections."
+  IO.println s!"Echo dispatch rejected {invalidParent} parent edits, {invalidChild} child edits, {invalidReply} reply edits, {2+surplus.length} malformed requests and 3 absent task selections."

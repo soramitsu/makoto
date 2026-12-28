@@ -2831,7 +2831,20 @@ the parent and its registered cells. The dispatcher checks the launch
 cursor, scalar slots, two registered IDs, worker depth and closure
 argument plan. [The two orders](HostCellTurns.lean) of the parent's
 reply conversion and the worker's first call produce the same pool.
-On refusal the caller reaches its limit with no child.
+On refusal the caller reaches its limit with no child. The check rejects
+surplus closure arguments in slots 4 through 47 and parent aliases in
+slots 1, 2, 21 and 27 at launch and reply.
+
+[External wrapper accounting](HostCellAliases.lean) uses distinct names
+for the mutex and counter, with their payloads kept in the scheduler.
+Copying the handles into slots 1 and 2 increases each count from one to
+two. Refusal drops both copies, leaving the caller's references intact.
+Neither path consumes a fresh name or retires a payload. [The live pool
+proof](HostCellOwners.lean) matches these counts to the actual table of
+scheduled tasks through both orders. The view counts the four live handle
+positions at the turn boundaries. The probe checks nine pools and detects
+two missing handles, two extra handles and a substitution that preserves
+the total count.
 
 [Raw control replay](HostCellFuel.lean) takes 31 prefix transitions,
 12 wrapper transitions, 26 ordinary transitions and five launch
@@ -2850,9 +2863,9 @@ run through worker completion and shutdown remains open.
 [The cleanup projection](HostCellLifetimeProbe.lean) accounts for each
 owner on both wrapper denials. Dropping the last reference retires the
 first granted wrapper when the second fails. This projection leaves
-the scheduler registry unchanged. Seven probes check these boundaries,
+the scheduler registry unchanged. Eight probes check these boundaries,
 including nine denial runs, four scalar inputs, both spawn outcomes,
-38 dispatch controls, 38 short replays and four short tick limits.
+131 dispatch controls, 38 short replays and four short tick limits.
 
 ## Package checks for boxes and vectors
 
