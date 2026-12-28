@@ -2730,6 +2730,45 @@ a completed worker waiting for join and the final return. References
 here name cells in a separate shared table. They are independent of a
 callee's private allocation indices.
 
+### Echo worker frames and the ordinary execution boundary
+
+[The package inspection](HostEchoBoundary.lean) binds the complete
+release question table, an interpretation and the execution results
+to one decoded program. The declaration proof uses the full example
+transcript including its refinement questions. The scalar examples
+predicate cannot certify this table. [The entry check](HostEchoEntrants.lean)
+exhibits admissible arguments meeting the preconditions of each of
+the 13 ordinary bodies. Their proofs cover all initial allocation
+cursors. The worker and closure take shared parameters that no
+ordinary store can supply. The parent has a stronger obstruction.
+[The replay](HostEchoFailure.lean) follows an admitted listener
+success to the actual call of `Sync.MutexNew` at site 12, tick 29.
+The ordinary engine rejects it as invalid. This refutes its `Correct`
+and `AllGoals` predicates at cursor zero for this program. It says
+nothing about failure of a native executable.
+
+[Decoded spawn](HostSpawnProgress.lean) uses the frame operand evaluator.
+A successful check and the corresponding dispatch admit exactly the
+two scheduler outcomes at the selected live task. An initially aligned
+valuation and frame remain aligned after the moves and the answer.
+[The argument theorem](HostSpawnSupplied.lean) accounts for every
+parameter and every moved cell. The logical answer erases the task id,
+while the scheduler retains the actual id and its exclusive right.
+[The Echo instance](EchoSpawnFrames.lean) recovers the same request
+from the actual launch instruction and two clones.
+
+[The mutex driver](HostTaskMutexEcho.lean) schedules two finite lists
+of captured updates to a single newly allocated mutex, including
+spawn denial. The result assumes aligned external reference counts,
+valid captures and initial statistics. Completion needs sufficient
+callback budgets. The dispatch comparison also covers failed calls,
+mapping diagnostics to an invalid operation without publishing an
+update. [The terminal check](EchoTerminalCheck.lean) validates the
+single-worker projection from an already accepted socket through
+the worker and listener exit. Its witness uses listener 11 and socket 17.
+None of these component checks supplies the missing ordinary execution
+of the three threaded bodies.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

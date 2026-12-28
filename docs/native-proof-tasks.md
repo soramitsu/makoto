@@ -19695,6 +19695,26 @@ combines an allocation fixture and the released Gate program. The
 two-entry theorem allows arbitrary aligned reference lists. General
 drivers still need local balance, entry and continuation proofs.
 
+#### Echo execution and scheduled mutex updates
+
+```sh
+python3 -B "$audit/echo_composition.py" --jobs 3 --work /tmp/s1-echo-composition \
+  --records /tmp/s1-echo-records --contracts /tmp/s1-windows-contracts \
+  --owners /tmp/s1-task-owners --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The [worker and package checks](../formal/lean/audit/S1/real_goals.md#echo-worker-frames-and-the-ordinary-execution-boundary)
+audited 635 declarations. All 233 released Echo questions were bound
+to the same program. The 13 ordinary bodies cover 168 of its 189 body
+questions. They have admissible input witnesses. The package total
+remains 14 of 15. The service and closure cannot receive live shared
+handles under the ordinary input predicate. The parent reaches a
+rejection at site 12 after successful listen. The separate mutex
+probe checked 35 schedules, 295 live pools and 12 controls. The two
+spawn probes refused 16 changes. The one-connection exit probe refused
+four. General concurrent execution from startup remains open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
