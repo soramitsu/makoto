@@ -2795,6 +2795,27 @@ to each worker's event stream. Close issuance gives no guarantee
 of host success. A single dispatcher from program entry through
 arbitrary interleavings remains open.
 
+### Echo setup with registered cells
+
+[The checked setup](HostCellSetup.lean) follows one admitted path
+with two failed environment lookups and a successful listener.
+[The prefix](HostMutexPrefix.lean) reaches the original rejection for
+every allocation oracle. The extended dispatcher starts with that
+same control cursor and ordinary memory. It keeps synchronization
+handles in a separate frame. A live auxiliary slot requires an empty
+ordinary local. The two constructors register the statistics mutex
+and zero counter. Each wrapper attempt uses one oracle reply.
+
+[The scheduler](HostMutexSequence.lean) reaches a running parent with
+both cells after two grants. Either denial takes the return branch
+with status 2. A switch groups the checked Core steps for its selected
+arm in one scheduler action. [The frame comparison](HostCellProjection.lean)
+checks every resulting local and the exact allocation cursor against
+`EchoShared.build`. [The accounting proof](HostCellDraws.lean) distinguishes
+ordinary stock consumed from the shared attempts and their grants.
+A refused wrapper leaves its cell registered. Registry reclamation
+and the correspondence of every possible host path remain open.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

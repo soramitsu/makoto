@@ -19733,6 +19733,24 @@ exit zero and rejected six changes. The theorem covers arbitrary
 nonempty bounded lists of successful accepts with serialized granted
 workers. Concurrent scheduling and setup still need composition.
 
+#### Echo parent setup on the live scheduler
+
+```sh
+python3 -B "$audit/echo_setup.py" --jobs 3 --work /tmp/s1-echo-setup \
+  --composition /tmp/s1-echo-composition --workers /tmp/s1-echo-workers \
+  --contracts /tmp/s1-windows-contracts --questions /tmp/s1-task \
+  --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The scheduler extension](../formal/lean/audit/S1/real_goals.md#echo-setup-with-registered-cells)
+audited 843 theorem declarations. All four combinations of the first
+two allocation decisions preserve the ordinary refusal at site 12.
+On the recovered parent state the extended scheduler reaches site 25
+or exits with status 2. The probes checked 12 counter runs, both arms
+of both switches and 54 controls across the constructor, slot, budget
+and cursor checks. The proof covers one host path. It does not yet
+establish general progress for programs with shared cells.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
