@@ -197,12 +197,7 @@ void mk_rt_main(int argc, char **argv, void (*entry)(void *), void *ret, uint32_
 
 fn test_clang() -> Command {
     #[cfg(windows)]
-    {
-        let mut cc = Command::new(r"C:\Program Files\LLVM\bin\clang.exe");
-        cc.arg(format!("--target={}-pc-windows-msvc", std::env::consts::ARCH));
-        cc.arg("-D_CRT_SECURE_NO_WARNINGS");
-        cc
-    }
+    return crate::windows_clang::compiler();
     #[cfg(not(windows))]
     Command::new("/usr/bin/clang")
 }
@@ -226,11 +221,10 @@ pub(super) fn native(source: &str, extra: &[&str], sanitize: bool) -> Output {
         "-Wextra",
         "-Werror",
     ]);
-    if sanitize && cfg!(windows) {
-        // The Windows LLVM distributions do not supply the ASan runtime
-        // for both targets. Trap on undefined behavior without a runtime.
-        cc.args(["-fsanitize=undefined", "-fsanitize-trap=all", "-fno-omit-frame-pointer"]);
-    } else if sanitize {
+    if sanitize {
+        #[cfg(windows)]
+        crate::windows_clang::sanitize(&mut cc);
+        #[cfg(not(windows))]
         cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]);
     }
     cc.arg("program.c");

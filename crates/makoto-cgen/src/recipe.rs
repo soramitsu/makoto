@@ -745,12 +745,15 @@ impl Stage {
         loop {
             let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".makoto-stage-{}-{seq}", std::process::id()));
-            let mut builder = fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
                 builder.mode(0o700);
-            }
+                builder
+            };
             match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

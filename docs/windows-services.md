@@ -20,7 +20,10 @@ Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
 
 - Each task owns a Windows thread. A semaphore limits active workers.
   Joining, parking, sleeps, blocking file transfers and socket waits release
-  the worker. Cancellation requests stop pending name resolution and wait
+  the worker. A spawned task can cancel itself while another task waits
+  for its result. Cancellation stays visible to later waits. Self-join is
+  invalid. A join reserves the result and excludes another join or detach.
+  Cancellation requests stop pending name resolution and wait
   for its completion before releasing the address buffers. Regular file
   transfers have individual completion events and explicit offsets. A
   pending transfer observes cancellation even if it arrived during submission.
@@ -66,6 +69,14 @@ Shell32 and Winsock. Windows supplies the loader, system DLLs and services.
   Time operations use the Windows system clock and monotonic tick count.
 
 ## Reproduce on each native host
+
+The portable C tests use the Windows SDK and MSVC runtime. If Clang and
+LLD are installed outside the release directory, set
+`$env:MAKOTO_TEST_CLANG` to the absolute path of `clang.exe` and run
+`cargo test --release --locked -p makoto-cgen`. The tests use binary
+streams and trap on undefined behavior without a separate sanitizer runtime.
+The release recipes and freestanding ABI tests still require the pinned
+tools in `C:/Program Files/LLVM/bin`.
 
 Run these commands in a disposable checkout. Select `aarch64` for Windows
 on ARM64. Keep the same compiler executable for each complete sequence.

@@ -341,6 +341,54 @@ fn comparison_loops_use_exact_limits_and_release_on_every_exit() {
     expect_released(&format!("{COMPARISONS}{main}"), &"true".repeat(9));
 }
 
+#[derive(Debug)]
+enum DriverBuild {
+    Optimized,
+    Sanitized,
+    #[cfg(not(windows))]
+    ThreadSanitized,
+}
+
+fn run_library_driver(dir: &Directory, mode: Mode, build: DriverBuild, flags: &[&str]) {
+    #[cfg(windows)]
+    let (mut cc, executable) = (super::native::windows_clang::command(), "driver.exe");
+    #[cfg(not(windows))]
+    let (mut cc, executable) = (Command::new("/usr/bin/clang"), "driver");
+    cc.current_dir(&dir.0)
+        .args(["-std=c11", "-Wall", "-Wextra", "-g"])
+        .args(flags);
+    match build {
+        DriverBuild::Optimized => {
+            cc.arg("-O2");
+        }
+        DriverBuild::Sanitized => {
+            #[cfg(windows)]
+            super::native::windows_clang::sanitize(&mut cc);
+            #[cfg(not(windows))]
+            cc.arg("-fsanitize=address,undefined");
+        }
+        #[cfg(not(windows))]
+        DriverBuild::ThreadSanitized => {
+            cc.arg("-fsanitize=thread");
+        }
+    }
+    let out = cc
+        .args(["big.c", "driver.c", "-o", executable])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{mode:?} {build:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(dir.0.join(executable)).output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{mode:?} {build:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Libraries in release mode use loop code that programs do not.
 #[test]
 fn library_comparison_loops_use_exact_limits_and_release_on_every_exit() {
@@ -390,21 +438,13 @@ int main(void) {
 "#;
     for mode in [Mode::Checked, Mode::Release] {
         let (unit, header) = makoto_cgen::emit_library_pair(&p, mode, &modules).unwrap();
-        for option in ["-O2", "-fsanitize=address,undefined"] {
+        for build in [DriverBuild::Optimized, DriverBuild::Sanitized] {
             let dir = Directory::new();
             fs::write(dir.0.join("big.c"), &unit).unwrap();
             fs::write(dir.0.join("big.h"), &header).unwrap();
             fs::write(dir.0.join("driver.c"), driver).unwrap();
             let counted = ["-Dcalloc=counted_calloc", "-Dfree=counted_free"];
-            let out = Command::new("/usr/bin/clang")
-                .current_dir(&dir.0)
-                .args(["-std=c11", "-Wall", "-Wextra", "-g", option, "big.c", "driver.c", "-o", "driver"])
-                .args(counted)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let out = Command::new(dir.0.join("driver")).output().unwrap();
-            assert!(out.status.success() && out.stderr.is_empty(), "{mode:?} {option}: {}", String::from_utf8_lossy(&out.stderr));
+            run_library_driver(&dir, mode, build, &counted);
         }
     }
 }
@@ -533,11 +573,22 @@ fn libraries_exchange_owned_integers() {
     let modules = ["main".to_owned()].into_iter().collect();
     let driver = r#"
 #include <assert.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#undef small
+#else
 #include <pthread.h>
+#endif
 #define N(x) makoto_3big_##x
 #define F(x) makoto_3big_4main_##x
 static N(big) shared;
+#ifdef _WIN32
+static unsigned __stdcall work(void *arg) {
+#else
 static void *work(void *arg) {
+#endif
     (void)arg;
     for (int i = 0; i < 2000; ++i) {
         N(big) three[3] = {N(big_share)(shared), {.small = i}, {.small = -i}};
@@ -561,9 +612,21 @@ int main(void) {
     N(big) minimum = N(big_import)((const uint64_t[1]){UINT64_C(1) << 63}, 1, 1);
     assert(!minimum.p && minimum.small == INT64_MIN);
     N(big_discard)(f.f0); N(big_discard)(f.f1); N(big_discard)(g.f0); N(big_discard)(g.f1);
+#ifdef _WIN32
+    HANDLE t[4];
+    for (int i = 0; i < 4; ++i) {
+        t[i] = (HANDLE)_beginthreadex(NULL, 0, work, NULL, 0, NULL);
+        assert(t[i] != NULL);
+    }
+    for (int i = 0; i < 4; ++i) {
+        assert(WaitForSingleObject(t[i], INFINITE) == WAIT_OBJECT_0);
+        assert(CloseHandle(t[i]));
+    }
+#else
     pthread_t t[4];
     for (int i = 0; i < 4; ++i) assert(!pthread_create(&t[i], 0, work, 0));
     for (int i = 0; i < 4; ++i) assert(!pthread_join(t[i], 0));
+#endif
     N(big_discard)(shared);
     return 0;
 }
@@ -571,19 +634,17 @@ int main(void) {
     for mode in [Mode::Checked, Mode::Release] {
         let (unit, header) = makoto_cgen::emit_library_pair(&p, mode, &modules).unwrap();
         assert!(!header.contains(" mk_"), "{header}");
-        for sanitizer in ["-O2", "-fsanitize=address,undefined", "-fsanitize=thread"] {
+        for build in [
+            DriverBuild::Optimized,
+            DriverBuild::Sanitized,
+            #[cfg(not(windows))]
+            DriverBuild::ThreadSanitized,
+        ] {
             let dir = Directory::new();
             fs::write(dir.0.join("big.c"), &unit).unwrap();
             fs::write(dir.0.join("big.h"), &header).unwrap();
             fs::write(dir.0.join("driver.c"), format!("#include \"big.h\"\n{driver}")).unwrap();
-            let out = Command::new("/usr/bin/clang")
-                .current_dir(&dir.0)
-                .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-g", sanitizer, "big.c", "driver.c", "-o", "driver"])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let out = Command::new(dir.0.join("driver")).output().unwrap();
-            assert!(out.status.success() && out.stderr.is_empty(), "{sanitizer}: {}", String::from_utf8_lossy(&out.stderr));
+            run_library_driver(&dir, mode, build, &["-Werror"]);
         }
     }
 }
