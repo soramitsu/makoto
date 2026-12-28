@@ -19751,6 +19751,28 @@ of both switches and 54 controls across the constructor, slot, budget
 and cursor checks. The proof covers one host path. It does not yet
 establish general progress for programs with shared cells.
 
+#### Echo first accept and worker dispatch
+
+```sh
+python3 -B "$audit/echo_dispatch.py" --jobs 3 --work /tmp/s1-echo-dispatch \
+  --setup /tmp/s1-echo-setup --composition /tmp/s1-echo-composition \
+  --workers /tmp/s1-echo-workers --contracts /tmp/s1-windows-contracts \
+  --questions /tmp/s1-task --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+[The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
+checked 405 theorem declarations and six executable probes. After two
+grants, the parent takes 26 ordinary transitions to the first launch.
+The same scheduler handles refusal and grant. On grant, task 2 enters
+function 7 with both shared handles. The independent raw control replay
+needs 74 transitions to reach the spawn response at tick 62. Nine denied
+wrapper runs left zero references in the cleanup projection.
+
+The ordinary driver still refuses at site 12. The first open steps
+include scheduling the parent continuation alongside the worker, freeing
+registry entries and lifting the single host path to arbitrary replies.
+Echo remains outside the complete package count.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

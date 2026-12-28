@@ -2816,6 +2816,36 @@ ordinary stock consumed from the shared attempts and their grants.
 A refused wrapper leaves its cell registered. Registry reclamation
 and the correspondence of every possible host path remain open.
 
+### Echo first accept and worker dispatch
+
+[The replay driver](echo_dispatch.py) checks the same reviewed Echo Core
+and its ordered source claims. With both wrappers granted, the parent
+runs ten setup transitions and sixteen more through its first successful
+accept. The admitted host replies give capacity zero, no wake target
+and socket 1. [The spawn step](HostCellScheduled.lean) reads both scalar
+arguments and both handles from this state. Refusal leaves the next
+task ID at 2. Grant creates task 2 and increments the next ID to 3.
+[Selecting that child](HostCellDispatch.lean) on the same scheduler moves
+both handles to function 7, saves the closure in function 14 and preserves
+the parent and its registered cells.
+
+[Raw control replay](HostCellFuel.lean) takes 31 prefix transitions,
+12 wrapper transitions, 26 ordinary transitions and five launch
+transitions. A replay allowance of 64 stops at site 45, tick 53.
+The 74-transition replay reaches site 55, tick 62. The program's
+separate 64-tick budget stops the [parent continuation](HostCellReturnPath.lean)
+at site 59 on grant or site 58 on refusal. An explicit 66-tick comparison
+reaches the loop after detach or the pending close at site 61. These
+continuations use separate scheduler steps. A combined run with the
+child through shutdown is still open.
+
+[The cleanup projection](HostCellLifetimeProbe.lean) accounts for each
+owner on both wrapper denials. Dropping the last reference retires the
+first granted wrapper when the second fails. This projection leaves
+the scheduler registry unchanged. Six probes check these boundaries,
+including nine denial runs, four scalar inputs, both spawn outcomes,
+17 dispatch controls and 18 short replays.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
