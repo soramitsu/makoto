@@ -2850,3 +2850,16 @@ They do not establish that the Rust receipt replay or interpreter
 implements the Lean semantics. The heap route requires the checked
 preservation fragment. In particular it refuses Echo, whose worker
 traces have separate proofs.
+
+### Specification functions and declarations
+
+[The certificate](HostDeclared.lean) requires a model and proves
+both declaration validity and the package contracts for every model
+satisfying the decoded definitions. [Codec](HostCodecDecl.lean) checks
+both round trips. [The word equations](HostCodecWords.lean) connect
+masking and combining the two bytes to remainder and division.
+[DivRem](HostFiniteDivDecl.lean) covers signed division and remainder
+with both defined and undefined results. [Workspace](HostWorkspaceRelease.lean)
+checks recursive byte updates with its own model. Each of these
+routes checks the specification, lemma and example questions apart
+from the regenerated body table.

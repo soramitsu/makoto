@@ -15,8 +15,8 @@ import real_goals as real
 machine = host_reserve.machine
 ROOT = "WindowsContracts"
 SERVICES = ("HostGateWhole", "HostFilesReserve", "HostCryptoReserve", "HostTlsReserve")
-ACCEPTED = {"gate", "files", "crypto", "tls", "mask", "pair", "fill", "transfer", "octet"}
-TARGETS = ("decoded", "modeled", "goals", "maskDeclarations", "arrayExamples", "sound", "scheduled", "terminating")
+ACCEPTED = {"gate", "files", "crypto", "tls", "mask", "workspace", "codec", "divrem", "pair", "fill", "transfer", "octet"}
+TARGETS = ("decoded", "modeled", "goals", "declarations", "Defined.certified", "arrayExamples", "sound", "scheduled", "terminating")
 
 
 def scalar_rows(name, args, raw, packet):
@@ -93,8 +93,9 @@ def replay(tree, args):
     machine.replay(tree, pending, args.jobs)
     names = ["Makoto.S1.WindowsContracts." + name for name in TARGETS]
     names += ["Makoto.S1.HostReserve.VC.Package." + name for name in (
-        "Derived.settled", "Derived.fromBytes", "Mask.same", "Mask.valid", "Mask.fromBytes",
+        "Certified.witness", "Derived.settled", "Derived.fromBytes", "Mask.same", "Mask.valid", "Mask.fromBytes",
         "Mask.examplesValid", "Mask.declarationValid", "Mask.certified",
+        "Workspace.certified", "DivRem.certified", "Codec.certified", "Codec.low", "Codec.combine", "Codec.validDeclaration",
     )]
     names += ["Makoto.S1.Raw.Full.Goal." + name for name in (
         "ArrayRecipe.certified", "ArrayExamples.verified", "PairRows.certified",
@@ -126,6 +127,21 @@ def check(args):
     real.require(mask == ["Mask, 4 body questions, 2 call laws, 1 spec, 2 lemma and 4 example questions, 19 controls"],
                  f"unexpected mask controls {mask!r}")
     print(*mask, sep="\n")
+    for name, probe_name, expected in (
+        ("codec", "HostCodecProbe", "Codec, 27 body, 1 law, 2 spec, 11 lemma, 12 example questions, 49 controls"),
+        ("divrem", "HostFiniteDivProbe", "DivRem, 11 body, 3 spec, 14 lemma and 14 example questions, 51 controls"),
+    ):
+        probe_result = machine.execute(tree, [
+            "--run", real.HERE / (probe_name + ".lean"), tree / name / "core.json",
+        ])
+        real.require(probe_result == [expected], f"unexpected {name} controls {probe_result!r}")
+        print(*probe_result, sep="\n")
+    workspace = machine.execute(tree, [
+        "--run", real.HERE / "HostWorkspaceProbe.lean", tree / "workspace" / "core.json",
+    ])
+    real.require(workspace == ["workspace functions=8 bodies=3 rows=55 specs=9 examples=6 controls=10"],
+                 f"unexpected workspace controls {workspace!r}")
+    print(*workspace, sep="\n")
     fill = tree / "fill" / "core.json"
     arrays = machine.execute(tree, ["--run", real.HERE / "HostFillProbe.lean", fill])
     arrays += machine.execute(tree, [

@@ -1,5 +1,8 @@
 import HostTaskCompletion
 import HostFiniteMaskDecl
+import HostFiniteDivDecl
+import HostCodecDecl
+import HostWorkspaceRelease
 import HostPair
 import HostFill
 import HostFilesReserve
@@ -15,8 +18,26 @@ open Schema Raw Full HostLive StaticFlow HostReserve
 set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
+inductive Defined where
+  | mask | divrem | codec | workspace
+
+def Defined.complete : Defined → List UInt8 → Option Schema.Program
+  | .mask => VC.Package.Mask.complete
+  | .divrem => VC.Package.DivRem.complete
+  | .codec => VC.Package.Codec.complete
+  | .workspace => VC.Package.Workspace.complete
+
+theorem Defined.certified {d : Defined} {bs : List UInt8} {p : Schema.Program}
+    (ok : d.complete bs = some p) : VC.Package.Certified bs p := by
+  cases d with
+  | mask => exact VC.Package.Mask.certified ok
+  | divrem => exact VC.Package.DivRem.certified ok
+  | codec => exact VC.Package.Codec.certified ok
+  | workspace => exact VC.Package.Workspace.certified ok
+
 inductive Route where
-  | gate | files | crypto | tls | heap | octet | mask
+  | gate | files | crypto | tls | heap | octet
+  | defined (d : Defined)
   | arrays (proofs : List (List Goal.ArrayRecipe.Recipe))
   | scalar (rows : List (List Raw.Full.Goal.Cert.Bytes))
 
@@ -26,7 +47,7 @@ def passes (bs : List UInt8) : Route → Bool
   | .crypto => CryptoRun.verifyBytes bs
   | .tls => TlsWhole.verify bs
   | .octet => bs == Raw.Full.Goal.Cert.Octet.core
-  | .mask => (VC.Package.Mask.complete bs).isSome
+  | .defined d => (d.complete bs).isSome
   | .heap => (WindowRows.decode bs).any StaticBox.Keep.accepts
   | .arrays proofs => (Goal.PairRows.verify bs proofs).isSome
   | .scalar rows => (Machine.VC.Finite.verifyFiles bs rows).isSome
@@ -83,9 +104,9 @@ theorem goals (eqs : Goal.Follows p m) (ok : verify bs route = some p) : ∀ nex
     have same := (Machine.VC.Finite.octet.1 p).mp raw
     subst p
     exact fun n => (VC.Package.octet n).1
-  | mask =>
+  | defined d =>
     obtain ⟨q,hit⟩ := Option.isSome_iff_exists.mp pass
-    obtain ⟨unique,_,good⟩ := VC.Package.Mask.certified (bytes := bs) (p := q) hit
+    obtain ⟨unique,_,good⟩ := Defined.certified (d := d) (bs := bs) (p := q) hit
     have same := (unique p).mp raw
     subst q
     exact fun n => ((good m eqs).2 n).1
@@ -116,11 +137,11 @@ theorem arrayExamples {proofs : List (List Goal.ArrayRecipe.Recipe)}
   subst q
   exact examples
 
-theorem maskDeclarations (eqs : Goal.Follows p m) (ok : verify bs .mask = some p) :
-    VC.Package.Mask.Declarations p := by
+theorem declarations {d : Defined} (eqs : Goal.Follows p m) (ok : verify bs (.defined d) = some p) :
+    VC.Package.Declarations p := by
   obtain ⟨read,pass,_⟩ := decoded ok
   obtain ⟨q,hit⟩ := Option.isSome_iff_exists.mp pass
-  obtain ⟨unique,_,good⟩ := VC.Package.Mask.certified (bytes := bs) (p := q) hit
+  obtain ⟨unique,_,good⟩ := Defined.certified (d := d) (bs := bs) (p := q) hit
   have same := (unique p).mp (Raw.represents read)
   subst q
   exact (good m eqs).1

@@ -19649,12 +19649,18 @@ python3 -B "$audit/windows_contracts.py" --jobs 4 --work /tmp/s1-windows-contrac
 ```
 
 [The combined checker](../formal/lean/audit/S1/real_goals.md#contracts-of-complete-windows-packages)
-audited 4,655 declarations. It accepted 9 of 15 reviewed Windows
-programs and 33 of 74 bodies. Gate, Files, Crypto, TLS, Transfer,
-Octet, Mask, Fill and Pair passed. DivRem, Codec, Ledger, Search,
-Workspace and Echo were refused. These counts measure complete
+audited 5,181 declarations. It accepted 12 of 15 reviewed Windows
+programs and 48 of 74 bodies. Gate, Files, Crypto, TLS, Transfer,
+Octet, Mask, Fill, Pair, Codec, DivRem and Workspace passed.
+Ledger, Search and Echo were refused. These counts measure complete
 body tables with source contracts. The separate transcript comparison
 measures generation.
+
+Codec checked 27 body goals, a call law, two specification questions,
+11 lemma questions and 12 example questions with 49 controls. DivRem
+checked 11 body, three specification, 14 lemma and 14 example
+questions with 51 controls. Workspace covered 55 body goals, nine
+specification questions and six examples with ten controls.
 
 Mask checked four body goals, two call laws, one specification, two
 lemma and four example questions with 19 controls. Fill checked 42

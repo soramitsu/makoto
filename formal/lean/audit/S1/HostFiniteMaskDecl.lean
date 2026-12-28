@@ -1,6 +1,5 @@
 import HostFiniteMask
-import DataSpecQuestions
-import DataLemmaQuestions
+import HostDeclared
 
 /-! Check the specification, lemma and example questions separately
     from the laws instantiated in executable bodies. -/
@@ -105,13 +104,6 @@ def declarations (p : Schema.Program) : Bool :=
   ((List.range p.lemmas.length).all fun i =>
     (LemmaQuestions.goals p i).any fun qs => qs.all (declaration p)) &&
   examples p
-
-def Declarations [Meaning] (p : Schema.Program) : Prop :=
-  (∀ i, i < p.specFns.length → ∃ qs, SpecQuestions.goals p i = some qs ∧
-    ∀ q ∈ qs, q.obligation.Valid p) ∧
-  (∀ i, i < p.lemmas.length → ∃ qs, LemmaQuestions.goals p i = some qs ∧
-    ∀ q ∈ qs, q.Valid p) ∧
-  Scalar.Verified p
 
 theorem proved [m : Meaning] (eqs : Follows p m) (ok : declarations p = true) : Declarations p := by
   obtain ⟨both,ex⟩ := Bool.and_eq_true_iff.mp ok
