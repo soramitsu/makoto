@@ -19643,16 +19643,16 @@ worlds, arbitrary task programs and production correspondence remain open.
 #### Contracts of complete Windows packages
 
 ```sh
+python3 -B "$audit/windows_contracts_tests.py"
 python3 -B "$audit/windows_contracts.py" --jobs 4 --work /tmp/s1-windows-contracts \
   --proof /tmp/s1-task-source --questions /tmp/s1-task \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
 [The combined checker](../formal/lean/audit/S1/real_goals.md#contracts-of-complete-windows-packages)
-audited 5,181 declarations. It accepted 12 of 15 reviewed Windows
-programs and 48 of 74 bodies. Gate, Files, Crypto, TLS, Transfer,
-Octet, Mask, Fill, Pair, Codec, DivRem and Workspace passed.
-Ledger, Search and Echo were refused. These counts measure complete
+audited 5,723 declarations. It accepted 14 of 15 reviewed Windows
+programs and 58 of 74 bodies. Echo was refused. Its 16 bodies
+still lack a complete contract proof in this machine. These counts measure complete
 body tables with source contracts. The separate transcript comparison
 measures generation.
 
@@ -19661,6 +19661,14 @@ Codec checked 27 body goals, a call law, two specification questions,
 checked 11 body, three specification, 14 lemma and 14 example
 questions with 51 controls. Workspace covered 55 body goals, nine
 specification questions and six examples with ten controls.
+
+Search passed 36 body, two specification and 15 example questions.
+Its probe rejected 38 claim edits, 213 removed body premises, five
+removed carrier checks and 12 package edits. Ledger passed 52 body
+questions, two call laws, three specification, 13 lemma and nine
+example questions, with 110 body controls and five declaration
+controls. Seven staging tests check file identity, premise status,
+function ownership, table order and the compiler and target checks.
 
 Mask checked four body goals, two call laws, one specification, two
 lemma and four example questions with 19 controls. Fill checked 42

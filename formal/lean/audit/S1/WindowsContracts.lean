@@ -2,6 +2,8 @@ import HostTaskCompletion
 import HostFiniteMaskDecl
 import HostFiniteDivDecl
 import HostCodecDecl
+import HostLedgerProof
+import HostSearchRelease
 import HostWorkspaceRelease
 import HostPair
 import HostFill
@@ -19,12 +21,14 @@ set_option autoImplicit false
 set_option maxHeartbeats 4000000
 
 inductive Defined where
-  | mask | divrem | codec | workspace
+  | mask | divrem | codec | ledger | search | workspace
 
 def Defined.complete : Defined → List UInt8 → Option Schema.Program
   | .mask => VC.Package.Mask.complete
   | .divrem => VC.Package.DivRem.complete
   | .codec => VC.Package.Codec.complete
+  | .ledger => VC.Package.Ledger.complete
+  | .search => VC.Package.Search.complete
   | .workspace => VC.Package.Workspace.complete
 
 theorem Defined.certified {d : Defined} {bs : List UInt8} {p : Schema.Program}
@@ -33,6 +37,8 @@ theorem Defined.certified {d : Defined} {bs : List UInt8} {p : Schema.Program}
   | mask => exact VC.Package.Mask.certified ok
   | divrem => exact VC.Package.DivRem.certified ok
   | codec => exact VC.Package.Codec.certified ok
+  | ledger => exact VC.Package.Ledger.certified ok
+  | search => exact VC.Package.Search.certified ok
   | workspace => exact VC.Package.Workspace.certified ok
 
 inductive Route where

@@ -2863,3 +2863,10 @@ with both defined and undefined results. [Workspace](HostWorkspaceRelease.lean)
 checks recursive byte updates with its own model. Each of these
 routes checks the specification, lemma and example questions apart
 from the regenerated body table.
+
+[Search](HostSearchRelease.lean) checks the sortedness interpretation,
+loop and callers as well as the declarations. [Ledger](HostLedgerProof.lean)
+checks its transfer and sum laws and the claims at the call sites.
+The driver checks the original body count for every accepted table.
+[The staging tests](windows_contracts_tests.py) exercise receipt
+ownership, ordering, file identity and mixed-build refusals.

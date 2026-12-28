@@ -15,8 +15,39 @@ import real_goals as real
 machine = host_reserve.machine
 ROOT = "WindowsContracts"
 SERVICES = ("HostGateWhole", "HostFilesReserve", "HostCryptoReserve", "HostTlsReserve")
-ACCEPTED = {"gate", "files", "crypto", "tls", "mask", "workspace", "codec", "divrem", "pair", "fill", "transfer", "octet"}
-TARGETS = ("decoded", "modeled", "goals", "declarations", "Defined.certified", "arrayExamples", "sound", "scheduled", "terminating")
+ACCEPTED = {
+    "gate", "files", "crypto", "tls", "mask", "search", "workspace", "codec", "divrem",
+    "pair", "fill", "transfer", "octet", "ledger",
+}
+TARGETS = (
+    "decoded", "modeled", "goals", "declarations", "Defined.certified", "arrayExamples",
+    "sound", "scheduled", "terminating",
+)
+CONTROLS = (
+    ("HostFiniteMaskProbe", ["mask"], [
+        "Mask, 4 body questions, 2 call laws, 1 spec, 2 lemma and 4 example questions, 19 controls",
+    ]),
+    ("HostCodecProbe", ["codec"], [
+        "Codec, 27 body, 1 law, 2 spec, 11 lemma, 12 example questions, 49 controls",
+    ]),
+    ("HostFiniteDivProbe", ["divrem"], [
+        "DivRem, 11 body, 3 spec, 14 lemma and 14 example questions, 51 controls",
+    ]),
+    ("HostWorkspaceProbe", ["workspace"], [
+        "workspace functions=8 bodies=3 rows=55 specs=9 examples=6 controls=10",
+    ]),
+    ("HostSearchProbe", ["search"], [
+        "Search checked 36 body goals, 2 specification goals and 15 example questions.",
+        "Rejected 38 claim edits, 213 body premise removals, 5 carrier removals and 12 package edits.",
+    ]),
+    ("HostLedgerProbe", ["ledger"], ["Ledger, 52 body questions, 2 call laws, 110 controls"]),
+    ("HostLedgerDeclProbe", ["ledger"], ["ledger specs=3 lemmas=13 example_questions=9 controls=5"]),
+    ("HostFillProbe", ["fill"], ["fill functions=10 bodies=5 rows=42 controls=6"]),
+    ("HostPairProbe", ["pair", "fill"], [
+        "Pair checked 12 body goals and rejected 12 formula, 27 premise, 2 table and 1 Core edits.",
+        "Pair and Fill checked 20 example questions, 12 example edits and 5 quantifier controls.",
+    ]),
+)
 
 
 def scalar_rows(name, args, raw, packet):
@@ -95,7 +126,8 @@ def replay(tree, args):
     names += ["Makoto.S1.HostReserve.VC.Package." + name for name in (
         "Certified.witness", "Derived.settled", "Derived.fromBytes", "Mask.same", "Mask.valid", "Mask.fromBytes",
         "Mask.examplesValid", "Mask.declarationValid", "Mask.certified",
-        "Workspace.certified", "DivRem.certified", "Codec.certified", "Codec.low", "Codec.combine", "Codec.validDeclaration",
+        "Workspace.certified", "Search.certified", "Ledger.certified", "DivRem.certified",
+        "Codec.certified", "Codec.low", "Codec.combine", "Codec.validDeclaration",
     )]
     names += ["Makoto.S1.Raw.Full.Goal." + name for name in (
         "ArrayRecipe.certified", "ArrayExamples.verified", "PairRows.certified",
@@ -121,38 +153,17 @@ def check(args):
     with ThreadPoolExecutor(max_workers=min(args.jobs, 3)) as workers:
         for result in workers.map(probe, records):
             print(result)
-    mask = machine.execute(tree, [
-        "--run", real.HERE / "HostFiniteMaskProbe.lean", tree / "mask" / "core.json",
-    ])
-    real.require(mask == ["Mask, 4 body questions, 2 call laws, 1 spec, 2 lemma and 4 example questions, 19 controls"],
-                 f"unexpected mask controls {mask!r}")
-    print(*mask, sep="\n")
-    for name, probe_name, expected in (
-        ("codec", "HostCodecProbe", "Codec, 27 body, 1 law, 2 spec, 11 lemma, 12 example questions, 49 controls"),
-        ("divrem", "HostFiniteDivProbe", "DivRem, 11 body, 3 spec, 14 lemma and 14 example questions, 51 controls"),
-    ):
-        probe_result = machine.execute(tree, [
-            "--run", real.HERE / (probe_name + ".lean"), tree / name / "core.json",
-        ])
-        real.require(probe_result == [expected], f"unexpected {name} controls {probe_result!r}")
-        print(*probe_result, sep="\n")
-    workspace = machine.execute(tree, [
-        "--run", real.HERE / "HostWorkspaceProbe.lean", tree / "workspace" / "core.json",
-    ])
-    real.require(workspace == ["workspace functions=8 bodies=3 rows=55 specs=9 examples=6 controls=10"],
-                 f"unexpected workspace controls {workspace!r}")
-    print(*workspace, sep="\n")
-    fill = tree / "fill" / "core.json"
-    arrays = machine.execute(tree, ["--run", real.HERE / "HostFillProbe.lean", fill])
-    arrays += machine.execute(tree, [
-        "--run", real.HERE / "HostPairProbe.lean", tree / "pair" / "core.json", fill,
-    ])
-    real.require(arrays == [
-        "fill functions=10 bodies=5 rows=42 controls=6",
-        "Pair checked 12 body goals and rejected 12 formula, 27 premise, 2 table and 1 Core edits.",
-        "Pair and Fill checked 20 example questions, 12 example edits and 5 quantifier controls.",
-    ], f"unexpected array results {arrays!r}")
-    print(*arrays, sep="\n")
+
+    def controls(item):
+        label, names, expected = item
+        files = [tree / name / "core.json" for name in names]
+        result = machine.execute(tree, ["--run", real.HERE / (label + ".lean"), *files])
+        real.require(result == expected, f"unexpected {label} results {result!r}")
+        return result
+
+    with ThreadPoolExecutor(max_workers=min(args.jobs, 3)) as workers:
+        for result in workers.map(controls, CONTROLS):
+            print(*result, sep="\n")
     for name, (data, build, rows) in records.items():
         real.require((data, build, rows) == released(name, args), f"{name}: changed release or observations")
         folder = tree / name
