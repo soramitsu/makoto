@@ -2692,6 +2692,29 @@ of scheduler steps paired with local changes in the ownership table.
 cleanup on refusal. The local correspondence is still a premise for
 arbitrary Core dispatchers.
 
+### Shared owners under the scheduler
+
+[The local obligations](SharedHeapDispatch.lean) describe the before
+and after multiplicities for each action. They cover both spawn
+outcomes, completed worker slots, join, permitted host answers,
+cell creation and extraction, successful lock callbacks and atomic
+responses. [The trace proof](SharedHeapReachable.lean) derives the
+ownership trace from those local rules and scheduler validity. Every
+running prefix has an aligned ownership table. With handle discipline
+and responsive hosts it can step. A local decreasing budget also
+bounds all enabled schedules.
+
+[The forwarding program](SharedHeapForward.lean) proves these rules
+for every depth and starting reference list drawn from a valid
+table. Each grant moves the entire list to a fresh worker. The
+caller retains only a join right. A refusal returns the list
+locally. Each completion retains its owners until join. Every
+schedule returns the original list within `3 * depth + 1` transitions.
+This is a scheduler program. Applying it to arbitrary decoded
+instructions still requires their local transfer proofs. The view
+counts owners in frames and completed slots, with no independent
+owners hidden in host or cell values.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

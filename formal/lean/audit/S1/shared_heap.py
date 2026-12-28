@@ -8,7 +8,7 @@ import host_reserve
 import real_goals as real
 
 machine = host_reserve.machine
-ROOTS = ["SharedHeapPrepared", "SharedHeapProjection", "SharedHeapSpawn"]
+ROOTS = ["SharedHeapPrepared", "SharedHeapProjection", "SharedHeapSpawn", "SharedHeapForward"]
 TARGETS = (
     "selected", "Good.grow", "allocated", "refusal", "short", "exposed", "cloned", "dropped",
     "moved", "Kept.trans", "keptAlloc", "effectKept", "chooseKept", "sequenceKept", "contract",
@@ -18,6 +18,9 @@ TARGETS = (
     "Frames.pushed", "Frames.resumed", "Schedule.preserve", "Schedule.retiredLast",
     "Schedule.interleaved", "Schedule.advance", "Schedule.spawned", "Schedule.declined",
     "Schedule.capture", "Schedule.finished", "Schedule.joined", "Schedule.bundleFork",
+    "Schedule.liftFire", "Schedule.liftStep", "Schedule.liftTrace", "Schedule.replay_iff",
+    "Schedule.Checked.correct", "Schedule.Checked.bounded", "Schedule.Forward.accepted",
+    "Schedule.Forward.allOrders", "Schedule.Forward.prefixAligned",
     "Schedule.forkOne", "Schedule.stackStep",
 )
 EXPECTED = "shared heap 5 10 paths reverse drops empty-stock refusal 15 controls trailing byte"
@@ -49,6 +52,11 @@ def check(args):
         "shared tasks 24 release orders 96 double releases refused rollback finish join and 2 count controls"
     ], f"unexpected reference-count results {tasks!r}")
     print(*tasks, sep="\n")
+    forward = machine.execute(tree, ["--run", real.HERE / "SharedHeapForwardProbe.lean"])
+    real.require(forward == [
+        "Shared forwarding, 135 paths, 1188 steps before exit, 360 transfers and joins"
+    ], f"unexpected nested worker results {forward!r}")
+    print(*forward, sep="\n")
 
 
 if __name__ == "__main__":
