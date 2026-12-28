@@ -2769,6 +2769,32 @@ the worker and listener exit. Its witness uses listener 11 and socket 17.
 None of these component checks supplies the missing ordinary execution
 of the three threaded bodies.
 
+### Worker arguments and repeated accepts
+
+[The worker projection](HostSpawnEntry.lean) preserves integer widths
+and erases each shared argument to unit in the question signature.
+For any accepted by-value worker the projected arguments meet the
+ordinary input and precondition predicates of that signature.
+[Relay](HostClosureTransfer.lean) transfers those predicates to a
+direct callee with the same checked parameter types. [The launch
+proof](HostEchoLaunch.lean) derives both results for Echo, preserving
+the live handles during the actual transfer from function 14 to 7.
+The probe checks that the projected values alone cannot enter the
+original signatures.
+
+[The finite service proof](EchoManyTerminal.lean) starts at the
+listener loop with a registered mutex and counter. It takes a nonempty
+list of positive signed 64-bit descriptors, up to the unsigned
+64-bit counter limit. Repeated descriptors are allowed. Each accepted
+connection gets a fresh task and completes before the next accept.
+The proof carries the task table, cells, accepted count and the
+remaining worker tape through each round. It follows the shutdown
+poll and close request to exit zero. It assumes an admitted successful
+accept per round and a grant for every worker. Dispatch is specialized
+to each worker's event stream. Close issuance gives no guarantee
+of host success. A single dispatcher from program entry through
+arbitrary interleavings remains open.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every

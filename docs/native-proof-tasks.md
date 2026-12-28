@@ -19715,6 +19715,24 @@ probe checked 35 schedules, 295 live pools and 12 controls. The two
 spawn probes refused 16 changes. The one-connection exit probe refused
 four. General concurrent execution from startup remains open.
 
+#### Worker arguments and finite accept sequences
+
+```sh
+python3 -B "$audit/echo_workers.py" --jobs 3 --work /tmp/s1-echo-workers \
+  --composition /tmp/s1-echo-composition --contracts /tmp/s1-windows-contracts \
+  --questions /tmp/s1-task --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
+```
+
+The [worker replay](../formal/lean/audit/S1/real_goals.md#worker-arguments-and-repeated-accepts)
+audited 206 declarations. Two projected signatures accepted six
+argument vectors at three boundary cases. All six attempts to use
+those vectors as live worker arguments failed. The finite sequence
+probe assigned tasks 2, 3 and 4 to sockets 17, 17 and 29. Its sample
+reports totaled nine received bytes and six sent bytes. It reached
+exit zero and rejected six changes. The theorem covers arbitrary
+nonempty bounded lists of successful accepts with serialized granted
+workers. Concurrent scheduling and setup still need composition.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)
