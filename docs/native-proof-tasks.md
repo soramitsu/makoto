@@ -19640,6 +19640,29 @@ five fuel pairs. The reviewed Gate replay passed 50 exact limits and
 The continuation proof covers this independent pair driver. Shared
 worlds, arbitrary task programs and production correspondence remain open.
 
+#### Contracts of complete Windows packages
+
+```sh
+python3 -B "$audit/windows_contracts.py" --jobs 4 --work /tmp/s1-windows-contracts \
+  --proof /tmp/s1-task-source --questions /tmp/s1-task \
+  --reviewed "$REVIEWED" --provider "$PROVIDER"
+```
+
+[The combined checker](../formal/lean/audit/S1/real_goals.md#contracts-of-complete-windows-packages)
+audited 4,655 declarations. It accepted 9 of 15 reviewed Windows
+programs and 33 of 74 bodies. Gate, Files, Crypto, TLS, Transfer,
+Octet, Mask, Fill and Pair passed. DivRem, Codec, Ledger, Search,
+Workspace and Echo were refused. These counts measure complete
+body tables with source contracts. The separate transcript comparison
+measures generation.
+
+Mask checked four body goals, two call laws, one specification, two
+lemma and four example questions with 19 controls. Fill checked 42
+body goals and six controls. Pair checked 12 body goals and rejected
+12 formula, 27 premise, two table and one Core edits. The array
+checks covered 20 example questions, 12 edits and five quantifier
+controls. General Core 0.2 soundness remains open.
+
 ### Remaining source-soundness work
 
 The package release and installer gates are complete. The open assurance item concerns arbitrary source goals. The independent audit describes each proved statement and the assumptions it still needs. [Audit and reproduction commands](native-proof-soundness.md#open-correspondence-obligations)

@@ -2814,3 +2814,39 @@ parent id 1, a live worker and sufficient budgets, a well-typed
 counter whose next value is nonzero, a matching poll state and
 an available result slot. It does not show that every scheduling
 order or every network history leads to shutdown.
+
+## Contracts of complete Windows packages
+
+[The package checker](WindowsContracts.lean) accepts Core bytes and a
+hint selecting a derivation. The byte decoder fixes the program. Each
+accepted result has at least one interpretation of the specification
+functions. For every such interpretation and starting allocation cursor,
+the checker implies the depth and step conditions, all the package
+obligations and the source contracts. Its scheduling theorem uses the
+independent pair driver above, including the sufficient resources
+result for terminating functions.
+
+[The replay](windows_contracts.py) binds each input to the reviewed
+x64 Windows transcript and Core from one compiler build. It requires
+the names of accepted and refused programs to match its inventory.
+It can reuse the service imports of an earlier trusted run via
+`--services` after checking each source against the current tree.
+A fresh run rebuilds these modules. The supplied parent proof directory
+and any reused compiled imports must be trusted.
+
+* Gate, Files, Crypto and TLS use their whole-program host derivations.
+* Transfer uses 20 function receipts. The Octet route uses the checked
+  constant package and compares its Core and two boundary receipts.
+* [Mask](HostFiniteMaskDecl.lean) checks the XOR interpretation, both
+  generated call laws and the separate declaration and example goals.
+* [Pair and Fill](HostPair.lean) match each regenerated claim with a
+  Lean proof that uses a sufficient subset of the original premises.
+  The [example evaluator](HostArrayExamples.lean) checks both signs of
+  closed array examples and requires exhaustive bounded quantification.
+  The evaluation limits are 128 levels and 64 indices.
+
+These are independent source derivations for the supported routes.
+They do not establish that the Rust receipt replay or interpreter
+implements the Lean semantics. The heap route requires the checked
+preservation fragment. In particular it refuses Echo, whose worker
+traces have separate proofs.
