@@ -220,10 +220,6 @@ fn representable_casts_need_no_runtime_check() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "requires the optional Windows Clang ASan and UBSan runtimes"
-)]
 fn words_execute_against_model_under_sanitizers() {
     execute_words_against_model(true);
 }
@@ -337,6 +333,9 @@ int main(void) {{
         #[cfg(not(windows))]
         let (mut cc, executable) = (Command::new("/usr/bin/cc"), "words");
         if sanitize {
+            #[cfg(windows)]
+            crate::windows_clang::sanitize(&mut cc);
+            #[cfg(not(windows))]
             cc.args(["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]);
         }
         if portable {

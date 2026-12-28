@@ -92,7 +92,10 @@ python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe
 
 The C ABI regression builds the client twice, compares PE bytes, checks
 import restrictions and runs it against real files, clocks, tasks and TCP
-sockets. The package gate checks `gate`, a file and process-input fixture
+sockets. The same test command runs a generated program with four workers
+in both checked and release mode. Each worker updates a shared mutex
+payload and a shared atomic 1,000 times. Both totals must equal 4,000.
+The package gate checks `gate`, a file and process-input fixture
 and `echo`. An additional unreviewed run of `host_additions` exercises
 modes 6 and 7, IPv4 and IPv6 listeners, `TCP_NODELAY` and the unsupported
 POSIX operations. The gate verifies the Ofuda, executes each PE, rejects changed
