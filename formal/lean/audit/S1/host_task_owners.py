@@ -47,11 +47,14 @@ def check(args):
     post, gate = tree / "post.json", tree / "gate.json"
     post.write_bytes(snapshot[0])
     gate.write_bytes(snapshot[1])
-    output = machine.execute(tree, ["--run", tree / (ROOT + ".lean"), post, gate])
+    probe = tree / (ROOT + ".lean")
+    real.require(probe.read_text(encoding="utf-8") == sources[ROOT], "changed scheduler probe")
+    output = machine.execute(tree, ["--run", probe, post, gate])
     real.require(output == [EXPECTED], f"unexpected scheduler results {output!r}")
     real.require((post.read_bytes(), gate.read_bytes()) == snapshot[:2] and inputs(args) == snapshot,
                  "changed scheduler inputs")
-    real.require(host_reserve.sources(ROOT) == sources, "changed scheduler sources")
+    real.require(host_reserve.sources(ROOT) == sources and
+                 probe.read_text(encoding="utf-8") == sources[ROOT], "changed scheduler sources")
     print(*output, sep="\n")
 
 

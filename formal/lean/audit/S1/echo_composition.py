@@ -92,7 +92,7 @@ CONTROLS = {
 
 
 def sources(args, packet):
-    data, claims = packet
+    data, claims = packet[:2]
     known = echo.generated(args.records.resolve(), data, claims)
     for root in ROOTS:
         known.update(echo_boundaries.extend(known, root))
@@ -100,6 +100,10 @@ def sources(args, packet):
 
 
 def inputs(args):
+    # inventory returns only the matched IDs from the Lean observation.
+    # Keep the full input, including static verdicts, for the final comparison.
+    observation = (args.inputs / "echo.json.lean-observation").read_bytes()
+    syntax = (real.HERE / "EchoRowSyntax.lean").read_bytes()
     data = data_subset.inventory("echo", args)
     real.require(
         (args.records / "echo.json").read_bytes() == data[0], "different worker program"
@@ -116,7 +120,35 @@ def inputs(args):
         packet[:2] == data[:2] and len(claims) == 233 and len(data[3]) == 189,
         "different Echo transcript or claim inventory",
     )
-    return packet, claims
+    return packet, claims, observation, syntax
+
+
+def control_sources(controls):
+    return {
+        name: (real.HERE / (name + ".lean")).read_text(encoding="utf-8")
+        for name in controls
+    }
+
+
+def run_controls(tree, core, controls, probes):
+    # Some probes are also theorem roots. Reuse their checked sources and
+    # stage the stand-alone probes alongside them before running Lean.
+    for name, source in probes.items():
+        path = tree / (name + ".lean")
+        if not path.exists():
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(source)
+        real.require(path.read_text(encoding="utf-8") == source, "changed probe " + name)
+    for name, expected in controls.items():
+        result = machine.execute(tree, ["--run", tree / (name + ".lean"), core])
+        real.require(result == expected, f"unexpected {name} result {result!r}")
+        print(*result, sep="\n")
+    real.require(control_sources(controls) == probes, "changed Echo probe sources")
+    for name, source in probes.items():
+        real.require(
+            (tree / (name + ".lean")).read_text(encoding="utf-8") == source,
+            "changed staged probe " + name,
+        )
 
 
 def check(args):
@@ -124,6 +156,7 @@ def check(args):
     tree = args.work.resolve()
     tree.mkdir()
     snapshot = inputs(args)
+    probes = control_sources(CONTROLS)
     core = tree / "echo.json"
     core.write_bytes(snapshot[0][0])
     source = sources(args, snapshot)
@@ -139,15 +172,12 @@ def check(args):
     ]
     audit = machine.scalar.verified.theorem_audit(PENDING, names, ROOTS)
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
-    for name, expected in CONTROLS.items():
-        result = machine.execute(tree, ["--run", real.HERE / (name + ".lean"), core])
-        real.require(result == expected, f"unexpected {name} result {result!r}")
-        print(*result, sep="\n")
+    run_controls(tree, core, CONTROLS, probes)
+    real.require(sources(args, snapshot) == source, "changed Echo sources")
     real.require(
         inputs(args) == snapshot and core.read_bytes() == snapshot[0][0],
         "changed Echo inputs",
     )
-    real.require(sources(args, snapshot) == source, "changed Echo sources")
 
 
 if __name__ == "__main__":

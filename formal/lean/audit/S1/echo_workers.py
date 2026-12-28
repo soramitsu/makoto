@@ -28,8 +28,8 @@ TARGETS = {
     "completes certified witness",
 }
 CONTROLS = {
-    "HostEchoLaunchProbe": "Echo launch: 2 workers, 3 boundaries, 6 erased entries, 6 ordinary refusals, 8 controls",
-    "EchoManyProbe": "Echo finite accepts: sockets=17,17,29 tasks=2,3,4 received=9 sent=6 completed=3 exit=0 controls=6",
+    "HostEchoLaunchProbe": ["Echo launch: 2 workers, 3 boundaries, 6 erased entries, 6 ordinary refusals, 8 controls"],
+    "EchoManyProbe": ["Echo finite accepts: sockets=17,17,29 tasks=2,3,4 received=9 sent=6 completed=3 exit=0 controls=6"],
 }
 
 
@@ -45,6 +45,7 @@ def check(args):
     tree = args.work.resolve()
     tree.mkdir()
     snapshot = composition.inputs(args)
+    probes = composition.control_sources(CONTROLS)
     core = tree / "echo.json"
     core.write_bytes(snapshot[0][0])
     source = sources(args, snapshot)
@@ -56,15 +57,12 @@ def check(args):
     ]
     audit = machine.scalar.verified.theorem_audit(PENDING, names, ROOTS)
     print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
-    for name, expected in CONTROLS.items():
-        result = machine.execute(tree, ["--run", real.HERE / (name + ".lean"), core])
-        real.require(result == [expected], f"unexpected {name} result {result!r}")
-        print(*result, sep="\n")
+    composition.run_controls(tree, core, CONTROLS, probes)
+    real.require(sources(args, snapshot) == source, "changed Echo proof sources")
     real.require(
         composition.inputs(args) == snapshot and core.read_bytes() == snapshot[0][0],
         "changed Echo inputs",
     )
-    real.require(sources(args, snapshot) == source, "changed Echo proof sources")
 
 
 if __name__ == "__main__":
