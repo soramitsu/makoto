@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 2,703 declarations and 590 named conclusions
-in 167 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 2,859 declarations and 632 named conclusions
+in 175 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37874,6 +37874,17 @@ and failed payment. A worker budget of 64 on the one-byte tape yields
 an actual invalid action at tick 1. Budgets 106 and 700 completed the
 worker on this tape. Other allocation paths, earlier clock cutoffs
 and freedom from reachable dispatch faults remain open.
+
+The same scheduler command checks [Echo startup and constructor clocks](../formal/lean/audit/S1/real_goals.md#echo-startup-and-the-first-exhausted-constructor).
+The first call discharges all positive-depth entries with depth, steps
+or fuel below two. Seven changes to the call or stores were refused.
+The checked driver reproduced an expired wrapper at tick 29 and an
+old jump from 30 to 33. It distinguished one ordinary limit, six spent
+states, eight overlong batches, two exact allocation denials and one
+exact accept, and rejected three malformed inputs. At tick 29 the
+checked scheduler reaches a limit fault. The transcript excludes both
+drivers at that input. Safety for larger resource ranges, including
+all handoffs to the scheduler, remains open.
 
 #### Erased assertions and lemma calls
 

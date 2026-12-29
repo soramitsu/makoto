@@ -79,6 +79,16 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo verified first call from 10 to 8, initial and post-call stores. Refused 7 changes.' >startup
+"$bin" probe task-levels HostMixedBudgetProbe startup >result
+test "$(cat result)" = ok
+sed 's/7 changes/6 changes/' startup >bad
+reject probe task-levels HostMixedBudgetProbe bad
+printf '%s\n' 'Echo constructor clock matched the declaration transcript, 1 ordinary limit, 6 spent states, 8 overlong batches, 2 exact denials and 1 exact accept. Reproduced 2 old defects and rejected 3 malformed inputs.' >clocks
+"$bin" probe task-levels HostTaskClockProbe clocks >result
+test "$(cat result)" = ok
+sed 's/8 overlong/7 overlong/' clocks >bad
+reject probe task-levels HostTaskClockProbe bad
 printf '%s\n' 'Echo checked 4 specification and 40 example questions including 6 refinements. Verified 13 ordinary entries, distinguished 2 shared entries and retained parent safety at 10. Refused 10 changes.' >mixedWindows
 "$bin" probe task-levels HostMixedWindowsProbe mixedWindows >result
 test "$(cat result)" = ok

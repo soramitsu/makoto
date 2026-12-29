@@ -4268,6 +4268,31 @@ allowance. Every family using that residual driver for the checked
 300-step parent request fails the package judgment. Increasing the
 worker allowance admits this input without settling other traces.
 
+### Echo startup and the first exhausted constructor
+
+[The initial call](HostMixedStart.lean) from slot 10 to slot 8
+determines two frames. [The entry reduction](HostMixedBudget.lean)
+checks the generated continuation, including both stores. For every
+observation function, world, allocation cursor and input, an entry
+with positive depth and at most one unit of depth, steps or fuel is
+already covered by the ordinary rules. The remaining entry requires
+at least two units of each resource.
+
+[The checked parent driver](HostTaskClockParent.lean) distinguishes
+an expired constructor from an invalid action. It checks the option
+branch at the requested budget, including the return on allocation
+refusal. A diagnostic replay with a longer clock cannot provide a
+successful action. [Every parent next action](HostTaskClockBound.lean)
+leaves a successor within the step bound.
+
+[The cut at tick 29](HostTaskClockCut.lean) follows the mutex creation
+at tick 28. The publication needs one more tick. The old driver reports
+an invalid action and the checked driver reports a limit. Both reach
+a scheduler fault. [The same release bytes](HostTaskRoundClockBridge.lean)
+therefore refute the reduced entry obligation for every family with
+either behavior. The independent worker budget cannot repair this
+parent failure. The all-budget proof is open.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
