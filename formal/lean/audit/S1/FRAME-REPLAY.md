@@ -50,10 +50,59 @@ It does not verify the compact recursive implementation on trees.
   outcome conversions builds its source module and then fails in
   the downstream `RuntimeRefinement` proof.
 
-The theorem still assumes `RuntimeRefinement.Refines` about actual
-Rust calls. Source matching, the fragment argument above and
-mutation checks provide evidence about that boundary. They cannot
-establish the assumption or a general interpreter simulation.
+## From the frame stack to the arithmetic checker
+
+The [projected driver](FrameDriver.lean) represents a block by its
+unconsumed suffix. A loop moves through the top, head and body phases.
+Each statement and each pre-head costs one tick. Taking a branch,
+popping a finished block and testing the loop condition cost none.
+The driver checks the next call against the number of live frames.
+
+[Argument transfer](FrameTransfer.lean) processes arguments in source
+order. A mutable root leaves an empty slot in the suspended caller.
+The proof shows that every successful binding agrees with reading
+the arguments from the original caller. Returning a mutable parameter
+empties its slot in the retiring callee. The resulting caller agrees
+with the evaluator's writeback followed by its result store.
+
+[The simulation](FrameSimulation.lean) reconstructs a successful call
+of `RuntimeMachine.invoke` from any finite Boolean return of this driver.
+The verdict and exact tick count agree. An evaluator height of twice
+the tick budget plus one always suffices, including nested calls and
+returns inside a loop head or body. The proof places no separate bound
+on the number of zero-cost transitions.
+
+[The host connection](FrameRefinement.lean) proves `Refines` for a
+source with these local properties. An accepting call has a finite
+history. Its initial state projects to the prepared entry frame.
+Each source step preserves the projection, advances the driver once
+or combines returning from a call with restoring its caller. The
+accepting state projects to a Boolean return with no callers left.
+[Matrix admission](FrameAdmission.lean) derives the argument bounds
+and type checks for every matrix emitted by the host with the reviewed
+signature and erased entry, even when every weight is zero.
+
+The source checks and mutation tests do not establish the projection
+laws for every Rust execution. In particular the proof relies on the
+typed projections of primitive evaluation and executable slots.
+The simulation covers the contract-disabled arithmetic fragment.
+
+[The controls](FrameControls.lean) follow a helper that clears its
+caller's loop flag and returns either Boolean. Both histories take nine
+ticks. Lean excludes two wrong tick counts, both reversed verdicts and
+the next operation at each resource limit. Six checks exercise the
+transferred root, missing values and writeback.
+
+Run the [simulation replay](frame_simulation.sh) with the same tools as
+the frame audit. It reruns the five source readers and checks nine
+additional modules on top of the 43 prerequisites. To reuse trusted
+objects from the preceding fresh frame audit, append
+`--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.
+The driver compares each reused module's source with the fresh closure.
+
+```sh
+bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
+```
 
 ## Reproduction
 

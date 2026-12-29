@@ -1685,6 +1685,8 @@ sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations 
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
+python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-join
 ```
 
 [The loan proof](DataCallSeparation.lean) relates the generated index
@@ -1768,13 +1770,25 @@ local reads, projected loads, repetitions and slice extension under
 the two record formation premises. Correspondence with Rust on arbitrary
 inputs remains open.
 
-[The join proof](ValidatorBridgeJoin.lean) models the validator's first
-hole mark per place and folds lists of optional branch exits. A modeled
-incoming store also models the common continuation. Index evidence
-is checked separately from retaining a length. [The comparison](validator_join.py)
-calls the Rust merge and join methods in a disposable validator build.
-Use the same `--checked` directory as `validator_bridge.py` with a new
-`--work` directory.
+[The join proof](ValidatorBridgeJoin.lean) keeps the first hole mark per
+place and folds lists of optional branch exits. A store that satisfies
+any incoming state also satisfies the merged state. The proof tracks
+checked indices separately from known lengths.
+
+[The continuation check](ValidatorBridgeJoinRun.lean) checks a shared
+final block once against the merged state. Starting with a store that
+satisfies its incoming edge, any live path in this single frame can
+continue, return, report a language fault or exhaust its budget.
+[The controls](ValidatorBridgeJoinRunCases.lean) accept a nested branch
+and reject a missing initialization on either edge, no incoming edge,
+fall-through, a break and a continue.
+
+[The comparison](validator_join.py) audits 24 named conclusions and
+197 theorem declarations including helpers. A disposable validator
+build compares all 4,225 ordered Rust joins of 65 optional states with
+the Lean results. It rejects an invented exit, five shortened state
+fields and a changed hole mark. These finite comparisons leave the
+correspondence with Rust for arbitrary inputs open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.

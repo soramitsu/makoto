@@ -13,7 +13,12 @@ from pathlib import Path
 
 from validator_bridge import HERE, ROOT, driver, execute, require, rust_source, sources
 
-MODULES = ("ValidatorBridgeJoin", "ValidatorBridgeJoinCases")
+MODULES = (
+    "ValidatorBridgeJoin",
+    "ValidatorBridgeJoinCases",
+    "ValidatorBridgeJoinRun",
+    "ValidatorBridgeJoinRunCases",
+)
 PROBE = "ValidatorBridgeJoinProbe"
 TESTS = Path("crates/makoto-validate/src/validate/tests.rs")
 HARNESS = HERE / "validator_join.rs"
@@ -24,7 +29,7 @@ def check(tree, checked):
     package = driver("s1_package", tree)
     calls = driver("s1_calls", tree)
     roots = tree / "roots"
-    roots.write_text(PROBE + "\n", encoding="utf-8")
+    roots.write_text(PROBE + "\nValidatorBridgeJoinRunCases\n", encoding="utf-8")
     original = sources(package, roots, tree)
     local = {name + ".lean" for name in (*MODULES, PROBE)}
     require(local <= original.keys(), "missing join module")
@@ -55,6 +60,13 @@ def check(tree, checked):
         "Cases.retained",
         "Cases.endpoints",
         "Cases.absent",
+        "resumed",
+        "continuation",
+        "faults",
+        "Cases.bothReady",
+        "Cases.missing",
+        "Cases.noIncoming",
+        "Cases.incomplete",
     )
     targets = ["Makoto.S1.ValidatorBridge.Flow." + name for name in names]
     selected = tree / "layers"

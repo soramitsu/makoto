@@ -15189,6 +15189,44 @@ for the actual Rust calls and extend the argument to recursive structs.
 bash formal/lean/audit/S1/frame_replay.sh --archive "$p/frames"
 ```
 
+### S1 interpreter frames and host argument admission on 2026-12-29
+
+The [frame simulation](../formal/lean/audit/S1/FRAME-REPLAY.md#from-the-frame-stack-to-the-arithmetic-checker)
+connects the seven typed statement forms of the arithmetic kernel to
+`RuntimeMachine.invoke`. For every finite Boolean return of the projected
+driver, the evaluator agrees on the verdict and exact tick count.
+The proof covers nested calls, returns inside loop heads and bodies,
+and sequential transfers of mutable roots out of the caller and back.
+[Host admission](../formal/lean/audit/S1/FrameAdmission.lean) uses the
+reviewed signature and erased entry to establish the slot count and
+argument checks even when all weights are zero.
+
+Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
+The second command checks the source and verdict mutations separately.
+
+```sh
+export KAMOTSU="$PWD/target/release/kamotsu"
+w=$(mktemp -d)
+bash formal/lean/audit/S1/frame_simulation.sh --work "$w/simulation" --jobs 2
+LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
+```
+
+The six Makoto tools replayed 27,450 obligations across their builds.
+All five runtime readers matched. Lean and `leanchecker` checked 43
+prerequisites and nine additional modules with 205 theorem declarations.
+The controls checked both verdicts at nine ticks, excluded two wrong
+counts and two wrong verdicts, and checked both resource limits and
+six mutable-slot outcomes. The launcher refused stale prerequisite
+sources. The separate mutation run rejected 31 source changes and
+five changed verdicts.
+
+[S1-07](assurance-ledger.md) remains conditional. For every accepting
+Rust call, prove the existence of a finite history and the local
+[projection laws](../formal/lean/audit/S1/FrameRefinement.lean) for
+initialization, steps and return. This includes the concrete slot
+representation and primitive evaluator. The source checks alone
+cannot supply those proofs.
+
 ### ARM64 register and memory comparison on 2026-12-22
 
 [Run the extended check](../formal/native/reconciliation/closure_state.md)
@@ -32825,14 +32863,19 @@ python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-join
 ```
 
-[The join audit](../formal/lean/audit/S1/validator_join.py) checked 51
+[The join audit](../formal/lean/audit/S1/validator_join.py) checked 197
 theorem declarations. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
 models the first mark retained per place, including conflicting
 duplicates. At a common continuation it permits a checked read or
 write from any modeled predecessor. A retained vector length alone
 does not establish that a dynamic index is in bounds. The private
 Rust methods agreed on 4,225 joins of 65 synthetic states including
-absent exits. The comparison rejected seven altered results. The
+absent exits. The comparison rejected seven altered results.
+[The continuation proof](../formal/lean/audit/S1/ValidatorBridgeJoinRun.lean)
+lifts each incoming edge to the same checked terminal block. It
+excludes invalid and trapped results along its live paths. The
+controls include two initialized predecessors, a missing value on
+either arm, no incoming edge, fall-through, break and continue. The
 general link from Rust to modeled predecessor stores remains open.
 
 The call audit checked 5,513 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)

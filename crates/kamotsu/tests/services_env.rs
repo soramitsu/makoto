@@ -62,7 +62,7 @@ fn snapshot_examples_run_natively_without_skipping_owned_values() {
     {
         // A harness selector and Windows' process architecture are not
         // inputs to the interpreter. Compare the direct calls as well as
-        // the four snapshot examples, including their exact output bytes.
+        // the snapshot examples, including their exact output bytes.
         let root = dir.path();
         edit(&root.join("Kamotsu.toml"), "env = true", "env = true\nio = true");
         let path = root.join("src/main.mkt");
@@ -93,12 +93,24 @@ fn process_inputs() uses env, io {
     assert!(run.messages.iter().any(|m| m["kind"] == "test" && m["mode"] == "native"
         && m["name"] == "main::process_inputs" && m["passed"] == true && m["skipped"] == false),
         "{}", run.summary());
-    for mode in modes {
-        let native: Vec<_> = run.messages.iter()
+    // Snapshot::value also brings in the examples of std::bytes. Require
+    // the snapshot cases themselves and compare the full linked inventory.
+    let examples = |mode: &str| {
+        let mut names: Vec<_> = run.messages.iter()
             .filter(|m| m["kind"] == "example" && m["mode"] == mode)
+            .map(|m| m["name"].as_str().expect("example name"))
             .collect();
-        assert_eq!(native.len(), 4, "{mode} {}", run.summary());
-        for example in native {
+        names.sort_unstable();
+        names
+    };
+    let expected = examples("interpreter");
+    for i in 1..=10 {
+        let name = format!("env::@example{i}");
+        assert!(expected.contains(&name.as_str()), "missing {name}: {}", run.summary());
+    }
+    for mode in modes {
+        assert_eq!(examples(mode), expected, "{mode} {}", run.summary());
+        for example in run.messages.iter().filter(|m| m["kind"] == "example" && m["mode"] == mode) {
             assert_eq!(example["skipped"], false, "{example}");
             assert_eq!(example["passed"], true, "{example}");
         }
