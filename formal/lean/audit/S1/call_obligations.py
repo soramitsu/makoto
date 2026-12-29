@@ -16,6 +16,9 @@ MODULES = (
     "DataCallSeparation",
     "DataCallClauses",
     "DataCallContexts",
+    "DataCallContextExchange",
+    "DataCallContextTracks",
+    "DataCallContextBytes",
     "ValidatorBridgeDFS",
     "ValidatorBridge",
     "ValidatorBridgeLevel",
@@ -23,9 +26,87 @@ MODULES = (
     "ValidatorBridgeCases",
     "ValidatorBridgeStack",
     "ValidatorBridgeStackPackage",
+    "ValidatorBridgeOrder",
+    "ValidatorBridgeVisitor",
+    "ValidatorBridgeLemmas",
+    "ValidatorBridgeVisitorCases",
+    "ValidatorBridgeSpecWalk",
+    "ValidatorBridgeSpecClosure",
+    "ValidatorBridgeSpecStrict",
+    "ValidatorBridgeSpec",
+    "ValidatorBridgeRefine",
+    "ValidatorBridgeSpecChecks",
+    "ValidatorBridgeSpecCases",
+    "DataCallGeneric",
+    "DataCallGenericBounds",
+    "DataCallGenericTracks",
+    "DataCallGenericBytes",
+    "DataCallGenericRestore",
+    "DataCallGenericSwap",
+    "DataCallGenericRun",
+    "DataCallGenericPublished",
+    "DataCallGenericSlice",
+    "DataCallGenericPush",
+    "DataCallGenericVector",
+    "ValidatorBridgePlace",
+    "ValidatorBridgePlaceRead",
+    "ValidatorBridgePlaceWrite",
+    "ValidatorBridgePlaceStore",
+    "ValidatorBridgePlaceCases",
 )
-ROOTS = ["DataCallContexts", "ValidatorBridgeCases", "ValidatorBridgeStackPackage"]
+ROOTS = [
+    "DataCallContextBytes",
+    "DataCallGenericRun",
+    "DataCallGenericSlice",
+    "DataCallGenericVector",
+    "ValidatorBridgeCases",
+    "ValidatorBridgeVisitorCases",
+    "ValidatorBridgeSpecCases",
+    "ValidatorBridgePlaceCases",
+]
 CONCLUSIONS = {
+    "ValidatorBridge.Paths": (
+        "common contains separated indexStable available ancestors knownPath destination "
+        "intact loaded outside patchKeeps patchDisjoint rowKeeps tagAfter lengthAfter preserved "
+        "assigned performed"
+    ),
+    "ValidatorBridge.Paths.Cases": (
+        "spelling changedTag changedLength range payload firstMismatch together endpoints "
+        "hole removed writable performed unchecked wrongType"
+    ),
+    "Raw.Full.Calls.Separation.Generic.Vector": (
+        "removeTest extendTest loadSame viewSame removeClauses extendClauses removeChecked "
+        "extendChecked atLength exactFill overfill"
+    ),
+    "Raw.Full.Calls.Separation.Generic.Published": (
+        "record accepted closedLoan preconditions valid admissible describes locates preserve decoded certified"
+    ),
+    "Raw.Full.Calls.Separation.Generic.Push": "capacity reserved taken clauses noIndex checked full append",
+    "Raw.Full.Calls.Separation.Generic": (
+        "duty accepted valid admissible begins describes first second locate preserve decoded "
+        "certified find takeAt giveAt borrow restored collected returned serveAt third positions "
+        "last canFinish stepHere turn finishAt completed total cutoff"
+    ),
+    "ValidatorBridge.Syntax": "anyNode found",
+    "ValidatorBridge.Pending": "reached_iff depends_iff ordered",
+    "ValidatorBridge.Strict": "stack_iff check_iff exact",
+    "ValidatorBridge.Specification": "row_iff ordered accepted_iff",
+    "ValidatorBridge.Refinement": "chain_iff missing_iff row_iff ordered accepted_iff",
+    "ValidatorBridge.Graphs": "iterative check_iff rejected_iff package",
+    "ValidatorBridge.GraphCases": (
+        "direct notDeclared noMeasure inMeasure required mutualSpecs inResult parameter "
+        "intermediate unused bindings bounded recursiveType opaqueHandle badTypeId predicateSelf "
+        "mutualPredicates coercionOnly difference contained aliasCycle inLowerBound"
+    ),
+    "Raw.Full.Calls.Separation.Exchange": (
+        "duty accepted valid admissible describes prepared first second locate preserve "
+        "decoded exchanged certified missing invalid"
+    ),
+    "ValidatorBridge.Visitor": "keys pop block exactRow exactTable accepted_iff package",
+    "ValidatorBridge.Visitor.Ghost": "block exactRow edge_iff accepted_iff both",
+    "ValidatorBridge.Visitor.Controls": (
+        "headFirst duplicateOrder ghostExcluded ghostOrder direct backEdge notCombined"
+    ),
     "Raw.Full.Calls.Separation": "reads iffHolds exactRows sameLayout allowed sound owes obliged fromBytes",
     "ValidatorBridge": (
         "stamped lower cycle_iff order_iff edge_iff includesIn check_iff result totalBytes "
@@ -37,6 +118,14 @@ CONCLUSIONS = {
     ),
 }
 PROBES = {
+    "ValidatorBridgeSpecProbe": [
+        "Windows E0910: 15 packages, 16 specification functions, 3 specification edges",
+        "Refinement dependencies: 5 type slots, 1 refinement definition, 0 predicate edges",
+    ],
+    "ValidatorBridgeVisitorProbe": [
+        "Windows visitors: 15 packages, 202 functions, 162 distinct targets, 1701 iterator steps",
+        "Lemma visitors: 5 lemmas, 1 distinct target, 21 iterator steps",
+    ],
     "ValidatorBridgeProbe": [
         "Windows function graphs: 15 packages, 202 functions, 162 edges, 161 reverse edges rejected"
     ],
@@ -75,7 +164,7 @@ def check(args):
     for name, source in probes.items():
         probe = tree / (name + ".lean")
         probe.write_text(source, encoding="utf-8")
-        files = paths if name == "ValidatorBridgeProbe" else []
+        files = [] if name == "DataCallSeparationProbe" else paths
         observed = machine.execute(tree, ["--run", probe, *files])
         real.require(observed == PROBES[name], f"{name}: unexpected controls {observed!r}")
         print(*observed, sep="\n")

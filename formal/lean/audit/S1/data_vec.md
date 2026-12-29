@@ -86,6 +86,31 @@ and entry functions that borrow. They use at most `propext`, `Classical.choice` 
 * `Lengths` in [DataCallSafe](DataCallSafe.lean): a slice that is lent exclusively
   from outside keeps its number of elements.
 
+[The call-context rule](DataCallContexts.lean) derives `Sound` along
+every running path. Each `Point.Valid` checks the caller and target,
+regenerates every loan row, proves the rows under the symbolic facts
+and checks any [published heap clauses](DataCallClauses.lean) on the
+values actually lent. The invariant `Tracks` must hold on entry,
+identify each call by site and arguments, and survive each running step.
+It must also supply initialized indices. The symbolic store alone
+permits a hole to agree with an arbitrary term.
+
+[The two-loan program](DataCallGenericRun.lean) passes two different
+elements of one mutable byte slice to `MemSwap`. The general proof
+assumes only that the length fits in 64 bits and the two positions
+are distinct and in range. It identifies the bytes at both positions
+and preserves every other byte. With depth at least one, four steps
+and four units of driver fuel suffice. Every smaller allowance gives
+`limit`. This is constructed Core. The published intrinsic list omits
+`MemSwap`.
+
+[The single-loan program](DataCallGenericSlice.lean) instead lends
+one whole slice to `SliceSwap`. It proves both published bounds on
+the actual arguments. Equal indices are valid here. Both programs
+use the byte decoder and establish their own call invariants.
+[The Windows audit](real_goals.md#windows-call-obligations-and-function-graphs)
+checks these results along with malformed calls and heap clauses.
+
 [DataVecInstance](DataVecInstance.lean) and [DataEntryInstance](DataEntryInstance.lean)
 have programs for every premise. The kernel evaluates their runs.
 

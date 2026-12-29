@@ -1,4 +1,4 @@
-"""Compare the E0910 function-graph model with the unmodified Rust validator.
+"""Compare the four E0910 graph models with the unmodified Rust validator.
 
 The checked directory is the trusted output of call_obligations.py. It
 supplies replayed Lean modules and the corresponding Windows Core files.
@@ -7,17 +7,34 @@ directory will contain an isolated copy of the Rust workspace.
 """
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
+import call_obligations
 import data_subset as subset
 
 machine, real = subset.machine, subset.real
 EXPORT = "ValidatorBridgeEdges"
+OTHERS = "ValidatorBridgeSpecProbe"
 HARNESS = "validator_bridge"
-EXPECTED = "Rust E0910: 15 programs, 202 functions, 3596 ordered pairs, 161 reverse edges refused"
+EXPECTED = [
+    "Rust E0910: 15 programs, 202 functions, 3798 pairs, 161 reverse edges refused",
+    "Verified 5 lemmas, 7 lemma pairs, 16 specification rows and 5 predicate rows",
+    "Rejected 3 missing decreases and 1 predicate self-dependency",
+]
+# Each original edge must disappear only in the negative comparison.
+# The two absent edges must similarly be refused when added.
+EDITS = [
+    ("function", "mask", 5, 7, True),
+    ("function", "mask", 7, 5, False),
+    ("function", "workspace", 6, 6, True),
+    ("lemma", "ledger", 0, 0, True),
+    ("spec", "divrem", 3, 2, True),
+    ("predicate", "echo", 2, 2, False),
+]
 
 
 def rust_source(root):
@@ -54,21 +71,46 @@ def build(tree, harness):
     return target / "debug" / "examples" / (HARNESS + (".exe" if os.name == "nt" else ""))
 
 
-def compare(binary, paths, edges, mismatch=None):
+def rows_for(inputs, edges, declarations):
+    rows = {}
+    for path, data in inputs.items():
+        core = json.loads(data)
+        real.require(core["package"] == path.stem, "mismatched package name")
+        for i in range(len(core["fns"])):
+            rows["function", path.stem, i] = []
+    for line in edges:
+        package, i, j = line.split()
+        rows["function", package, int(i)].append(int(j))
+    for line in declarations:
+        family, name, i, *targets = line.split()
+        key = (family, name, int(i))
+        real.require(family in ("lemma", "spec", "predicate") and key not in rows, "invalid declaration")
+        rows[key] = [int(j) for j in targets]
+    real.require(len(rows) == 228, "unexpected number of declaration rows")
+    for targets in rows.values():
+        real.require(sorted(set(targets), reverse=True) == targets, "repeated or unordered targets")
+    return rows
+
+
+def compare(binary, paths, rows, mismatch=None):
+    edges = [
+        " ".join(map(str, [family, package, i, *targets]))
+        for (family, package, i), targets in rows.items()
+    ]
     result = subprocess.run(
         [binary, *paths], input="\n".join(edges) + "\n",
         capture_output=True, encoding="utf-8", check=False,
     )
     if mismatch is None:
         real.require(
-            result.returncode == 0 and not result.stderr and result.stdout.splitlines() == [EXPECTED],
+            result.returncode == 0 and not result.stderr and result.stdout.splitlines() == EXPECTED,
             f"failed validator comparison {result.stdout!r} {result.stderr!r}",
         )
-        print(EXPECTED)
+        print(*EXPECTED, sep="\n")
     else:
         real.require(
             result.returncode == 2 and not result.stdout
-            and result.stderr.splitlines() == ["function graph mismatch " + mismatch],
+            and result.stderr.splitlines() == [mismatch],
             f"did not detect changed edge {mismatch}: {result.stdout!r} {result.stderr!r}",
         )
 
@@ -77,12 +119,12 @@ def check(args):
     tree, checked = args.work.resolve(), args.checked.resolve()
     real.require(not tree.is_relative_to((real.ROOT / "crates").resolve()), "work inside Rust sources")
     tree.mkdir()
-    modules = (*subset.MODULES, "ValidatorBridgeDFS", "ValidatorBridge", EXPORT)
+    modules = (*subset.MODULES, *call_obligations.MODULES, EXPORT, OTHERS)
     known = {**subset.data_package.sources(), **subset.sources(modules)}
-    sources = machine.closure(known, [EXPORT])
-    probe = tree / (EXPORT + ".lean")
-    probe_source = sources.pop(EXPORT)
-    probe.write_text(probe_source, encoding="utf-8")
+    sources = machine.closure(known, [EXPORT, OTHERS])
+    probes = {name: sources.pop(name) for name in (EXPORT, OTHERS)}
+    for name, source in probes.items():
+        (tree / (name + ".lean")).write_text(source, encoding="utf-8")
     machine.load_dependencies(tree, [checked], sources)
 
     inputs = {}
@@ -90,31 +132,34 @@ def check(args):
         path = tree / (name + ".json")
         inputs[path] = (checked / path.name).read_bytes()
         path.write_bytes(inputs[path])
-    edges = machine.execute(tree, ["--run", probe, *inputs])
+    edges = machine.execute(tree, ["--run", tree / (EXPORT + ".lean"), *inputs])
+    declarations = machine.execute(tree, ["--run", tree / (OTHERS + ".lean"), "--edges", *inputs])
+    rows = rows_for(inputs, edges, declarations)
+    (tree / "declarations.txt").write_text("\n".join(declarations) + "\n", encoding="utf-8")
     real.require(len(set(edges)) == len(edges) == 162, "unexpected function targets")
     (tree / "edges.txt").write_text("\n".join(edges) + "\n", encoding="utf-8")
     harness = real.HERE / (HARNESS + ".rs")
     saved, original = harness.read_bytes(), rust_source(real.ROOT)
     binary = build(tree, saved)
-    compare(binary, inputs, edges)
-
-    # The first nonself edge is present, and its reverse is absent on
-    # these acyclic graphs. Require a mismatch at precisely the edited pair.
-    first = next(line for line in edges if line.split()[1] != line.split()[2])
-    package, source, target = first.split()
-    reverse = f"{package} {target} {source}"
-    real.require(reverse not in edges, "unexpected two-edge cycle")
-    compare(binary, inputs, [e for e in edges if e != first], first)
-    compare(binary, inputs, [*edges, reverse], reverse)
+    compare(binary, inputs, rows)
+    for family, name, i, j, present in EDITS:
+        key = (family, name, i)
+        edited = {k: v for k, v in rows.items() if k[1] == name}
+        targets = set(edited[key])
+        real.require((j in targets) == present, "unexpected original edge")
+        edited[key] = sorted(targets ^ {j}, reverse=True)
+        compare(
+            binary, [tree / (name + ".json")], edited,
+            f"{family} graph mismatch {name} {i} {j}",
+        )
 
     real.require(
         original == rust_source(tree / "source") == rust_source(real.ROOT)
         and saved == harness.read_bytes(), "changed Rust validator or harness",
     )
-    real.require(
-        probe_source == probe.read_text(encoding="utf-8") == subset.sources([EXPORT])[EXPORT],
-        "changed probe",
-    )
+    real.require(subset.sources(probes) == probes, "changed probes")
+    for name, text in probes.items():
+        real.require((tree / (name + ".lean")).read_text(encoding="utf-8") == text, "changed " + name)
     for name, text in sources.items():
         rel = machine.loans.proof.file(name)
         real.require(
@@ -123,7 +168,7 @@ def check(args):
         )
     for path, data in inputs.items():
         real.require(data == path.read_bytes() == (checked / path.name).read_bytes(), "changed " + path.name)
-    print("Rejected one missing and one invented reference edge at their exact endpoints.")
+    print("Rejected six edited reference edges at their exact endpoints across all four graphs.")
 
 
 if __name__ == "__main__":
