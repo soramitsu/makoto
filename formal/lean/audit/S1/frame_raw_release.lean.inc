@@ -1,5 +1,6 @@
 import FrameRawPinned
 import FrameRawPackage
+import FrameRawProjection
 
 /-! End-to-end replay for original direct scalar packages. No host call
     relation or interpreter correctness hypothesis is an input to run.
@@ -73,6 +74,34 @@ theorem exactness :
     exact (required ok).mpr fun _ _ =>
       localize (Frames.Raw.Pinned.replay.mp (acceptance.mpr law))
 
+/-- The execution has the same ordered inputs, Boolean results and
+    statement counters at the typed interpreter's default limits. -/
+def Reported (q : Request) (r : Observation) : Prop :=
+  HostMatrixSource.build q.1 q.2 = .invoke r.cells r.weights r.columns ∧
+  r.answer = true ∧ RuntimeVerdict.defaultCheck actualTyped 8 q.1 q.2 = some r.answer ∧
+  ∃ report, RuntimeMachine.invoke actualTyped (2*RuntimeEntry.maxSteps+1)
+      RuntimeEntry.maxDepth RuntimeEntry.maxSteps 8 (Frames.params r.cells r.weights r.columns)
+      none = some report ∧ report.verdict = r.answer ∧ report.steps = r.ticks
+
+theorem reports (ok : run route prelude x = some rs) :
+    ∃ requests, prepare route prelude x = some requests ∧ Each Reported requests rs := by
+  obtain ⟨requests,ready,log⟩ := trace.mp ok
+  refine ⟨_,ready,?_⟩
+  clear ok ready
+  induction log with
+  | nil => exact .nil
+  | cons h _ ih =>
+    exact .cons ⟨h.1,h.2.2,Frames.Raw.observedReport
+      (id := 8) (aid := 5) (pid := 6) (gid := 7)
+      table rfl abi8 (by rw [programErasure]; rfl) h.1 h.2.1⟩ ih
+
+/-- The same release criterion can be stated entirely on projected
+    values. Histories for slot tags can be reconstructed. -/
+theorem projected :
+    (∃ records, run route prelude x = some records) ↔
+    ∃ host, Released route host prelude x ∧ Frames.Cursor.agrees actualTyped typed8 host := by
+  simp only [exactness,Frames.Storage.equivalence]
+
 theorem correct (ok : run route prelude x = some rs) :
     (∃ p, CoreBytes.Projected (Verify.packBytes x.core) Schema.decode p) ∧
     ∀ p, CoreBytes.Projected (Verify.packBytes x.core) Schema.decode p → route.correct p :=
@@ -94,6 +123,8 @@ run_cmd do
   checkNativeProofAxioms ``derived
   checkNativeProofAxioms ``required
   checkNativeProofAxioms ``exactness
+  checkNativeProofAxioms ``reports
+  checkNativeProofAxioms ``projected
   checkNativeProofAxioms ``correct
   checkNativeProofAxioms ``entryCorrect
   checkNativeProofAxioms ``structuredCorrect

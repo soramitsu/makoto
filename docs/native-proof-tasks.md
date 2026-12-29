@@ -1759,9 +1759,12 @@ live runs reproduced the Lean sources, objects, DIMACS and LRAT bytes.
 A proof without the required reflection failed its axiom audit.
 The standard library's signed field and integer writer checks covered
 650,571 pairs, including every 19-bit field. The [binding controls](../formal/native/binding_controls/cases.json)
-matched all 26 recorded requests and responses from the original tests,
-five invalid package requests and three dependency files in a real
-staged build. The [copy rule](../formal/native/copy_loop/src/main.mkt)
+checked 27 requests, five invalid package requests and three dependency
+files in a staged build. A changed package must identify the changed
+field. An extra top-level table must trigger the separate schema error.
+Swapping the two messages fails the control. Run
+`python3 -B formal/native/core_binding.py --controls` and
+`sh formal/native/binding_controls/test.sh` with Kamotsu on the path. The [copy rule](../formal/native/copy_loop/src/main.mkt)
 matched 459 acceptances and 342 refusals. For 36 malformed inputs the
 native reader returned an ordinary error in place of a host exception.
 The checked, optimized and archived image runs reproduced all three
@@ -15223,8 +15226,8 @@ execution. For a separately accepted package only its own generated
 requests require interpreter agreement.
 
 Run `bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 --scalar`
-to check this proof. The joint audit checked 629 declarations in
-eighteen modules over 239 prerequisites. The [release comparison](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-a-release-with-rust)
+to check this proof. The joint audit checked 639 declarations in
+nineteen modules over 243 prerequisites. The [release comparison](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-a-release-with-rust)
 also ran both routes on six freshly verified loop receipts. All eleven
 requests matched the Rust adapter on answer and count, 15,705 statements
 in all. The comparison rejected a changed tick count. Changed Prelude,
@@ -15288,7 +15291,7 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$w/raw" --jobs 2 --checked "$w/si
 
 The six Makoto tools replayed 27,450 obligations across their builds.
 All five runtime readers matched. Lean and `leanchecker` checked 43
-prerequisites and 22 additional modules with 543 theorem declarations.
+prerequisites and 27 additional modules with 604 theorem declarations.
 The controls checked both verdicts at nine ticks, excluded two wrong
 counts and two wrong verdicts, and checked both resource limits and
 six mutable-slot outcomes. The executable driver reproduced both
@@ -15303,7 +15306,7 @@ sources. The separate mutation run rejected 31 source changes and
 five changed verdicts.
 
 The [source-value replay](../formal/lean/audit/S1/frame_raw.sh) checked
-569 theorem declarations in fourteen more modules, including a
+575 theorem declarations in fifteen more modules, including a
 [kernel proof](../formal/lean/audit/S1/frame_raw_records.lean.inc) of
 all twelve recorded calls. The pinned program contained 57,656
 canonical Core bytes. A changed scalar tag kept the same erasure but
@@ -15319,6 +15322,16 @@ the row limit. The 247-statement acceptance refutes the two rows
 gives both matrices a common replay budget. Append `--scalar` to the
 source-value command for that proof. The [replay instructions](../formal/lean/audit/S1/FRAME-REPLAY.md)
 explain how to reuse trusted scalar imports and the Rust executable.
+
+The [reverse simulation](../formal/lean/audit/S1/FrameSlotEquivalence.lean)
+reconstructs storage histories from projected values. The step
+equality includes failure. At any iteration allowance it preserves
+the exact count, returned value and projected final slots. An external
+interpreter can [relate states on accepting paths](../formal/lean/audit/S1/FrameSlotRelation.lean)
+using only values and control state. Each transition can correspond to
+zero or more indexed steps. The [raw correspondence](../formal/lean/audit/S1/FrameRawProjection.lean)
+covers both Boolean results and the absence of a result. Every returned
+verdict gives a typed interpreter report with the same statement count.
 
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
 Rust call on host-generated inputs, prove the existence of a finite
@@ -34155,7 +34168,7 @@ sh "$audit/host_call_audit.sh" echo-dispatch --jobs 3 --work /tmp/s1-echo-dispat
 ```
 
 [The dispatch audit](../formal/lean/audit/S1/real_goals.md#echo-first-accept-and-worker-dispatch)
-checked 3,491 theorem declarations, 559 named conclusions and 29
+checked 3,518 theorem declarations, 569 named conclusions and 29
 executable probes. After two
 grants, the parent takes 26 ordinary transitions to the first launch.
 The same scheduler handles refusal and grant. On grant, task 2 enters
@@ -34294,9 +34307,17 @@ three selections in total. The second poll reads the counter from that
 table. Cleanup succeeds exactly at the end of the meeting. The probe
 ran 12 schedules with clocks below, at and above the no-deadline value.
 It refused 30 early releases, 30 duplicate selections and 24 changed
-counter tables. The theorem begins after the increment, with a zero
-already read by the parent. It does not cover arbitrary service inputs
-or general schedules.
+counter tables.
+
+[Earlier parking](../formal/lean/audit/S1/HostCellFiniteMeetingWait.lean)
+commutes with any finite sequence of continuing worker selections that
+preserve the caller. [The worker](../formal/lean/audit/S1/HostCellFiniteMeetingService.lean)
+supplies these steps by entering the closure and incrementing the counter.
+[The source theorem](../formal/lean/audit/S1/HostCellFiniteMeetingEarly.lean)
+starts with a zero already read. It bounds the remaining selections
+by five before handoff, four after handoff and three after increment.
+Another 21 schedules reached the same return and refused 90 early
+releases. Arbitrary service inputs and general scheduling remain open.
 
 [Complete input lines](../formal/lean/audit/S1/HostCellCompleteProgram.lean)
 use the first newline of an admitted positive read. In both task
@@ -34359,7 +34380,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,687 declarations, 314 named conclusions and seven
+The audit checked 1,795 declarations, 332 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34382,10 +34403,18 @@ The single-update probe checked eight paths and ten refusals.
 [The multi-turn probe](../formal/lean/audit/S1/HostCellContinuousRoundsProbe.lean)
 completed at ticks 27, 106 and 300 in both orders at depth four
 with 700 ticks available. It checked a split line, a short write,
-counter wraparound and 36 invalid continuations. The theorem bounds
-every accepted sequence by the remaining worker time. It assumes
-the worker alone is selected in that sequence. General scheduling, wake delivery and reclamation
-still need a joint proof.
+counter wraparound and 36 invalid continuations. It also checked six
+releases and rejected 12 occupied ordinary slots and 12 wrong handles.
+The theorem bounds every accepted sequence by the remaining worker time.
+
+[The worker proof](../formal/lean/audit/S1/HostCellRelayRounds.lean)
+starts from the decoded program in either granted launch order.
+It follows the worker's handles through nested calls, lock callbacks
+and counter writeback. Every accepted sequence either preserves the
+original pair with empty ordinary slots or finishes the worker with
+a completely cleared auxiliary frame. The proof assumes consecutive
+worker selections after choosing the tape and capacity. General
+scheduling, wake delivery and reclamation still need a joint proof.
 
 [The first-read proof](../formal/lean/audit/S1/HostCellPrefixProgram.lean)
 covers every admitted positive reply, including a full buffer with
@@ -34646,27 +34675,40 @@ The proof shows that writing the value leaves the key intact.
 It uses the two read contracts to prove the returned values and
 positions on the successful paths and exclude the error branches.
 
-The remaining premise for execution is validity of the 149 generated
-questions for five callees. For every field number from 1 through
-536870911 and every `u64` payload, that premise gives return of `true`
-on the original Core with enough resources, together with runtime
-ownership and the source postcondition.
+[The complete verifier](../formal/lean/audit/S1/DataErasedVarintComplete.lean)
+also discharges 142 body questions and seven lemma laws for
+`put_varint` (59 questions), `read_varint` (31), `put_key` (13),
+`varint_scan` (14) and `varint_fold` (32). This covers all 177 questions
+for the six bodies. The proof relates the
+[scan guard](../formal/lean/audit/S1/DataErasedVarintGuard.lean)
+to the stopping position, checks the
+[accumulator](../formal/lean/audit/S1/DataErasedVarintFold.lean)
+against the recursive value and shows how
+[one more byte](../formal/lean/audit/S1/DataErasedVarintPut.lean)
+extends a partial encoding.
+
+After the executable check succeeds, every field number from 1 through
+536870911 and every `u64` payload give a return of `true` on the original
+Core with enough resources, together with runtime ownership and the
+source postcondition.
 [The field probe](../formal/lean/audit/S1/DataErasedVarintProbe.lean)
 checked 15 returns and 45 limits. It rejected 28 false claims,
 28 missing contexts, two missing contracts, 11 exchanged specification
 bodies and a multiplier change that made the round trip return `false`.
+[The callee probe](../formal/lean/audit/S1/DataErasedVarintCompleteProbe.lean)
+rejected 149 false claims, 137 missing contexts and a change to each
+of the five callees. All five modified programs still passed the caller
+checks and returned `false` on a legal input.
 
-The audit checked 1,332 theorem declarations. The production printer and
-the Lean generator agreed on 250 ordered body questions, including
-155 for prost, 40 for Echo, 11 for `amount::digit_count`
+The audit checked 1,813 theorem declarations. The production printer and
+the Lean generator agreed on 392 ordered body questions, including
+297 for prost, 40 for Echo, 11 for `amount::digit_count`
 and 44 across the five fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 52 fixture obligations. The field's open callees
-are `put_varint` (59 questions), `read_varint` (31), `put_key` (13),
-`varint_scan` (14) and `varint_fold` (32). Further work includes general
+prost, 502 amount and 52 fixture obligations. Further work includes general
 bindings inside proof blocks, assumptions, other steps in quantified
 proofs, pattern matching and package proofs.
 

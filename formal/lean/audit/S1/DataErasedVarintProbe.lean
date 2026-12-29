@@ -39,7 +39,7 @@ def test (bs : List UInt8) : IO Unit := do
     let some found := rows.lookup i | failed "table"
     unless found.length == n do failed "callee questions"
     if i != 47 then count := count + n
-  unless count == 149 do failed "pending callees"
+  unless count == 149 do failed "callee total"
   let mut rejected := 0
   for g in gs do
     if admits {g with claim := .prop false} then failed "false claim"
@@ -67,6 +67,6 @@ end FieldProbe
 def main (args : List String) : IO Unit := do
   let [path] := args | throw (IO.userError "expected prost Core")
   FieldProbe.test (← IO.FS.readBinFile path).data.toList
-  IO.println ("28 caller goals proved, 149 callee goals pending, 15 returns, 45 limits, " ++
+  IO.println ("28 caller goals proved, 149 callee goals generated, 15 returns, 45 limits, " ++
     "28 false claims, 28 missing contexts, 2 missing contracts, 11 exchanged definitions " ++
     "and a wrong multiplier rejected")

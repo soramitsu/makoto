@@ -1,7 +1,7 @@
 import HostCellFiniteMeeting
 
 /-! A completion makes task 2 done in the very step that posts its
-    notification. Neither task can run twice before its peer. -/
+    notification. The terminal worker and the resumed caller have no further step. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Mutex.Accept.Finite.Meeting
 open Schema Raw.Full SharedCells HostReserve.VC.Package.Echo.Parent
 open Retire (Cleared Resident Released Erased aligned afterCounter afterMutex residual)
@@ -33,9 +33,10 @@ theorem post (job : Park.Worker p f s g w r)
     rw [Tasks.Selection.select,live]
     simp only [job.returned]
     rfl
+  have done : (Park.finished (present r u)).tasks.read 2 = some (.done 14 Raw.Full.unit) := rfl
   rw [← exchange]
   constructor
-  · simp only [worker,live,choose,sent,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
+  · simp only [worker,live,choose,done,sent,Option.bind_eq_bind,Option.bind_some,Option.pure_def]
   · apply Tasks.Step.schedule live
     rw [job.returned]
     exact .finish (by decide)

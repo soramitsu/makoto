@@ -26,10 +26,12 @@ while read -r job plan audit; do
     "$bin" audit "$job" >audit.lean
     printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
 done <"$here/cases.tsv"
-printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\n' >rounds
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok
 reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/12 occupied slots/11 occupied slots/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \
@@ -78,10 +80,13 @@ printf '%s\n' \
     'Echo ran both drops and returned zero in 4 poll orders with 3 wrapper assignments each.' \
     'Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs.' \
     'Echo joined 12 wake schedules to the second load and return. All ended within 3 selections.' \
-    'Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables.' >cleanup
+    'Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables.' \
+    'Echo joined 21 earlier schedules in at most 5 selections and rejected 90 early releases.' >cleanup
 "$bin" probe echo-dispatch HostCellFiniteFinishProbe cleanup >result
 test "$(cat result)" = ok
 sed 's/4 poll orders/3 poll orders/' cleanup >bad
+reject probe echo-dispatch HostCellFiniteFinishProbe bad
+sed 's/90 early releases/89 early releases/' cleanup >bad
 reject probe echo-dispatch HostCellFiniteFinishProbe bad
 sed 's/30 early releases/29 early releases/' cleanup >bad
 reject probe echo-dispatch HostCellFiniteFinishProbe bad

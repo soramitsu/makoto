@@ -3150,8 +3150,25 @@ request and the checked worker yield the same child and worker as
 the scheduler, including both stacks and the ordinary stores.
 [The probe](HostEchoChildProbe.lean) also exchanges the two function
 IDs and adjusts the direct call. The same check runs on both layouts.
-This covers the call step. The worker's remaining execution and the
-registry invariant still need their own proofs.
+
+[The frame proof](HostCellRelayFrame.lean) follows a worker activation
+through ordinary calls and returns, including calls made by a callee.
+[The worker proof](HostCellRelayWorker.lean) shows that typed ordinary
+memory has a hole at every shared slot. An ordinary drop there would
+need a live value, so no successful ordinary step can drop a worker
+handle. [The lock proof](HostCellRelayLock.lean) identifies the request
+with the captured mutex and follows the suspended frame through the
+callback and publication.
+
+[The rounds proof](HostCellRelayRounds.lean) starts from the decoded
+program and reaches the same worker in either granted launch order.
+After choosing a host tape and capacity, each successful sequence of
+worker turns keeps the two original handles apart from ordinary
+values. On completion the worker returns unit and its entire auxiliary
+frame is empty after release. This result concerns the worker's frame.
+A global registry count still needs a proof across interleaved turns.
+[The probe](HostCellContinuousRoundsProbe.lean) checks both orders,
+including invalid ordinary values and wrong handles in either slot.
 
 [External wrapper accounting](HostCellAliases.lean) uses distinct names
 for the mutex and counter, with their payloads kept in the scheduler.
@@ -3343,8 +3360,11 @@ requires progress at every nonterminal node and covers every enabled
 choice. [The replay](HostCellFiniteMeetingPoll.lean) reads the load site
 and counter from the resumed state. [The release theorem](HostCellFiniteMeetingFinish.lean)
 equates successful cleanup with the unique terminal state for every
-reachable prefix. Its starting point fixes a single worker at its
-notification and a parent about to park after a zero poll.
+reachable prefix. [Earlier scheduling](HostCellFiniteMeetingEarly.lean) includes both
+worker steps before the notification. Every enabled order from the
+zero poll, with the parent at its park site, reaches the same resumed
+pool in at most five selections. The probe exercises all four park
+positions before handoff and all three after it, at three clock values.
 
 [The complete-line proof](HostCellCompleteProgram.lean) uses a local
 positive read containing a newline. The parser and seven charged
@@ -3468,12 +3488,19 @@ questions at prost slot 47, including three instantiated laws. It uses
 [the source predicates](DataErasedVarintPredicates.lean). It shows that
 the key bytes survive the second write and that both canonical reads
 recover the written values and advance to the expected positions.
-The execution conclusion for every legal field number and `u64` payload
-still requires the 149 rows from the five callees at slots 7, 8, 23, 30
-and 31. [The controls](DataErasedVarintProbe.lean) include a changed
-multiplier that makes the runtime return `false`. General proof-local
-bindings, arbitrary inner proof steps and specification functions
-also remain open.
+[The complete verifier](DataErasedVarintComplete.lean) discharges the
+149 questions for slots 7, 8, 23, 30 and 31, including seven lemma laws.
+Its `verified` theorem derives return of `true` on the original bytes
+for every legal field number and `u64` payload given sufficient resources.
+The `member` theorem also gives termination of a selected nondiverging
+body for admissible inputs satisfying its projected precondition.
+[The caller controls](DataErasedVarintProbe.lean) include a changed
+multiplier that makes the runtime return `false`.
+[The callee controls](DataErasedVarintCompleteProbe.lean) change each
+of the five callees separately. Every change passes the caller checks,
+fails the callee proof and makes the round trip return `false`.
+General proof-local bindings, arbitrary inner proof steps and
+specification functions also remain open.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the

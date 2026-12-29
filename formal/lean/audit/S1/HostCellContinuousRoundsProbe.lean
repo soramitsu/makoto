@@ -1,4 +1,5 @@
 import HostCellContinuousPlay
+import HostCellRelayRounds
 
 open Makoto.S1 Raw Full Goal HostLive StaticFlow CellStep Mutex Accept
 open HostReserve.VC.Package.Echo.Parent (emptyObs root)
@@ -41,6 +42,14 @@ private def stream : HostLive.Machine.Tape emptyObs := fun i a =>
   if ok : Host.Admitted emptyObs a.call a.initial r then ⟨r,ok⟩
   else Host.fallback emptyObs a.call a.initial
 
+private def rights (w : Mutex.Start) : IO Unit := do
+  let some (.shared (.mutex 1)) := w.aux 1 | failTest "lost mutex"
+  let some (.shared (.atomic 2)) := w.aux 2 | failTest "lost counter"
+  for i in [:48] do
+    if i == 1 || i == 2 then
+      unless (store w).locals[i]? == some Raw.Full.empty do failTest "occupied worker slot"
+    else if (w.aux i).isSome then failTest "unexpected handle"
+
 private def trial (p : Schema.Program) (table : Mutex.Table)
     (tape : HostLive.Machine.Tape emptyObs) (locks received sent : Nat) (old : Int)
     (expected : Nat) : IO Unit := do
@@ -48,12 +57,25 @@ private def trial (p : Schema.Program) (table : Mutex.Table)
   let b : Raw.Budget := ⟨700,4⟩
   let a := (table.resume 2 14 (beginWorker b w tape)).replaceCell 2
     (some ⟨.atomic,3,EchoCounter.word old⟩)
+  rights w
   let some ready := Rounds.trace p b locks a | failTest "receive"
+  rights (← thread ready)
   unless Tasks.Selection.readCell ready 1 .mutex 2 == some (EchoLock.stats received sent) &&
       Tasks.Selection.readCell ready 2 .atomic 3 == some (EchoCounter.word old) do
     failTest s!"recorded {received}/{sent}"
   let some counted := Rounds.next p b ready | failTest "counter"
   let q ← thread counted
+  rights q
+  let some f := p.fns[7]? | failTest "worker function"
+  let some cleared := WorkerTurn.release f q.aux | failTest "release"
+  unless (List.range 48).all fun i => (cleared i).isNone do failTest "residual handle"
+  for i in [1,2] do
+    let s := store q
+    let t := {s with locals := s.locals.set i (number 0 .U64)}
+    let stale := {q with data := HostBox.commit q.data ⟨t,q.data.next,q.data.stock⟩}
+    let wrong := {q with aux := setSlot q.aux i (q.aux (3-i))}
+    if (Rounds.next p b (counted.resume 2 14 stale)).isSome then failTest "accepted occupied slot"
+    if (Rounds.next p b (counted.resume 2 14 wrong)).isSome then failTest "accepted wrong handle"
   unless (store q).locals[35]? == some (EchoCounter.word old) &&
       Tasks.Selection.readCell counted 2 .atomic 3 == some (EchoCounter.word ((old+1) % (2:Int)^64)) do
     failTest "counter writeback"
@@ -84,3 +106,4 @@ def main (args : List String) : IO Unit := do
     trial p order (input 0 1 0) 0 0 0 ((2:Int)^64-1) 27
   IO.println "Echo rounds completed at ticks 27, 106 and 300 in both orders."
   IO.println "Echo rounds checked split input, wraparound and 36 refused continuations."
+  IO.println "Echo worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused."

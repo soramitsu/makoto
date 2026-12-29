@@ -63,8 +63,12 @@ def worker (p : Schema.Program) (f : Func) (results : Cooperative.Codes Raw.Full
     (s : Snapshot) : Option Snapshot := do
   let some (.live 14 w) := s.pool.tasks.read 2 | none
   let next ← Tasks.Selection.select (full p f) s.pool 2 {}
-  let sent ← Wake.deliver p w results s.status
-  return ⟨next,sent,s.phase⟩
+  match next.tasks.read 2 with
+  | some (.live 14 _) => return {s with pool := next}
+  | some (.done 14 _) =>
+    let sent ← Wake.deliver p w results s.status
+    return ⟨next,sent,s.phase⟩
+  | _ => none
 
 def turn (p : Schema.Program) (f : Func) (b : Raw.Budget) (now : Nat)
     (results : Cooperative.Codes Raw.Full.Value) (s : Snapshot) : Turn → Option Snapshot

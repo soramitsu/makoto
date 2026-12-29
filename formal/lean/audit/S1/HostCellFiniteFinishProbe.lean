@@ -1,4 +1,4 @@
-import HostCellFiniteMeetingFinish
+import HostCellFiniteMeetingEarly
 
 /-! Repeat the raw run with a single allowance set before entry.
     Feed the control machine only advice recovered from this execution. -/
@@ -96,6 +96,26 @@ private def meeting (p : Schema.Program) (f : Schema.Func) (r : Mutex.Table) (u 
       if (Meeting.release p f id {x with pool := x.pool.replaceCell 2 none}).isSome then
         failTest "missing counter"
 
+private def overlap (p : Schema.Program) (f : Schema.Func) (r : Mutex.Table) (u : Start)
+    (left : Nat) : IO Unit := do
+  for now in [0,Cooperative.never,Cooperative.never+1] do
+    let turn := Meeting.turn p f Park.Recheck.limit now (Park.codes (-125) (-110))
+    for pos in [:left+2] do
+      let early := List.replicate pos Meeting.Turn.worker
+      let rest := List.replicate (left+1-pos) Meeting.Turn.worker
+      let order := early ++ [.parent] ++ rest ++ (if pos ≤ left then [.parent] else [])
+      let mut x := Meeting.start r u
+      for task in order do
+        if (Meeting.release p f id x).isSome then failTest "release in worker prefix"
+        let some next := turn x task | failTest "blocked during service"
+        x := next
+        if x.status.wait != .ready && (turn x .parent).isSome then failTest "premature wake"
+      if order.length > left+3 || (turn x .worker).isSome || (turn x .parent).isSome then
+        failTest "worker service bound"
+      let some (last,c,v) := Meeting.release p f id x | failTest "post-service cleanup"
+      unless c.ticks == 138 && v == number 0 .U8 && (last.cells.read 1).isNone &&
+          (last.cells.read 2).isNone && last.cells.next == 3 do failTest "result after service"
+
 private def retire (p : Schema.Program) (f : Schema.Func) (s : Chain)
     (direct a v q : Start) : IO Unit := do
   let m := Finite.full p f
@@ -110,6 +130,7 @@ private def retire (p : Schema.Program) (f : Schema.Func) (s : Chain)
       discharge p f Ending.enough after direct
     else
       r ← dispatch m r 1
+      if n < 2 then overlap p f r a (2-n)
       for _ in [n:2] do r ← dispatch m r 2
       let some (.live 14 w) := r.tasks.read 2 | failTest "lost worker"
       if (Finite.Joint.inspect id r).isSome then failTest "running worker"
@@ -173,3 +194,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Checked every intermediate registry, 4 live-worker refusals and 12 changed cleanup inputs."
   IO.println "Echo joined 12 wake schedules to the second load and return. All ended within 3 selections."
   IO.println "Rejected 30 early releases, 30 duplicate selections and 24 changed counter tables."
+  IO.println "Echo joined 21 earlier schedules in at most 5 selections and rejected 90 early releases."
