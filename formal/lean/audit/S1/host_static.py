@@ -163,6 +163,7 @@ TARGETS = (
     "HostLive.StaticSite.writtenFixed",
     "HostLive.StaticFlow.restored",
     "HostLive.StaticFlow.consoleBytes",
+    "HostLive.StaticFlow.readyConsoleAgreement",
     "HostLive.StaticFlow.consoleReady",
     "HostLive.StaticFlow.consoleEvent",
     "HostLive.StaticFlow.consoleStep",

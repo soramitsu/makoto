@@ -24,7 +24,8 @@ def walk (p : Program) (fid : Nat) : Nat → Block → Option (List Site)
   | 0,_::_ => none
   | depth+1,x::xs =>
     let step := select p fid x xs
-    concat (emit p fid step.extra step.first) (each (walk p fid depth) step.pending)
+    concat (each (walk p fid depth) step.before)
+      (concat (emit p fid step.extra step.first) (each (walk p fid depth) step.pending))
 
 def scan (p : Program) (depth : Nat) : Option (List Site) :=
   each (fun g => walk p g.2 depth (g.1.body.getD [])) p.fns.zipIdx
@@ -74,9 +75,14 @@ theorem walked (decl : declarations p) (ran : walk p fid n body = some out) :
     | nil => cases ran; exact ⟨fun _ _ => .nil,by simp⟩
     | cons x xs =>
       let step := select p fid x xs
-      exact merge (fun _ made => yielded decl made)
-        (fun _ more => every (spec := fun code sites => Code p sites fid .plain code)
-          (fun _ _ did => ih did) more) step.sound ran
+      have sub : ∀ blocks ys, each (walk p fid n) blocks = some ys →
+          Yields p (fun sites => ∀ b ∈ blocks, Code p sites fid .plain b) ys :=
+        fun _ _ more => every (spec := fun code sites => Code p sites fid .plain code)
+          (fun _ _ did => ih did) more
+      exact merge (sub step.before)
+        (fun _ more => merge (fun _ made => yielded decl made)
+          (sub step.pending) (fun _ first below => And.intro first below) more)
+        (fun sites prior pair => step.sound sites prior pair.1 pair.2) ran
 
 theorem scanned (decl : declarations p) (ran : scan p n = some out) :
     Yields p (All p) out := by

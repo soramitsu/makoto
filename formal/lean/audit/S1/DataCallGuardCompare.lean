@@ -1,7 +1,7 @@
 import DataCallScanBytes
 
-/-! The two ordinary data steps of a guarded call. A true comparison
-    written to a fresh slot and immediately read by If establishes that
+/-! The two ordinary data steps of a guarded call. An inequality yielding
+    true or equality yielding false, immediately read by If, establishes that
     the original two slots still contain distinct live values. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
@@ -16,10 +16,11 @@ def Distinct (m : Store) (i j : Nat) : Prop :=
   ∃ x y, m.locals[i]? = some x ∧ m.locals[j]? = some y ∧
     x.live = true ∧ y.live = true ∧ x ≠ y
 
-def Test (m : Store) (i j h : Nat) : Prop :=
-  m.locals[h]? = some (bit true) → Distinct m i j
+def Test (m : Store) (i j h : Nat) (positive : Bool) : Prop :=
+  m.locals[h]? = some (bit positive) → Distinct m i j
 
-def compare (h i j : Nat) := StmtKind.Let h (.Binary .Ne (.Copy i) (.Copy j))
+def compare (h i j : Nat) (positive : Bool) :=
+  StmtKind.Let h (.Binary (if positive then .Ne else .Eq) (.Copy i) (.Copy j))
 
 theorem copied (got : readOperand m (.Copy i) = some (x,t)) :
     t = m ∧ m.locals[i]? = some x ∧ x.live = true := by
@@ -29,9 +30,9 @@ theorem copied (got : readOperand m (.Copy i) = some (x,t)) :
   letI : Meaning := ⟨fun _ _ => .unit,fun _ _ => False⟩
   exact ⟨rfl,loadSlot read⟩
 
-theorem compared (left : i ≠ h) (right : j ≠ h)
-    (ok : perform p s (compare h i j) = .ok d) :
-    d.advice = {} ∧ Test d.data.live.store i j h := by
+theorem compared {positive : Bool} (left : i ≠ h) (right : j ≠ h)
+    (ok : perform p s (compare h i j positive) = .ok d) :
+    d.advice = {} ∧ Test d.data.live.store i j h positive := by
   simp only [perform,compare,inside,Full.perform,compute,bindOk,mustOk,reqOk,pureOk,
     Prod.exists,Prod.mk.injEq] at ok
   obtain ⟨_,_,_,_,_,⟨_,_,⟨x,_,a,y,_,b,v,op,rfl,rfl⟩,_,put,rfl⟩,rfl⟩ := ok
@@ -41,11 +42,12 @@ theorem compared (left : i ≠ h) (right : j ≠ h)
   have wrote := (assignSlot put).2
   refine ⟨rfl,fun pos => ⟨x,y,(Static.slotNe wrote left).trans first,
     (Static.slotNe wrote right).trans second,live,alive,?_⟩⟩
-  have eq : v = bit true := Option.some.inj ((Static.slotEq wrote).symm.trans pos)
+  have eq : v = bit positive := Option.some.inj ((Static.slotEq wrote).symm.trans pos)
   intro same
   subst y v
-  simp [binary,require,Bind.bind,Except.bind,pure,Except.pure,(sameTrue x x).mpr rfl] at op
-  split at op <;> cases op
+  cases positive <;>
+    simp [binary,require,Bind.bind,Except.bind,pure,Except.pure,(sameTrue x x).mpr rfl] at op <;>
+    split at op <;> cases op
 
 theorem branch (ok : perform p s (.If (.Copy h) yes no) = .ok d) :
     ∃ b, d.advice = {condition := b} ∧ s.live.store.locals[h]? = some (bit b) ∧

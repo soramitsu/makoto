@@ -33,7 +33,7 @@ theorem facts (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
     refine ⟨a,mem,caller,site,callee,args,?_⟩
     rw [eq,List.forall_mem_append]
     exact ⟨knownFacts model xs,by simpa using trueAt model left right active xs⟩
-  | letNe => cases kind
+  | letCompare => cases kind
   | split => cases kind
 
 theorem required {fid : Nat} {args : List Value} {m : Store} {input : Oracle}

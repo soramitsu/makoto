@@ -192,7 +192,7 @@ CONCLUSIONS = {
         "compared branch trueAt opened jump acting planned paid advance trace facts required withSites word "
         "yielded walked scanned checked fromBytes sound valid verifiedBytes "
         "prepareAll streamed limited "
-        "Swap.accepted Swap.rows Swap.short Swap.admissible Swap.run Swap.controls Swap.passed"
+        "Swap.accepted Swap.rows Swap.short Swap.admissible Swap.run Swap.controls Swap.passed Swap.negated"
     ),
     "Raw.Full.Calls.Separation.Local.Pre.StoreView.Scan": (
         "covers certified included correct known all_iff checked byRule withSites fromBytes emptyScan "
@@ -280,15 +280,20 @@ CONCLUSIONS = {
     ),
 }
 PROBES = {
+    "DataCallByteProbe": [
+        "Checked crypto::sign including ranged byte output at site 18. Package still refused.",
+        "Rejected 12 static edits and 6 malformed runtime views.",
+    ],
     "DataCallMixedLiteralsProbe": [
         "Mixed literals: two calls checked, three views, one exclusive loan, caller restored.",
-        "Rejected 12 call edits and retained the byte output refusal at site 18.",
+        "Rejected 12 call edits and checked byte output at site 18.",
     ],
     "DataCallGuardInputProbe": [
         "Windows scratch: 36 byte pairs, 1 recursive workspace, 111 limits.",
     ],
     "DataCallGuardProbe": [
-        "Guarded swap: two swaps, one skipped, two bounds refusals, four changed guards rejected.",
+        "Guarded swap: four swaps, two skipped, four bounds refusals, six changed guards rejected.",
+        "Windows ordinary calls: 59/74 bodies, exact slots checked.",
         "Windows guarded calls: 15 full scans, 10 verified, 0 additional facts.",
         "Windows scratch calls: 3 workspaces at 2 sites, 6 invalid sizes refused.",
     ],

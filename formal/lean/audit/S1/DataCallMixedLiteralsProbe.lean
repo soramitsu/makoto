@@ -3,7 +3,7 @@ import DataSubsetCert
 
 /-! Replay the two calls with a literal, two shared places and a
     mutable output. Check the actual argument frame of the first call.
-    The subsequent console output remains outside this rule. -/
+    The subsequent console output uses the checked byte rule. -/
 open Makoto.S1 Schema Raw Full Goal Calls Calls.Separation Local.Pre.StoreView
 set_option autoImplicit false
 
@@ -36,7 +36,7 @@ private def trial (p : Program) : IO Unit := do
     if x.site == 18 then
       let .Call dst (.Fn i) args ghosts := x.kind | failed "console"
       let some (.bytes _) := printSite p dst i args ghosts | failed "print_bytes"
-      unless seen == 2 && (Calls.stmt Mixed.rule p f x st).isNone do failed "console boundary"
+      unless seen == 2 && (Calls.stmt Mixed.rule p f x st).isSome do failed "console boundary"
       return
     if x.site == 5 || x.site == 10 then
       let .Call dst (.Fn 7) args [] := x.kind | failed "target"
@@ -65,4 +65,4 @@ def main (paths : List String) : IO Unit := do
   unless p.package == "crypto" && !Calls.accepts Mixed.rule p do failed "package verdict"
   trial p
   IO.println "Mixed literals: two calls checked, three views, one exclusive loan, caller restored."
-  IO.println "Rejected 12 call edits and retained the byte output refusal at site 18."
+  IO.println "Rejected 12 call edits and checked byte output at site 18."

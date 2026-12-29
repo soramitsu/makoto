@@ -350,11 +350,90 @@ theorem enters (law : Lends r needs) (all : ∀ (i : Nat) g, p.fns[i]? = some g 
       exact below
   exact ⟨inv'.shape,.inl ⟨by rw [move],rfl,inv'⟩⟩
 
+private theorem byteRootReady {j : Nat} (ok : byteRoot f st j = true) :
+    st.ready ⟨j,[]⟩ = true ∧ ∃ d, f.locals[j]? = some d ∧
+      row p d.ty = some (.Int .U8,byteExtent d.ty) ∧
+      (∀ k, byteExtent d.ty = some k → k < 2^64) := by
+  simp only [byteRoot,Bool.and_eq_true,Option.any_eq_true] at ok
+  obtain ⟨ready,d,decl,_,ty⟩ := ok
+  refine ⟨ready,d,decl,?_⟩
+  cases h : d.ty <;> rw [h] at ty <;> simp [byteRootType] at ty
+  · obtain ⟨rfl,small⟩ := ty
+    exact ⟨rfl,by simpa [byteExtent]⟩
+  · subst ty
+    exact ⟨rfl,by simp [byteExtent]⟩
+
+private theorem byteSpot {q : Place} (ok : readyBytes f st q = true) :
+    st.ready q = true ∧ ∃ ty n, spot p f st q = some ty ∧
+      row p ty = some (.Int .U8,n) ∧ (∀ k, n = some k → k < 2^64) := by
+  unfold readyBytes at ok
+  split at ok
+  · obtain ⟨ready,d,decl,shape,bound⟩ := byteRootReady (p := p) ok
+    exact ⟨ready,d.ty,_,by simp [spot,cut,Static.place,decl,follow],shape,bound⟩
+  · rename_i j lo hi
+    simp only [Bool.and_eq_true,Option.any_eq_true] at ok
+    obtain ⟨⟨⟨⟨root,_⟩,_⟩,_⟩,d,decl,measured⟩ := ok
+    obtain ⟨ready,d',decl',shape,_⟩ := byteRootReady (p := p) root
+    rw [decl] at decl'
+    cases decl'
+    refine ⟨?_,.Slice (.Int .U8),none,?_,rfl,by simp⟩
+    · simp only [St.ready,Bool.and_eq_true,List.all_eq_true,apart,covers,Bool.not_true,
+        Bool.and_false,Bool.or_false] at ready
+      exact (Bool.and_eq_true ..).mpr ⟨ready.1,List.all_eq_true.mpr fun h mem =>
+        (Bool.or_eq_true ..).mpr (.inl (ready.2 h mem))⟩
+    · simp at measured
+      simp [spot,cut,Static.place,decl,follow,shape,St.proves,measured,guard]
+  · contradiction
+
+private theorem byteElements {vs : List Value}
+    (typed : ∀ v ∈ vs, Has p false (.Int .U8) v) :
+    ∃ xs : List Nat, vs = xs.map (fun b : Nat => number b .U8) ∧ ∀ b ∈ xs, b < 256 := by
+  induction vs with
+  | nil => exact ⟨[],rfl,by simp⟩
+  | cons v vs ih =>
+    obtain ⟨x,rfl,bound⟩ := isNumber (typed v (by simp))
+    simp [Data.inRange,Data.bits,Data.signed] at bound
+    obtain ⟨xs,eq,small⟩ := ih fun y h => typed y (by simp [h])
+    refine ⟨x.toNat::xs,by simp [eq,Int.toNat_of_nonneg bound.1],?_⟩
+    simp only [List.mem_cons]
+    rintro b (rfl|h)
+    · omega
+    · exact small b h
+
+/-- The observed bytes are the entire checked view in order, including
+    when its endpoints coincide at runtime. -/
+theorem byteEvent {s : Store} {q : Place} (m : Models p f st s) (ok : readyBytes f st q = true) :
+    ∃ xs : List Nat, Full.view s q true = some (Constant.value xs) ∧
+      (∀ b ∈ xs, b < 256) ∧ xs.length < 2^64 ∧ Output.event s (.bytes q) = some (.inl xs) := by
+  obtain ⟨ready,ty,n,types,shape,bound⟩ := byteSpot (p := p) ok
+  obtain ⟨d,w,win⟩ := windowed m types shape (readyReaches ready) fun _ _ _ _ atV go =>
+    readyFull m ready atV go
+  have live := intactRow m win.found ready
+  obtain ⟨xs,same,bytes⟩ := byteElements (p := p) (vs := (w.elems.take w.hi).drop w.lo) fun x inside =>
+    complete (win.inner x (List.mem_of_mem_take (List.mem_of_mem_drop inside))) (live x inside)
+  have shown : Full.view s q true = some (Constant.value xs) := by
+    have contents : w.value = Constant.value xs := by simp [Row.value,Constant.value,same]
+    simp [Full.view,partly,win.found,contents,Constant.live,guard]
+  have size : xs.length < 2^64 := by
+    have high := (rowed win.found).2.2.2.2
+    have len : xs.length = w.hi - w.lo := by
+      simpa [Nat.min_eq_left high] using (congrArg List.length same).symm
+    rw [len]
+    cases hn : n with
+    | none => exact win.small hn
+    | some k =>
+      rw [win.size k hn]
+      exact bound k hn
+  exact ⟨xs,shown,bytes,size,Output.bytesOfView shown bytes size⟩
+
 theorem readyEvent {out : Output} (m : Models p f st s.live.store) (ok : readyOutput f st out = true) :
     ∃ event, out.event s.live.store = some event ∧ emit s out = .ok {data := s} := by
   cases out with
   | literal bs => exact ⟨_,rfl,rfl⟩
-  | bytes _ => simp [readyOutput] at ok
+  | bytes q =>
+    simp only [readyOutput,Bool.and_eq_true] at ok
+    obtain ⟨xs,_,_,_,event⟩ := byteEvent m ok.2
+    exact ⟨.inl xs,event,by simp [emit,event]⟩
   | scalar ty l =>
     simp only [readyOutput,Bool.and_eq_true,Option.any_eq_true] at ok
     obtain ⟨_,⟨d,decl,_⟩,ready⟩ := ok
@@ -540,5 +619,7 @@ theorem statement (law : Lends r needs)
 #print axioms looped
 #print axioms returns
 #print axioms enters
+#print axioms byteEvent
+#print axioms readyEvent
 #print axioms statement
 end Makoto.S1.Raw.Full.Calls

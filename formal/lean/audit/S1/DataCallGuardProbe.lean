@@ -8,34 +8,37 @@ set_option autoImplicit false
 private def failed {α : Type} (why : String) : IO α := throw (IO.userError why)
 
 private def controls : IO Unit := do
-  for mode in [Guard.Swap.Variant.correct,.duplicate,.equal,.reversed,.interrupted] do
+  for mode in [Guard.Swap.Variant.correct,.duplicate,.equal,.reversed,.interrupted,
+      .negated,.negatedDuplicate,.negatedInterrupted] do
     let bytes := Guard.Swap.wire mode
     let some p := Subset.readCore bytes | failed "guarded wire decode"
-    unless accepts Mixed.rule p && (Guard.checkedCore bytes 8).isSome == decide (mode = .correct) do
+    unless accepts Mixed.rule p && (Guard.checkedCore bytes 8).isSome == decide (mode = .correct ∨ mode = .negated) do
       failed "guarded verdict"
     let some qs := Guard.goals p 8 | failed "guarded translation"
     let signature := qs.map (fun (i,q) => (i,q.site,q.hyps.length,Guard.proves q))
     let ok := (1,some 4,1,true)
     let missing := (1,some 4,0,false)
     let expected := match mode with
-      | .correct => [ok]
+      | .correct | .negated => [ok]
       | .duplicate => [ok,missing]
+      | .negatedDuplicate => [missing,ok]
       | _ => [missing]
     unless signature == expected do failed "wrong guard, caller or site"
-  let bytes := Guard.Swap.wire .correct
-  if (Guard.checkedCore bytes 3).isSome || (Scan.checkedCore bytes).isSome then
-    failed "guarded call accepted without complete scan"
-  for (i,j,ys) in [(0,2,([9,8,7] : List UInt8)),(2,0,[9,8,7]),(1,1,[7,8,9])] do
-    match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
-    | .success out =>
-      unless out.state.ticks == (if i == j then 5 else 6) &&
-          out.memory.live.store.locals[0]? == some (Generic.array ys) do failed "guarded result"
-    | _ => failed "guarded run"
-  for (i,j,site) in [(3,1,0),(2,3,1)] do
-    match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
-    | .rejected .bounds k ticks => unless site == k && ticks == site+1 do failed "bounds origin"
-    | _ => failed "missing bounds rejection"
-  IO.println "Guarded swap: two swaps, one skipped, two bounds refusals, four changed guards rejected."
+  for mode in [Guard.Swap.Variant.correct,.negated] do
+    let bytes := Guard.Swap.wire mode
+    if (Guard.checkedCore bytes 3).isSome || (Scan.checkedCore bytes).isSome then
+      failed "guarded call accepted without complete scan"
+    for (i,j,ys) in [(0,2,([9,8,7] : List UInt8)),(2,0,[9,8,7]),(1,1,[7,8,9])] do
+      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
+      | .success out =>
+        unless out.state.ticks == (if i == j then 5 else 6) &&
+            out.memory.live.store.locals[0]? == some (Generic.array ys) do failed "guarded result"
+      | _ => failed "guarded run"
+    for (i,j,site) in [(3,1,0),(2,3,1)] do
+      match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] i j) ⟨6,1⟩ 7 with
+      | .rejected .bounds k ticks => unless site == k && ticks == site+1 do failed "bounds origin"
+      | _ => failed "missing bounds rejection"
+  IO.println "Guarded swap: four swaps, two skipped, four bounds refusals, six changed guards rejected."
 
 private def scratch (p : Program) (caller site : Nat) (sizes : List Nat) : IO Unit := do
   let some f := p.fns[caller]? | failed "scratch function"
@@ -58,14 +61,30 @@ private def scratch (p : Program) (caller site : Nat) (sizes : List Nat) : IO Un
     state := next
   failed "missing workspace"
 
+private def acceptedSlots (p : Program) : IO (Nat × Nat) := do
+  let bodies := p.fns.zipIdx.filter fun (f,_) => f.body.isSome
+  let accepted := bodies.filterMap fun (f,i) => if Calls.function Mixed.rule p f then some i else none
+  let expected := match p.package with
+    | "crypto" => [6,8]
+    | "echo" => [6,11,12,13,15,16,17,18,19,20]
+    | "files" | "tls" => [5]
+    | "gate" => [6,7,8]
+    | _ => bodies.map Prod.snd
+  unless accepted == expected && (accepted.length == bodies.length) == Calls.accepts Mixed.rule p do
+    failed s!"changed function coverage for {p.package}: {accepted}"
+  return (accepted.length,bodies.length)
+
 def main (files : List String) : IO Unit := do
   controls
   let mut complete := 0
   let mut verified := 0
   let mut extra := 0
+  let mut totals : Nat × Nat := (0,0)
   for file in files do
     let bytes := (← IO.FS.readBinFile file).data.toList
     let some p := Subset.readCore bytes | failed file
+    let (good,allBodies) ← acceptedSlots p
+    totals := (totals.1 + good,totals.2 + allBodies)
     if p.package == "pair" then scratch p 6 10 [4,3]
     if p.package == "workspace" then scratch p 7 0 [8]
     let ran := Guard.scan p 8192
@@ -85,5 +104,6 @@ def main (files : List String) : IO Unit := do
         failed s!"changed package set for {p.package}"
       if passes then verified := verified + 1
     | _,_ => failed s!"changed scan coverage for {p.package}"
+  IO.println s!"Windows ordinary calls: {totals.1}/{totals.2} bodies, exact slots checked."
   IO.println s!"Windows guarded calls: {complete} full scans, {verified} verified, {extra} additional facts."
   IO.println "Windows scratch calls: 3 workspaces at 2 sites, 6 invalid sizes refused."

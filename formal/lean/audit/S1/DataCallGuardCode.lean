@@ -1,7 +1,7 @@
 import DataCallGuardCompare
 
 /-! A static derivation of the admissible instruction sequences.
-    Plain entries carry no path fact. Only the true arm immediately
+    Plain entries carry no path fact. Only the unequal arm immediately
     after a recognized test gains one extra fact, for its first call.
     Subsequent instructions and all suspended continuations are plain. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
@@ -12,13 +12,13 @@ set_option maxRecDepth 8192
 
 inductive Stage where
   | plain
-  | test (i j h : Nat)
-  | yes (i j : Nat)
+  | test (i j h : Nat) (positive : Bool)
+  | unequal (i j : Nat)
 
 def Active (m : Store) : Stage → Prop
   | .plain => True
-  | .test i j h => Test m i j h
-  | .yes i j => Distinct m i j
+  | .test i j h pos => Test m i j h pos
+  | .unequal i j => Distinct m i j
 
 def children : StmtKind → List Block
   | .If _ a b => [a,b]
@@ -40,21 +40,21 @@ inductive Code (p : Program) (sites : List Site) (fid : Nat) : Stage → Block �
       (below : ∀ block ∈ children x.kind, Code p sites fid .plain block)
       (later : Code p sites fid .plain rest) :
       Code p sites fid .plain (x :: rest)
-  | letNe {h i j site : Nat} {span : Span} {rest : Block}
+  | letCompare {positive : Bool} {h i j site : Nat} {span : Span} {rest : Block}
       (left : i ≠ h) (right : j ≠ h)
-      (later : Code p sites fid (.test i j h) rest) :
-      Code p sites fid .plain (⟨compare h i j,site,span⟩ :: rest)
-  | split {h i j site : Nat} {span : Span} {yes no rest : Block}
-      (pass : Code p sites fid (.yes i j) yes)
-      (fail : Code p sites fid .plain no)
+      (later : Code p sites fid (.test i j h positive) rest) :
+      Code p sites fid .plain (⟨compare h i j positive,site,span⟩ :: rest)
+  | split {positive : Bool} {h i j site : Nat} {span : Span} {yes no rest : Block}
+      (pass : Code p sites fid (.unequal i j) (if positive then yes else no))
+      (fail : Code p sites fid .plain (if positive then no else yes))
       (later : Code p sites fid .plain rest) :
-      Code p sites fid (.test i j h) (⟨.If (.Copy h) yes no,site,span⟩ :: rest)
+      Code p sites fid (.test i j h positive) (⟨.If (.Copy h) yes no,site,span⟩ :: rest)
   | guarded {i j k site : Nat} {span : Span} {rest : Block} {xs : List Arg}
       {dst : Option Nat} {ghosts : List Spec}
       (words : ∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j)
       (covered : Covers p sites fid [claim i j] ⟨.Call dst (.Fn k) xs ghosts,site,span⟩)
       (later : Code p sites fid .plain rest) :
-      Code p sites fid (.yes i j) (⟨.Call dst (.Fn k) xs ghosts,site,span⟩ :: rest)
+      Code p sites fid (.unequal i j) (⟨.Call dst (.Fn k) xs ghosts,site,span⟩ :: rest)
 
 variable {p : Program} {sites : List Site} {fid : Nat} {u : Stage} {s : Store}
   {k : Spine Window} {w next : Window} {x : Stmt} {c : Config Window}

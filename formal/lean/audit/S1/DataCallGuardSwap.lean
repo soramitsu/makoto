@@ -4,8 +4,8 @@ import DataCallGeneric
 import DataCertSteps
 
 /-! Two runtime slice indices. Both are checked before their comparison.
-    The second occurrence of the same numeric call site in the duplicate
-    variant has no guard and must fail independently. -/
+    Duplicate variants reuse one site number in both arms. The unguarded
+    call must fail independently, whether it comes first or second. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -16,6 +16,7 @@ namespace Swap
 open Exchange (byte span wordTy dst swap)
 inductive Variant where
   | correct | reversed | duplicate | equal | interrupted
+  | negated | negatedDuplicate | negatedInterrupted
   deriving DecidableEq
 
 def loans : List Arg := [.Mut ⟨0,[.Index 3]⟩,.Mut ⟨0,[.Index 4]⟩]
@@ -25,10 +26,14 @@ def intervening : Stmt := ⟨.Let 6 (.Use (.Copy 5)),5,span⟩
 def body (mode : Variant) : Block :=
   [⟨.BoundsCheck 3 (.Copy 1) dst,0,span⟩,
    ⟨.BoundsCheck 4 (.Copy 2) dst,1,span⟩,
-   ⟨.Let 5 (.Binary (if mode = .equal then .Eq else .Ne) (.Copy 3) (.Copy 4)),2,span⟩,
+   ⟨.Let 5 (.Binary
+       (if mode = .equal ∨ mode = .negated ∨ mode = .negatedDuplicate ∨ mode = .negatedInterrupted
+         then .Eq else .Ne) (.Copy 3) (.Copy 4)),2,span⟩,
    ⟨.If (.Copy 5)
-       (if mode = .reversed then [] else if mode = .interrupted then [intervening,call] else [call])
-       (if mode = .reversed ∨ mode = .duplicate then [call] else []),3,span⟩,
+       (if mode = .reversed ∨ mode = .negated ∨ mode = .negatedInterrupted then []
+        else if mode = .interrupted then [intervening,call] else [call])
+       (if mode = .reversed ∨ mode = .duplicate ∨ mode = .negated ∨ mode = .negatedDuplicate
+         then [call] else if mode = .negatedInterrupted then [intervening,call] else []),3,span⟩,
    ⟨.Return none,6,span⟩]
 
 def caller (mode : Variant) : Func :=
@@ -55,18 +60,21 @@ def decisions (mode : Variant) (depth : Nat) : Option (List Bool) := do
 
 theorem rows (mode : Variant) :
     decisions mode 8 = some (match mode with
-      | .correct => [true]
+      | .correct | .negated => [true]
       | .duplicate => [true,false]
+      | .negatedDuplicate => [false,true]
       | _ => [false]) := by
   cases mode <;> evaluate
 
 theorem short : goals (program .correct) 3 = none := by evaluate
 
 theorem controls (mode : Variant) :
-    verify (program mode) 8 = decide (mode = .correct) := by
+    verify (program mode) 8 = decide (mode = .correct ∨ mode = .negated) := by
   cases mode <;> evaluate
 
 theorem passed : checkedCore (wire .correct) 8 = some (program .correct) := by evaluate
+
+theorem negated : checkedCore (wire .negated) 8 = some (program .negated) := by evaluate
 
 open Generic (array octet)
 
@@ -103,5 +111,6 @@ theorem run {n : Nat} {b : Budget}
 #print axioms run
 #print axioms controls
 #print axioms passed
+#print axioms negated
 end Swap
 end Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard

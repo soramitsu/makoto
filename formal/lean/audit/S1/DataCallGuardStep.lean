@@ -23,17 +23,19 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
     exact acting (cons.mpr ⟨later,tail⟩) saved (planned all below)
   | guarded _ _ later =>
     exact acting (cons.mpr ⟨later,tail⟩) saved (invoking all)
-  | letNe left right later =>
+  | letCompare left right later =>
     obtain ⟨advice,test⟩ := compared left right ok
     rw [advice]
     exact ⟨⟨⟨_,later,test⟩,tail⟩,saved⟩
-  | split pass fail later =>
+  | @split positive _ _ _ _ _ _ _ _ pass fail later =>
     obtain ⟨flag,advice,slot,unchanged⟩ := branch ok
     rw [advice,unchanged]
-    cases flag
+    simp only [Active] at active
+    cases positive <;> cases flag
+    · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
     · exact ⟨⟨⟨_,fail,trivial⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
-    · simp only [Active] at active
-      exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨⟨_,fail,trivial⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
+    · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
 
 theorem advance (all : All p sites) (prior : InvAt p sites c s.live.store)
     (go : Go machine engine p f b c s d) :

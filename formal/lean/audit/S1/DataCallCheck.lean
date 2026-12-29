@@ -105,12 +105,37 @@ def callee (st : St) (dst : Option Nat) (i : Nat) (args : List Arg) (ghosts : Li
   let u ← r p f st g args
   deliver p f u dst g.ret args
 
-/-- The caller has the effect, and the slot, if any, is initialized and of
-    the right scalar type. No loan is made and no slot changes. -/
+/-- Checked byte views for console output. Whole roots are live U8
+    arrays or slices. A range needs the checked endpoints for this root
+    and the extent of this declaration. The host rule agrees on both. -/
+def byteRootType : Ty → Bool
+  | .Slice t => decide (t = .Int .U8)
+  | .Array t n => decide (t = .Int .U8 ∧ n < 2^64)
+  | _ => false
+
+def byteRoot (st : St) (j : Nat) : Bool :=
+  st.ready ⟨j,[]⟩ && (f.locals[j]?).any (fun d => !d.ghost && byteRootType d.ty)
+
+def byteIndex (l : Nat) : Bool :=
+  (f.locals[l]?).any fun d => !d.ghost && decide (d.ty = .Int .Usize)
+
+def byteExtent : Ty → Option Nat
+  | .Array _ n => some n
+  | _ => none
+
+def readyBytes (st : St) : Place → Bool
+  | ⟨j,[]⟩ => byteRoot f st j
+  | ⟨j,[.Range lo hi]⟩ =>
+    byteRoot f st j && byteIndex f lo && byteIndex f hi && lo != hi &&
+      (f.locals[j]?).any (fun d => st.index.contains (.Range lo hi,⟨j,[]⟩,byteExtent d.ty))
+  | _ => false
+
+/-- The caller has the effect and any observed slot is initialized and
+    has the right type. No loan is made and no slot changes. -/
 def readyOutput (st : St) (out : Output) : Bool :=
   decide (.Io ∈ f.effects) && match out with
   | .literal _ => true
-  | .bytes _ => false
+  | .bytes q => readyBytes f st q
   | .scalar ty l => (f.locals[l]?).any (fun d => decide (d.ty = ty)) && st.ready ⟨l,[]⟩
 
 /-- Statements with one normal successor. -/

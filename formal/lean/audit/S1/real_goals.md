@@ -1638,7 +1638,7 @@ index bounds only against the matching array's recovered length.
 and the general call guarantees on the same decoded bytes.
 
 [The guarded scan](DataCallGuardScan.lean) remembers a comparison
-only for the matching true arm. [The trace proof](DataCallGuardBytes.lean)
+only at the start of the true arm of `!=` or the false arm of `==`. [The trace proof](DataCallGuardBytes.lean)
 checks the origin of both operands at each reached call. An equal
 site number in another function cannot supply the fact.
 [The decoded swap](DataCallGuardRunExact.lean) fixes the result or
@@ -1650,7 +1650,11 @@ buffers or immutable byte constants alongside place loans.
 [The stream theorem](DataCallGuardInput.lean) permits any sequence of
 optional input bytes. The tests cover the released pair and workspace
 entries as well as Crypto's two ordinary calls with constant slices.
-The full ordinary check accepts ten of the 15 Windows releases.
+The [byte output rule](DataCallFlow.lean) covers whole and ranged
+views. [Its controls](DataCallByteProbe.lean) check site 18 of
+Crypto's `sign` and malformed endpoint tickets. The ordinary checker
+accepts 59 of 74 individual bodies and ten of the 15 complete
+Windows releases. The separate contract check uses a host model.
 
 [The capacity probe](DataCallCapacityProbe.lean) exercises a guarded
 push on constructed Core. For each of six lengths it tries a full
