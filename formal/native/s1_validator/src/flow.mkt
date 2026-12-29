@@ -19,15 +19,15 @@ use std::json_edit::replace_value;
 pub fn plan(key: &[u8]) -> Option<Vec<u8>> {
     if key.len() == 0 { return None; }
     if equal(&key,b"roots") {
-        return copy(b"ValidatorBridgeJoinProbe\nValidatorBridgeJoinRunCases\nValidatorBridgeJoinBranchProbe\n");
+        return copy(b"ValidatorBridgeJoinProbe\nValidatorBridgeJoinRunCases\nValidatorBridgeJoinBranchProbe\nValidatorBridgeJoinNestedProbe\n");
     }
     if equal(&key,b"layers") {
-        return copy(b"ValidatorBridgeJoin\nValidatorBridgeJoinCases\nValidatorBridgeJoinRun\nValidatorBridgeJoinRunCases\nValidatorBridgeJoinEntry\nValidatorBridgeJoinBranch\nValidatorBridgeJoinBranchCases\n");
+        return copy(b"ValidatorBridgeJoin\nValidatorBridgeJoinCases\nValidatorBridgeJoinRun\nValidatorBridgeJoinRunCases\nValidatorBridgeJoinEntry\nValidatorBridgeJoinBranch\nValidatorBridgeJoinBranchCases\nValidatorBridgeJoinMarks\nValidatorBridgeJoinPaths\nValidatorBridgeJoinLoops\nValidatorBridgeJoinNested\nValidatorBridgeJoinSafe\nValidatorBridgeJoinSlots\nValidatorBridgeJoinNestedCases\n");
     }
     if !equal(&key,b"targets") { return None; }
-    let names = b"present definite supports checked branch projects combined folded exitPath result atExit loaded assigned Cases.duplicate Cases.retained Cases.endpoints Cases.absent resumed continuation faults Cases.bothReady Cases.missing Cases.noIncoming Cases.incomplete Entry.initial Entry.recorded Entry.projected Entry.arm Entry.first Entry.progress Entry.faults Entry.outcome Entry.Cases.assigned Entry.Cases.returns Entry.Cases.refused Entry.Cases.safe";
+    let names = b"present definite supports checked branch projects combined folded exitPath result atExit loaded assigned Cases.duplicate Cases.retained Cases.endpoints Cases.absent resumed continuation faults Cases.bothReady Cases.missing Cases.noIncoming Cases.incomplete Entry.initial Entry.recorded Entry.projected Entry.arm Entry.first Entry.progress Entry.faults Entry.outcome Entry.Cases.assigned Entry.Cases.returns Entry.Cases.refused Entry.Cases.safe Joins.distinct Joins.same Joins.holes Joins.merged Joins.pairEq Joins.folded Joins.gathered Joins.roundOf Joins.iterated Joins.armsOf Joins.inspected Joins.scanned Joins.functionOf Joins.accepted Joins.faults Joins.progress Joins.fromBytes Joins.localFaults Joins.outcome Joins.verified Joins.Cases.rejected Joins.Cases.divergence Joins.Cases.nested Joins.Cases.controls";
     let mut out = writer();
-    for i in 0usize..36 {
+    for i in 0usize..60 {
         let k = std::byte_fields::column(&names,i,32)?;
         put(&mut out,b"Makoto.S1.ValidatorBridge.Flow.");
         put(&mut out,&names[k.start..k.end]);
@@ -54,6 +54,10 @@ pub fn instrument(before: &[u8], original: &[u8], observer: &[u8]) -> Option<Vec
 fn changed(row: &[u8], trial: usize) -> Option<Vec<u8>> uses alloc {
     let doc = std::json_object::checked(&row)?;
     let parts = array_offsets(&doc,0)?;
+    if trial == 14 {
+        if parts.len() != 2 || !is_value(&doc,parts[1],b"true") { return None; }
+        return replace_value(&doc,parts[1],b"false");
+    }
     if parts.len() != 5 { return None; }
     if trial >= 1 && trial <= 5 {
         let start = parts[trial-1];
@@ -80,9 +84,9 @@ fn changed(row: &[u8], trial: usize) -> Option<Vec<u8>> uses alloc {
 }
 
 pub fn rows(raw: &[u8], trial: usize) -> Option<Vec<u8>> {
-    if raw.len() == 0 || trial > 12 { return None; }
+    if raw.len() == 0 || trial > 14 { return None; }
     let branches = (trial >= 7 && trial <= 10) || trial == 12;
-    let n = if branches { 48usize } else { 4290usize };
+    let n = if trial >= 13 { 6usize } else if branches { 48usize } else { 4290usize };
     let mut pos = 0usize;
     let mut out = writer();
     for i in 0usize..n {
@@ -92,7 +96,7 @@ pub fn rows(raw: &[u8], trial: usize) -> Option<Vec<u8>> {
             let empty = text_line(&raw,0)?;
             let present = text_line(&raw,empty.next)?;
             put(&mut out,&raw[present.start..present.end]);
-        } else if (i == 4289 && trial >= 1 && trial <= 6) || (i == 0 && trial >= 7 && trial <= 10) {
+        } else if (i == 4289 && trial >= 1 && trial <= 6) || (i == 0 && ((trial >= 7 && trial <= 10) || trial == 14)) {
             let data = changed(&raw[row.start..row.end],trial)?;
             let spaced = std::json_text::spaced(&data)?;
             put(&mut out,&spaced);
@@ -113,16 +117,19 @@ fn mismatch(trial: usize) -> Option<Vec<u8>> uses alloc {
     if trial == 8 { return copy(b"join mismatch at branch 0/no"); }
     if trial == 9 { return copy(b"join mismatch at branch 0/joined"); }
     if trial == 10 { return copy(b"join mismatch at branch 0/verdict"); }
+    if trial == 14 { return copy(b"join mismatch at nested 0/verdict"); }
     None
 }
 
 pub fn compare(log: &[u8], trial: usize, code: usize) -> Option<Vec<u8>> {
-    if trial > 11 { return None; }
+    if trial > 11 && trial != 14 { return None; }
     if trial == 11 {
         let all = b"Checked 4225 Rust joins on 65 optional states.";
         let branches = b"Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).";
-        if code != 0 || !contains_line(&log,&all) || !contains_line(&log,&branches) { return None; }
-        return std::template::render_two(b"@0@\n@1@\n",&all,&branches);
+        let nested = b"Checked 6 Rust nested verdicts (1 accepted, 5 refused).";
+        if code != 0 || !contains_line(&log,&all) || !contains_line(&log,&branches)
+            || !contains_line(&log,&nested) { return None; }
+        return std::template::render_three(b"@0@\n@1@\n@2@\n",&all,&branches,&nested);
     }
     let reason = mismatch(trial)?;
     let start = find(&log,&reason,0);

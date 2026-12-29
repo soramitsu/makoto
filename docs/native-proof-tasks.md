@@ -35969,8 +35969,8 @@ sh "$audit/validator_join.sh" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-join
 ```
 
-[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 435
-theorem declarations including 36 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.sh) checked 771
+theorem declarations including 60 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
 models the first mark retained per place, including conflicting
 duplicates. At a common continuation it permits a checked read or
 write from any modeled predecessor. A retained vector length alone
@@ -35994,7 +35994,18 @@ compared both arm exits, the actual Rust `If` result and the
 `validate_partial` verdict on 48 Core programs without a designated
 entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
-The general link from Rust acceptance to this checker remains open.
+
+The same command checks [nested joins](../formal/lean/audit/S1/ValidatorBridgeJoinNested.lean)
+through a loop, an `If` and a Boolean switch. [The slot theorem](../formal/lean/audit/S1/ValidatorBridgeJoinSlots.lean)
+recovers progress and the permitted faults from decoded bytes and
+the nonempty list of checked slots. The check accepted **12 of 74**
+bodies in nine packages and **0 of 15** whole Windows packages.
+The two executions returned in 10 and 7 ticks. Rust agreed on the
+original and all five changed programs. Run
+`sh formal/native/s1_validator/test.sh` for the three saved tables
+and twelve changes. Calls and general loan states still need a
+broader transfer rule. The general link from Rust acceptance to
+this checker remains open.
 
 The call audit checked 5,889 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It

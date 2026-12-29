@@ -1895,8 +1895,8 @@ Given the function slot, successful initialization and acceptance,
 limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.lean)
 proves this for both values of the Boolean parameter.
 
-[The comparison](validator_join.sh) audits 36 named conclusions and
-435 theorem declarations including helpers. A disposable validator
+[The comparison](validator_join.sh) audits 60 named conclusions and
+771 theorem declarations including helpers. A disposable validator
 build compares all 4,225 ordered Rust joins of 65 optional states with
 the Lean results. It rejects an invented exit, five shortened state
 fields and a changed hole mark.
@@ -1909,7 +1909,24 @@ the local or parameter. Rust checks both arm exits, the result of
 program. These programs have no designated entry. Rust accepted 21,
 refused seven with E0904 and refused 20 with E0907. Changes to either
 arm exit, the merged exit and the verdict failed at the edited fields.
-Correspondence with Rust on arbitrary inputs remains open.
+
+[The nested check](ValidatorBridgeJoinNested.lean) handles branches
+and loops in a single frame. [The mark proof](ValidatorBridgeJoinMarks.lean)
+requires consistent hole marks so that keeping the first entry by
+place agrees with keeping the first place and mark pair. [Merging
+the exits](ValidatorBridgeJoinPaths.lean) and [iterating the loop
+state](ValidatorBridgeJoinLoops.lean) preserve the static checks.
+[The byte theorem](ValidatorBridgeJoinSlots.lean) covers each selected
+body for admissible arguments and arbitrary budgets and fuel. It
+allows bounds, overflow, division, shift, variant, unreachable and
+limit faults.
+
+[The nested cases](ValidatorBridgeJoinNestedCases.lean) take a
+continue and a break in 10 and 7 ticks. Rust agreed on all six
+programs, accepting one. The slot check accepted 12 of 74 executable
+bodies across nine Windows packages. No complete package passed
+this restricted check. Correspondence with Rust on arbitrary inputs
+remains open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.

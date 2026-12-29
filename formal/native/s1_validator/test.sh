@@ -95,14 +95,21 @@ echo 'Matched 1,036 declaration rows and 14 ordered edits. Checked malformed gra
 # Original Lean probe output and the independent driver's byte digests.
 gzip -dc "$here/fixture/rows.jsonl.gz" >joins
 gzip -dc "$here/fixture/branches.jsonl.gz" >branches
+gzip -dc "$here/fixture/nested.jsonl.gz" >nested
+cp "$here/fixture/nested.txt" selection
 for key in roots layers targets; do "$bin" join-plan "$key" >"$key"; done
-for n in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
-    case "$n" in 7|8|9|10|12) inputs=branches ;; *) inputs=joins ;; esac
+for n in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    case "$n" in 7|8|9|10|12) inputs=branches ;; 13|14) inputs=nested ;; *) inputs=joins ;; esac
     "$bin" join-rows "$inputs" "$n" >"join$n"
 done
 shasum -a 256 -c "$here/fixture/joins.sha256"
 refuse join-plan other
 refuse join-rows joins 13
+refuse join-rows nested 15
+refuse join-rows branches 14
+sed '1d' nested >bad
+refuse join-rows bad 13
+refuse join-rows join14 14
 refuse join-rows joins 12
 refuse join-rows branches 11
 sed '1d' branches >bad
@@ -115,12 +122,15 @@ refuse join-rows bad 6
 printf 'Checked 4225 Rust joins on 65 optional states.\n' >positive
 refuse join-check positive 11 0
 echo 'Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).' >>positive
+refuse join-check positive 11 0
+echo 'Checked 6 Rust nested verdicts (1 accepted, 5 refused).' >>positive
 "$bin" join-check positive 11 0 >reported
 cmp positive reported
 refuse join-check positive 11 1
 refuse join-check positive 0 1
 i=0
-for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no' 'branch 0/joined' 'branch 0/verdict'; do
+for what in 0/0 64/64 64/64 64/64 64/64 64/64 64/64 'branch 0/yes' 'branch 0/no' 'branch 0/joined' 'branch 0/verdict' 'nested 0/verdict'; do
+    if [ "$i" = 11 ]; then i=14; fi
     echo "assertion failed: join mismatch at $what" >log
     "$bin" join-check log "$i" 101 >reply
     test ! -s reply
@@ -139,4 +149,4 @@ manifest "$(printf 'tests\nharness' | digest)" >expected
 cmp expected patched
 echo x >>original
 refuse join-source before original observer
-echo 'Matched the two Lean tables, all eleven changes and the instrumented Rust test digest.'
+echo 'Matched the three Lean tables, all twelve changes and the instrumented Rust test digest.'

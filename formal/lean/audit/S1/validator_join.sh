@@ -28,12 +28,13 @@ work=$(CDPATH='' cd -- "$work" && pwd -P)
 build() { sh "$here/service_build.sh" "$1" "$work/tools"; }
 package=${S1_PACKAGE:-$(build s1_package)}
 calls=${S1_CALLS:-$(build s1_calls)}
+comparison=${S1_COMPARISON:-$(build s1_comparison)}
 validator=${S1_VALIDATOR:-$(build s1_validator)}
 for file in roots layers targets; do "$validator" join-plan "$file" >"$work/$file"; done
 "$package" collect "$work/roots" "$here" "$work" >"$work/modules"
 {
     cat "$work/layers"
-    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe
+    printf '%s\n' ValidatorBridgeJoinProbe ValidatorBridgeJoinBranchProbe ValidatorBridgeJoinNestedProbe
 } >"$work/local"
 while IFS= read -r module; do
     grep -Fqx "$module $module.lean" "$work/modules" || fail "missing join module $module"
@@ -52,12 +53,30 @@ cat "$work/audit"
 probe() (
     cd "$work"
     export LEAN_PATH="$work" LEAN_NUM_THREADS=1
-    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$1.lean" 2>&1
+    module=$1
+    shift
+    lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$module.lean" "$@" 2>&1
 )
 probe ValidatorBridgeJoinProbe >"$work/joins" || { tail -c 3500 "$work/joins" >&2; exit 1; }
 probe ValidatorBridgeJoinBranchProbe >"$work/branches" || { tail -c 3500 "$work/branches" >&2; exit 1; }
+probe ValidatorBridgeJoinNestedProbe --rows >"$work/nested" || { tail -c 3500 "$work/nested" >&2; exit 1; }
+fixtures=$root/formal/native/s1_validator/fixture
+gzip -dc "$fixtures/nested.jsonl.gz" >"$work/expected-nested"
+cmp "$work/expected-nested" "$work/nested" || fail 'changed nested programs'
+"$comparison" packages windows-release >"$work/packages"
+names=$(cat "$work/packages")
+set --
+for name in $names; do
+    cp "$checked/$name.json" "$work/$name.json"
+    set -- "$@" "$work/$name.json"
+done
+probe ValidatorBridgeJoinNestedProbe "$@" >"$work/selection" || { tail -c 3500 "$work/selection" >&2; exit 1; }
+cmp "$fixtures/nested.txt" "$work/selection" || fail 'changed slot coverage or execution cutoffs'
+cat "$work/selection"
 "$validator" join-rows "$work/joins" 11 >"$work/original-rows" || fail 'incomplete join table'
 "$validator" join-rows "$work/branches" 12 >"$work/original-branches" || fail 'incomplete branch table'
+
+"$validator" join-rows "$work/nested" 13 >"$work/original-nested" || fail 'incomplete nested table'
 
 src=$work/source
 "$validator" sources "$root" >"$work/before"
@@ -80,12 +99,15 @@ snapshot() {
 snapshot
 
 export CARGO_TARGET_DIR="$work/target"
+export MAKOTO_NESTED_ROWS="$work/nested.jsonl"
 export MAKOTO_JOIN_ROWS="$work/rows.jsonl" MAKOTO_BRANCH_ROWS="$work/branches.jsonl"
 compare() {
     cp "$work/original-rows" "$MAKOTO_JOIN_ROWS"
     cp "$work/original-branches" "$MAKOTO_BRANCH_ROWS"
+    cp "$work/original-nested" "$MAKOTO_NESTED_ROWS"
     case "$1" in
         11) ;;
+        14) "$validator" join-rows "$work/original-nested" "$1" >"$MAKOTO_NESTED_ROWS" ;;
         7|8|9|10) "$validator" join-rows "$work/original-branches" "$1" >"$MAKOTO_BRANCH_ROWS" ;;
         *) "$validator" join-rows "$work/original-rows" "$1" >"$MAKOTO_JOIN_ROWS" ;;
     esac
@@ -101,7 +123,7 @@ compare() {
     }
 }
 compare 11
-for trial in 0 1 2 3 4 5 6 7 8 9 10; do compare "$trial"; done
+for trial in 0 1 2 3 4 5 6 7 8 9 10 14; do compare "$trial"; done
 compare 11 >/dev/null
 snapshot
 mkdir "$work/after"
@@ -112,5 +134,6 @@ while read -r module rel; do
     if grep -Fqx "$module" "$work/local"; then continue; fi
     cmp "$work/$rel" "$checked/$rel" || fail "changed dependency $rel"
 done <"$work/modules"
-echo 'Rejected changes to both arm exits, the joined exit and the verdict.'
+for file in "$@"; do cmp "$file" "$checked/${file##*/}" || fail 'changed Windows input'; done
+echo 'Rejected changes to both arm exits, the joined exit and the branch and nested verdicts.'
 echo 'Rejected an invented exit, five shortened state fields and a changed hole mark.'

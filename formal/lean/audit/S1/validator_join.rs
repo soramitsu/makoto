@@ -132,4 +132,38 @@ fn s1_branch_rows() {
     }
     assert_eq!((seen.len(), accepted, uninitialized), (48, 21, 7));
     println!("Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).");
+
+    let text = std::fs::read_to_string(std::env::var_os("MAKOTO_NESTED_ROWS").unwrap()).unwrap();
+    let reasons = [
+        None,
+        Some(E_STRUCTURE),
+        Some(E_LOOP_DEPTH),
+        Some(E_PATTERNS),
+        Some(E_LOOP_DEPTH),
+        Some(E_STRUCTURE),
+    ];
+    assert_eq!(text.lines().count(), reasons.len());
+    let mut seen = BTreeSet::new();
+    for (i, (line, reason)) in text.lines().zip(reasons).enumerate() {
+        let (p, verdict): (Program, bool) = serde_json::from_str(line).unwrap();
+        assert!(seen.insert(serde_json::to_string(&p).unwrap()));
+        let result = validate_partial(&p);
+        assert_eq!(
+            result.is_ok(),
+            verdict,
+            "join mismatch at nested {i}/verdict: {result:?}"
+        );
+        match reason {
+            None => result.unwrap(),
+            Some(code) => {
+                let errors = result.unwrap_err();
+                assert!(!errors.is_empty());
+                assert!(
+                    errors.iter().all(|e| e.code == code),
+                    "nested {i}: {errors:?}"
+                );
+            }
+        }
+    }
+    println!("Checked 6 Rust nested verdicts (1 accepted, 5 refused).");
 }
