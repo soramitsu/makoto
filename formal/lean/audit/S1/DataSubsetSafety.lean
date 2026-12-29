@@ -3,7 +3,7 @@ import DataSubsetCert
 import DataPackage
 
 /-! Compose independently checked rows in the unmodified call machine.
-    The caller may be partial. The budget, input stream and replay fuel
+    The caller may diverge. The budget, input stream and replay fuel
     are arbitrary. Each part retains bodies needed by its own calls. -/
 namespace Makoto.S1.Raw.Full.Goal.Subset
 open Schema

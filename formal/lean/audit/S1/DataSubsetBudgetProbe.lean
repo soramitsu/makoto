@@ -58,8 +58,8 @@ def main (args : List String) : IO Unit := do
   let some f := g.fns[8]? | fail "missing helper"
   let partialGate := {g with fns := g.fns.set 8 {f with mayDiverge := true}}
   unless Subset.check partialGate [8].contains &&
-      Subset.allRows partialGate [8] Subset.Scalar.accepts do fail "rejected partial helper"
-  if Subset.eligible partialGate 8 then fail "partial termination"
+      Subset.allRows partialGate [8] Subset.Scalar.accepts do fail "rejected mayDiverge helper"
+  if Subset.eligible partialGate 8 then fail "termination claimed for mayDiverge"
   let mut counts := []
   for n in [0,1,255] do
     let view := Subset.program partialGate [8].contains
@@ -69,4 +69,4 @@ def main (args : List String) : IO Unit := do
   counts := (← compare r (Subset.program r [6,8,9,10].contains) 6 [] Calls.noInput)::counts
   let stopped := counts.foldl (fun a b => a+b.1) 0
   let returned := counts.foldl (fun a b => a+b.2) 0
-  IO.println s!"Windows body covers: {stopped} exact limits, {returned} returns, 7 cover edits, 5 row edits, 1 partial control"
+  IO.println s!"Windows body covers: {stopped} exact limits, {returned} returns, 7 cover edits, 5 row edits, 1 mayDiverge control"

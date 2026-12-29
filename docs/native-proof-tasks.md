@@ -18945,7 +18945,7 @@ defined function and each part retains its callees. [The Octet proof](../formal/
 reuses the checked rows across two such selections. The execution probe
 matched 799 budget cutoffs and 161 returns across Octet, Gate and Codec.
 It rejected seven changes to the selections and five changes to rows,
-and checked that a partial helper remains ineligible for termination.
+and checked that a helper marked `mayDiverge` cannot claim termination.
 
 [Conditional execution](../formal/lean/audit/S1/DataSubsetProof.lean)
 covers **52/74** bodies, with **395** ordered release questions and five
@@ -18969,6 +18969,8 @@ Use the checked selections and the same reviewed inputs.
 python3 -B "$audit/call_obligations.py" --work /tmp/s1-call-obligations \
   --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-bridge
 ```
 
 The audit checked 467 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
@@ -18980,6 +18982,13 @@ checked 730 loan orders and two shared overlaps. It rejected five
 malformed calls and tested nine heap clauses. The call rules
 still require a proof that the supplied [symbolic contexts](../formal/lean/audit/S1/DataCallContexts.lean)
 hold at entry and are preserved during execution.
+
+The second command builds [the Rust comparison](../formal/lean/audit/S1/validator_bridge.rs)
+in a temporary workspace using the offline Cargo cache. It checks all
+3,596 ordered function pairs against the Lean edges, then removes one
+edge and adds a spurious reverse edge in separate controls. This check
+covers the E0910 function graph. Other validator diagnostics and the
+translation from source to Core remain separate obligations.
 
 #### Static preparation and continuation of every Windows host site
 

@@ -25,7 +25,7 @@ COVER_MODULES = (
 )
 PROBES = ("DataSubsetProbe", "DataSubsetBudgetProbe")
 COVER_RESULT = (
-    "Windows body covers: 799 exact limits, 161 returns, 7 cover edits, 5 row edits, 1 partial control"
+    "Windows body covers: 799 exact limits, 161 returns, 7 cover edits, 5 row edits, 1 mayDiverge control"
 )
 SCALAR = {"gate": 2, "files": 1, "tls": 13}
 SELECTED = {

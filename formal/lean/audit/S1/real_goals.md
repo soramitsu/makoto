@@ -1581,7 +1581,7 @@ Crypto selection contributes no coverage.
 Each selection must retain the bodies needed for its calls. If every
 defined slot appears in a checked selection, the results combine for
 the original program. A call satisfying the entry conditions either
-returns with its postconditions or exhausts its budget. A partial
+returns with its postconditions or exhausts its budget. A potentially divergent
 function can still exhaust the budget. [The Octet proof](DataSubsetOctet.lean)
 uses the same checked rows for the boundary alone and for the reader
 with that boundary. [The budget probe](DataSubsetBudgetProbe.lean)
