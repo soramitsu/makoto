@@ -3,7 +3,8 @@ import DataErasedChoice
 
 /-! Pure, immutable proof locals. Arithmetic extends a mathematical
     integer binder. A machine integer copy also carries its range,
-    justified by the source slot. Runtime locals stay unchanged. -/
+    justified by the source slot. Snapshot.capture emits definedness obligations
+    before this rule extends the logical context. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Binding
 open Schema Interleaved.Table.Transfer
 set_option autoImplicit false
@@ -75,14 +76,11 @@ def check (f : Func) (σ : Sym) (value : Spec) (t : Term) : Option Unit := do
   | _ => none
 
 def bind (p : Program) (f : Func) (n : Nat) (vers : List Nat)
-    (σ : Sym) (dst : Nat) (value : Spec) : Option (Var × List Term) := do
+    (σ : Sym) (entry : List (Option Term)) (dst : Nat) (value : Spec) : Option (Var × List Term) := do
   let d ← f.locals[dst]?
   guard (f.params.length ≤ dst ∧ d.ghost = true ∧ d.isMutable = false ∧ logical d = value.ty)
   guard (vers[dst]? = some 0 ∧ σ.cur[dst]? = some none)
-  let env := environment f [] σ
-  let duties ← defined p env σ.scope value
-  guard duties.isEmpty
-  let t ← render p env false value
+  let t ← render p (environment f entry σ) false value
   guard (t.low n)
   check f σ value t
   let x : Var := ⟨n,value.ty,.version dst 0⟩
@@ -144,12 +142,13 @@ theorem fits (ok : check f σ value t = some ()) (h : Holds p f ℓ ρ σ s) :
     rw [ty,← eq]
     exact fit
 
-theorem learned {x : Var} {ws : List Term} (ok : bind p f n vers σ dst value = some (x,ws))
+theorem learned {x : Var} {ws : List Term} {entry : List (Option Term)}
+    (ok : bind p f n vers σ entry dst value = some (x,ws))
     (old : σ.low n = true) (h : Holds p f ℓ ρ σ s) :
     ∃ ρ', Agree n ρ ρ' ∧ Holds p f ℓ ρ' ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩ s := by
   simp only [bind,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,Option.pure_def,
     Option.some.injEq,Prod.mk.injEq] at ok
-  obtain ⟨_,_,_,_,_,_,_,_,_,_,t,_,_,low,⟨⟩,checked,_,known,rfl,rfl⟩ := ok
+  obtain ⟨_,_,_,_,_,_,t,_,_,low,⟨⟩,checked,_,known,rfl,rfl⟩ := ok
   have good := fits checked h
   let ρ' := ρ.with (.free n value.ty) (t.val p ρ)
   have same : Agree n ρ ρ' := Agree.refl.fresh (Nat.le_refl _)

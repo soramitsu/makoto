@@ -31,12 +31,12 @@ def array (p : Program) (f : Func) (n : Nat) (vers : List Nat)
 def capture (p : Program) (f : Func) (entry : List (Option Term)) (site dst : Nat) (value : Spec)
     (n : Nat) (vers : List Nat) (σ : Sym) : Option Out := do
   guard (σ.low n)
-  let duties ← (if (Subrange.source value).isSome then
+  let duties ← (if (Subrange.source value).isSome || Binding.supported value.ty then
       defined p (Binding.environment f entry σ) σ.scope value
     else some [])
   let binding := if (source value).isSome then array p f n vers σ.cur dst value
     else if (Subrange.source value).isSome then Subrange.bind p f n vers σ entry dst value
-    else if Binding.supported value.ty then Binding.bind p f n vers σ dst value
+    else if Binding.supported value.ty then Binding.bind p f n vers σ entry dst value
     else Ghost.bind p f n vers σ.cur dst value
   let (x,ws) ← binding
   return ⟨some ⟨σ.binders ++ [x],σ.facts ++ ws,σ.cur⟩,[],σ.duties (some site) duties,1,vers.set dst 1⟩

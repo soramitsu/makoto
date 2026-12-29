@@ -1,6 +1,6 @@
 import DataErasedReserved
 
-/-! Replay real release files against six decoded ghost programs.
+/-! Replay real release files against seven decoded ghost programs.
     Corrupt the arithmetic witness separately from its identity. -/
 open Makoto.S1 Schema Raw Full Goal Erased.Interleaved NativeProof
 open Table.Receipts
@@ -65,7 +65,31 @@ private def bindingEdits (p : Schema.Program) (base : List UInt8) (files : List 
       failed "binding mutation lost goals"
     if (Table.Reserved.verify bytes base id 64 files).isSome then failed "false binding accepted"
 
-private def check (path : String) (functions total : Nat) (loop : Bool := false) (bindings : Bool := false) : IO Unit := do
+private def divisorEdits (p : Schema.Program) (base : List UInt8) (files : List (List File)) : IO Unit := do
+  let some f := p.fns[5]? | failed "function"
+  let some [a,b,c,r] := f.body | failed "bindings"
+  let [pre] := f.requires | failed "requires"
+  let .Binary .Gt y floor := pre.prop.kind | failed "positivity"
+  let .Ghost (.Let src copy) := a.kind | failed "copy"
+  let .Ghost (.Assert claim hint) := b.kind | failed "claim"
+  let .Ghost (.Let dst quotientTerm) := c.kind | failed "quotient"
+  let .Binary .Div lhs rhs := quotientTerm.kind | failed "division"
+  let weak := {pre with prop := {pre.prop with kind := .Binary .Ge y floor}}
+  let changed := {a with kind := .Ghost (.Let src {copy with kind := .Local 0})}
+  let wrong := {b with kind := .Ghost (.Assert {claim with kind := .Bool false} hint)}
+  let divide := fun t => {c with kind := .Ghost (.Let dst {quotientTerm with kind := .Binary .Div lhs t})}
+  let body := fun x y z => {f with body := some [x,y,z,r]}
+  for g in [{f with requires := [weak]},body changed b c,body a wrong c,
+      body a b (divide lhs),body a b (divide {rhs with kind := .Int "0"})] do
+    let q := {p with fns := p.fns.set 5 g}
+    let some (n,w) := Windows.CoreBytes.encode 512 (Schema.encode q) | failed "encode"
+    let bytes := (List.range n).map fun k => (w >>> (8*k)).toUInt8
+    let some (_,rows) := Table.Reserved.assemble bytes id 64 | failed "lost divisor obligations"
+    unless rows.map (·.2.length) == files.map List.length do failed "lost divisor row"
+    if (Table.Reserved.verify bytes base id 64 files).isSome then failed "unguarded division"
+
+private def check (path : String) (functions total : Nat) (loop : Bool := false)
+    (bindings : Bool := false) (divisor : Bool := false) : IO Unit := do
   let dir := System.FilePath.mk path
   let read := fun file => do return (← IO.FS.readBinFile (dir / file)).data.toList
   let core ← read "core.json"
@@ -77,11 +101,12 @@ private def check (path : String) (functions total : Nat) (loop : Bool := false)
     for j in [:count] do
       row := row ++ [⟨← read s!"{i}.{j}.goal",← read s!"{i}.{j}.cert"⟩]
     proof := proof ++ [row]
-  let replay := if bindings then Table.Reserved.verify else verify
+  let replay := if bindings || divisor then Table.Reserved.verify else verify
   let some (p,rows) := replay core base id 64 proof | failed "receipt replay"
   unless p.fns.length == functions && proof.flatten.length == total do failed "coverage"
   if loop then loopEdits p base proof
   if bindings then bindingEdits p base proof
+  if divisor then divisorEdits p base proof
   let some (first::second::rest) := proof[5]? | failed "function"
   let some (_,g::_) := rows[5]? | failed "goal"
   let some c := EvidenceRead.read first.bytes | failed "receipt"
@@ -101,12 +126,13 @@ private def check (path : String) (functions total : Nat) (loop : Bool := false)
   if (replay core base.reverse id 64 proof).isSome then failed "changed base"
 
 def main (args : List String) : IO Unit := do
-  let [a,b,c,d,e,f] := args | failed "expected six release tables"
+  let [a,b,c,d,e,f,g] := args | failed "expected seven release tables"
   check a 8 10
   check b 7 4
   check c 8 11
   check d 8 11
   check e 8 9 true
   check f 7 6 false true
-  IO.println ("51 native receipts verified in six programs, " ++
-    "72 table edits, 12 input edits, 7 loop edits and 6 binding edits rejected")
+  check g 7 3 false false true
+  IO.println ("54 native receipts verified in seven programs, " ++
+    "84 table edits, 14 input edits, 7 loop edits, 6 binding edits and 5 divisor edits rejected")

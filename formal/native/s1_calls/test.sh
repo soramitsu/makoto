@@ -79,6 +79,16 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo checked mutex and atomic setup, refused 4 constructor changes, witnessed limits on both 3-selection suffixes.' >setup
+"$bin" probe task-levels HostMixedSetupProbe setup >result
+test "$(cat result)" = ok
+sed 's/4 constructor/3 constructor/' setup >bad
+reject probe task-levels HostMixedSetupProbe bad
+printf '%s\n' 'Echo worker 2 exhausted 64 steps and replayed to 65 at depth 3. Kept the scheduler fault and refused wrong rows, invalid frames, changed depth and an unspent lock refusal.' >worker
+"$bin" probe task-levels HostTaskRoundStoppedProbe worker >result
+test "$(cat result)" = ok
+sed 's/65 at depth/64 at depth/' worker >bad
+reject probe task-levels HostTaskRoundStoppedProbe bad
 printf '%s\n' 'Echo verified first call from 10 to 8, initial and post-call stores. Refused 7 changes.' >startup
 "$bin" probe task-levels HostMixedBudgetProbe startup >result
 test "$(cat result)" = ok

@@ -125,24 +125,25 @@ theorem verified (ok : verify bs base level fuel proofs = some (p,rows)) :
 
 /-- The preconditions and postconditions here use the unmodified source
     declaration table. Only the runtime invocation uses reserved slots. -/
-theorem executes (ok : verify bs base level fuel proofs = some (p,rows))
-    {code : Block} (idx : p.fns[i]? = some f) (body : f.body = some code)
-    (good : Static.Admissible p f args) (pre : Requires p f args)
-    (input : Calls.Oracle) :
+def Runs (p : Program) (f : Func) (i : Nat) (code : Block) (args : List Value)
+    (input : Calls.Oracle) : Prop :=
     (∀ b n, (∃ out, Calls.enter (runtime p) i args b n input = .success out ∧
         Promises p f args out.memory.live.store out.value ∧ Calls.Ensures (runtime p) i args b n out input) ∨
       ∃ site tick, Calls.enter (runtime p) i args b n input = .rejected .limit site tick) ∧
     (f.mayDiverge = false → ∃ depth steps, ∀ b : Budget, depth ≤ b.depth → steps ≤ b.steps →
       ∀ n, rank b (⟨Raw.start machine i code,[],0⟩ : Config Window) < n →
         ∃ out, Calls.enter (runtime p) i args b n input = .success out ∧
-          Promises p f args out.memory.live.store out.value ∧ Calls.Ensures (runtime p) i args b n out input) := by
-  obtain ⟨_,_,_,_,correct⟩ := verified ok
-  simp only [verify,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
-    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
-  obtain ⟨⟨program,qs⟩,made,_,_,rfl,rfl⟩ := ok
+          Promises p f args out.memory.live.store out.value ∧ Calls.Ensures (runtime p) i args b n out input)
+
+theorem transfer (made : assemble bs level fuel = some (p,rows))
+    (correct : Package.Correct (runtime p))
+    {code : Block} (idx : p.fns[i]? = some f) (body : f.body = some code)
+    (good : Static.Admissible p f args) (pre : Requires p f args)
+    (input : Calls.Oracle) :
+    Runs p f i code args input := by
   obtain ⟨_,all,_,_,h,_⟩ := prepared made
   have localOK := List.all_eq_true.mp all f (List.mem_of_getElem? idx)
-  have find : (runtime program).fns[i]? = some (Binding.shape f) := by simp [runtime,idx]
+  have find : (runtime p).fns[i]? = some (Binding.shape f) := by simp [runtime,idx]
   obtain ⟨safe,total⟩ := correct i (Binding.shape f) code args input find body (admissible localOK good)
     (precondition localOK h good pre)
   constructor
@@ -156,6 +157,18 @@ theorem executes (ok : verify bs base level fuel proofs = some (p,rows))
     obtain ⟨out,done,post,right⟩ := run b room time n rank'
     exact ⟨out,done,(h.post f args _ _).mpr post,right⟩
 
+theorem executes (ok : verify bs base level fuel proofs = some (p,rows))
+    {code : Block} (idx : p.fns[i]? = some f) (body : f.body = some code)
+    (good : Static.Admissible p f args) (pre : Requires p f args)
+    (input : Calls.Oracle) :
+    Runs p f i code args input := by
+  obtain ⟨_,_,_,_,correct⟩ := verified ok
+  simp only [verify,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
+  obtain ⟨⟨program,qs⟩,made,_,_,rfl,rfl⟩ := ok
+  exact transfer made correct idx body good pre input
+
+#print axioms transfer
 #print axioms executes
 #print axioms original
 #print axioms prepared

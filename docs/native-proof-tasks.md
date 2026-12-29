@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 2,859 declarations and 632 named conclusions
-in 175 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 2,950 declarations and 676 named conclusions
+in 188 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37885,6 +37885,18 @@ exact accept, and rejected three malformed inputs. At tick 29 the
 checked scheduler reaches a limit fault. The transcript excludes both
 drivers at that input. Safety for larger resource ranges, including
 all handoffs to the scheduler, remains open.
+
+[The same run checks the suffixes](../formal/lean/audit/S1/real_goals.md#echo-scheduler-suffixes).
+The listener with grants at depth three reaches an ordinary limit
+through tick 28, a forced first pool at 29 and the same published
+pool for every allowance of 30 or more. On the original request,
+both allocation denials exit with code 2. Two successful grants
+leave a progress and fault exclusion obligation. Four constructor
+edits were refused and two three-selection suffixes hit limits.
+Worker 2 exhausted 64 steps and replayed through tick 65 at unchanged
+depth. A lock refusal with time remaining was rejected as a step
+abort. The service proof still needs the scheduler suffixes, the
+other inputs and the original clock-29 obligation.
 
 #### Erased assertions and lemma calls
 
@@ -38174,15 +38186,23 @@ the arithmetic evidence against each obligation and proves
 `Goal.Package.Correct` on success. The driver checks the Core and
 evidence digests against the independently verified Ofuda.
 [The release probe](../formal/lean/audit/S1/DataErasedReceiptsProbe.lean)
-verified all 51 direct receipts for six programs and rejected
-72 table changes and 12 input changes, including zeroed weights
+verified all 54 direct receipts for seven programs and rejected
+84 table changes and 14 input changes, including zeroed weights
 with unchanged identity fields. The Lean theorem takes the base and
 goal digests as inputs. Source and Ofuda verification remain external.
 
 [The scalar binding rule](../formal/lean/audit/S1/DataErasedBinding.lean)
 supports immutable mathematical integers, Boolean tests and copies
 of machine integers. The source slot proves the range of a copy.
-Expressions with outstanding definedness obligations remain open.
+[The divisor rule](../formal/lean/audit/S1/DataErasedDivide.lean)
+emits definedness obligations before extending the scope. Two new
+fixtures cover division and remainder in proof locals. The check
+matched 13 questions including six definedness checks, eight returns
+and 24 limits. It refused 13 false claims, five missing premises
+and four unguarded programs. The guarded copy replayed three native
+receipts and rejected five divisor edits. The ten other questions
+were checked directly in Lean. Division in file-checker hypotheses
+remains open.
 [The frame rule](../formal/lean/audit/S1/DataErasedReserved.lean)
 uses the existing empty sequence slots for immutable scalar ghosts.
 The original interpreter rejects raw scalar ghost declarations at
@@ -38380,15 +38400,15 @@ admitted inputs the only possible refusal is a resource limit.
 compared three traces, 453 resource shortfalls and two bounds errors
 on undersized buffers. It rejected a table missing a reachable callee.
 
-The audit checked 3,180 theorem declarations. The production printer and
-the Lean generator agreed on 617 ordered body questions, including
+The audit checked 3,202 theorem declarations. The production printer and
+the Lean generator agreed on 630 ordered body questions, including
 297 for prost, 40 for Echo, 84 for the three amount functions
-and 196 across the 21 fixtures. The probes checked seven further
+and 209 across the 23 fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 210 fixture obligations. Further work includes
+prost, 502 amount and 223 fixture obligations. Further work includes
 general sequence expressions, more general argument substitution,
 other pattern bindings and packages with dynamic loan obligations.
 

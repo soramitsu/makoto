@@ -3680,7 +3680,7 @@ profile, supplied base and goal digest and the regenerated function,
 site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
-51 direct receipts from six programs and rejected 84 edits to the
+54 direct receipts from seven programs and rejected 98 edits to the
 evidence tables and their inputs.
 The theorem assumes the release metadata supplied to it. The external
 Ofuda checks used unreviewed Linux releases under WSL.
@@ -3751,6 +3751,17 @@ checked slots and preserves the original code and contracts.
 [The probe](DataErasedNumberProbe.lean) matched five returns and
 15 limits and rejected 16 edits. Six altered programs regenerated
 all questions but failed release replay.
+
+[The divisor proof](DataErasedDivide.lean) checks definedness in
+the incoming scope before adding the new local equality. The
+[division and remainder fixture](DataErasedDivide.mkt) has ten
+questions checked by the Lean rule. The [guarded copy](DataErasedGuardedDivide.mkt)
+has three questions with independently replayed native receipts.
+[The probe](DataErasedDivideProbe.lean) matched all 13 questions,
+including six definedness checks, eight returns and 24 limits.
+It rejected 13 false claims, five missing premises and four
+unguarded programs. The file checker still lacks general support
+for division in hypotheses.
 
 [The subrange proof](DataErasedSubrange.lean) takes a snapshot of an
 integer buffer and emits the required endpoint checks. In the
@@ -4292,6 +4303,32 @@ a scheduler fault. [The same release bytes](HostTaskRoundClockBridge.lean)
 therefore refute the reduced entry obligation for every family with
 either behavior. The independent worker budget cannot repair this
 parent failure. The all-budget proof is open.
+
+### Echo scheduler suffixes
+
+[The listener proof](HostTaskClockListener.lean) separates all step
+allowances on one observed tape with depth three, fuel 64 and every
+allocation granted. [Through 28 ticks](HostTaskClockWindow.lean)
+the byte dispatch returns an ordinary limit. At 29 the parent must
+make progress in the one-cell pool. [From 30 ticks](HostTaskClockPositive.lean)
+the same two selections are forced for every residual driver. They
+publish the same option, consume one allocation answer and leave
+the same pool. [The suffix obligation](HostTaskClockSuffix.lean)
+requires progress and absence of faults from the appropriate pool.
+The package equivalence retains every other input and oracle.
+
+[The reviewed setup](HostMixedCertificate.lean) separately considers
+all oracles at the original clock with the inspected driver. Both
+allocation denials end in exit 2. Granting both requires progress
+and freedom from faults in every state reached after construction.
+The executable check refused four constructor edits and reproduced
+two limits after three more selections.
+
+[Worker 2](HostTaskRoundStopped.lean) reaches a source step abort at
+tick 64 on the one-byte request. [Replaying the prefix](HostTaskWorkerReplay.lean)
+at depth three with 65 steps preserves the memory and executes one
+more charged operation. The original scheduler fault still rules
+out certification. A lock refusal with time left fails this test.
 
 ## Package checks for boxes and vectors
 

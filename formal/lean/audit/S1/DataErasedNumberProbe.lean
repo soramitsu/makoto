@@ -49,7 +49,8 @@ private def reject (p : Schema.Program) (f : Func) : IO Unit := do
   for bad in [mutated 0 (edit a 0 src),mutated 0 (edit a dst {src with ty := .Int .U64}),
       mutated 0 (edit a dst {src with kind := .Local dst}),mutated 1 (edit b flagSlot rhs),
       mutated 2 (edit c slot predTerm),mutated 2 (edit c slot {rhs with kind := .Bool true}),
-      mutated 2 (edit c slot {rhs with kind := .Binary .Div lhs rhs'}),mutated 3 (edit d slot rhs),mutated 4 (innerAt slot value),
+      mutated 2 (edit c slot {rhs with kind := .Binary .Div lhs {rhs' with kind := .Local slot}}),
+      mutated 3 (edit d slot rhs),mutated 4 (innerAt slot value),
       mutated 4 (innerAt localSlot {value with kind := .Local localSlot}),mutated 5 escaped,
       declare {current with ghost := false},declare {current with isMutable := true}] do
     let changed := {p with fns := p.fns.set 5 bad}

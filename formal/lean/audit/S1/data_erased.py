@@ -20,7 +20,7 @@ PROOFS = (
     "DataErasedVarintPublicRoundtrip",
     "DataErasedDemand",
     "DataErasedTransfer",
-    "DataErasedReserved",
+    "DataErasedDivide",
     "DataErasedCurrencyLimits",
     "DataErasedVarintLimits",
 )
@@ -252,7 +252,13 @@ TARGETS = (
     "Interleaved.Table.Reserved.admissible",
     "Interleaved.Table.Reserved.precondition",
     "Interleaved.Table.Reserved.verified",
+    "Interleaved.Table.Reserved.transfer",
     "Interleaved.Table.Reserved.executes",
+    "Divisor.emitted",
+    "Divisor.above",
+    "Divisor.proved",
+    "Divisor.verified",
+    "Divisor.executes",
     "Subrange.fits",
     "Subrange.learned",
     "Subrange.unchanged",
@@ -732,6 +738,7 @@ def release_proofs(
     switched,
     repeated,
     bindings,
+    divisor,
     fixture,
     nested,
     applied,
@@ -754,6 +761,7 @@ def release_proofs(
             switched,
             repeated,
             bindings,
+            divisor,
             fixture,
             nested,
             applied,
@@ -765,11 +773,11 @@ def release_proofs(
         "changed tools",
     )
     expected = (
-        "51 native receipts verified in six programs, "
-        "72 table edits, 12 input edits, 7 loop edits and 6 binding edits rejected"
+        "54 native receipts verified in seven programs, "
+        "84 table edits, 14 input edits, 7 loop edits, 6 binding edits and 5 divisor edits rejected"
     )
     require(
-        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:6]) == [expected],
+        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:7]) == [expected],
         "receipt replay changed",
     )
     print(expected)
@@ -778,7 +786,7 @@ def release_proofs(
         "28 invalid derivations, 4 wrong maps and 32 incomplete or changed tables rejected"
     )
     require(
-        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[6:]) == [proven],
+        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[7:]) == [proven],
         "lemma release replay changed",
     )
     print(proven)
@@ -910,6 +918,8 @@ def production(
     bindings,
     applied,
     expression,
+    division,
+    divisor,
 ):
     source = tree / "source"
     source.mkdir()
@@ -977,6 +987,8 @@ def production(
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
         (amount, ["10", "16"]),
+        (division, ["5", "6"]),
+        (divisor, ["5", "6"]),
     ]:
         rows.extend(
             subprocess.check_output(
@@ -1020,6 +1032,8 @@ def check(args):
     bindings = compile_package(tree, compiler, "ghostnumber", "DataErasedNumber")
     applied = compile_package(tree, compiler, "ghostapply", "DataErasedTransfer")
     expression = compile_package(tree, compiler, "ghostexpr", "DataErasedExpression")
+    division = compile_package(tree, compiler, "ghostdivide", "DataErasedDivide")
+    divisor = compile_package(tree, compiler, "ghostdivisor", "DataErasedGuardedDivide")
     reject_assumption(tree, compiler)
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
@@ -1048,6 +1062,8 @@ def check(args):
             bindings,
             applied,
             expression,
+            division,
+            divisor,
             *changes,
             *mixed_changes,
         )
@@ -1079,6 +1095,8 @@ def check(args):
         bindings,
         applied,
         expression,
+        division,
+        divisor,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -1205,6 +1223,12 @@ def check(args):
     require(
         local_rows and local_rows[-1] == local_cases, "ghost binding results changed"
     )
+    arithmetic = execute(tree, "DataErasedDivideProbe.lean", division, divisor)
+    nonzero = (
+        "13 goals, 6 definedness checks, 8 returns, 24 limits, "
+        "13 false claims, 5 missing premises and 4 unguarded programs rejected"
+    )
+    require(arithmetic and arithmetic[-1] == nonzero, "division results changed")
     transfer = execute(tree, "DataErasedTransferProbe.lean", applied, expression)
     uses = (
         "8 caller goals, 2 transferred laws, 8 matched returns, 8 limits, "
@@ -1255,15 +1279,16 @@ def check(args):
         + writers[:-1]
         + callees[:-1]
         + parts[:-2]
+        + arithmetic[:-1]
         == expected
-        and len(expected) == 670,
+        and len(expected) == 687,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "617 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "630 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -1281,6 +1306,7 @@ def check(args):
     print(fork)
     print(counted)
     print(local_cases)
+    print(nonzero)
     print(uses)
     print(written)
     print(caller)
@@ -1296,6 +1322,7 @@ def check(args):
             switched,
             repeated,
             bindings,
+            divisor,
             fixture,
             nested,
             applied,
